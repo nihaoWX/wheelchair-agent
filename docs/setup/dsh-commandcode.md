@@ -105,6 +105,7 @@ refs:
 - 本机 shell 里的 `COMMANDCODE_API_KEY` 可能是旧的；dsh 凭据库优先级高于启动环境，
   所以不必 `unset`。但 `headless` profile 不挂凭据库，只认环境变量（见第 11 节）。
 - **superagent profile 也要挂凭据库**，否则 worker 拿不到 key。见第 6 节。
+- 账号在 profile 之间怎么绑定、怎么查某把 key 属于哪个账号：见 `dsh-commandcode-accounts.md`。
 
 ## 5. profile 配置
 
@@ -132,8 +133,10 @@ refs:
     fetchProvider: commandcode
 ```
 
-**账号不在这里手写**：`/settings` → Command Code → 账户 就是它的配置入口，加号 / 改号 /
-固定账号都由面板写回 `apiKeyEnv` + `accounts`（key 落凭据库）。本文件只保留上面这几行。
+**账号按 profile 分开**：web 面板（superagent 的 3082 等）加号只写**它自己 profile** 的 patch，
+dsh-tui 看不到。TUI 的 `/settings` → Command Code 只有单 key + 当前账号，没有“添加账户”；
+要给 TUI 换号，按 `dsh-commandcode-accounts.md` 在本文件补 `llm-commandcode` 的
+`accounts` + `activeAccount`，然后 `/restart`。
 
 不要在这里再写 `llm-pi-ai` 的 `commandcode` route：会和上游插件注册的 route 撞名，导致插件加载失败。
 
@@ -298,6 +301,9 @@ curl -s -H 'x-orchestrator-request: 1' http://127.0.0.1:3082/orchestrator/api/st
 | 凭据库各 ref（`/alpha/whoami`） | `COMMANDCODE_API_KEY` → 200（`zqliangjintaoje4w`，5h $0.62/14、周 $0.62/35）；`COMMANDCODE_API_KEY_2`（已退出账号的旧 key）→ 401；`COMMANDCODE_API_KEY_3`（面板新加的）→ 200，**同一个账号的另一把 key** |
 | fetch provider 账号池测试 | `node --test tests/pool.test.mjs` 7 项全过（401 轮换 / 429 学重置 / 冷却期内不重试 / 5xx 不轮换 / 自动跟随 `_N` / 钉账号 / 无 key 报错） |
 | 真实 key 端到端 `web_fetch` | 200，`example.com` 正文 171 字符；默认槽直接命中，无切换告警 |
+
+> 2026-11-26 复核：默认槽是 `je4w`（周额度已满、订阅到期不续），`_2`/`_3` 都指向新号
+> `zqliangjintaofc31`；上表凭据 ref 那一行对 `_2` 的描述已过时。详见 `dsh-commandcode-accounts.md`。
 
 `dsh-tui doctor` 除 `DEEPSEEK_API_KEY` 未设置（只影响 DeepSeek 官方模型路由）外全部通过。
 
