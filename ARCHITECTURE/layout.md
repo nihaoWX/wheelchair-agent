@@ -16,7 +16,10 @@
 
 ```
 wheelchair-agent/
-├── bin/wheelchair-agent.mjs      # CLI 入口：argv 解析 + process.exit，仅此
+├── bin/wheelchair-agent.mjs      # CLI 入口：shebang + argv 第一段解析 + 子命令表分发 + 顶层 catch（`#79` 起只剩这些）
+├── src/cli/                      # 每个子命令家族一个模块（`#79`）：index/io/usage + service, panel, profiles,
+│                                 #   deployment, spv-project, dispatch, inbox, work, hook, job, status, spv,
+│                                 #   prepare, restart, session, where, check
 ├── src/
 │   ├── shared/                   # 两侧共用，唯一的契约
 │   │   ├── queue.js              # 文件队列布局与读写（pending/done/outbox）
@@ -159,13 +162,20 @@ host 半身 `lib/index.js` 在 profile 里运行，**可以** import dsh 服务�
 
 ```
 wheelchair-agent/
-├── bin/wheelchair-agent.mjs      # CLI 入口：argv 解析 + process.exit，仅此
+├── bin/wheelchair-agent.mjs      # CLI 入口：shebang + argv 第一段解析 + 子命令表分发 + 顶层 catch（`#79` 起只剩这些）
+├── src/cli/                      # 每个子命令家族一个模块（`#79`）：index/io/usage + service, panel, profiles,
+│                                 #   deployment, spv-project, dispatch, inbox, work, hook, job, status, spv,
+│                                 #   prepare, restart, session, where, check
 ├── src/shared/                   # 两侧共用、纯 Node builtins（home, queue, schema, settings, work, hooks, hook-events）
+│                                 #   `#79` 起 settings 与 hooks 拆成子册，主文件只剩显式 facade：
+│                                 #   settings/{specs,values,templates,hooks-schema,http}、hooks/{payload,records,cursor,spool,exec,panel,prompt}
 ├── src/superagent/               # 只被 superagent profile 加载（spv.js 定义 Source kind，watch.js 跑轮询）
 ├── src/spv/                      # 只被 SPV preset 与 CLI 加载（paths, dispatch, outbox, injector, health,
 │                                 #   inbox, cron, tools, cron-plugin, check, hook, restart, restart-ux,
 │                                 #   restart-command, session, panel-instance, profiles, spv-host,
 │                                 #   deployment-policy, service-instance, archive-effect, auto-merge-effect）
+│                                 #   `#79` 起 inbox/ 与 profiles/ 是子册（inbox/{watcher,items,gates,merge,notices}、
+│                                 #   profiles/{render,migrate,check,links}），主文件只剩显式 facade
 ├── preset/                       # 装到 ~/.dsh/.agent-presets/spv/（preset.yml, agent.cordis.yml, spv-launcher.sh）；
 │                                 #   panel.patch.yml 是独立面板实例的 --patch overlay
 ├── commands/                     # 会被装成独立命令的实现（prepare.sh, jobctl.py, superagent-service.py）
@@ -189,3 +199,25 @@ superagent 侧的 `src/superagent/` **从不进 preset 目录**：那个 profile
 
 **`install.sh` 的契约在 `ARCHITECTURE/layout.md`**：只做冷安装（服务或活着的 SPV 会话占着目标就 `exit 3` 并写一条
 notice）、`--check` 只读地比"装进去的 == checkout"（过期 `exit 2`）、**拷贝不软链**、暂存后原子替换、幂等。
+
+## module map（`#79` 拆分后；新代码往哪放）
+
+拆分的目的是"一个文件一件事"，不是"文件越碎越好"。规则：
+
+1. **一个文件一职责**，代码行（去掉注释与空行）**≤ 800**；超过就按职责拆，不许靠"再加一节"续命。
+2. **子册 + facade**：拆出来的模块放子目录（`settings/`、`hooks/`、`inbox/`、`profiles/`），原路径的文件只留**显式**再导出（`export { a } from './settings/specs.js'`），因此所有导入方零改动。禁止 `export *`（barrel 会藏循环依赖）。
+3. **新增被 webui 侧 import 的文件，必须同步 `install.sh` 的两张拷贝表**（`render_into` 的 `src/` 清单与 `render_webui_into` 的 `pair` 表，约 475/565 行）。漏一行，装出来的面板就 `MODULE_NOT_FOUND`，而 `npm test` 察觉不到——`tests/test-install.sh` 是唯一会抓到它的地方。
+4. `grep -rn "runCore(\[" src/shared` **必须永远是 5 行**（`work-plan`/`queue-op`/`schema-check`/`settings`/`hooks`）。新开第六个跨进程入口要另开决定，不能顺手加。
+
+| 想加的东西 | 放哪 |
+|---|---|
+| 一个 CLI 子命令 / 子命令里的一个动作 | `src/cli/<家族>.js`；共用输出与退出码走 `src/cli/io.js`，用法文案走 `src/cli/usage.js` |
+| 设置键的 schema、默认值、"填默认值"逻辑 | `src/shared/settings/specs.js`（Rust `settings` 的 spec 表是单一真源，这里只读它） |
+| 设置文件的读写与 HTTP 处理器 | `src/shared/settings/{values,http}.js` |
+| 插口模板、渲染、事件默认值 | `src/shared/settings/templates.js`、`hooks-schema.js` |
+| 插口事件 payload、记录、游标、spool、执行、面板视图、"新增"提示词 | `src/shared/hooks/{payload,records,cursor,spool,exec,panel,prompt}.js` |
+| 收件箱轮询、条目渲染、合并闸门（纯函数）、合并动作、通知文案 | `src/spv/inbox/{watcher,items,gates,merge,notices}.js` |
+| profile 模板渲染、迁移、只读检查、软链簿记 | `src/spv/profiles/{render,migrate,check,links}.js` |
+| 面板 / spv web 宿主的进程管理 | `src/spv/{panel-instance,spv-host}.js` | 
+
+**尚未拆的**（下一个批次，见 `PROGRESS.md`）：`webui/lib/client.js`（仍是一整块，拆它要先引入构建步骤）、`src/spv/restart.js`、`src/shared/work.js`。

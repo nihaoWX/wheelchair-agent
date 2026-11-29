@@ -65,6 +65,15 @@ dsh 插件宿主**——没开面板也照常合并与提醒。`#58` 删掉了�
 
 # Completed
 
+- **`#79` 合并（`6b9a97c`，`refactor: mechanically split five oversized source files into focused modules`，
+  P1 可维护性批次）**：五个膨胀文件按职责机械拆分，`bin/wheelchair-agent.mjs` 1548→83 行（只剩 shebang、
+  argv 第一段解析、子命令表分发、顶层 catch），`settings.js`/`hooks.js`/`profiles.js`/`inbox.js` 变成**显式
+  facade**，实体搬进 `src/shared/settings/`、`src/shared/hooks/`、`src/spv/profiles/`、`src/spv/inbox/`
+  与新的 `src/cli/`；最大文件降到 334 代码行，无 `export *`，`runCore` 仍 5 行。
+  我的自验：`test-restart` 63 passed、**字符串字面量全树比对 main vs 分支差集 0 条**、CLI 十组命令
+  stdout+stderr+退出码逐字节相同、`install.sh` 两张拷贝表（含新子目录）都已补齐、`crates/**`/HARNESS 零改动。
+  注意这是 **autoMerge 先合、我来不及审查** 的一次；合并后审计才发现 `npm test` 在真机上是红的（见 Known Issues）。
+  布局与"新代码往哪放"已写进 `ARCHITECTURE/layout.md` 的 module map。
 - **`#78` 合并（`11c3b5a`，`fix(settings): drop the retired panel.profileFrom key`，issue #77 / 账本
   `wheelchair-agent:R8`）**：`SPECS` 从 13 键回到 12 键，`panel.profileFrom` 的 Spec、`normalize` 里针对它的
   profile-id 分支与 `is_profile_id` 一并删除；新增 `RETIRED_KEYS`（`crates/wca-core/src/settings.rs`）让旧
@@ -438,6 +447,13 @@ dsh 插件宿主**——没开面板也照常合并与提醒。`#58` 删掉了�
   `src/spv/projects-view.js:67 runningTickets()`。我曾在 Known Issues 里记过"只显示数量"，那是看错旧截图，
   已于 2026-11-27 核实并删除。
 # Known Issues
+
+- **真机上完整 `npm test` 从 `#74` 迁移（`profiles/superagent` → `wca`）起就是红的**：`tests/test-panel.mjs`
+  的 `realPackage()`（:43-51）候选列表第一项仍写死 `~/.dsh/profiles/superagent/node_modules/<name>`，
+  而 `dsh-context` 只装在部署 profile 自己的 `node_modules` 里 → `makeBox()` 在 `:78` 断言失败。
+  CI 是绿的，因为 CI 机器上没有这些 profile 包，走的是另一条分支。issue
+  [#80](https://github.com/nihaoWX/wheelchair-agent/issues/80) 已开，修复 PR 在跑（`code-tidy` 线）；
+  修好前"`npm test` 全绿"这句话在本机不成立。
 
 - **宿主环境的 systemd 在崩**：`dmesg` 记录 `systemd-logind / systemd-resolved / systemd-timesyncd` 在开机 191 秒
   时 SIGABRT（WSL2 时钟跳变），logind 一崩就销毁 session scope。这是这一夜服务"静默死亡"的宿主级原因；
