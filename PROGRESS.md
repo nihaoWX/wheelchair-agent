@@ -65,6 +65,17 @@ dsh 插件宿主**——没开面板也照常合并与提醒。`#58` 删掉了�
 
 # Completed
 
+- **`#81` 合并（`837fdad`，`fix(panel): resolve the test host packages through the wca profile`，issue #80 /
+  账本 `wheelchair-agent:R9`）**：`tests/test-panel.mjs` 的 `realPackage()` 候选顺序改为
+  `wca → superagent → wheelchair-agent → dsh-tui → ~/opt/dsh-plugins`，缺包断言保留并列出全部查找位置
+  （不降级成 skip），迁移用例仍保留旧名；`package.json` 的 `check` 从逐个手写 88 条改成
+  `find src bin webui/lib build \( -name '*.js' -o -name '*.mjs' \) | sort | xargs -n1 node --check`，
+  顺带抓到一个此前**从未被 `--check` 覆盖**的文件 `src/spv/spv-host.js`（`#76` 引入时的漏网）。
+  我的复核：worktree 内 `bash build/build-core.sh` + `npm run check`（89 个文件）+ 完整 `npm test`
+  **EXIT=0**（含 `test-panel` 53 passed）；合并后在一等 checkout 复跑 `node tests/test-panel.mjs` = 53 passed；
+  `pitfalls-manager query --repo . tests/test-panel.mjs` 命中 `[R9-F1]`（`symbol realPackage`、
+  `lines_before=43-51 lines_after=43-53`、`report #80`），`pitfalls-manager check --repo .` exit 0 零输出，
+  issue #80 = `CLOSED`。
 - **`#79` 合并（`6b9a97c`，`refactor: mechanically split five oversized source files into focused modules`，
   P1 可维护性批次）**：五个膨胀文件按职责机械拆分，`bin/wheelchair-agent.mjs` 1548→83 行（只剩 shebang、
   argv 第一段解析、子命令表分发、顶层 catch），`settings.js`/`hooks.js`/`profiles.js`/`inbox.js` 变成**显式
@@ -448,12 +459,10 @@ dsh 插件宿主**——没开面板也照常合并与提醒。`#58` 删掉了�
   已于 2026-11-27 核实并删除。
 # Known Issues
 
-- **真机上完整 `npm test` 从 `#74` 迁移（`profiles/superagent` → `wca`）起就是红的**：`tests/test-panel.mjs`
-  的 `realPackage()`（:43-51）候选列表第一项仍写死 `~/.dsh/profiles/superagent/node_modules/<name>`，
-  而 `dsh-context` 只装在部署 profile 自己的 `node_modules` 里 → `makeBox()` 在 `:78` 断言失败。
-  CI 是绿的，因为 CI 机器上没有这些 profile 包，走的是另一条分支。issue
-  [#80](https://github.com/nihaoWX/wheelchair-agent/issues/80) 已开，修复 PR 在跑（`code-tidy` 线）；
-  修好前"`npm test` 全绿"这句话在本机不成立。
+- **没有任何部署在跑的时候，`merge.autoMerge` 不会发生**（实测：PR #81 CI 绿、`MERGEABLE`，因为面板与
+  四份部署全停，`ticket.delivered` 这个钩子没有宿主触发，PR 一直 OPEN，最后是我手动 `gh pr merge` 合的）。
+  同一原因也意味着收件箱轮询、冷安装提醒在此期间都不工作。这不是 bug，是"钩子住在部署宿主里"的直接后果；
+  但与"自动合并"这个承诺放在一起容易让人以为合并坏了。
 
 - **宿主环境的 systemd 在崩**：`dmesg` 记录 `systemd-logind / systemd-resolved / systemd-timesyncd` 在开机 191 秒
   时 SIGABRT（WSL2 时钟跳变），logind 一崩就销毁 session scope。这是这一夜服务"静默死亡"的宿主级原因；
