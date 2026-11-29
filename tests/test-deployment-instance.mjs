@@ -526,6 +526,18 @@ async function testServiceAllIncludesThePanel() {
   assert.match(startLines[2], /--port 3080/)
   assert.match(start.stdout, /panel: started/)
 
+  // `stop --all` is the mirror image: deployments first, the panel last, so a freshly installed bundle
+  // never keeps being served by the old panel host.
+  await reset()
+  const stopAll = await cliAsync(box, ['service', 'stop', '--all'], env)
+  assert.equal(stopAll.status, 0, stopAll.stderr)
+  const stopLines = await calls()
+  assert.equal(stopLines.length, 3)
+  assert.match(stopLines[0], /stop --profile wca --patch .*alpha\.yml/)
+  assert.match(stopLines[1], /stop --profile wca --patch .*beta\.yml/)
+  assert.match(stopLines[2], /stop --mode panel --profile wca --patch .*deployments\/panel\.yml/)
+  assert.match(stopAll.stdout, /panel: stopped/)
+
   // A broken panel prints the manager's reason and fix, but never changes the deployments' exit code.
   fake = await writeFakeManager(box, {
     panelBody: 'echo "FAIL: port 3080 is already in use by pid 4910, which is not profile wca" >&2; echo "fix: stop that process first: kill -INT 4910" >&2',

@@ -104,6 +104,8 @@ superagent 的原设计就是「一份部署 = 一个仓库」——`deployment.
   「项目」卡片用链接跳过去。
 - 面板在 `--all` 这一圈里（`#62`）：`service stop --all` 停完部署再停它，`start --all` 起完部署最后起它
   （它读注册表，所以必须最后）。面板的任何失败只打一行、**不改部署的退出码**——部署才是这一圈的目标。
+- 顺序契约：停侧 `部署 → 面板`，起侧 `部署 → 面板`；理由是旧面板宿主会继续发旧 bundle 或读旧注册表。
+  `tests/test-deployment-instance.mjs` 的 `service --all` 用例对两侧的假服务管理器调用序列都做了断言。
 - 升级细节：`#58` 之前的独立面板宿主是 `node …/cli.js panel --foreground --port 3080`，它按请求读盘，所以
   一次冷安装把新 `webui/lib/client.js` 塞进旧外壳，浏览器会死在
   `Cannot access 'jsxRuntime' before initialization`。`install.sh`（装完与 `--check` 都打印）与
