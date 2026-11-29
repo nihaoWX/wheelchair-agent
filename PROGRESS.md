@@ -16,6 +16,7 @@
 # Completed
 
 - `#87` restart 五步顺序固化成 golden + `plan.js` 纯度断言 + 最后一条旧指针清理（`08dc4fd`）
+- `#88` `service detach`（`--all`/`--dry-run`/`--off`，用户级瞬时 unit + 私有 tmux socket）与重启链末步 `service open`（`444e98f`）
 - `#86` 决策册拆六册 + `PROGRESS.md` 压回快照 + G5 体量守卫（`a5074d9`）
 - `#85` 四条可维护性规则变成 CI 守卫 + 21 条预算清单（`66c078f`）
 - `#83` 面板前端拆 `webui/src/` + 生成器与生成后校验（`c2dd14c`）
@@ -51,23 +52,21 @@
   但和“自动合并”的承诺放在一起像坏了。
 - **宿主 systemd 在 WSL2 时钟跳变时 SIGABRT**（logind/resolved/timesyncd 开机约 191 秒），logind 一崩就
   销毁 session scope；`wsl --update` / 避免宿主睡眠仍是待试项。
-- **`service-detach` 票被停**：它的 e2e 反复杀掉真服务；重派必须禁止任何基于 `/proc`、tmux、端口的实时探测。
 - **`dsh-superagent` 没有 HARNESS**：`docs/007-architecture.md`（71KB）在充当 ARCHITECTURE；拆分前先改
   `tests/docs.spec.ts` 里硬编码的路径。
 - **冷安装多一步前置**：需要 `bash build/build-core.sh`（cargo + crates.io）；`src/shared/queue.js` 与
   `install.sh` 仍写死 `linux-x64`，发布前要按平台预编译并拼名。
 - **直接敲 `spv` 没有部署身份**：启动器无法反查会话属于哪份部署，只能提示 `wheelchair-agent spv --project <p>`；
   “薄壳”与“唯一部署兜底”二选一（后者与 `#48` 冲突，需操作者定夺）。
-- **`src/shared/hooks.js:4` 仍指向退休的 `ARCHITECTURE/hooks.md`**：守卫已 allowlist，修好时须删该条目。
 - **HARNESS 仍有约 55 处规则重述**：单一出处清单与第一批清理记录在 `#55`/`#56` 的 PR 描述里。
+- **`tests/test-inbox-refresh.mjs` 偶发 `.git/index.lock` 残留**：它自己的沙箱仓里 git 没退干净，重跑即过（`#88` 审单时见过一次，连跑三次不复现）；不是产品缺陷。
 
 # Next Steps
 
 1. 冷安装：`wheelchair-agent service stop --all` → 退出 SPV → `bash install.sh --project tools/wheelchair-agent`
    → `service start --all` → `wheelchair-agent spv`。装后核 `install.sh --check`、`profiles check`、
    `panel status`（`drift: none`）、`deployment list`，并在 `/tmp` 跑一次 `wheelchair-agent --help`。
-2. 重派 `service-detach`（带禁令），并把 `service open` 作为最后一步并入 `/restart-wheelchair-agent`。
-3. 建 `dsh-superagent` HARNESS，拆 `007` 并 repoint `tests/docs.spec.ts:17-38`；冷安装后在 worker 工具表里
+2. 建 `dsh-superagent` HARNESS，拆 `007` 并 repoint `tests/docs.spec.ts:17-38`；冷安装后在 worker 工具表里
    验证 bili 六个工具可见。
-4. 按清单继续清 HARNESS 重述（`hooks.js:4` 的旧指针与守卫 allowlist 已随 `#87` 清空）。
-5. 发布前：核心按平台预编译、`CORE_BINARY`/`CORE_ARTIFACT_REL` 按 `process.platform`/`arch` 拼名。
+3. 按清单继续清 HARNESS 重述（`hooks.js:4` 的旧指针与守卫 allowlist 已随 `#87` 清空）。
+4. 发布前：核心按平台预编译、`CORE_BINARY`/`CORE_ARTIFACT_REL` 按 `process.platform`/`arch` 拼名。
