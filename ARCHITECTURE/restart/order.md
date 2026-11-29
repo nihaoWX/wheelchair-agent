@@ -72,8 +72,12 @@ by stopping both holders first:
    non-service holder. An ordinary launch without a resume id never waits. After steps 1-4
    the orchestrator waits up to `WHEELCHAIR_RESTART_CLAIM_MS` (default 5000ms) for that terminal to claim
    the restart. When the claim arrives it records
-   `step 5/5: skipped; the terminal claimed the restart and relaunches the TUI here` and stops; it does
-   **not** launch tmux. When no claim arrives, the terminal is gone, so the orchestrator writes
+   `step 5/5: skipped; the terminal claimed the restart and relaunches the TUI here` and does **not**
+   launch tmux. Claim or not, the chain then ends with the panel: `wheelchair-agent service open` (on the
+   token the service start above just wrote), logged as `panel: <cmd> -> exit <code>`; a failure there is
+   one `note: the panel was not opened; the restart itself is unaffected` and never changes the exit code.
+   It rides on step 5 instead of becoming a sixth step because the five-step plan is pinned by
+   `tests/golden/restart/*.json`. When no claim arrives, the terminal is gone, so the orchestrator writes
    `<stateDir>/restart-fallback.json`, records `note: no terminal claim within <ms>ms; taking the tmux
    fallback`, and launches tmux as before: `tmux new-window` when session `dsh-spv` exists,
    `tmux new-session -d` otherwise. The launch is an absolute `node <presetDir>/cli.js spv` argv, using the

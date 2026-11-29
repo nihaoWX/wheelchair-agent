@@ -10,12 +10,15 @@ commands:
                                a deployment's instance starts on demand when a task is dispatched
   prepare                      the panel's prepare command: clone the project, install a managed
                                AGENTS.md, give tools/<name> a private GitHub remote
-  service <start|stop|restart|status|open> [--all]
+  service <start|stop|restart|status|open|detach> [--all]
                                start, stop, restart or inspect a deployment's instance; without --all
                                the deployment is the project checkout this command runs in, --all does
                                every registered deployment and also starts/stops the standalone panel
                                and the SPV browser host when spv.surface is "web"; "service open"
-                               opens only the panel
+                               opens only the panel; "service detach" moves a running instance into a
+                               transient user unit (systemd-run --user) so it no longer dies with this
+                               session, and remembers that choice for later starts ("--off" forgets it,
+                               "--dry-run" prints the plan)
   panel [start|stop|status|sync] [--port <n>] [--foreground]
                                run the standalone panel (127.0.0.1, default 3080): an instance of
                                the shared "wca" dsh profile plus an overlay that switches off every

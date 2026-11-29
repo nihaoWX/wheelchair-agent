@@ -594,10 +594,13 @@ def cmd_start(args):
     if args.state_dir:
         identity += f'DSH_SUPERAGENT_STATE_DIR={shlex.quote(str(args.state_dir))} '
     command = f'umask 077; {identity}exec {dsh} --profile {args.profile}{patch} --no-open >> {log} 2>&1'
-    exists = subprocess.run(['tmux', 'has-session', '-t', '=' + session],
+    # A detached instance gets its own tmux server (`-L`): a pane forked by an already running server
+    # inherits that server's cgroup, which would put it right back into the session this launch left.
+    tmux = ['tmux'] if not args.tmux_socket else ['tmux', '-L', args.tmux_socket]
+    exists = subprocess.run([*tmux, 'has-session', '-t', '=' + session],
                             capture_output=True).returncode == 0
     target = ['new-window', '-t', '=' + session + ':'] if exists else ['new-session', '-s', session]
-    subprocess.run(['tmux', *target, '-d', '-P', '-F', '#{pane_pid}', '-n', 'server',
+    subprocess.run([*tmux, *target, '-d', '-P', '-F', '#{pane_pid}', '-n', 'server',
                     '-c', str(args.cwd), 'sh', '-c', command],
                    check=True, capture_output=True)
     print(f'note: starting; log at {log}')
@@ -677,6 +680,8 @@ def main():
                         help='instance overlay loaded with --patch; selects one deployment of a shared profile')
     parser.add_argument('--session', default=None,
                         help='tmux session name (default: dsh-<profile>)')
+    parser.add_argument('--tmux-socket', default='',
+                        help='tmux -L socket name for this instance (a detached launch uses its own)')
     parser.add_argument('--preset-patch', default=None,
                         help='preset-default.patch.yml of a live SPV session; `probe` reports processes that load it')
     parser.add_argument('--cwd', default=os.getcwd(), help='working directory for the tmux pane')

@@ -115,6 +115,10 @@ function planLines({
   lines.push(`       tmux has-session -t =${tmuxSession}`)
   lines.push(`       tmux new-window -t =${tmuxSession}: -n spv -c ${cwd} ${display(launchArgv)}`)
   lines.push(`       tmux new-session -d -s ${tmuxSession} -n spv -c ${cwd} ${display(launchArgv)}`)
+  lines.push(
+    `  last:      ${display([...agent, 'service', 'open'])} (the panel, on the token the start above ` +
+      'wrote; a failure is one note and never changes the restart result)',
+  )
   return lines
 }
 
@@ -183,10 +187,15 @@ function allPlanLines({ entries, installProject, checkout, logFile, pre, noInsta
   )
   lines.push('  4. start: wheelchair-agent service start --all')
   const launch = pre?.launch ?? ['wheelchair-agent', 'spv']
+  const agent = pre?.agent ?? ['wheelchair-agent']
   const launchArgv = resume?.ok ? [...launch, '--resume', resume.id] : launch
   lines.push(
     `  5. wait for the "wheelchair-agent spv" terminal to claim the relaunch; if it does not, relaunch the TUI ` +
       `in tmux session ${TMUX_SESSION} (tmux new-session -d -s ${TMUX_SESSION}) with ${display(launchArgv)}`,
+  )
+  lines.push(
+    `  last:      ${display([...agent, 'service', 'open'])} (the panel, on the token the start above ` +
+      'wrote; a failure is one note and never changes the restart result)',
   )
   const resumeSource = resume?.source === 'session'
     ? 'invoking session'
