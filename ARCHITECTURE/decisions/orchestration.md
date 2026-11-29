@@ -28,6 +28,14 @@
 `~/.local/bin` 与 `~/.npm-global/bin`），并在启动后**验证** `/proc/<pid>/cgroup` 与调用者不同，否则不许打印
 `OK: running`。
 
+**2026-11-30 落实**：unit 形态不变，但改成**显式 opt-in**——`service detach [--all]` 把一份实例从
+当前会话树里搬出来（stop → 记 `detach.json` → 用 `systemd-run --user --unit=wca-detach-<slug>` 起回来），
+之后的 `service start`（含重启链里的 `service start --all`）按记录起；`--off` 忘掉。理由是活进程的 cgroup
+只能靠重启改变，而默认改掉每个人的启动路径属于产品决定。tmux 必须用自己的 socket（`-L wca-<slug>`）：
+已有 server fork 出的窗格继承 server 的旧 cgroup，会把 unit 包壳悄悄破坏掉。验证改用 argv/unit 状态
+（`systemctl --user is-active`）+ 假 runner 测试，不再读真实服务的 `/proc`：本机（WSL）瞬时 unit 的实际
+落点不稳定，重启链的 e2e 已因“实时探测真服务”被撤过一次。
+
 ## Rust 核心：独立进程，不是 Node addon（2026-11-18）
 
 **决定**：把能用类型检查守住的一部分逻辑搬进 Rust，产物是**独立可执行文件**

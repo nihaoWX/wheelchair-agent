@@ -59,7 +59,8 @@ moved there once, and the old path stays readable if that move fails:
 [2026-11-15T12:00:01.100Z] step 3/5: bash /home/me/bioagentforge/tools/wheelchair-agent/install.sh -> exit 0
 [2026-11-15T12:00:02.000Z] step 4/5: wheelchair-agent service start -> exit 0
 [2026-11-15T12:00:02.100Z] step 5/5: skipped; the terminal claimed the restart and relaunches the TUI here
-[2026-11-15T12:00:02.100Z] restart complete (exit 0)
+[2026-11-15T12:00:02.400Z] panel: wheelchair-agent service open -> exit 0
+[2026-11-15T12:00:02.400Z] restart complete (exit 0)
 ```
 
 The start line records the mode, `--force`/`--no-install`, the chain and the service pids; the end line

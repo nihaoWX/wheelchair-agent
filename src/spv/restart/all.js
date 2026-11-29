@@ -284,80 +284,92 @@ async function runAllRestart(context, options = {}) {
     if (Date.now() >= claimDeadline) break
     await sleep(POLL_MS)
   }
+  let tuiCode = 0
   if (claimed) {
+    // The terminal relaunches the TUI itself; the panel open below still owes the operator its tab.
     record(`step 5/${total}: skipped; the terminal claimed the restart and relaunches the TUI here`)
-    record('restart complete (exit 0)')
-    return 0
-  }
-  if (pre.tmux !== true) {
+  } else if (pre.tmux !== true) {
     record('FAIL: tmux is not on PATH; the fallback TUI was not started')
     record('restart failed (exit 1)')
     return 1
-  }
-  try {
-    markFallback(stateDir, { pid: process.pid, at: new Date().toISOString(), tmux: TMUX_SESSION })
-  } catch {
-    // The tmux launch is what matters.
-  }
-  record(
-    staleClaim
-      ? 'note: the terminal that claimed the restart is gone; taking the tmux fallback'
-      : `note: no terminal claim within ${claimMs}ms; taking the tmux fallback`,
-  )
-  const resume = pre.resume
-  if (!resume.ok) {
-    record(
-      `note: cannot resume the previous SPV session (${resumeDetail(resume)}); the tmux fallback starts a ` +
-        'fresh SPV session',
-    )
-  }
-  let blockedPid = leaseBlockedPid
-  if (blockedPid === undefined && pre.sessionDir !== undefined) {
-    blockedPid = leaseBlockedBy(
-      sessionHolders({ sessionDir: pre.sessionDir, procRoot: pre.procRoot }),
-      process.pid,
-    )
-    if (blockedPid !== undefined) {
-      record(occupiedSessionNotice({ sessionId: pre.sessionId, pid: blockedPid }))
-    }
-  }
-  const launch = resume.ok && blockedPid === undefined ? [...pre.launch, '--resume', resume.id] : pre.launch
-  if (resume.ok && blockedPid !== undefined) record('note: the tmux fallback starts without --resume')
-  const hasSession = runArgv(['tmux', 'has-session', '-t', `=${TMUX_SESSION}`], {
-    env: stepEnv,
-    cwd: pre.cwd,
-    timeout: 30_000,
-  })
-  const relaunch = hasSession.status === 0
-    ? ['tmux', 'new-window', '-t', `=${TMUX_SESSION}:`, '-n', 'spv', '-c', pre.cwd, ...launch]
-    : ['tmux', 'new-session', '-d', '-s', TMUX_SESSION, '-n', 'spv', '-c', pre.cwd, ...launch]
-  const tui = runArgv(relaunch, { env: stepEnv, cwd: pre.cwd, timeout: 30_000 })
-  record(`step 5/${total}: ${tui.command} -> exit ${exitText(tui)}`)
-  let tuiFailed = exitCodeOf(tui) !== 0
-  if (tuiFailed) {
-    record(`FAIL: could not relaunch the TUI in tmux session ${TMUX_SESSION}; start it by hand with "wheelchair-agent spv"`)
   } else {
-    const deadline = Date.now() + 2000
-    let present = false
-    while (Date.now() < deadline) {
-      const check = runArgv(['tmux', 'has-session', '-t', `=${TMUX_SESSION}`], {
-        env: stepEnv,
-        cwd: pre.cwd,
-        timeout: 30_000,
-      })
-      if (check.status === 0) {
-        present = true
-        break
+    try {
+      markFallback(stateDir, { pid: process.pid, at: new Date().toISOString(), tmux: TMUX_SESSION })
+    } catch {
+      // The tmux launch is what matters.
+    }
+    record(
+      staleClaim
+        ? 'note: the terminal that claimed the restart is gone; taking the tmux fallback'
+        : `note: no terminal claim within ${claimMs}ms; taking the tmux fallback`,
+    )
+    const resume = pre.resume
+    if (!resume.ok) {
+      record(
+        `note: cannot resume the previous SPV session (${resumeDetail(resume)}); the tmux fallback starts a ` +
+          'fresh SPV session',
+      )
+    }
+    let blockedPid = leaseBlockedPid
+    if (blockedPid === undefined && pre.sessionDir !== undefined) {
+      blockedPid = leaseBlockedBy(
+        sessionHolders({ sessionDir: pre.sessionDir, procRoot: pre.procRoot }),
+        process.pid,
+      )
+      if (blockedPid !== undefined) {
+        record(occupiedSessionNotice({ sessionId: pre.sessionId, pid: blockedPid }))
       }
-      await sleep(POLL_MS)
     }
-    if (present) record(`note: tmux session ${TMUX_SESSION} is present after the relaunch`)
-    if (!present) {
-      tuiFailed = true
-      record(`FAIL: tmux session ${TMUX_SESSION} is not present 2s after the relaunch; the TUI did not come back`)
+    const launch = resume.ok && blockedPid === undefined ? [...pre.launch, '--resume', resume.id] : pre.launch
+    if (resume.ok && blockedPid !== undefined) record('note: the tmux fallback starts without --resume')
+    const hasSession = runArgv(['tmux', 'has-session', '-t', `=${TMUX_SESSION}`], {
+      env: stepEnv,
+      cwd: pre.cwd,
+      timeout: 30_000,
+    })
+    const relaunch = hasSession.status === 0
+      ? ['tmux', 'new-window', '-t', `=${TMUX_SESSION}:`, '-n', 'spv', '-c', pre.cwd, ...launch]
+      : ['tmux', 'new-session', '-d', '-s', TMUX_SESSION, '-n', 'spv', '-c', pre.cwd, ...launch]
+    const tui = runArgv(relaunch, { env: stepEnv, cwd: pre.cwd, timeout: 30_000 })
+    record(`step 5/${total}: ${tui.command} -> exit ${exitText(tui)}`)
+    let tuiFailed = exitCodeOf(tui) !== 0
+    if (tuiFailed) {
+      record(`FAIL: could not relaunch the TUI in tmux session ${TMUX_SESSION}; start it by hand with "wheelchair-agent spv"`)
+    } else {
+      const deadline = Date.now() + 2000
+      let present = false
+      while (Date.now() < deadline) {
+        const check = runArgv(['tmux', 'has-session', '-t', `=${TMUX_SESSION}`], {
+          env: stepEnv,
+          cwd: pre.cwd,
+          timeout: 30_000,
+        })
+        if (check.status === 0) {
+          present = true
+          break
+        }
+        await sleep(POLL_MS)
+      }
+      if (present) record(`note: tmux session ${TMUX_SESSION} is present after the relaunch`)
+      if (!present) {
+        tuiFailed = true
+        record(`FAIL: tmux session ${TMUX_SESSION} is not present 2s after the relaunch; the TUI did not come back`)
+      }
     }
+    tuiCode = tuiFailed ? 1 : 0
   }
-  const code = tuiFailed ? 1 : 0
+
+  // The last act of the chain is the panel: `service open` reads the token the start above just wrote, so
+  // the operator gets a usable tab without remembering a second command. It rides on step 5 instead of
+  // becoming a sixth numbered step, because the five-step plan is an invariant pinned by
+  // tests/golden/restart/*.json and by the operator's "step N/5" log lines; opening a tab is not worth
+  // re-recording that. A headless box, a missing launcher or a browser that refuses is one note line and
+  // never changes the restart result (the pitfall entry requires exactly that).
+  const open = runArgv([...pre.agent, 'service', 'open'], { env: stepEnv, cwd: pre.cwd, timeout: 120_000 })
+  record(`panel: ${open.command} -> exit ${exitText(open)}`)
+  if (exitCodeOf(open) !== 0) record('note: the panel was not opened; the restart itself is unaffected')
+
+  const code = tuiCode
   if (code === 0) record('restart complete (exit 0)')
   else record(`restart failed (exit ${code}); the log above says which step failed`)
   return code

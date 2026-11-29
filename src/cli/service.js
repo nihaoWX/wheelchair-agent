@@ -152,6 +152,16 @@ function runServiceManagerQuiet(args) {
   return { status: child.status ?? 1, stdout: child.stdout ?? '', stderr: child.stderr ?? '' }
 }
 
+/**
+ * The real runner `startInstance` receives: one argv, inherited or silent output, optional timeout.
+ * Kept here (not in `src/spv/deployment-detach.js`) so that module stays testable without spawning.
+ */
+function runArgvInherit(argv, { timeout = 0, stdio = 'inherit' } = {}) {
+  const child = spawnSync(argv[0], argv.slice(1), { stdio, env: process.env, timeout })
+  if (child.error) return { status: 1, error: child.error }
+  return { status: child.status ?? 1 }
+}
+
 /** The first line the operator needs from a failed manager run, plus its `fix:` line when present. */
 function failureSummary(result) {
   const lines = `${result.stderr}\n${result.stdout}`.split('\n').map(line => line.trim()).filter(Boolean)
@@ -256,6 +266,84 @@ async function serviceArgsFor(entry, rest) {
 }
 
 /**
+ * `service detach`: move a live instance out of this session's process tree, or forget that choice.
+ *
+ * Only stopping and starting again can change a running process's cgroup, so this is opt-in: it
+ * interrupts the instance once (the same cost as `service restart`). The choice is recorded, so later
+ * `service start` calls — including the restart chain — launch the instance under its unit instead of
+ * re-attaching it to the session that happens to ask.
+ */
+async function detachEntries(entries, { dryRun = false, off = false } = {}) {
+  const detach = await load('src', 'spv', 'deployment-detach.js')
+  let status = 0
+  for (const entry of entries) {
+    if (entries.length > 1) process.stdout.write(`== ${entry.project} ==\n`)
+    const unit = detach.detachUnit(entry)
+    const socket = detach.detachTmuxSocket(entry)
+    if (off) {
+      const existed = detach.detachRecord.forget(entry, { env: process.env })
+      process.stdout.write(
+        existed
+          ? `OK: ${entry.project} is no longer marked detached (forgot ${unit}); its next start uses the ` +
+            'old launch\n'
+          : `OK: ${entry.project} was not detached\n`,
+      )
+      continue
+    }
+    if (dryRun) {
+      process.stdout.write(
+        `detach: ${entry.project}: service stop, then systemd-run --user --unit=${unit} ` +
+          `(tmux socket ${socket}); whether units work here is checked at run time\n`,
+      )
+      continue
+    }
+    if (detach.unitIsActive(entry, runArgvInherit)) {
+      process.stdout.write(
+        `OK: ${entry.project} already runs detached (unit ${unit}); "service restart" re-arms it if the ` +
+          'instance died\n',
+      )
+      continue
+    }
+    if (!detach.canDetach(runArgvInherit)) {
+      process.stdout.write(
+        `FAIL: cannot detach ${entry.project}: systemd-run --user is not usable on this host\n` +
+          'fix: keep starting it with "wheelchair-agent service start" from the SPV session\n',
+      )
+      if (status === 0) status = 1
+      continue
+    }
+    const stop = runServiceManagerQuiet(await serviceArgsFor(entry, ['stop']))
+    if (stop.status !== 0) {
+      process.stdout.write(`FAIL: cannot detach ${entry.project}: ${failureSummary(stop)}\n`)
+      if (status === 0) status = 1
+      continue
+    }
+    const wasRunning = !/not running|nothing to stop|exited before/i.test(`${stop.stdout}${stop.stderr}`)
+    detach.detachRecord.remember(entry, { env: process.env })
+    if (!wasRunning) {
+      process.stdout.write(`OK: ${entry.project} is not running; its next start uses unit ${unit}\n`)
+      continue
+    }
+    const outcome = detach.startInstance(entry, {
+      run: runArgvInherit,
+      env: process.env,
+      detached: true,
+      probe: false,
+    })
+    if (outcome.status !== 0) {
+      process.stdout.write(
+        `FAIL: ${entry.project} did not come back under unit ${unit}; the preference is kept, so ` +
+          '"wheelchair-agent service start" retries it\n',
+      )
+      if (status === 0) status = 1
+      continue
+    }
+    process.stdout.write(`OK: ${entry.project} is detached (unit ${unit}, tmux socket ${socket})\n`)
+  }
+  return status
+}
+
+/**
  * `service`：每份部署都有自己的实例，所以目标永远是「这条命令所在的项目 checkout」；`--all` 是唯一的
  * 选择器，含义是全部注册部署。`--project` 不再属于 `service`（见 `takeServiceTarget`）：从别处点名一份
  * 部署用 `restart-all --project <p>`。
@@ -307,6 +395,18 @@ async function commandService(argv) {
         '(adopt the existing installation) or "wheelchair-agent deployment add <project>", then start it.',
     )
   }
+  if (action === 'detach') {
+    const dryRun = rest.includes('--dry-run')
+    const off = rest.includes('--off')
+    const unknown = rest.slice(1).filter(word => word !== '--dry-run' && word !== '--off')
+    if (unknown.length > 0) {
+      throw new UsageError(
+        `service detach does not take ${JSON.stringify(unknown[0])}: it takes --all (every deployment), ` +
+          '--dry-run (print the plan) and --off (forget the detached launch)',
+      )
+    }
+    process.exit(await detachEntries(entries, { dryRun, off }))
+  }
   if (action === 'status') {
     // The panel is listed first and separately from the deployments: it is an instance of its own,
     // not a deployment, and its status block names its port, pid and tokenised URL.
@@ -324,9 +424,39 @@ async function commandService(argv) {
     process.exit(status)
   }
   let status = 0
+  // A deployment the operator detached starts under its unit again: `service start`/`restart` must not
+  // quietly put it back into this session's process tree. Without a record the launch is the old one.
+  const detach = action === 'start' || action === 'restart'
+    ? await load('src', 'spv', 'deployment-detach.js')
+    : null
   for (const entry of entries) {
     if (entries.length > 1) process.stdout.write(`== ${entry.project} ==\n`)
-    const code = runServiceManager(await serviceArgsFor(entry, rest))
+    let code
+    const remembered = detach === null ? null : detach.detachRecord.entry(entry, { env: process.env })
+    if (remembered === null) {
+      code = runServiceManager(await serviceArgsFor(entry, rest))
+    } else {
+      // `restart` is stop-then-start: stop through the manager, then bring the instance back under its
+      // unit. `startInstance` alone cannot stop the dsh, because `KillMode=none` deliberately leaves it be.
+      const stopped = action === 'restart' ? runServiceManager(await serviceArgsFor(entry, ['stop'])) : 0
+      if (stopped !== 0) {
+        code = stopped
+      } else {
+        const outcome = detach.startInstance(entry, { run: runArgvInherit, env: process.env, detached: true })
+        if (outcome.mode === 'unit') {
+          if (outcome.status === 0) {
+            process.stdout.write(
+              `note: ${entry.project} runs under unit ${remembered.unit} (detached from this session)\n`,
+            )
+          }
+          code = outcome.status
+        } else {
+          // The unit path is unavailable: say so once and keep the old launch instead of failing the start.
+          process.stdout.write(`note: ${outcome.note}\n`)
+          code = runServiceManager(await serviceArgsFor(entry, ['start']))
+        }
+      }
+    }
     if (code !== 0 && status === 0) status = code
     // `repository` is a source setting, not a config key, so a freshly started instance is still "waiting
     // for setup" until the operator runs `deployment setup`. This hint is informational only: a slow or

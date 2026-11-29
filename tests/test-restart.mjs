@@ -275,6 +275,7 @@ async function makeSandbox() {
       'case "$1 $2" in\n' +
       '  "service stop") exit "${FAKE_SERVICE_STOP_STATUS:-0}" ;;\n' +
       '  "service start") exit "${FAKE_SERVICE_START_STATUS:-0}" ;;\n' +
+      '  "service open") exit "${FAKE_SERVICE_OPEN_STATUS:-0}" ;;\n' +
       'esac\n' +
       'exit 0\n',
     'utf8',
@@ -714,6 +715,65 @@ async function testStepOrder() {
       lines.findIndex((line, index) => index > relaunchIndex && line.startsWith('tmux has-session')) > relaunchIndex,
       'the session is verified after the relaunch',
     )
+  })
+}
+
+/**
+ * The last act of the chain is the panel: `service open` reads the token the start above just wrote, so it
+ * rides on step 5 instead of becoming a sixth numbered step (the five-step plan is pinned by the goldens).
+ * The single-deployment chain takes the same tail: the panel is not an `--all`-only act.
+ */
+async function testPanelOpensAfterServiceStart() {
+  await withServer({ running: 0, queued: 0 }, async ({ url }) => {
+    const box = await makeBox()
+    box.url = url
+    const result = await cli(box, ['restart-all', '--all', '--project', 'tools/wheelchair-agent', '--run'])
+    assert.equal(result.status, 0, output(result))
+    const lines = await calls(box)
+    const start = lines.findIndex(line => line.startsWith('wheelchair-agent service start'))
+    const open = lines.findIndex(line => line.startsWith('wheelchair-agent service open'))
+    const relaunch = lines.findIndex(line => /^tmux (new-session|new-window)/.test(line))
+    assert.ok(start >= 0, 'the service is started')
+    assert.ok(open > start, `the panel opens only after the service is back:\n${lines.join('\n')}`)
+    assert.ok(open > relaunch, 'the panel is the last act, after the TUI relaunch')
+    const log = (await logLines(box)).join('\n')
+    assert.match(log, /panel: wheelchair-agent service open -> exit 0/)
+    assert.ok(
+      log.indexOf('panel: wheelchair-agent service open') > log.indexOf('step 4/5:'),
+      'the panel line follows the service-start step',
+    )
+    assert.match(log, /restart complete \(exit 0\)/)
+
+    // The per-deployment chain (`/restart-wheelchair-agent`) takes the same tail. It runs in-process: the
+    // CLI's `--project` guard reads the deployment's registered port, which is not the fake load server.
+    const single = await makeBox({ chainCount: 2 })
+    single.url = url
+    const singleExit = await captureStdout(() => runRestart(goldenContext(single), { run: true }))
+    assert.equal(singleExit, 0)
+    const singleLines = await calls(single)
+    assert.ok(
+      singleLines.findIndex(line => line.startsWith('wheelchair-agent service open')) >
+        singleLines.findIndex(line => line.startsWith('wheelchair-agent service start')),
+      'the single-deployment chain opens the panel after its start',
+    )
+    assert.match((await logLines(single)).join('\n'), /panel: wheelchair-agent service open/)
+  })
+}
+
+/** A headless box or a browser that refuses to open must cost one note, never the restart result. */
+async function testPanelFailureIsOneNote() {
+  await withServer({ running: 0, queued: 0 }, async ({ url }) => {
+    const box = await makeBox()
+    box.url = url
+    const result = await cli(box, ['restart-all', '--all', '--project', 'tools/wheelchair-agent', '--run'], {
+      env: { FAKE_SERVICE_OPEN_STATUS: '1' },
+    })
+    assert.equal(result.status, 0, output(result))
+    const log = (await logLines(box)).join('\n')
+    assert.match(log, /panel: wheelchair-agent service open -> exit 1/)
+    assert.match(log, /note: the panel was not opened; the restart itself is unaffected/)
+    assert.match(log, /restart complete \(exit 0\)/)
+    assert.doesNotMatch(log, /restart failed/)
   })
 }
 
@@ -3221,6 +3281,8 @@ try {
   await test('the armed chain omits arm-time holders and --run rescans them', testArmedChainOmitsArmTimeHolders)
   await test('the command module registers one honest /restart-wheelchair-agent', testCommandModule)
   await test('the detached child logs a re-guard refusal and runs nothing', testDetachedReguard)
+  await test('the chain opens the panel last, after the service start', testPanelOpensAfterServiceStart)
+  await test('a panel that refuses to open costs one note, not the restart', testPanelFailureIsOneNote)
   await test('--detach arms a child that logs restart complete', testDetach)
   await test('the spv loop narrates the log in order and relaunches in the same terminal', testSpvLoopNarratesAndRelaunches)
   await test('two marked restarts in one loop relaunch twice', testSpvTwoRestartsInOneLoop)
