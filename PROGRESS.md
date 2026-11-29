@@ -65,6 +65,24 @@ dsh 插件宿主**——没开面板也照常合并与提醒。`#58` 删掉了�
 
 # Completed
 
+- **`#83` 合并（`c2dd14c`，`refactor(webui): generate the single client bundle from webui/src/`，P3 可维护性批次）**：
+  `webui/lib/client.js`（5,958 代码行、0 个 `export`、整块闭包）拆成 `webui/src/` 的 18 个模块，由新增的
+  `build/build-webui.mjs` 拼回**单文件**产物；浏览器仍只加载那一个文件（`window.__ModuleLoader__`），形状未变。
+  产物首行 `GENERATED … from webui/src/{…}` + 逐源 sha256 + 合并摘要，`--check` 不一致非零退出；拼装顺序是
+  `build/build-webui.mjs` 的 `ORDER`（18 项），`import` 只能指向更早的模块。等价判据（我复审时逐条跑）：
+  字符串字面量全树多重集 **1716=1716、差集 0**、CSS 模板**逐字节相同**（41,382 B）、四段 Before/After 截图
+  sha256 **成对完全相同**、`webui/lib/index.js` 未动、重跑生成**零 diff**（确定性）、最大源文件 687 代码行。
+  第一次提交我打回了：`body()` 只剥**两tab** 的 `export `，我追加一行 `\texport const PROBE = 1`（一个 tab）时
+  构建 exit 0、`--check` 报 current，产物把那行原样带进 `factory: (require) => {…}` 函数体——浏览器语法错误、
+  面板白屏，而所有检查全绿。回炉后生成器改成**生成后逐行扫描**：任何残留 `import`/`export` 行一律非零退出并
+  点名 `webui/src/<文件>.js:<行号>`，另加 `ORDER` 反向引用校验。我复验（`/tmp/wca-pr83`，tip `7540aa0`）：
+  一个 tab 的 `export` → exit 1 且报 `webui/src/entry.js:73`；行首 `import x from './entry.js'` →
+  exit 1 报 `webui/src/boot.js:16`；`boot` 里 `import { render } from './entry.js'` → exit 1 报
+  `./entry.js' comes later in ORDER (boot is #0, entry is #17)`；源码未变时产物零 diff、`--check` 报
+  `webui/lib/client.js is current`；`bash build/build-core.sh` + 完整 `npm test` **EXIT=0**（尾套件 `63 passed, 0 failed`）。
+  这张 PR **没有**被我要求同步 HARNESS（`webui/src` 不进安装包：`webui/package.json` 的 `files = ["lib","package.json"]`，
+  所以 `install.sh` 的两张拷贝表无需改），HARNESS 由我这笔提交补。
+
 - **`#82` 合并（`d6a099a`，`refactor(restart): split the restart orchestrator into src/spv/restart/`，P2 可维护性批次）**：
   `src/spv/restart.js`（1691 代码行）拆成 `src/spv/restart/{plan,spawn,lease,execute,all,narrate,command}.js`
   七个模块 + 23 个导出的**显式门面**（`plan.js` 598 行是最大块，纯函数：不 spawn、不写文件、不发信号，
@@ -458,10 +476,14 @@ dsh 插件宿主**——没开面板也照常合并与提醒。`#58` 删掉了�
 
 # In Progress
 
-- **下一次冷安装**（`#59`–`#70` + 模板修正全在等它）：退出 SPV → `wheelchair-agent service stop --all` →
-  `wheelchair-agent panel stop` → `bash install.sh --project tools/wheelchair-agent` →
-  `wheelchair-agent service start --all` → `wheelchair-agent spv`。装前先 `install.sh --check`；
-  当前唯一差异是 `preset (1 file: agentsmd-examples/proj-dev-agentsmd.md)`（`c7795a8` 的模板修正）。
+- **下一次冷安装**（已装副本停在 `f8bd82c`，`#82` 的 `restart/` 拆分与 `#83` 的 `webui/src` + 生成步骤都还没进去）：
+  退出 SPV → `wheelchair-agent service stop --all`（`--all` 连面板一起）→
+  `bash install.sh --project tools/wheelchair-agent` → `wheelchair-agent service start --all` →
+  `wheelchair-agent spv`。装前跑 `install.sh --check`；装后核 `wheelchair-agent profiles check`、
+  `panel status`（`drift: none`）、`deployment list`（四份 `profile=wca`）、以及在 `/tmp` 里跑
+  `wheelchair-agent --help`（能暴露新子册缺失导致的 `MODULE_NOT_FOUND`）。
+- **下一批可维护性批次**：P4（守卫：行数/`export` 预算、单一真源 grep、生成物头检查接进 `npm test`）、
+  P5（`PROGRESS.md` 与本文件的 Completed 段瘦身成状态快照）。P1/P2/P3 已合并。
 - **`INSTRUCTIONS.md` 已对齐，没有待派的产品票**：`### spv_dispatch`（相同 superagent profile、不同实例）、
   spv/orchestrator 项目、profile 与实例、实例-orchestrator 项目保护机制由 `#64`–`#66` 落成；「项目」页要看的三样
   （spv 路径 / 绑定的 orchestrator 项目 / 正在跑的工单）在 `#53` 就已全部渲染——`webui/lib/client.js` 的

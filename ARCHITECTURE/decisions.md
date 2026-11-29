@@ -482,3 +482,24 @@ web-app 自带的 `standard` preset 与我们的 `spv` preset 差别只剩 `agen
 （`probeSpvWebHost` 与 `probePanelHttp` 同形：返回 `statusCode`，连不上才 `null`）；"是不是我们的 host"靠
 日志里的 token URL + `--profile wca-spv-web` 的 cmdline 佐证。`#76` 第一版写 `status === 200` 把正在跑的
 host 判成"端口被占"，这条写进 `ARCHITECTURE/profiles.md` §4 以免重犯。
+
+## 面板前端改成生成物：`webui/src/*` 是真源，`webui/lib/client.js` 是产物（`#83`，2026-11-29）
+
+**问题**：`webui/lib/client.js` 长到 5,958 代码行、0 个 `export`、0 个顶层函数——一个闭包里塞了 i18n 610 行、
+Markdown 600 行、内联 CSS 1,150 行、收件箱 825 行、设置 1,400 行。改一行要在六万行里找，review 也没法按主题看。
+
+**决定**：拆成 `webui/src/` 的 18 个模块（一个屏幕一件事），由 `build/build-webui.mjs` 按固定的 `ORDER`
+拼回**一个** `webui/lib/client.js`；浏览器侧一行不改（仍由 `window.__ModuleLoader__.load({…})` 加载单文件）。
+
+**为什么保留单文件产物**：dsh 的 web client 插件是通过 profile 里的 `insert` 行加载 `wheelchair-agent-webui`
+包的 `lib/`，宿主不跑打包器、也没有 ES module 解析；多文件 + `import` 会在浏览器里 404。生成物是唯一能
+"作者侧多文件、运行侧单文件"的形态。
+
+**等价判据**（都进 CI）：字符串字面量全树多重集差集为 0、CSS 模板逐字节相同、i18n 键集合一致、四段面板截图
+sha256 成对相同、重跑生成零 diff、`--check` 与 `install.sh --check` 都跑。
+
+**取舍**：多了一步构建。代价用闸门抵掉——产物首行 `GENERATED` + 逐源 sha256，`--check` 不一致就非零退出；
+"改了源码忘重新生成"由 `tests/test-webui-build.mjs` 直接钉死。`#83` 第一次提交就暴露了闸门本身的漏洞
+（只剥两 tab 的 `export `，一个 tab 的 `export` 能悄悄进 bundle 变浏览器语法错误），所以生成器现在**生成后
+逐行扫描**任何残留 `import`/`export` 并点名 `webui/src/<文件>.js:<行号>`，同时校验 `import` 只能指向
+`ORDER` 里更早的模块（反向引用是 TDZ 隐患，构建期看不见）。

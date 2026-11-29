@@ -60,7 +60,7 @@ wheelchair-agent/
 ├── src/shared/ src/superagent/ src/spv/   # 核心库 / superagent 插件 / SPV preset 与 CLI
 ├── preset/                        # 装到 ~/.dsh/.agent-presets/spv/
 ├── commands/                      # prepare.sh / jobctl.py / superagent-service.py（装成独立命令）
-├── webui/                         # 独立 dsh web client 包 wheelchair-agent-webui（截图在 webui/docs/）
+├── webui/                         # 独立 dsh web client 包 wheelchair-agent-webui：真源 webui/src/，产物 webui/lib/client.js（截图在 webui/docs/）
 ├── crates/wca-core/                # Rust 核心：wheelchair-agent-core（独立进程，见 ARCHITECTURE/core.md）
 ├── build/ tests/                  # 构建步骤 / 离线证据（CI 逐个跑）
 ├── install.sh                     # 只负责安装（冷安装）
