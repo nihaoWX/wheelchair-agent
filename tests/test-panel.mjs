@@ -43,7 +43,9 @@ function check(name, condition, detail = '') {
 function realPackage(name) {
   const home = userInfo().homedir
   const candidates = [
+    join(home, '.dsh', 'profiles', 'wca', 'node_modules', name),
     join(home, '.dsh', 'profiles', 'superagent', 'node_modules', name),
+    join(home, '.dsh', 'profiles', 'wheelchair-agent', 'node_modules', name),
     join(home, '.dsh', 'profiles', 'dsh-tui', 'node_modules', name),
     join(home, 'opt', 'dsh-plugins', name),
   ]
@@ -75,7 +77,7 @@ function makeBox() {
     'dsh-superagent',
   ]) {
     const target = realPackage(name)
-    assert.ok(target, `the test needs the real package ${name} (dsh / dsh-tui / dsh-superagent installed)`)
+    assert.ok(target, `the test needs the real package ${name} (looked in ~/.dsh/profiles/{wca,superagent,wheelchair-agent,dsh-tui}/node_modules and ~/opt/dsh-plugins; install dsh / dsh-tui / dsh-superagent)`)
     mkdirSync(join(superagent, 'node_modules', dirname(name)), { recursive: true })
     symlinkSync(target, join(superagent, 'node_modules', name), 'dir')
     dependencies[name] = name === 'dsh-superagent' ? `link:${target}` : '0.0.0-test'
