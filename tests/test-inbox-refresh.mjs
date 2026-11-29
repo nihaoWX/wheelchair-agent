@@ -29,7 +29,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
@@ -904,6 +904,11 @@ async function loadHostApply(box) {
   await writeFile(join(app, 'package.json'), '{"type":"module"}\n', 'utf8')
   for (const [source, target] of [
     ['src/spv/inbox.js', 'lib/core/inbox.js'],
+    ['src/spv/inbox/items.js', 'lib/core/inbox/items.js'],
+    ['src/spv/inbox/gates.js', 'lib/core/inbox/gates.js'],
+    ['src/spv/inbox/notices.js', 'lib/core/inbox/notices.js'],
+    ['src/spv/inbox/merge.js', 'lib/core/inbox/merge.js'],
+    ['src/spv/inbox/watcher.js', 'lib/core/inbox/watcher.js'],
     ['src/spv/panel-routes.js', 'lib/core/panel-routes.js'],
     ['src/spv/projects-view.js', 'lib/core/projects-view.js'],
     ['src/spv/spv-host.js', 'lib/core/spv-host.js'],
@@ -922,13 +927,26 @@ async function loadHostApply(box) {
     ['src/shared/home.js', 'lib/shared/home.js'],
     ['src/shared/hook-events.js', 'lib/shared/hook-events.js'],
     ['src/shared/hooks.js', 'lib/shared/hooks.js'],
+    ['src/shared/hooks/payload.js', 'lib/shared/hooks/payload.js'],
+    ['src/shared/hooks/records.js', 'lib/shared/hooks/records.js'],
+    ['src/shared/hooks/cursor.js', 'lib/shared/hooks/cursor.js'],
+    ['src/shared/hooks/spool.js', 'lib/shared/hooks/spool.js'],
+    ['src/shared/hooks/exec.js', 'lib/shared/hooks/exec.js'],
+    ['src/shared/hooks/prompt.js', 'lib/shared/hooks/prompt.js'],
+    ['src/shared/hooks/panel.js', 'lib/shared/hooks/panel.js'],
     ['src/shared/install-stamp.js', 'lib/shared/install-stamp.js'],
     ['src/shared/queue.js', 'lib/shared/queue.js'],
     ['src/shared/schema.js', 'lib/shared/schema.js'],
     ['src/shared/settings.js', 'lib/shared/settings.js'],
+    ['src/shared/settings/specs.js', 'lib/shared/settings/specs.js'],
+    ['src/shared/settings/templates.js', 'lib/shared/settings/templates.js'],
+    ['src/shared/settings/hooks-schema.js', 'lib/shared/settings/hooks-schema.js'],
+    ['src/shared/settings/values.js', 'lib/shared/settings/values.js'],
+    ['src/shared/settings/http.js', 'lib/shared/settings/http.js'],
     ['src/shared/work.js', 'lib/shared/work.js'],
     ['webui/lib/index.js', 'lib/index.js'],
   ]) {
+    await mkdir(dirname(join(app, target)), { recursive: true })
     await copyFile(join(REPO, source), join(app, target))
   }
   const { apply } = await import(pathToFileURL(join(app, 'lib', 'index.js')).href)
