@@ -29,7 +29,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
@@ -926,9 +926,15 @@ async function loadHostApply(box) {
     ['src/shared/queue.js', 'lib/shared/queue.js'],
     ['src/shared/schema.js', 'lib/shared/schema.js'],
     ['src/shared/settings.js', 'lib/shared/settings.js'],
+    ['src/shared/settings/specs.js', 'lib/shared/settings/specs.js'],
+    ['src/shared/settings/templates.js', 'lib/shared/settings/templates.js'],
+    ['src/shared/settings/hooks-schema.js', 'lib/shared/settings/hooks-schema.js'],
+    ['src/shared/settings/values.js', 'lib/shared/settings/values.js'],
+    ['src/shared/settings/http.js', 'lib/shared/settings/http.js'],
     ['src/shared/work.js', 'lib/shared/work.js'],
     ['webui/lib/index.js', 'lib/index.js'],
   ]) {
+    await mkdir(dirname(join(app, target)), { recursive: true })
     await copyFile(join(REPO, source), join(app, target))
   }
   const { apply } = await import(pathToFileURL(join(app, 'lib', 'index.js')).href)
