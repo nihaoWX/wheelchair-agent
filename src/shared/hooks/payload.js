@@ -1,7 +1,7 @@
 /**
  * 事件负载与执行模型的原语：示例负载、occurrence id、cwd、白名单环境。
  *
- * 这些函数只做参数整形，真正的判定（负载、超时、环境构造）仍交给 core（`runCore(['hooks'], ...)`）；
+ * 这些函数只做参数整形，真正的判定（负载、超时、环境构造）仍交给 core（`hooks` op）；
  * 这里不读盘、不起子进程。
  */
 import { EVENTS, eventById } from '../hook-events.js'
