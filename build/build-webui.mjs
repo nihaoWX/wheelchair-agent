@@ -115,23 +115,81 @@ const header = [
   `// sources sha256:${combined}`,
 ].join('\n')
 
-function body(name) {
-  const text = sources.get(name)
-  if (name === 'css-head' || name === 'css-tail') return ''
-  if (name === 'css') {
-    const comment = text.split('\n').slice(0, text.split('\n').findIndex(line => line.startsWith('import '))).join('\n')
-    const head = sources.get('css-head').match(/STYLES_HEAD = `([\s\S]*?)`;\n?$/)[1]
-    const tail = sources.get('css-tail').match(/STYLES_TAIL = `([\s\S]*?)`;\n?$/)[1]
-    return `${comment}\n\t\tconst STYLES = \`${head}${tail}\`;\n`
-  }
-  return text
-    .split('\n')
-    .filter(line => !line.startsWith('import { '))
-    .map(line => line.replace(/^\t\texport /, '\t\t'))
-    .join('\n')
+const position = new Map(ORDER.map((name, index) => [name, index]))
+
+function fail(message) {
+  process.stderr.write(`build-webui: ${message}\n`)
+  process.exit(1)
 }
 
-const generated = header + '\n' + PREFIX + ORDER.map(name => body(name)).join('') + SUFFIX
+function checkImports() {
+  for (const [name, text] of sources) {
+    const lines = text.split('\n')
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      const at = `webui/src/${name}.js:${i + 1}`
+      if (/^\s*import\s*\(/.test(line)) {
+        if (!/^\s*import\(\s*'\.\/[a-z0-9-]+\.js'\s*\)\s*$/.test(line)) {
+          fail(`${at}: the builder supports only a single-line dynamic import('./name.js'); this form would reach the browser bundle as-is`)
+        }
+        continue
+      }
+      if (!/^\s*import\b/.test(line)) continue
+      const shape = line.match(/^import \{ [^}]+ \} from '\.\/([a-z0-9-]+)\.js'$/)
+      if (shape === null) {
+        fail(`${at}: the builder strips only two-tab "export " and single-line "import { … }"; this line would reach the browser bundle as-is`)
+      }
+      const target = shape[1]
+      if (!position.has(target)) {
+        fail(`${at}: './${target}.js' is not one of the ${ORDER.length} build sources`)
+      }
+      if (position.get(target) >= position.get(name)) {
+        fail(`${at}: './${target}.js' comes later in ORDER (${name} is #${position.get(name)}, ${target} is #${position.get(target)}); imports must point to an earlier module or the concatenated bundle reads it before initialization`)
+      }
+    }
+  }
+}
+
+checkImports()
+
+/**
+ * One module's contribution to the bundle. `lines` keeps each emitted line's source line number so
+ * the builder can report a source location instead of trusting the indentation it strips.
+ */
+function bodyFor(name) {
+  const text = sources.get(name)
+  if (name === 'css-head' || name === 'css-tail') return { text: '', lines: [] }
+  if (name === 'css') {
+    const split = text.split('\n')
+    const firstImport = split.findIndex(line => line.startsWith('import '))
+    const comment = split.slice(0, firstImport).map((line, index) => ({ n: index + 1, text: line }))
+    const head = sources.get('css-head').match(/STYLES_HEAD = `([\s\S]*?)`;\n?$/)[1]
+    const tail = sources.get('css-tail').match(/STYLES_TAIL = `([\s\S]*?)`;\n?$/)[1]
+    const styles = { n: firstImport + 1, text: `\t\tconst STYLES = \`${head}${tail}\`;` }
+    return {
+      text: `${comment.map(entry => entry.text).join('\n')}\n${styles.text}\n`,
+      lines: [...comment, styles],
+    }
+  }
+  const lines = []
+  text.split('\n').forEach((line, index) => {
+    if (line.startsWith('import { ')) return
+    lines.push({ n: index + 1, text: line.replace(/^\t\texport /, '\t\t') })
+  })
+  return { text: lines.map(entry => entry.text).join('\n'), lines }
+}
+
+const bodies = ORDER.map(name => ({ name, ...bodyFor(name) }))
+for (const body of bodies) {
+  for (const line of body.lines) {
+    if (!/^\s*(?:import|export)\b/.test(line.text)) continue
+    fail(
+      `webui/src/${body.name}.js:${line.n}: the builder strips only two-tab "export " and single-line "import { … }"; this line would reach the browser bundle as-is`,
+    )
+  }
+}
+
+const generated = header + '\n' + PREFIX + bodies.map(body => body.text).join('') + SUFFIX
 
 if (!check) {
   writeFileSync(artifact, generated)

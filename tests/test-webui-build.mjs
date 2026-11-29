@@ -106,7 +106,38 @@ check('every header digest matches its source', entries.every(entry => sha256(no
 const reported = artifact.match(/^\/\/ sources sha256:([0-9a-f]{64})$/m)?.[1]
 const combined = sha256(entries.map(entry => `${entry.name} sha256:${entry.hash}\n`).join(''))
 check('the combined digest matches the source list', reported === combined, `${reported} vs ${combined}`)
-check('the single browser file has no top-level imports', !/^(import|export) /m.test(artifact), 'the artifact must stay a loader file')
+check('the single browser file has no top-level imports', !/^\s*(?:import|export)\b/m.test(artifact), 'the artifact must stay a loader file')
+
+// 6. The builder rejects source lines that its narrow stripping rules would leave behind.
+const leaky = copyTree()
+writeFileSync(join(leaky, 'webui', 'src', 'state.js'), `${readFileSync(join(leaky, 'webui', 'src', 'state.js'), 'utf8')}\texport const PROBE = 1\n`)
+const leakedExport = runBuild(leaky)
+check(
+  'a one-tab export fails the build and names its source',
+  leakedExport.status !== 0 && leakedExport.stderr.includes('webui/src/state.js:') && leakedExport.stderr.includes('export'),
+  leakedExport.stderr.trim() || 'expected a non-zero build',
+)
+rmSync(leaky, { recursive: true, force: true })
+
+const badImport = copyTree()
+writeFileSync(join(badImport, 'webui', 'src', 'inbox.js'), `${readFileSync(join(badImport, 'webui', 'src', 'inbox.js'), 'utf8')}import x from './state.js'\n`)
+const unsupportedImport = runBuild(badImport)
+check(
+  'a default import fails the build and names its source',
+  unsupportedImport.status !== 0 && unsupportedImport.stderr.includes('webui/src/inbox.js:'),
+  unsupportedImport.stderr.trim() || 'expected a non-zero build',
+)
+rmSync(badImport, { recursive: true, force: true })
+
+const forward = copyTree()
+writeFileSync(join(forward, 'webui', 'src', 'boot.js'), `${readFileSync(join(forward, 'webui', 'src', 'boot.js'), 'utf8')}import { apply } from './entry.js'\n`)
+const forwardImport = runBuild(forward)
+check(
+  'an import of a later ORDER module fails and explains why',
+  forwardImport.status !== 0 && forwardImport.stderr.includes('webui/src/boot.js:') && forwardImport.stderr.includes('later in ORDER'),
+  forwardImport.stderr.trim() || 'expected a non-zero build',
+)
+rmSync(forward, { recursive: true, force: true })
 
 process.stdout.write(`\n${PASS} passed, ${FAIL} failed\n`)
 process.exit(FAIL === 0 ? 0 : 1)

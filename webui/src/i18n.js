@@ -1,5 +1,3 @@
-import { Markdown } from './markdown.js'
-import { apply } from './entry.js'
 
 		/** Copy for the panel, the inbox section and the Markdown chrome. */
 		export const zh = {

@@ -1,4 +1,3 @@
-import { Markdown } from './markdown.js'
 		/**
 		* The sidebar glyph: a small inbox outline. The shell passes `size` (and
 		* `active`, which this icon does not use); `active` is accepted and ignored so
