@@ -15,6 +15,8 @@
  * G4 install copy tables follow the real imports: the panel's `lib/core` + `lib/shared` closure is
  *    covered by `render_webui_into`, every copied module's imports are covered by `render_into`,
  *    and every listed source exists.
+ * G5 HARNESS stays a snapshot: `PROGRESS.md` ≤9KB, `ARCHITECTURE.md` ≤10KB, the decisions index
+ *    ≤6KB, and each thematic decisions book ≤12KB.
  *
  * Everything is read-only. Mutations that must turn a guard red are listed in the PR description;
  * this file only checks the committed tree.
@@ -383,6 +385,43 @@ check('G3 the browser bundle is generated and current on the npm test path', () 
 })
 check('G4 install.sh copy tables cover the real panel and preset imports', () => {
   const errors = installErrors()
+  if (errors.length > 0) throw new Error(`\n${errors.join('\n')}`)
+})
+
+// HARNESS files that are allowed to grow only within these byte budgets. `PROGRESS.md` is a
+// current-state snapshot; `ARCHITECTURE.md` is the definition + index; `decisions.md` is the index
+// and each thematic book carries the evidence. Growing past a budget means the detail belongs in a
+// book (or in git), not in the snapshot.
+const DOC_BUDGETS = [
+  ['PROGRESS.md', 9 * 1024],
+  ['ARCHITECTURE.md', 10 * 1024],
+  ['ARCHITECTURE/decisions.md', 6 * 1024],
+]
+const BOOK_BUDGET = 12 * 1024
+
+function docBudgetErrors() {
+  const errors = []
+  const measure = (file, budget) => {
+    if (!existsSync(file)) {
+      errors.push(`${file} is missing`)
+      return
+    }
+    const bytes = readFileSync(file).length
+    if (bytes > budget) errors.push(`${file}: ${bytes} bytes (budget ${budget})`)
+  }
+  for (const [file, budget] of DOC_BUDGETS) measure(file, budget)
+  const books = 'ARCHITECTURE/decisions'
+  if (existsSync(books)) {
+    for (const name of readdirSync(books).sort()) {
+      if (!name.endsWith('.md')) continue
+      measure(`${books}/${name}`, BOOK_BUDGET)
+    }
+  }
+  return errors
+}
+
+check('G5 PROGRESS, ARCHITECTURE and the decisions books stay inside their byte budgets', () => {
+  const errors = docBudgetErrors()
   if (errors.length > 0) throw new Error(`\n${errors.join('\n')}`)
 })
 

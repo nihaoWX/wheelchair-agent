@@ -17,8 +17,9 @@
 
 ## 已定型的约束
 
-讨论已经结束的结论（压缩时机、maxWorkers、派单入口、交付目标、长任务……）全部落定在
-**`ARCHITECTURE/decisions.md`**，每条附证据或实测结果。**不要重新推导，也不要在本文件复述。**
+讨论已经结束的结论（压缩时机、maxWorkers、派单入口、交付目标、长任务……）按主题收在
+**`ARCHITECTURE/decisions/<主题>.md`**，每条附证据或实测结果；**`ARCHITECTURE/decisions.md`** 是索引。
+新结论写进对应分册，并在索引补一行。**不要重新推导，也不要在本文件复述。**
 
 # Structure
 
@@ -33,7 +34,7 @@
 | 一个核心 + 两个适配器、子命令表、面板值为什么是命令名 | `ARCHITECTURE/cli.md` |
 | 目录布局全树、三条机械可查的规则、`install.sh` 的冷安装契约 | `ARCHITECTURE/layout.md` |
 | 面板：功能宿主、加载方式、审查模型、布局与样式、设置页、插口段、截图 | `ARCHITECTURE/webui/index.md`（+ `settings.md` / `hooks.md` / `screenshots.md`） |
-| 插口（hooks）：事件表、内建行、设置与执行契约、cursor/队列原语、CLI 与实现位置 | `ARCHITECTURE/hooks.md`（+ `hooks/{contract,execution,runtime,surfaces}.md`） |
+| 插口（hooks）：事件表、内建行、设置与执行契约、cursor/队列原语、CLI 与实现位置 | `ARCHITECTURE/hooks/{contract,execution,runtime,surfaces}.md` |
 | `/restart-wheelchair-agent` 重启链与冷安装顺序 | `ARCHITECTURE/restart.md`（+ `restart/{order,narrator,lease,operations}.md`） |
 | spv Source（本机队列接入 superagent）与数据根边界 | `ARCHITECTURE/spv-source.md` |
 | 票目录回收（`work gc`）与挂载时的自动回收 | `ARCHITECTURE/work-gc.md` |
@@ -43,7 +44,7 @@
 | 三份自建 dsh profile（`wca`/`wca-spv-tui`/`wca-spv-web`）：模板与渲染、迁移、`spv.surface`、活体判定契约 | `ARCHITECTURE/profiles.md` |
 | spv 项目（spv 根 → orchestrator 项目的绑定）、四条校验、面板「项目」段 | `ARCHITECTURE/spv-projects.md` |
 | Rust 核心：边界、JSON 契约、为什么不是 `.node`、分发待办 | `ARCHITECTURE/core.md` |
-| 已定型的结论（每条附证据，**勿重新推导**） | `ARCHITECTURE/decisions.md` |
+| 已定型的结论（每条附证据，**勿重新推导**；索引 + 主题分册） | `ARCHITECTURE/decisions.md` → `ARCHITECTURE/decisions/<主题>.md` |
 | 已踩过的坑：报告是**本项目仓库的 GitHub issue**（`[pitfall:blocker]`/`[pitfall:suggestion]`），历史在账本 `~/pitfalls-manager/`；`docs/PITFALLS/` 只剩旧 md 与 `round-data/` 证据 | 技能 `pitfalls-manager` |
 | superagent 设计文档（9 篇） | `docs/repositories/dsh-superagent-prototype/docs/` |
 | DSH 安装与 GOAT 接入 | `docs/setup/dsh-commandcode.md` |
