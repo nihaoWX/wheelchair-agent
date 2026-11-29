@@ -65,6 +65,17 @@ dsh 插件宿主**——没开面板也照常合并与提醒。`#58` 删掉了�
 
 # Completed
 
+- **`#82` 合并（`d6a099a`，`refactor(restart): split the restart orchestrator into src/spv/restart/`，P2 可维护性批次）**：
+  `src/spv/restart.js`（1691 代码行）拆成 `src/spv/restart/{plan,spawn,lease,execute,all,narrate,command}.js`
+  七个模块 + 23 个导出的**显式门面**（`plan.js` 598 行是最大块，纯函数：不 spawn、不写文件、不发信号，
+  文件头注释写着这条契约）。`merge.autoMerge` 先合掉了这张 PR，所以这轮是**合并后审计**：
+  分支 tip `03bae91` 与 main `d6a099a` 树相同，我在 `/tmp/wca-pr82` 里跑 `bash build/build-core.sh` +
+  完整 `npm test` **EXIT=0、654 passed / 0 failed**（59/40/7/4/101/213/114/53/63 全绿）；
+  **门面导出名集合与 main 逐名相同（23=23，无增无减）**；**字符串字面量全树多重集 7092=7092、差集 0 条**；
+  `install.sh` 的 `render_into` 清单与 `expected=` 清单都已含 `spv/restart/*.js` 七个新文件（漏一行会让装出来的
+  preset `MODULE_NOT_FOUND`）；`grep -rn "runCore(\[" src/shared` 仍 5 行；HARNESS 未被 PR 触碰。
+  缺口（记在 Next Steps 里）：我要的"步骤序列 golden"没有交付——`tests/test-restart.mjs` 零改动，
+  顺序覆盖只靠既有那几条（`--run has exactly five steps in order…`、租约先于 spawn、stale dsh-spv 先关后杀）。
 - **`#81` 合并（`837fdad`，`fix(panel): resolve the test host packages through the wca profile`，issue #80 /
   账本 `wheelchair-agent:R9`）**：`tests/test-panel.mjs` 的 `realPackage()` 候选顺序改为
   `wca → superagent → wheelchair-agent → dsh-tui → ~/opt/dsh-plugins`，缺包断言保留并列出全部查找位置
@@ -509,19 +520,18 @@ dsh 插件宿主**——没开面板也照常合并与提醒。`#58` 删掉了�
 
 # Next Steps
 
-0. **Rust 迁移的下一张票**：`settings`（`#47`）与 `hooks` 数据面（`#54`）已搬完，下一块是 CLI 侧
-   `dispatch`/`outbox`/`check`/`health`/`cron`/`inbox` 存储；`session`/`restart` 链放最后（它管杀进程，
-   出事最贵）。每张票的 parity 门都是"对应测试文件零改动 + 用户可见输出逐字一致"。
-
-1. 操作者执行一次冷安装（`wheelchair-agent service stop --all` → 退出 SPV → `install.sh --project
-   tools/wheelchair-agent` → `service start --all` → `spv`），`#37`–`#65` 一起生效；`#57` 起 `--check` 会先比产物戳，core 陈旧会被
-   拦下（逃生口 `--allow-stale-core` 只告警）；`#58` 起 install 会建面板 profile（`#65` 起叫
-   `$DSH_HOME/profiles/wheelchair-agent/`，old `panel` 目录由这次 install 搬过去），装完
-   `wheelchair-agent service open` 打开的就是带完整 harness UI 的独立面板。
-2. 重派 `service-detach`（带禁令），并把 `service open` 作为最后一步并入 `/restart-wheelchair-agent`
-   （`src/spv/restart.js` + `tests/test-restart.mjs`，见 `docs/PITFALLS/dsh-web-panel-token-is-per-instance.md`
-   的「改法」一节）。
+0. **P3（可维护性的下一批，操作者已授权"后面自动都完成"）**：`webui/lib/client.js`（5,958 代码行、0 export、
+   整块一个闭包）拆成 `webui/src/*` + 新增 `build/build-webui.mjs` 生成 `webui/lib/client.js`
+   （产物带 `GENERATED` 头，`--check` 比对），要求前后截图对比、渲染行为零变化、`install.sh` 两张拷贝表同步。
+   之后是 **P4**（守卫：行数/export 预算、单一真源 grep、生成物头校验）与 **P5**（本文件与
+   `ARCHITECTURE/decisions.md` 瘦身：前者 55KB 大半是历史 Completed，按规则应是状态快照）。
+1. **`#82` 的缺口**：restart 的"步骤序列 golden"没交付。补三场景（单部署 / `--all` 含面板 / 某环节失败）
+   的步骤序列断言，防止将来再拆再漂；同时保留 `plan.js` 的纯度断言（不 spawn、不写文件、不发信号）。
+2. 重派 `service-detach`（带禁令：禁止实时探测 `/proc`/tmux/端口），并把 `service open` 作为最后一步并入
+   `/restart-wheelchair-agent`（见 `docs/PITFALLS/dsh-web-panel-token-is-per-instance.md` 的「改法」一节）。
 3. 建 `dsh-superagent` 的 HARNESS 脊梁（`ARCHITECTURE.md` + `core/executor/sources/panel/operations/modules/tests`），
-   把 007 拆开并 repoint `tests/docs.spec.ts`；顺带把两个压缩设置做进面板。
-4. 一仓一部署：stage 1–3 与去单部署都已完成（`#42`–`#48`）。剩下的只有实机验证——`deployment add` 第二份部署
-   （例：`tools/pitfalls-manager`），确认两个面板各自可达、`dispatch --project` 各写各的队列、审查回信落到正确部署。
+   把 007 拆开并 repoint `tests/docs.spec.ts:17-38`；顺带把两个压缩设置做进面板。
+4. 冷安装一次让 `#79`/`#80`/`#81`/`#82` 生效（`installed.json` 现在停在 `f8bd82c`）：`service stop --all` →
+   退出 SPV → `bash install.sh --project tools/wheelchair-agent` → `service start --all` → `spv`。
+   装完核 `install.sh --check`、`wheelchair-agent profiles check`、`panel status`、从 `/tmp` 跑一次
+   `wheelchair-agent --help`（验证子册在 preset 目录里可解析）。

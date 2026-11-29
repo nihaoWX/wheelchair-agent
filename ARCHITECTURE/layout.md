@@ -175,7 +175,9 @@ wheelchair-agent/
 │                                 #   restart-command, session, panel-instance, profiles, spv-host,
 │                                 #   deployment-policy, service-instance, archive-effect, auto-merge-effect）
 │                                 #   `#79` 起 inbox/ 与 profiles/ 是子册（inbox/{watcher,items,gates,merge,notices}、
-│                                 #   profiles/{render,migrate,check,links}），主文件只剩显式 facade
+│                                 #   profiles/{render,migrate,check,links}），主文件只剩显式 facade；
+│                                 #   `#82` 起 restart/ 也是子册（restart/{plan,spawn,lease,execute,all,narrate,command}），
+│                                 #   src/spv/restart.js 只剩 23 个导出的门面
 ├── preset/                       # 装到 ~/.dsh/.agent-presets/spv/（preset.yml, agent.cordis.yml, spv-launcher.sh）；
 │                                 #   panel.patch.yml 是独立面板实例的 --patch overlay
 ├── commands/                     # 会被装成独立命令的实现（prepare.sh, jobctl.py, superagent-service.py）
@@ -219,5 +221,6 @@ notice）、`--check` 只读地比"装进去的 == checkout"（过期 `exit 2`�
 | 收件箱轮询、条目渲染、合并闸门（纯函数）、合并动作、通知文案 | `src/spv/inbox/{watcher,items,gates,merge,notices}.js` |
 | profile 模板渲染、迁移、只读检查、软链簿记 | `src/spv/profiles/{render,migrate,check,links}.js` |
 | 面板 / spv web 宿主的进程管理 | `src/spv/{panel-instance,spv-host}.js` | 
+| 重启编排的纯计划、spawn、租约、执行、`--all`、叙述、命令入口 | `src/spv/restart/{plan,spawn,lease,execute,all,narrate,command}.js`（`plan.js` **必须**是纯函数：不 spawn、不写文件、不发信号） |
 
-**尚未拆的**（下一个批次，见 `PROGRESS.md`）：`webui/lib/client.js`（仍是一整块，拆它要先引入构建步骤）、`src/spv/restart.js`、`src/shared/work.js`。
+**尚未拆的**（下一个批次，见 `PROGRESS.md`）：`webui/lib/client.js`（仍是一整块，拆它要先引入构建步骤）、`src/shared/work.js`。
