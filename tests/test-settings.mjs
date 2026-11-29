@@ -240,6 +240,11 @@ async function loadHostApply(box) {
   await writeFile(join(app, 'package.json'), '{"type":"module"}\n', 'utf8')
   for (const [source, target] of [
     ['src/spv/inbox.js', 'lib/core/inbox.js'],
+    ['src/spv/inbox/items.js', 'lib/core/inbox/items.js'],
+    ['src/spv/inbox/gates.js', 'lib/core/inbox/gates.js'],
+    ['src/spv/inbox/notices.js', 'lib/core/inbox/notices.js'],
+    ['src/spv/inbox/merge.js', 'lib/core/inbox/merge.js'],
+    ['src/spv/inbox/watcher.js', 'lib/core/inbox/watcher.js'],
     ['src/spv/panel-routes.js', 'lib/core/panel-routes.js'],
     ['src/spv/projects-view.js', 'lib/core/projects-view.js'],
     ['src/spv/spv-host.js', 'lib/core/spv-host.js'],
