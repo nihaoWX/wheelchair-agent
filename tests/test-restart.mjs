@@ -67,7 +67,7 @@ import { spawn } from 'node:child_process'
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
@@ -76,7 +76,9 @@ import {
   TMUX_SESSION,
   killTargets,
   readLoad,
+  runRestart,
 } from '../src/spv/restart.js'
+import { preflight, stepPlan } from '../src/spv/restart/plan.js'
 import { resolveResume } from '../src/spv/restart-ux.js'
 import {
   encodeSegment,
@@ -2984,6 +2986,195 @@ async function testDryRunPlanMentionsResume() {
   })
 }
 
+// ------------------------------------------------------- the order golden
+
+/**
+ * The five-step order is data, not prose. `stepPlan` is the plan stage's only output and these fixtures
+ * serialize it (with fixture paths and pids reduced to roles) plus the observed outcome, so a reordering
+ * shows up as a deep-equality failure instead of a scattered `assert.match`.
+ *
+ * Record with `RECORD_RESTART_GOLDEN=1 node tests/test-restart.mjs`, then review the JSON diff. Recording
+ * uses the same injected fixtures as the assertions (fake /proc, fake executables, a local HTTP server);
+ * nothing waits on a wall clock and no real service is touched.
+ */
+const GOLDEN_RESTART_DIR = join(dirname(fileURLToPath(import.meta.url)), 'golden', 'restart')
+
+const STEP_ACTIONS = {
+  100: 'service.stop',
+  101: 'service.stop.all',
+  200: 'chain.stop',
+  300: 'install',
+  301: 'install.skip',
+  400: 'service.start',
+  401: 'service.start.all',
+  500: 'launch.terminal',
+  501: 'launch.tmux',
+}
+
+/** The in-process context `bin/wheelchair-agent.mjs` builds for `restart-all`. */
+function goldenContext(box) {
+  return {
+    root: box.root,
+    installed: false,
+    presetDir: box.presetDir,
+    presetPatch: box.presetPatch,
+    stateDir: box.state,
+    env: cliEnv(box),
+    cwd: box.base,
+    cliPath: CLI,
+  }
+}
+
+/** Serialize the plan stage as roles, never fixture paths or pids. */
+function planSnapshot(pre, options) {
+  return stepPlan(pre, options).map(step => ({
+    step: step.n,
+    action: STEP_ACTIONS[step.action],
+    target: step.n === 2
+      ? `spv-chain[${pre.targets.length}]`
+      : step.n === 3
+        ? step.action === 301 ? 'skip' : 'checkout'
+        : step.n === 5
+          ? step.action === 501 ? 'tmux' : 'terminal'
+          : 'service',
+    reason: step.reason,
+  }))
+}
+
+/** The observed side: exit code, the ordered step numbers in the log, and whether the last steps ran. */
+async function runOutcome(box, exit) {
+  const logged = await logLines(box)
+  const stepNumbers = logged
+    .map(line => line.match(/\] step (\d)\/5:/))
+    .filter(Boolean)
+    .map(match => Number(match[1]))
+  const callLines = await calls(box)
+  return {
+    exit,
+    steps: stepNumbers,
+    installCalls: callLines.filter(line => line === 'install').length,
+    serviceStartCalls: callLines.filter(line => line.startsWith('wheelchair-agent service start')).length,
+  }
+}
+
+/** Compare one recorded scenario; `RECORD_RESTART_GOLDEN=1` writes instead (record first, then assert). */
+async function assertRestartGolden(name, actual) {
+  const file = join(GOLDEN_RESTART_DIR, `${name}.json`)
+  if (process.env.RECORD_RESTART_GOLDEN === '1') {
+    await mkdir(GOLDEN_RESTART_DIR, { recursive: true })
+    await writeFile(file, `${JSON.stringify(actual, null, 2)}\n`, 'utf8')
+    return
+  }
+  let golden
+  try {
+    golden = JSON.parse(await readFile(file, 'utf8'))
+  } catch (error) {
+    assert.fail(`tests/golden/restart/${name}.json is missing or unreadable: ${error.message}`)
+  }
+  assert.deepEqual(
+    actual,
+    golden,
+    `the restart order changed; if that is intended, re-record with RECORD_RESTART_GOLDEN=1 and review ` +
+      `tests/golden/restart/${name}.json`,
+  )
+}
+
+/** Suppress the orchestration narration while a scenario runs in-process. */
+async function captureStdout(fn) {
+  const write = process.stdout.write.bind(process.stdout)
+  process.stdout.write = () => true
+  try {
+    return await fn()
+  } finally {
+    process.stdout.write = write
+  }
+}
+
+async function testRestartGoldenSingle() {
+  await withServer({ running: 0, queued: 0 }, async ({ url }) => {
+    const box = await makeBox({ chainCount: 2 })
+    box.url = url
+    const context = goldenContext(box)
+    const pre = await preflight(context, {}, { detached: false })
+    assert.equal(pre.ok, true, `preflight is ok:\n${pre.lines.join('\n')}`)
+    const exit = await captureStdout(() => runRestart(context, { run: true }))
+    assert.equal(exit, 0)
+    await assertRestartGolden('single', {
+      scenario: 'one deployment, five steps in order',
+      plan: planSnapshot(pre, {}),
+      run: await runOutcome(box, exit),
+    })
+  })
+}
+
+async function testRestartGoldenAll() {
+  await withServer({ running: 0, queued: 0 }, async ({ url }) => {
+    const box = await makeBox({ chainCount: 2 })
+    box.url = url
+    const pre = await preflight(goldenContext(box), {}, { detached: false })
+    assert.equal(pre.ok, true, `preflight is ok:\n${pre.lines.join('\n')}`)
+    const result = await cli(box, ['restart-all', '--all', '--project', 'tools/wheelchair-agent', '--run'])
+    assert.equal(result.status, 0, output(result))
+    await assertRestartGolden('all', {
+      scenario: '--all: stop every deployment, then the panel; start the panel last',
+      plan: planSnapshot(pre, { all: true }),
+      run: await runOutcome(box, result.status),
+    })
+  })
+}
+
+async function testRestartGoldenFailure() {
+  await withServer({ running: 0, queued: 0 }, async ({ url }) => {
+    const box = await makeBox({ chainCount: 2 })
+    box.url = url
+    const pre = await preflight(goldenContext(box), {}, { detached: false })
+    assert.equal(pre.ok, true, `preflight is ok:\n${pre.lines.join('\n')}`)
+    const result = await cli(
+      box,
+      ['restart-all', '--all', '--project', 'tools/wheelchair-agent', '--run'],
+      { env: { FAKE_INSTALL_STATUS: '1' } },
+    )
+    assert.equal(result.status, 1, output(result))
+    await assertRestartGolden('failure', {
+      scenario: 'step 3 fails: stop after it, keep steps 1-2, never start the service',
+      plan: planSnapshot(pre, { all: true }),
+      run: await runOutcome(box, result.status),
+    })
+  })
+}
+
+/**
+ * `plan.js` is the pure book: it may read `/proc` and the HTTP load, but it must not spawn, write or signal
+ * (the single `process.kill(pid, 0)` liveness probe sends no signal). Checked in source because a runtime
+ * call would need a fixture that hangs.
+ */
+async function testPlanModulePurity() {
+  const file = fileURLToPath(new URL('../src/spv/restart/plan.js', import.meta.url))
+  const lines = (await readFile(file, 'utf8')).split('\n')
+  const problems = []
+  lines.forEach((line, index) => {
+    const at = `${file}:${index + 1}`
+    if (/from\s+['"]node:child_process['"]/.test(line)) {
+      problems.push(`${at}: plan.js must not import child_process`)
+    }
+    if (/\bspawnSync?\s*\(/.test(line)) {
+      problems.push(`${at}: plan.js must not spawn a command: ${line.trim()}`)
+    }
+    if (/\b(?:writeFile|appendFile|mkdir|unlink|rename|chmod|rm|rmdir)\w*\s*\(/.test(line)) {
+      problems.push(`${at}: plan.js must not write to disk: ${line.trim()}`)
+    }
+    for (const call of line.matchAll(/process\.kill\s*\(([^)]*)\)/g)) {
+      if (!/^\s*[\w.]+,\s*0\s*$/.test(call[1])) {
+        problems.push(`${at}: plan.js may only probe with process.kill(pid, 0), found ${call[0]}`)
+      }
+    }
+    if (/\.kill\s*\(\s*[^,]+,\s*['"]SIG/.test(line)) {
+      problems.push(`${at}: plan.js must not signal a process: ${line.trim()}`)
+    }
+  })
+  assert.deepEqual(problems, [], `plan.js is the read-only planner:\n${problems.join('\n')}`)
+}
+
 // -------------------------------------------------------------------- main
 
 let passed = 0
@@ -3014,6 +3205,10 @@ try {
   await test('--dry-run prints the whole plan and writes nothing', testDryRunPlan)
   await test('the TUI launch uses the installed preset CLI, not the checkout CLI', testLaunchUsesInstalledCli)
   await test('--run has exactly five steps in order and verifies the tmux session', testStepOrder)
+  await test('the golden order for one deployment restart', testRestartGoldenSingle)
+  await test('the golden order for --all, including the panel', testRestartGoldenAll)
+  await test('the golden order when a step fails: stop there, no rollback, exit 1', testRestartGoldenFailure)
+  await test('plan.js stays a read-only planner', testPlanModulePurity)
   await test('a failed install leaves the service stopped and logs the by-hand recovery', testFailedInstallAborts)
   await test('install.sh exit 3 is reported as a refusal, not a fixable failure', testInstallRefusedExit3)
   await test('--no-install skips install.sh and still restarts service and TUI', testNoInstall)

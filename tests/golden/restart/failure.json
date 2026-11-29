@@ -1,0 +1,45 @@
+{
+  "scenario": "step 3 fails: stop after it, keep steps 1-2, never start the service",
+  "plan": [
+    {
+      "step": 1,
+      "action": "service.stop.all",
+      "target": "service",
+      "reason": 1
+    },
+    {
+      "step": 2,
+      "action": "chain.stop",
+      "target": "spv-chain[2]",
+      "reason": 2
+    },
+    {
+      "step": 3,
+      "action": "install",
+      "target": "checkout",
+      "reason": 3
+    },
+    {
+      "step": 4,
+      "action": "service.start.all",
+      "target": "service",
+      "reason": 4
+    },
+    {
+      "step": 5,
+      "action": "launch.tmux",
+      "target": "tmux",
+      "reason": 5
+    }
+  ],
+  "run": {
+    "exit": 1,
+    "steps": [
+      1,
+      2,
+      3
+    ],
+    "installCalls": 1,
+    "serviceStartCalls": 0
+  }
+}

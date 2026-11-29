@@ -42,9 +42,10 @@ const RUN_CORE_CALLERS = [
   'src/shared/work.js',
   'src/shared/settings/specs.js',
 ]
-// The only stale pointer that predates this guard; delete this entry once a separate ticket
-// renames it (reported in the PR instead of being fixed here).
-const KNOWN_STALE_HOOKS_POINTERS = ['src/shared/hooks.js:4']
+// Deliberately empty: a real stale pointer is always an error now. The set and the "entry no longer
+// matches" branch stay so a future temporary exception has a tested escape hatch; adding a path here that
+// no file contains must fail the guard.
+const KNOWN_STALE_HOOKS_POINTERS = []
 
 let pass = 0
 let fail = 0
