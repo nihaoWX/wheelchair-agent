@@ -226,3 +226,15 @@ notice）、`--check` 只读地比"装进去的 == checkout"（过期 `exit 2`�
 | 重启编排的纯计划、spawn、租约、执行、`--all`、叙述、命令入口 | `src/spv/restart/{plan,spawn,lease,execute,all,narrate,command}.js`（`plan.js` **必须**是纯函数：不 spawn、不写文件、不发信号） |
 
 **尚未拆的**（下一个批次，见 `PROGRESS.md`）：`src/shared/work.js`。（`webui/lib/client.js` 已在 `#83` 拆成 `webui/src/` + 生成步骤，不再是手写的大文件。）
+
+### 上面这些规则不是口号：`tests/test-guards.mjs`（`#85`）
+
+| 守卫 | 管什么 | 红了会说什么 |
+|---|---|---|
+| G1 体量预算 | `src/**`、`bin/**`、`webui/src/**` 每个文件**代码行 ≤ 800、顶层导出 ≤ 12**；今日已超限的 21 个文件记在 `tests/budgets.json`，**只准降不准升**（`lines`/`exports` 超过记录值即红；降回预算内必须删条目） | `path: lines=NNN (budget 800) exports=NN (budget 12)` 或 `… (recorded NNN); an exception may only shrink` |
+| G2 单一真源 | `runCore([` 恒 5 处；hooks 超时常量、`KEY_SPECS`、`resolveRoot(` 各只有一处；代码注释**不许**再指向已退休的 `ARCHITECTURE/hooks.md` | `expected 5 runCore call sites, found 6: …` / `src/spv/paths.js:142 points at the retired ARCHITECTURE/hooks.md; the true sources are …` |
+| G3 生成物自证 | `webui/lib/client.js` 首行是 `GENERATED` 且 `build-webui.mjs --check` 通过（在 `npm test` 路径上，不只是 `install.sh --check`） | `webui/lib/client.js is out of date; run node build/build-webui.mjs` |
+| G4 拷贝表 vs 真实依赖 | 面板实际 `require` 的 `core/`、`shared/` 模块与 `install.sh` 的两张拷贝表逐一比对；**漏一行即红**，多拷只告警（`#79` 踩过：漏一行 ⇒ 装出来的面板 `MODULE_NOT_FOUND`，而 `npm test` 察觉不到） | `the panel needs src/spv/inbox/items.js; add "spv/inbox/items.js:lib/core/inbox/items.js" to render_webui_into` |
+
+四条都接在 `npm test` 与 `npm run check` 上；每条都用一次 mutation 证明过会红（加两行代码到清单内文件、多一处 `runCore`、加一句旧指针注释、手改产物、删一句拷贝表）。**新增规则时照这个形状做**：错误的文案要直接给出"改哪一行"。
+

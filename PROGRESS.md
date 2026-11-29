@@ -65,6 +65,21 @@ dsh 插件宿主**——没开面板也照常合并与提醒。`#58` 删掉了�
 
 # Completed
 
+- **`#85` 合并（`66c078f`，`test(guards): make the maintainability rules mechanically checkable`，P4 批次）**：
+  新增 `tests/test-guards.mjs`（499 行）+ `tests/budgets.json`（21 个已超限文件），把 `ARCHITECTURE/layout.md`
+  的四条规则变成 CI 守卫：G1 体量预算（≤800 代码行 / ≤12 顶层导出，清单内**只准降**；降回预算内必须删条目）、
+  G2 单一真源（`runCore([` 恒 5 处、hooks 超时常量与 `KEY_SPECS` 与 `resolveRoot(` 各一处、注释不许再指向退休的
+  `ARCHITECTURE/hooks.md`）、G3 生成物自证（`webui/lib/client.js` 首行 `GENERATED` + `--check`，在 `npm test` 路径上）、
+  G4 拷贝表 vs 面板真实依赖（漏一行即红并直接给出该粘进 `install.sh` 的字符串，多拷只告警）。
+  接进 `package.json` 的 `test` 与 `check`。我复审时五条 mutation 逐条亲手验证：①清单内文件加两行 →
+  `an exception may only shrink`；②`src/shared/schema.js` 多一处 `runCore` → `expected 5 … found 6: … schema.js:107`；
+  ③`src/spv/paths.js` 加一句旧指针注释 → 点名 `:142 points at the retired ARCHITECTURE/hooks.md`；
+  ④手改 `webui/lib/client.js` 一个字节 → `is out of date`；⑤删 `install.sh` 里 `spv/inbox/items.js` 那一对 →
+  `the panel needs …; add "…" to render_webui_into`。复原后 `tests/test-guards.mjs` 6 passed；
+  `bash build/build-core.sh` + 完整 `npm test` **EXIT=0**（723 条 ok/PASS，尾套件 `63 passed, 0 failed`）。
+  我另核了 `tests/budgets.json` 的记录值确实是"当前值"而不是留了余量（21 条里代码行与我独立统计逐条相符），
+  否则"只准降"会被写成"只准涨到记录值"。
+
 - **`#83` 合并（`c2dd14c`，`refactor(webui): generate the single client bundle from webui/src/`，P3 可维护性批次）**：
   `webui/lib/client.js`（5,958 代码行、0 个 `export`、整块闭包）拆成 `webui/src/` 的 18 个模块，由新增的
   `build/build-webui.mjs` 拼回**单文件**产物；浏览器仍只加载那一个文件（`window.__ModuleLoader__`），形状未变。
@@ -482,8 +497,8 @@ dsh 插件宿主**——没开面板也照常合并与提醒。`#58` 删掉了�
   `wheelchair-agent spv`。装前跑 `install.sh --check`；装后核 `wheelchair-agent profiles check`、
   `panel status`（`drift: none`）、`deployment list`（四份 `profile=wca`）、以及在 `/tmp` 里跑
   `wheelchair-agent --help`（能暴露新子册缺失导致的 `MODULE_NOT_FOUND`）。
-- **下一批可维护性批次**：P4（守卫：行数/`export` 预算、单一真源 grep、生成物头检查接进 `npm test`）、
-  P5（`PROGRESS.md` 与本文件的 Completed 段瘦身成状态快照）。P1/P2/P3 已合并。
+- **下一批可维护性批次**：只剩 **P5（文档瘦身）**——`PROGRESS.md` 已 62KB（规则要求它只是状态快照）、
+  `ARCHITECTURE/decisions.md` 已 43KB（该按主题拆册，像 `hooks/`、`restart/` 那样）。P1–P4 已合并。
 - **`INSTRUCTIONS.md` 已对齐，没有待派的产品票**：`### spv_dispatch`（相同 superagent profile、不同实例）、
   spv/orchestrator 项目、profile 与实例、实例-orchestrator 项目保护机制由 `#64`–`#66` 落成；「项目」页要看的三样
   （spv 路径 / 绑定的 orchestrator 项目 / 正在跑的工单）在 `#53` 就已全部渲染——`webui/lib/client.js` 的
