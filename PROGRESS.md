@@ -15,6 +15,8 @@
 
 # Completed
 
+- `#87` restart 五步顺序固化成 golden + `plan.js` 纯度断言 + 最后一条旧指针清理（`08dc4fd`）
+- `#86` 决策册拆六册 + `PROGRESS.md` 压回快照 + G5 体量守卫（`a5074d9`）
 - `#85` 四条可维护性规则变成 CI 守卫 + 21 条预算清单（`66c078f`）
 - `#83` 面板前端拆 `webui/src/` + 生成器与生成后校验（`c2dd14c`）
 - `#82` restart 拆 `src/spv/restart/` 七册 + 23 导出显式门面（`d6a099a`）
@@ -64,10 +66,8 @@
 1. 冷安装：`wheelchair-agent service stop --all` → 退出 SPV → `bash install.sh --project tools/wheelchair-agent`
    → `service start --all` → `wheelchair-agent spv`。装后核 `install.sh --check`、`profiles check`、
    `panel status`（`drift: none`）、`deployment list`，并在 `/tmp` 跑一次 `wheelchair-agent --help`。
-2. 把 restart 五步序列 golden 固化进 `tests/test-restart.mjs`（单部署 / `--all` 含面板 / 某步失败），
-   并保留 `plan.js` 的纯度断言（不 spawn、不写文件、不发信号）。
-3. 重派 `service-detach`（带禁令），并把 `service open` 作为最后一步并入 `/restart-wheelchair-agent`。
-4. 建 `dsh-superagent` HARNESS，拆 `007` 并 repoint `tests/docs.spec.ts:17-38`；冷安装后在 worker 工具表里
+2. 重派 `service-detach`（带禁令），并把 `service open` 作为最后一步并入 `/restart-wheelchair-agent`。
+3. 建 `dsh-superagent` HARNESS，拆 `007` 并 repoint `tests/docs.spec.ts:17-38`；冷安装后在 worker 工具表里
    验证 bili 六个工具可见。
-5. 修 `src/shared/hooks.js:4` 指针并删守卫 allowlist；按清单继续清 HARNESS 重述。
-6. 发布前：核心按平台预编译、`CORE_BINARY`/`CORE_ARTIFACT_REL` 按 `process.platform`/`arch` 拼名。
+4. 按清单继续清 HARNESS 重述（`hooks.js:4` 的旧指针与守卫 allowlist 已随 `#87` 清空）。
+5. 发布前：核心按平台预编译、`CORE_BINARY`/`CORE_ARTIFACT_REL` 按 `process.platform`/`arch` 拼名。
