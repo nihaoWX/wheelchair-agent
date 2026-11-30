@@ -16,6 +16,7 @@
 
 # Completed
 
+- `#90` Rust 面板骨架：`crates/wca-panel` → `wheelchair-agent-panel`（axum + maud + vendored htmx，只读收件箱 SSR、token/cookie + CSRF、gzip，默认 3086）（`87efdcd`）
 - `#89` 产物体积 233,863 → 184,179 B：生成时去独占行注释/缩进，模板（CSS）逐字节不动 + 190 KiB 守卫（`660b667`）
 - `#87` restart 五步顺序固化成 golden + `plan.js` 纯度断言 + 最后一条旧指针清理（`08dc4fd`）
 - `#88` `service detach`（`--all`/`--dry-run`/`--off`，用户级瞬时 unit + 私有 tmux socket）与重启链末步 `service open`（`444e98f`）
@@ -46,7 +47,7 @@
 # In Progress
 
 - **下一次冷安装**：已装副本停在 `2d9946e`，`#89` 的压缩产物还没进去（步骤见 Next Steps）。
-- 可维护性五批（P1–P5）已全部合并，没有在跑的产品票。
+- **面板迁移**：Rust SSR 第 1 步（`#90` 骨架 + 收件箱）已合并；第 2 步（其余三页 + 写操作）待派。
 
 # Known Issues
 

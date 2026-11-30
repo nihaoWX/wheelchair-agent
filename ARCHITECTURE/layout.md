@@ -186,6 +186,7 @@ wheelchair-agent/
 ├── tests/                        # 12 套离线证据，清单见 ARCHITECTURE/layout.md（CI 逐个跑）
 ├── install.sh                    # 只负责安装（冷安装，契约见 ARCHITECTURE/layout.md）
 ├── crates/wca-core/               # Rust 核心 wheelchair-agent-core（work-plan / schema 子命令）
+├── crates/wca-panel/              # Rust 面板 wheelchair-agent-panel（SSR + htmx，`#90` 起；assets/ = panel.css + tokens.css + vendored htmx）
 ├── ARCHITECTURE.md ARCHITECTURE/  # 定义 + 索引 + 分册（构建规则只允许记在这里）
 └── docs/                         # 只剩 PITFALLS/（旧 md + round-data/ 证据）、setup/、agentsmd-examples/
 ```
@@ -209,9 +210,11 @@ notice）、`--check` 只读地比"装进去的 == checkout"（过期 `exit 2`�
 1. **一个文件一职责**，代码行（去掉注释与空行）**≤ 800**；超过就按职责拆，不许靠"再加一节"续命。
 2. **子册 + facade**：拆出来的模块放子目录（`settings/`、`hooks/`、`inbox/`、`profiles/`），原路径的文件只留**显式**再导出（`export { a } from './settings/specs.js'`），因此所有导入方零改动。禁止 `export *`（barrel 会藏循环依赖）。
 3. **新增被 webui 侧 import 的文件，必须同步 `install.sh` 的两张拷贝表**（`render_into` 的 `src/` 清单与 `render_webui_into` 的 `pair` 表，约 475/565 行）。漏一行，装出来的面板就 `MODULE_NOT_FOUND`，而 `npm test` 察觉不到——`tests/test-install.sh` 是唯一会抓到它的地方。
+
 4. `grep -rn "runCore(\[" src/shared` **必须永远是 5 行**（`work-plan`/`queue-op`/`schema-check`/`settings`/`hooks`）。新开第六个跨进程入口要另开决定，不能顺手加。
 5. **`webui/lib/client.js` 是生成物**（`#83` 起）。真源是 `webui/src/` 的 18 个模块，拼装顺序写在 `build/build-webui.mjs` 的 `ORDER` 里；浏览器只认单文件（`window.__ModuleLoader__` 加载），所以 `npm test` / `install.sh --check` 都跑 `node build/build-webui.mjs --check`，产物首行带 `GENERATED` 与逐源 sha256。生成器只剥**两tab** 的 `export ` 与**行首无缩进**的单行 `import { … } from './x.js'`；任何残留 `import`/`export` 行会让构建**非零退出并点名 `webui/src/<文件>.js:<行号>`**（这条是 `#83` 打回时补的：一个 tab 的 `export` 曾经悄悄进了 bundle，落在 factory 函数体里等于浏览器语法错误、面板白屏，而所有检查全绿）。`import` 只能指向 `ORDER` 里**更早**的模块（反向引用是 TDZ 隐患）。
 6. **产物在生成时压缩**（`#89` 起，`build/minify-webui.mjs`）。只删三样：独占行的 `//` 注释、独占行的 `/* … */` 段、行首缩进与空行、行尾空白；**模板字面量逐字节保留**（`css-head.js`/`css-tail.js` 那 41 KB CSS 里有 `url(https://…)` 与 `/* */`，模板内的 `${…}` 表达式也一并不动），因此压缩器要跟踪字符串、正则与模板上下文。独占行开头的块注释如果**在带代码的那一行闭合**，构建直接报错点名行号而不是猜边界。别指望传输层：dsh 的静态服务**不 gzip**（带 `Accept-Encoding: gzip` 取回来字节数一样），也别想把 CSS 挪成独立文件——插件资产路由只服务 `<pkg>/client.js`（`…/package.json`、`…/lib/index.js` 都是 404）。所以想再瘦只能动内容（i18n、Markdown），那是另一件事。`--no-minify` 输出可读拼接体，供等价性测试比对；G3 另有产物上限 **190 KiB**（184,179 B 是压缩后基线），超了先分清是加了功能还是压缩器退化了。
+7. **面板正在迁往 Rust SSR**（`#90` 起，三步走见 `PROGRESS.md` 的 `# Next Steps` 5）。当前形态：`crates/wca-panel` → 二进制 `wheelchair-agent-panel`，只读收件箱 + 本地 token/cookie + CSRF 头 + gzip，默认端口 3086；样式是 `webui/src/css-*.js` 的**逐字节副本**（`crates/wca-panel/assets/panel.css`，`tests/css_drift.rs` 守着两边不漂移，第三步删 JS 侧时一起退休）。**过渡期两套并存是刻意的**：dsh 插件面板仍可用，Rust 面板只绑 `127.0.0.1`、不写任何状态。第三步收尾时按 `PROGRESS.md` 那张清单删旧前端。
 
 | 想加的东西 | 放哪 |
 |---|---|
