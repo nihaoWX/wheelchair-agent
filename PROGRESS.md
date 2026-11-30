@@ -16,7 +16,8 @@
 
 # Completed
 
-- `#92` Rust 面板接进 dsh：section 换 `<iframe>`（每次渲染现读 token）、`appendReview` 拆成写入与投递两半（现有断言只改了设置键数 12→13）、审阅决定经 `records/review-notices/<id>-<index>-<kind>.json` 幂等交回 dsh 侧投递（`issue` → notice + 插口 + 转发；`approve` → 插口 + 转发，不发 notice）、新增 `panel.uiPort`(3086) 与 `panel ui start|stop|status`（tmux `wca-panel-ui`）（`b644b19`）
+- `#93` Rust 面板入装 + 旧前端退休：`wheelchair-agent-panel` 与 core 同目录、一份 `core-stamp.json` 管两个二进制、`install-stamp` 五项（旧四项戳只报 panel 变化）、`--check` 按内容比对；`webui/src/`、生成链、`css_drift`、G3/G4 全删，只剩 103 行手写 `client.js` + 265 行 `index.js`（+322/−15,392）（`44d1cf3`）
+- `#92` Rust 面板接进 dsh：section 换 iframe（现读 token）、`appendReview` 拆成写入/投递、审阅决定经 `records/review-notices/<id>-<index>-<kind>.json` 幂等交回 dsh 侧（`issue` → notice，`approve` → 插口 + 转发）、`panel.uiPort`(3086) 与 `panel ui`（tmux `wca-panel-ui`）（`b644b19`）
 - `#91` Rust 面板四页齐（设置/插口/项目 + 收件箱）：设置走 `wca-core` 的 specs/revision（409 冲突、只写差值、`filled` 保留回退），审阅决定按 `items.js` 的 `{at,kind,text}` 锁内追加，插口只读、项目页探活计数；**写操作无副作用**（不发通知、不跑 hook、不合并）（`61e1077`）
 - `#90` Rust 面板骨架：`crates/wca-panel` → `wheelchair-agent-panel`（axum + maud + vendored htmx，只读收件箱 SSR、token/cookie + CSRF、gzip，默认 3086）（`87efdcd`）
 - `#89` 产物体积 233,863 → 184,179 B：生成时去独占行注释/缩进，模板（CSS）逐字节不动 + 190 KiB 守卫（`660b667`）
@@ -49,7 +50,7 @@
 # In Progress
 
 - **下一次冷安装**：已装副本停在 `2d9946e`，`#89` 的压缩产物还没进去（步骤见 Next Steps）。
-- **面板迁移**：Rust SSR 三步走已完成 3a（`#90` 骨架、`#91` 三页与写操作、`#92` iframe + 投递凭据 + `panel ui`）；只剩 3b（`install.sh` 装 `wheelchair-agent-panel`、删旧前端与生成链、守卫与清单同步）。
+- **面板迁移**：三步走全部合并（`#90` 骨架、`#91` 三页与写操作、`#92` iframe + 投递凭据 + `panel ui`、`#93` 入装 + 删旧前端）。**只等一次冷安装**让 `#89`–`#93` 生效。
 
 # Known Issues
 
@@ -68,9 +69,9 @@
 
 # Next Steps
 
-1. 冷安装：`wheelchair-agent service stop --all` → 退出 SPV → `bash install.sh --project tools/wheelchair-agent`
+1. 冷安装（`#89`–`#93` 一次装上，`installed.json` 变五项组件）：`wheelchair-agent service stop --all` → 退出 SPV → `bash install.sh --project tools/wheelchair-agent`
    → `service start --all` → `wheelchair-agent spv`。装后核 `install.sh --check`、`profiles check`、
-   `panel status`（`drift: none`）、`deployment list`，并在 `/tmp` 跑一次 `wheelchair-agent --help`。
+   `panel status`（`drift: none`）、**`panel ui status`**（新，port 3086）、`deployment list`，并在 `/tmp` 跑一次 `wheelchair-agent --help`。
 2. 建 `dsh-superagent` HARNESS，拆 `007` 并 repoint `tests/docs.spec.ts:17-38`；冷安装后在 worker 工具表里
    验证 bili 六个工具可见。
 3. 按清单继续清 HARNESS 重述（`hooks.js:4` 的旧指针与守卫 allowlist 已随 `#87` 清空）。
