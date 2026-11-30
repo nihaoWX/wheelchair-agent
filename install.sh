@@ -914,6 +914,8 @@ check_core_binary() {
     fix 'run: bash tools/wheelchair-agent/install.sh'
     return
   fi
+  # Content comparison against the checkout artifact (same digest input as the core above), not a
+  # presence check: a present-but-tampered panel must fail here.
   artifact_digest=$(node "$SELF_DIR/src/shared/install-stamp.js" component panel "$PANEL_ARTIFACT" "${core_stamp_args[@]}" 2>/dev/null)
   installed_digest=$(node "$SELF_DIR/src/shared/install-stamp.js" component panel "$PANEL_BIN" "${core_stamp_args[@]}" 2>/dev/null)
   if [ -n "$artifact_digest" ] && [ "$artifact_digest" = "$installed_digest" ]; then

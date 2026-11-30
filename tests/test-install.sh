@@ -749,5 +749,25 @@ check '(23) the terminal profile survives the switch' "$([ -d "$SB/dsh/profiles/
 check '(23) web-shaped --check passes after the install' "$?" 0
 check '(23) it reports the three profiles' "$(grep -c 'the wca, wca-spv-tui and wca-spv-web profiles' "$SB/stdout")" 1
 
+# ---- case 24: --check compares the installed panel's bytes with the checkout artifact, not just its
+# existence. check_core_binary computes the checkout digest from build/artifacts/wheelchair-agent-panel-linux-x64
+# via install-stamp.js, so one changed byte in the installed copy must fail with exactly one panel line.
+set_state
+run_install_raw --project tools/wheelchair-agent
+check '(24) the pre-tamper panel install exits 0' "$?" 0
+printf 'x' >> "$SB/local-bin/wheelchair-agent-panel"
+run_install_raw --check --project tools/wheelchair-agent
+check '(24) --check exits 2 on a stale panel binary' "$?" 2
+check '(24) --check reports the panel binary differs exactly once' \
+  "$(grep -c 'the Rust panel binary at .* differs from this checkout' "$SB/stdout")" 1
+check '(24) the stale panel does not blame the core binary' \
+  "$(grep -c 'the Rust core binary at .* differs from this checkout' "$SB/stdout")" 0
+cp "$PANEL_ARTIFACT" "$SB/local-bin/wheelchair-agent-panel"
+chmod 0755 "$SB/local-bin/wheelchair-agent-panel"
+run_install_raw --check --project tools/wheelchair-agent
+check '(24) --check is clean after restoring the panel' "$?" 0
+check '(24) the restored panel reports no difference' \
+  "$(grep -c 'the Rust panel binary at .* differs from this checkout' "$SB/stdout")" 0
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
