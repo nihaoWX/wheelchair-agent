@@ -27,6 +27,7 @@ set -u
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 REPO=$(CDPATH= cd -- "$SELF_DIR/.." && pwd -P)
 INSTALL=$REPO/install.sh
+PANEL_ARTIFACT=$REPO/build/artifacts/wheelchair-agent-panel-linux-x64
 KEEP=0
 [ "${1:-}" = "--keep" ] && KEEP=1
 
@@ -129,7 +130,7 @@ run_install_core() {
   stamp=$2
   shift 2
   (
-    export SPV_INSTALL_CORE_ARTIFACT="$artifact" SPV_INSTALL_CORE_STAMP="$stamp"
+    export SPV_INSTALL_CORE_ARTIFACT="$artifact" SPV_INSTALL_CORE_STAMP="$stamp" SPV_INSTALL_PANEL_ARTIFACT="$PANEL_ARTIFACT"
     run_install_raw "$@"
   )
 }
@@ -377,19 +378,49 @@ STAMP=$SB/home/.wheelchair-agent/installed.json
 PRESET_DIR_TEST=$SB/dsh/.agent-presets/spv
 check '(12) the install wrote the stamp' "$([ -f "$STAMP" ] && echo yes || echo no)" yes
 check '(12) the stamp is mode 0644' "$(stat -c '%a' "$STAMP" 2>/dev/null)" 644
-check '(12) the stamp has version 1, four components and the sandbox preset dir' \
-  "$(node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const names=["preset","webui","bin","core"]; const okc=names.every(n=>s.components[n]&&typeof s.components[n].digest==="string"&&s.components[n].files&&typeof s.components[n].files==="object"); process.stdout.write(s.version===1&&okc&&s.targets&&s.targets.presetDir===process.argv[2]?"yes":"no")' "$STAMP" "$PRESET_DIR_TEST" 2>/dev/null)" yes
+check '(12) the panel binary was installed beside the core' "$(test -x "$SB/local-bin/wheelchair-agent-panel" && echo yes)" yes
+check '(12) the stamp has version 1, five components and the sandbox preset dir' \
+  "$(node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const names=["preset","webui","bin","core","panel"]; const okc=names.every(n=>s.components[n]&&typeof s.components[n].digest==="string"&&s.components[n].files&&typeof s.components[n].files==="object"); process.stdout.write(s.version===1&&okc&&s.targets&&s.targets.presetDir===process.argv[2]?"yes":"no")' "$STAMP" "$PRESET_DIR_TEST" 2>/dev/null)" yes
 before=$(install_snapshot)
 run_install --check
 check '(12) --check exits 0 after a fresh install' "$?" 0
 check '(12) --check reports the stamp matches' \
   "$(grep -c '^OK: install stamp matches the installed files$' "$SB/stdout")" 1
+check '(12) --check compares the panel binary' "$(grep -c 'panel binary matches this checkout' "$SB/stdout")" 1
 check '(12) --check changed nothing, stamp included' "$(install_snapshot)" "$before"
 run_install --fingerprint
 check '(12) --fingerprint exits 0' "$?" 0
 check '(12) --fingerprint printed parseable JSON' \
   "$(node -e 'const v=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(v.version===1&&v.components&&v.components.preset?"yes":"no")' "$SB/stdout" 2>/dev/null)" yes
 check '(12) --fingerprint changed nothing, stamp included' "$(install_snapshot)" "$before"
+
+# (12b) The installed panel works from outside the checkout: start it from /tmp, read the token,
+# check it answers 401 without a cookie, then stop it. No real port or service is touched.
+ui_port=$((41000 + $$ % 7000))
+ui_session="wca-install-test-$$"
+(
+  cd /tmp || exit 1
+  export HOME="$SB/home" DSH_HOME="$SB/dsh" SPV_BIN_DIR="$SB/local-bin" \
+    WHEELCHAIR_AGENT_HOME="$SB/home/.wheelchair-agent" DSH_SUPERAGENT_STATE_DIR="$SB/dsh/state/superagent" \
+    SPV_PANEL_UI_SESSION="$ui_session"
+  "$SB/local-bin/wheelchair-agent" panel ui start --port "$ui_port" >"$SB/ui-start.out" 2>&1
+) || true
+ui_ok=no
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if [ -s "$SB/home/.wheelchair-agent/panel-token" ]; then ui_ok=yes; break; fi
+  sleep 0.2
+done
+check '(12b) the installed panel starts from /tmp' "$ui_ok" yes
+check '(12b) panel token is 0600' "$(stat -c '%a' "$SB/home/.wheelchair-agent/panel-token" 2>/dev/null)" 600
+ui_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$ui_port/" 2>/dev/null || true)
+check '(12b) the installed panel answers 401 without a cookie' "$ui_code" 401
+(
+  cd /tmp || exit 1
+  export HOME="$SB/home" DSH_HOME="$SB/dsh" SPV_BIN_DIR="$SB/local-bin" \
+    WHEELCHAIR_AGENT_HOME="$SB/home/.wheelchair-agent" DSH_SUPERAGENT_STATE_DIR="$SB/dsh/state/superagent" \
+    SPV_PANEL_UI_SESSION="$ui_session"
+  "$SB/local-bin/wheelchair-agent" panel ui stop >/dev/null 2>&1
+) || true
 
 # (13) Two fingerprint runs are identical, and the shell's fingerprint equals the stamp's components:
 # install.sh and the stamp share one implementation.
@@ -717,6 +748,26 @@ check '(23) the terminal profile survives the switch' "$([ -d "$SB/dsh/profiles/
 ( export WHEELCHAIR_AGENT_SPV_SURFACE=web; run_install_raw --check --project tools/wheelchair-agent )
 check '(23) web-shaped --check passes after the install' "$?" 0
 check '(23) it reports the three profiles' "$(grep -c 'the wca, wca-spv-tui and wca-spv-web profiles' "$SB/stdout")" 1
+
+# ---- case 24: --check compares the installed panel's bytes with the checkout artifact, not just its
+# existence. check_core_binary computes the checkout digest from build/artifacts/wheelchair-agent-panel-linux-x64
+# via install-stamp.js, so one changed byte in the installed copy must fail with exactly one panel line.
+set_state
+run_install_raw --project tools/wheelchair-agent
+check '(24) the pre-tamper panel install exits 0' "$?" 0
+printf 'x' >> "$SB/local-bin/wheelchair-agent-panel"
+run_install_raw --check --project tools/wheelchair-agent
+check '(24) --check exits 2 on a stale panel binary' "$?" 2
+check '(24) --check reports the panel binary differs exactly once' \
+  "$(grep -c 'the Rust panel binary at .* differs from this checkout' "$SB/stdout")" 1
+check '(24) the stale panel does not blame the core binary' \
+  "$(grep -c 'the Rust core binary at .* differs from this checkout' "$SB/stdout")" 0
+cp "$PANEL_ARTIFACT" "$SB/local-bin/wheelchair-agent-panel"
+chmod 0755 "$SB/local-bin/wheelchair-agent-panel"
+run_install_raw --check --project tools/wheelchair-agent
+check '(24) --check is clean after restoring the panel' "$?" 0
+check '(24) the restored panel reports no difference' \
+  "$(grep -c 'the Rust panel binary at .* differs from this checkout' "$SB/stdout")" 0
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

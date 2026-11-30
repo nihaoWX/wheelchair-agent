@@ -1,8 +1,7 @@
 /**
- * Host half of the wheelchair-agent panel: the two `/wheelchair-inbox/*` JSON routes plus the
- * `/wheelchair-settings` route, all on the composition's `webServer` and each behind the
- * composition's connection trust fence. The panel page itself is a Client React component
- * (`./client.js`) in the `main` slot; the Host no longer serves HTML.
+ * Host half of the wheelchair-agent panel: the dsh browser gets one authenticated iframe URL from
+ * `/wheelchair-rust-panel`; the Rust panel serves the UI. The host also owns the deployment's inbox
+ * poller and hook runner. All routes sit behind the composition's connection trust fence.
  *
  * Security has one home, here. Every route asks `ctx.connection.requestRejection(req)` first:
  * its Host/Origin fence defeats DNS rebinding and cross-site calls, and its browser
@@ -35,7 +34,6 @@ import {
   resolveInboxRoot,
   startInboxWatcher,
 } from './core/inbox.js'
-import { ITEMS_PATH, PROJECTS_PATH, REVIEW_PATH, createPanelHandlers, panelRouteTable } from './core/panel-routes.js'
 import { startHookRunner } from './core/hook-runner.js'
 import { createArchiveSessionEffect } from './core/archive-effect.js'
 import { AUTO_MERGE_TIMEOUT_MS, createAutoMergeEffect } from './core/auto-merge-effect.js'
@@ -128,45 +126,10 @@ function rejected(ctx, req, res) {
   return true
 }
 
-/**
- * The plugin config's interval as the settings-store fallback map. Only pass the key when the config
- * actually sets it: `undefined` would be treated as a present-but-invalid config value and add a
- * spurious warning to every snapshot.
- */
-function settingsConfig(config) {
-  const seconds = config?.intervalSeconds
-  return seconds === undefined || seconds === null ? {} : { 'inbox.intervalSeconds': seconds }
-}
-
 export function apply(ctx, config = {}) {
-  // The panel instance mounts this page for its own browser but must not duplicate a deployment's
-  // background work: two inbox pollers would refresh the same data and two hook runners would fire
-  // every hook twice (`src/spv/hook-runner.js` explains why it is the only reader). The panel's
-  // overlay therefore sets `background: false`; a deployment leaves the key out and keeps the work.
   const background = config?.background !== false
-  // Resolve once at mount so the first run performs the one-shot migration; the handler and the poller
-  // then re-resolve per request/tick, so a mount that had to fall back picks up a later migration.
   resolveInboxRoot()
-  // The routes and their handlers are the shared, dsh-independent core (`./core/panel-routes.js`);
-  // this host adds only the connection fence and registers them on the composition's webServer. The
-  // standalone `wheelchair-agent panel` serves the same core over node:http.
-  const core = createPanelHandlers({ config: settingsConfig(config) })
-  if (core.settingsFileError !== null) {
-    ctx.logger?.warn?.(`wheelchair-agent-webui: cannot create the settings file (${core.settingsFileError?.message ?? core.settingsFileError})`)
-  }
   const rootOf = () => resolveInboxRoot()
-  for (const route of panelRouteTable(core)) {
-    const guarded = async (req, res) => {
-      if (rejected(ctx, req, res)) return
-      await route.handler(req, res)
-    }
-    const label =
-      route.path === ITEMS_PATH || route.path === PROJECTS_PATH ? 'GET' : route.path === REVIEW_PATH ? 'POST' : 'GET/PUT'
-    ctx.effect(
-      () => ctx.webServer.register({ kind: 'exact', path: route.path, handler: guarded }),
-      `wheelchair-agent-webui: ${label} ${route.path}`,
-    )
-  }
 
   // The dsh page is only an iframe host: the Rust panel owns its DOM and auth cookie. The host reads
   // the token on every request (never bundles it) so a restart with a rotated token needs only a reload.

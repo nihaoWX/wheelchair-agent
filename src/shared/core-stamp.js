@@ -133,7 +133,7 @@ export function writeCoreStamp(file, stamp) {
  * `commit` defaults to `unknown` rather than throwing: a tarball checkout without `.git` still gets a
  * truthful stamp, and the commit is informational while `sources` is the load-bearing field.
  */
-export function stampArtifact({ root, artifact, stampFile = join(dirname(artifact), CORE_STAMP_FILE), commit, cargo, builtAt }) {
+export function stampArtifact({ root, artifact, panelArtifact, stampFile = join(dirname(artifact), CORE_STAMP_FILE), commit, cargo, builtAt }) {
   const sources = coreSourcesDigest(root)
   const stamp = {
     version: CORE_STAMP_VERSION,
@@ -146,6 +146,15 @@ export function stampArtifact({ root, artifact, stampFile = join(dirname(artifac
       sha256: sha256Of(readFileSync(artifact)),
       size: statSync(artifact).size,
     },
+  }
+  // The panel comes from the same Rust sources, so it shares this stamp. Optional for artifacts
+  // written before the panel existed; a current build-core.sh always includes it.
+  if (typeof panelArtifact === 'string' && panelArtifact !== '') {
+    stamp.panel = {
+      file: basename(panelArtifact),
+      sha256: sha256Of(readFileSync(panelArtifact)),
+      size: statSync(panelArtifact).size,
+    }
   }
   if (typeof stampFile === 'string' && stampFile !== '' && stampFile !== '-') writeCoreStamp(stampFile, stamp)
   return { stamp, stampFile }
@@ -240,6 +249,7 @@ function runCli(argv) {
       const { stamp } = stampArtifact({
         root: flags.root,
         artifact: flags.artifact,
+        panelArtifact: flags.panel,
         stampFile,
         commit: flags.commit,
         cargo: flags.cargo,

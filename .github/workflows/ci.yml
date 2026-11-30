@@ -60,8 +60,8 @@ jobs:
       - name: Inbox letter types and review semantics
         run: node tests/test-inbox.mjs
 
-      - name: Inbox auto-refresh and merged-PR pull
-        run: node tests/test-inbox-refresh.mjs
+      - name: Hand-authored dsh client entry
+        run: node tests/test-webui-client.mjs
 
       - name: Ticket-directory reclamation
         run: node tests/test-work.mjs

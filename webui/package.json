@@ -2,7 +2,7 @@
   "name": "wheelchair-agent-webui",
   "version": "0.1.0",
   "private": true,
-  "description": "The wheelchair-agent UI home for the dsh `superagent` profile: sectioned page, with the review inbox as its first section.",
+  "description": "The wheelchair-agent UI home for the dsh `superagent` profile: dsh adapter that embeds the Rust panel in an iframe.",
   "type": "module",
   "main": "./lib/index.js",
   "exports": {

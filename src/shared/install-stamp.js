@@ -21,8 +21,8 @@
  * (`src/shared/`) and the webui package (`lib/shared/`), where it must stand alone.
  *
  * CLI (when run as a script):
- *   node src/shared/install-stamp.js fingerprint --preset D --webui D --bin D --core F
- *   node src/shared/install-stamp.js component <preset|webui|bin|core> <path> [--core-stamp F]
+ *   node src/shared/install-stamp.js fingerprint --preset D --webui D --bin D --core F [--panel F]
+ *   node src/shared/install-stamp.js component <preset|webui|bin|core|panel> <path> [--core-stamp F]
  *   node src/shared/install-stamp.js write --stamp F --preset D --webui D --bin D --core F \
  *        [--core-stamp F] --preset-dir P --commit SHA
  *   node src/shared/install-stamp.js verify --stamp F --preset D --webui D --bin D --core F \
@@ -54,10 +54,12 @@ export const INSTALL_STAMP_VERSION = 1
 export const INSTALL_STAMP_FILE = 'installed.json'
 /** The fixed file name the core component always uses, so the artifact and installed names compare. */
 export const CORE_COMPONENT_FILE = 'wheelchair-agent-core'
+/** The panel binary installed beside the core. */
+const PANEL_COMPONENT_FILE = 'wheelchair-agent-panel'
 /** The fixed compatibility names an install places in BIN_DIR, in install order. */
 export const BIN_COMPONENT_FILES = ['wheelchair-agent', 'spv', 'superagent-service', 'jobctl']
 /** The components, in notice/report order. */
-export const COMPONENT_NAMES = ['preset', 'webui', 'bin', 'core']
+export const COMPONENT_NAMES = ['preset', 'webui', 'bin', 'core', 'panel']
 
 /** `sha256:<hex>` for a Buffer/string (text is hashed as UTF-8). */
 export function sha256Text(text) {
@@ -322,7 +324,7 @@ function componentOf(files) {
 }
 
 /**
- * Fingerprint the four install components.
+ * Fingerprint the five install components.
  *
  * Missing directories and files never throw: the preset/webui/bin components hash their (possibly
  * empty) file map, `bin` records the literal string `missing`, and an absent core binary is a
@@ -330,7 +332,7 @@ function componentOf(files) {
  * also folds in that stamp's Rust-source digest, so a rebuilt source change is visible even when the
  * binary itself did not change.
  */
-export function fingerprintComponents({ presetDir, webuiDir, binDir, coreBinary, coreStamp } = {}) {
+export function fingerprintComponents({ presetDir, webuiDir, binDir, coreBinary, coreStamp, panelBinary, panelStamp } = {}) {
   const preset = componentOf(filesOfDir(presetDir, presetFileDigest))
   const webui = componentOf(filesOfDir(webuiDir, sha256File))
 
@@ -349,31 +351,32 @@ export function fingerprintComponents({ presetDir, webuiDir, binDir, coreBinary,
   }
   const bin = componentOf(binFiles)
 
-  let core
-  let corePresent = false
-  if (typeof coreBinary === 'string' && coreBinary !== '') {
-    try {
-      corePresent = statSync(coreBinary).isFile()
-    } catch {
-      corePresent = false
+  function artifactComponent(binary, fileName, stampFile) {
+    let present = false
+    if (typeof binary === 'string' && binary !== '') {
+      try {
+        present = statSync(binary).isFile()
+      } catch {
+        present = false
+      }
     }
-  }
-  if (corePresent) {
-    const files = { [CORE_COMPONENT_FILE]: sha256File(coreBinary) }
+    if (!present) return { digest: null, missing: true, files: {} }
+    const files = { [fileName]: sha256File(binary) }
     // `install.sh` passes the artifact stamp explicitly. Including its source digest makes a rebuilt
     // source change visible even when the binary itself did not change (or two stale copies agree).
-    if (typeof coreStamp === 'string' && coreStamp !== '') {
-      const stamp = readCoreStamp(coreStamp)
+    if (typeof stampFile === 'string' && stampFile !== '') {
+      const stamp = readCoreStamp(stampFile)
       if (stamp !== null) files[CORE_STAMP_FILE] = sha256Text(stamp.sources)
     }
-    core = { digest: digestOfFiles(files), missing: false, files }
-  } else {
-    core = { digest: null, missing: true, files: {} }
+    return { digest: digestOfFiles(files), missing: false, files }
   }
+
+  const core = artifactComponent(coreBinary, CORE_COMPONENT_FILE, coreStamp)
+  const panel = artifactComponent(panelBinary, PANEL_COMPONENT_FILE, panelStamp ?? coreStamp)
 
   return {
     version: INSTALL_STAMP_VERSION,
-    components: { preset, webui, bin, core },
+    components: { preset, webui, bin, core, panel },
   }
 }
 
@@ -399,6 +402,20 @@ export function compareFingerprints(stamp, current) {
     const now = componentOfFingerprint(current, component)
     const installedFiles = installed?.files !== null && typeof installed?.files === 'object' ? installed.files : {}
     const nowFiles = now?.files !== null && typeof now?.files === 'object' ? now.files : {}
+    const installedPresent = Object.hasOwn(stamp?.components ?? {}, component)
+    const nowPresent = Object.hasOwn(current?.components ?? {}, component)
+    if (installedPresent !== nowPresent) {
+      const named = component === 'panel' ? PANEL_COMPONENT_FILE : CORE_COMPONENT_FILE
+      changes.push({
+        component,
+        count: 1,
+        changed: [],
+        added: nowPresent ? [named] : [],
+        removed: nowPresent ? [] : [named],
+        coreMissing: false,
+      })
+      continue
+    }
     const installedMissing = component === 'core' ? installed?.missing === true || installed?.digest === null : false
     const nowMissing = component === 'core' ? now?.missing === true || now?.digest === null : false
 
@@ -468,6 +485,12 @@ export function writeStamp(file, stamp) {
   }
 }
 
+function validComponent(entry) {
+  if (entry === null || typeof entry !== 'object') return false
+  if (entry.files === null || typeof entry.files !== 'object') return false
+  return entry.digest === null || typeof entry.digest === 'string'
+}
+
 /**
  * Read a stamp, tolerating everything: a missing file, invalid JSON, a wrong shape or an unknown
  * version all return null. The caller decides whether that means "old machine" or "corrupt".
@@ -488,12 +511,13 @@ export function readStamp(file) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
   if (value.version !== INSTALL_STAMP_VERSION) return null
   if (value.components === null || typeof value.components !== 'object') return null
-  for (const component of COMPONENT_NAMES) {
-    const entry = value.components[component]
-    if (entry === null || typeof entry !== 'object') return null
-    if (entry.files === null || typeof entry.files !== 'object') return null
-    if (!(entry.digest === null || typeof entry.digest === 'string')) return null
+  // `panel` is optional: stamps written before the Rust panel became part of the install predate the
+  // component. They still identify the installed commit; `--check` reports the missing panel as a change.
+  for (const component of ['preset', 'webui', 'bin', 'core']) {
+    if (!validComponent(value.components[component])) return null
   }
+  const panel = value.components.panel
+  if (panel !== undefined && !validComponent(panel)) return null
   return value
 }
 
@@ -502,13 +526,13 @@ export function readStamp(file) {
 const USAGE = [
   'usage: node src/shared/install-stamp.js <command> [options]',
   '',
-  '  fingerprint --preset D --webui D --bin D --core F [--core-stamp F]',
+  '  fingerprint --preset D --webui D --bin D --core F [--panel F] [--core-stamp F]',
   '      print the install fingerprint as one compact JSON line',
-  '  component <preset|webui|bin|core> <path> [--core-stamp F]',
+  '  component <preset|webui|bin|core|panel> <path> [--core-stamp F]',
   '      print one component digest ("missing" for an absent core)',
-  '  write --stamp F --preset D --webui D --bin D --core F [--core-stamp F] --preset-dir P --commit SHA',
+  '  write --stamp F --preset D --webui D --bin D --core F [--panel F] [--core-stamp F] --preset-dir P --commit SHA',
   '      write the install stamp atomically (prints nothing)',
-  '  verify --stamp F --preset D --webui D --bin D --core F [--core-stamp F]',
+  '  verify --stamp F --preset D --webui D --bin D --core F [--panel F] [--core-stamp F]',
   '      exit 0 "same"; exit 1 "changed <components>"; exit 3 unreadable; exit 4 missing',
 ].join('\n')
 
@@ -531,7 +555,7 @@ function parseFlags(argv) {
   return flags
 }
 
-/** Read the four required location flags. */
+/** Read the required location flags; `--panel` is required for a complete five-component stamp. */
 function coreStampOf(flags) {
   return typeof flags['core-stamp'] === 'string' ? flags['core-stamp'] : undefined
 }
@@ -545,6 +569,8 @@ function locationsOf(flags) {
     binDir: flags.bin,
     coreBinary: flags.core,
     coreStamp: coreStampOf(flags),
+    panelBinary: typeof flags.panel === 'string' ? flags.panel : undefined,
+    panelStamp: coreStampOf(flags),
   }
 }
 
@@ -562,9 +588,9 @@ function runCli(argv) {
       const rest = argv.slice(3)
       const extra = rest.length === 0 ? {} : parseFlags(rest)
       if (!COMPONENT_NAMES.includes(name) || typeof target !== 'string' || rest.length % 2 !== 0) {
-        throw new Error('component needs <preset|webui|bin|core> <path> [--core-stamp F]')
+        throw new Error('component needs <preset|webui|bin|core|panel> <path> [--core-stamp F]')
       }
-      if (name === 'core') {
+      if (name === 'core' || name === 'panel') {
         let present = false
         try {
           present = statSync(target).isFile()
@@ -582,6 +608,8 @@ function runCli(argv) {
         binDir: name === 'bin' ? target : undefined,
         coreBinary: name === 'core' ? target : undefined,
         coreStamp: name === 'core' ? coreStampOf(extra) : undefined,
+        panelBinary: name === 'panel' ? target : undefined,
+        panelStamp: name === 'panel' ? coreStampOf(extra) : undefined,
       })
       const component = fingerprint.components[name]
       if (component.digest === null) {

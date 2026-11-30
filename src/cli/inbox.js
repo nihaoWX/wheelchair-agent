@@ -95,7 +95,7 @@ async function commandInboxWatch(argv) {
 /**
  * `inbox`：`inbox watch ...` 仍是轮询；其余形态只说明面板在哪里。
  *
- * 面板现在是 dsh Web UI 里的 Client React 页面（`webui/lib/client.js`），Host 不再发 HTML，
+ * 面板现在是 Rust SSR 服务，由 dsh Web UI 的 `/wheelchair-rust-panel` 路由嵌入 iframe；
  * 所以独立页与 `--port` 都已移除。
  */
 async function commandInbox(argv) {

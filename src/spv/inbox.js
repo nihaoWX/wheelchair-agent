@@ -202,8 +202,8 @@ async function handleReview(root, req, res) {
 }
 
 /**
- * 收件箱的 HTTP 面：dsh 的 webserver 拥有 `/`，插件只注册两个 `/wheelchair-inbox/*` 精确路由；
- * 页面本身由 `webui/lib/client.js` 在 Client 端渲染，Host 不再发 HTML。
+ * 收件箱的 HTTP 面：保留给测试与旧调用方的内部处理函数；dsh 插件现在只把 Rust 面板嵌进
+ * iframe（`/wheelchair-rust-panel`），不再注册 `/wheelchair-inbox/*` 页面路由。
  */
 function createInboxHandler({ root, rootOf } = {}) {
   if (rootOf !== undefined && typeof rootOf !== 'function') {

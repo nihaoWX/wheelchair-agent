@@ -15,18 +15,21 @@ SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 REPO=$(cd -- "$SELF_DIR/.." && pwd -P)
 ARTIFACT_DIR=$REPO/build/artifacts
 ARTIFACT=$ARTIFACT_DIR/wheelchair-agent-core-linux-x64
+PANEL_ARTIFACT=$ARTIFACT_DIR/wheelchair-agent-panel-linux-x64
 
 cd "$REPO"
 cargo build --release
 
 mkdir -p "$ARTIFACT_DIR"
 cp "$REPO/target/release/wheelchair-agent-core" "$ARTIFACT"
+cp "$REPO/target/release/wheelchair-agent-panel" "$PANEL_ARTIFACT"
 strip "$ARTIFACT"
+strip "$PANEL_ARTIFACT"
 # Record which Rust sources (and, when available, which commit) produced this artifact. install.sh
 # compares the stamp instead of only installed bytes, so a rebuilt checkout and an installed copy that
 # agree with each other but predate the sources can no longer pass --check silently.
 commit=$(git -C "$REPO" rev-parse HEAD 2>/dev/null || printf 'unknown')
 cargo_version=$(cargo --version 2>/dev/null || printf 'unknown')
 node "$REPO/src/shared/core-stamp.js" write --root "$REPO" --artifact "$ARTIFACT" \
-  --commit "$commit" --cargo "$cargo_version" >/dev/null
-printf '%s\n' "$ARTIFACT"
+  --panel "$PANEL_ARTIFACT" --commit "$commit" --cargo "$cargo_version" >/dev/null
+printf '%s\n%s\n' "$ARTIFACT" "$PANEL_ARTIFACT"

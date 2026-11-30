@@ -109,11 +109,14 @@ LEGACY_STATE_DIR=${DSH_SUPERAGENT_STATE_DIR:-$DSH_HOME_DIR/state/superagent}
 # The planner binary `src/shared/work.js` spawns. A checkout runs the artifact directly; an installed
 # preset finds the copy on PATH.
 CORE_ARTIFACT_REL=build/artifacts/wheelchair-agent-core-linux-x64
+PANEL_ARTIFACT_REL=build/artifacts/wheelchair-agent-panel-linux-x64
 # Internal test seams: the stale-artifact cases need a fabricated artifact/stamp without rebuilding
 # this checkout. Unset in every normal invocation, exactly like SPV_INSTALL_PROBE.
 CORE_ARTIFACT=${SPV_INSTALL_CORE_ARTIFACT:-$SELF_DIR/$CORE_ARTIFACT_REL}
+PANEL_ARTIFACT=${SPV_INSTALL_PANEL_ARTIFACT:-$SELF_DIR/$PANEL_ARTIFACT_REL}
 CORE_STAMP=${SPV_INSTALL_CORE_STAMP:-$SELF_DIR/build/artifacts/core-stamp.json}
 CORE_BIN=$BIN_DIR/wheelchair-agent-core
+PANEL_BIN=$BIN_DIR/wheelchair-agent-panel
 
 CHECK=0
 FINGERPRINT=0
@@ -584,7 +587,7 @@ render_webui_into() {
   done
   # `settings.js` lives in `lib/shared/` (not `lib/core/`) for the same reason `queue.js` does: the copied
   # `lib/core/inbox.js` imports `../shared/settings.js`, and `lib/core/` is for the src/spv files.
-  for pair in "spv/inbox.js:lib/core/inbox.js" "spv/inbox/items.js:lib/core/inbox/items.js" "spv/inbox/gates.js:lib/core/inbox/gates.js" "spv/inbox/notices.js:lib/core/inbox/notices.js" "spv/inbox/merge.js:lib/core/inbox/merge.js" "spv/inbox/watcher.js:lib/core/inbox/watcher.js" "spv/dispatch.js:lib/core/dispatch.js" "spv/deployment-policy.js:lib/core/deployment-policy.js" "spv/health.js:lib/core/health.js" "spv/service-instance.js:lib/core/service-instance.js" "spv/hook-runner.js:lib/core/hook-runner.js" "spv/ownership.js:lib/core/ownership.js" "spv/projects-view.js:lib/core/projects-view.js" "spv/spv-host.js:lib/core/spv-host.js" "spv/panel-routes.js:lib/core/panel-routes.js" "spv/paths.js:lib/core/paths.js" "spv/archive-effect.js:lib/core/archive-effect.js" "spv/auto-merge-effect.js:lib/core/auto-merge-effect.js" "shared/core-stamp.js:lib/shared/core-stamp.js" "shared/deployments.js:lib/shared/deployments.js" "shared/home.js:lib/shared/home.js" "shared/hook-events.js:lib/shared/hook-events.js" "shared/hooks.js:lib/shared/hooks.js" "shared/hooks/payload.js:lib/shared/hooks/payload.js" "shared/hooks/records.js:lib/shared/hooks/records.js" "shared/hooks/cursor.js:lib/shared/hooks/cursor.js" "shared/hooks/spool.js:lib/shared/hooks/spool.js" "shared/hooks/exec.js:lib/shared/hooks/exec.js" "shared/hooks/prompt.js:lib/shared/hooks/prompt.js" "shared/hooks/panel.js:lib/shared/hooks/panel.js" "shared/install-stamp.js:lib/shared/install-stamp.js" "shared/queue.js:lib/shared/queue.js" "shared/schema.js:lib/shared/schema.js" "shared/settings.js:lib/shared/settings.js" "shared/settings/specs.js:lib/shared/settings/specs.js" "shared/settings/templates.js:lib/shared/settings/templates.js" "shared/settings/hooks-schema.js:lib/shared/settings/hooks-schema.js" "shared/settings/values.js:lib/shared/settings/values.js" "shared/settings/http.js:lib/shared/settings/http.js" "shared/spv-projects.js:lib/shared/spv-projects.js" "shared/work.js:lib/shared/work.js"; do
+  for pair in "spv/inbox.js:lib/core/inbox.js" "spv/inbox/items.js:lib/core/inbox/items.js" "spv/inbox/gates.js:lib/core/inbox/gates.js" "spv/inbox/notices.js:lib/core/inbox/notices.js" "spv/inbox/merge.js:lib/core/inbox/merge.js" "spv/inbox/watcher.js:lib/core/inbox/watcher.js" "spv/dispatch.js:lib/core/dispatch.js" "spv/deployment-policy.js:lib/core/deployment-policy.js" "spv/health.js:lib/core/health.js" "spv/service-instance.js:lib/core/service-instance.js" "spv/hook-runner.js:lib/core/hook-runner.js" "spv/ownership.js:lib/core/ownership.js" "spv/paths.js:lib/core/paths.js" "spv/archive-effect.js:lib/core/archive-effect.js" "spv/auto-merge-effect.js:lib/core/auto-merge-effect.js" "shared/core-stamp.js:lib/shared/core-stamp.js" "shared/deployments.js:lib/shared/deployments.js" "shared/home.js:lib/shared/home.js" "shared/hook-events.js:lib/shared/hook-events.js" "shared/hooks.js:lib/shared/hooks.js" "shared/hooks/payload.js:lib/shared/hooks/payload.js" "shared/hooks/records.js:lib/shared/hooks/records.js" "shared/hooks/cursor.js:lib/shared/hooks/cursor.js" "shared/hooks/spool.js:lib/shared/hooks/spool.js" "shared/hooks/exec.js:lib/shared/hooks/exec.js" "shared/hooks/prompt.js:lib/shared/hooks/prompt.js" "shared/hooks/panel.js:lib/shared/hooks/panel.js" "shared/install-stamp.js:lib/shared/install-stamp.js" "shared/queue.js:lib/shared/queue.js" "shared/schema.js:lib/shared/schema.js" "shared/settings.js:lib/shared/settings.js" "shared/settings/specs.js:lib/shared/settings/specs.js" "shared/settings/templates.js:lib/shared/settings/templates.js" "shared/settings/hooks-schema.js:lib/shared/settings/hooks-schema.js" "shared/settings/values.js:lib/shared/settings/values.js" "shared/settings/http.js:lib/shared/settings/http.js" "shared/work.js:lib/shared/work.js"; do
     src=${pair%%:*}
     target=${pair##*:}
     if ! cp "$SELF_DIR/src/$src" "$dest/$target"; then
@@ -874,6 +877,13 @@ render_core_binary() {
   chmod 0755 "$dest"
 }
 
+render_panel_binary() {
+  local dest=$1
+  require_core_artifact || return 1
+  cp "$PANEL_ARTIFACT" "$dest" || return 1
+  chmod 0755 "$dest"
+}
+
 check_core_binary() {
   require_core_artifact || return
   if [ ! -f "$CORE_BIN" ]; then
@@ -899,6 +909,21 @@ check_core_binary() {
     fail "the Rust core binary at $CORE_BIN differs from this checkout"
     fix 'run: bash tools/wheelchair-agent/install.sh'
   fi
+  if [ ! -x "$PANEL_BIN" ]; then
+    fail "the Rust panel binary is not installed at $PANEL_BIN"
+    fix 'run: bash tools/wheelchair-agent/install.sh'
+    return
+  fi
+  # Content comparison against the checkout artifact (same digest input as the core above), not a
+  # presence check: a present-but-tampered panel must fail here.
+  artifact_digest=$(node "$SELF_DIR/src/shared/install-stamp.js" component panel "$PANEL_ARTIFACT" "${core_stamp_args[@]}" 2>/dev/null)
+  installed_digest=$(node "$SELF_DIR/src/shared/install-stamp.js" component panel "$PANEL_BIN" "${core_stamp_args[@]}" 2>/dev/null)
+  if [ -n "$artifact_digest" ] && [ "$artifact_digest" = "$installed_digest" ]; then
+    ok "panel binary matches this checkout ($PANEL_BIN)"
+  else
+    fail "the Rust panel binary at $PANEL_BIN differs from this checkout"
+    fix 'run: bash tools/wheelchair-agent/install.sh'
+  fi
 }
 
 # The install stamp: the component digests this machine actually installed, written after a successful
@@ -913,7 +938,7 @@ check_install_stamp() {
   local core_stamp_args=()
   if [ -f "$CORE_STAMP" ]; then core_stamp_args=(--core-stamp "$CORE_STAMP"); fi
   out=$(node "$SELF_DIR/src/shared/install-stamp.js" verify \
-    --stamp "$stamp" --preset "$PRESET_DIR" --webui "$WEBUI_TARGET" --bin "$BIN_DIR" --core "$CORE_BIN" "${core_stamp_args[@]}" 2>&1)
+    --stamp "$stamp" --preset "$PRESET_DIR" --webui "$WEBUI_TARGET" --bin "$BIN_DIR" --core "$CORE_BIN" --panel "$PANEL_BIN" "${core_stamp_args[@]}" 2>&1)
   status=$?
   case $status in
     0) ok 'install stamp matches the installed files' ;;
@@ -1207,7 +1232,7 @@ write_install_stamp() {
   if [ -f "$CORE_STAMP" ]; then core_stamp_args=(--core-stamp "$CORE_STAMP"); fi
   if ! node "$SELF_DIR/src/shared/install-stamp.js" write \
       --stamp "$stamp" \
-      --preset "$root/preset" --webui "$root/webui" --bin "$root/bin" --core "$CORE_ARTIFACT" \
+      --preset "$root/preset" --webui "$root/webui" --bin "$root/bin" --core "$CORE_ARTIFACT" --panel "$PANEL_ARTIFACT" \
       "${core_stamp_args[@]}" \
       --preset-dir "$PRESET_DIR" --commit "$commit" >/dev/null 2>&1; then
     rm -rf "$root"
@@ -1501,7 +1526,7 @@ if [ "$FINGERPRINT" -eq 1 ]; then
     --preset "$fingerprint_root/preset" \
     --webui "$fingerprint_root/webui" \
     --bin "$fingerprint_root/bin" \
-    --core "$CORE_ARTIFACT" "${fingerprint_core_args[@]}"
+    --core "$CORE_ARTIFACT" --panel "$PANEL_ARTIFACT" "${fingerprint_core_args[@]}"
   exit $?
 fi
 
@@ -1599,6 +1624,7 @@ install_webui
 ensure_webui_loader
 install_bin "$CLI" render_cli
 install_bin "$CORE_BIN" render_core_binary
+install_bin "$PANEL_BIN" render_panel_binary
 install_bin "$LAUNCHER" render_launcher
 install_bin "$SERVICE" render_service_wrapper
 install_bin "$JOBCTL" render_jobctl_wrapper

@@ -30,8 +30,8 @@
     "reason": "hook payload sampling and the shared primitive predicates"
   },
   "src/shared/install-stamp.js": {
-    "lines": 476,
-    "exports": 13,
+    "lines": 500,
+    "exports": 14,
     "reason": "install fingerprint/stamp format and the component comparison contract"
   },
   "src/shared/settings.js": {

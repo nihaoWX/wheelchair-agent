@@ -282,28 +282,16 @@ async function testRunningPanel(box) {
       `${state.status} ${stateText.slice(0, 200)}`,
     )
 
-    for (const [name, path] of [
-      ['projects', '/wheelchair-projects'],
-      ['inbox items', '/wheelchair-inbox/items'],
-      ['settings', '/wheelchair-settings'],
-    ]) {
+    for (const path of ['/wheelchair-projects', '/wheelchair-inbox/items', '/wheelchair-settings']) {
       const response = await fetchWithCookie(`http://127.0.0.1:${PORT}${path}`, cookie)
-      const text = await response.text()
-      let payload = null
-      try {
-        payload = JSON.parse(text)
-      } catch {
-        // A non-JSON body is a failure for these three routes and is reported below.
-      }
-      check(`the ${name} route answers 200 JSON`, response.status === 200 && payload !== null, `${response.status} ${text.slice(0, 120)}`)
-      check(`the ${name} route has no error field`, payload !== null && payload.error === undefined, text.slice(0, 200))
+      check(`the retired UI route ${path} is gone`, response.status === 404, String(response.status))
     }
-
-    const projects = await (await fetchWithCookie(`http://127.0.0.1:${PORT}/wheelchair-projects`, cookie)).json()
+    const rustPanel = await fetchWithCookie(`http://127.0.0.1:${PORT}/wheelchair-rust-panel`, cookie)
+    const rustPayload = await rustPanel.json().catch(() => null)
     check(
-      'the projects payload names the SPV interaction surface',
-      projects?.spv?.surface === 'tui',
-      JSON.stringify(projects?.spv ?? null),
+      'the dsh side exposes the Rust panel URL route (503 until the token exists)',
+      rustPanel.status === 503 && typeof rustPayload?.error === 'string',
+      `${rustPanel.status} ${JSON.stringify(rustPayload)}`,
     )
 
     const status = cli(box, ['panel', 'status', '--port', String(PORT)])
