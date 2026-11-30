@@ -7,6 +7,10 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 pub const MAX_ITEM_BYTES: u64 = 4 * 1024 * 1024;
@@ -16,7 +20,15 @@ fn temporary(path: &Path) -> PathBuf {
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("value");
-    path.with_file_name(format!(".{name}.tmp-{}", std::process::id()))
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or_default();
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(
+        ".{name}.tmp-{}-{nanos}-{counter}",
+        std::process::id()
+    ))
 }
 
 /// Write bytes atomically and set mode 0644 on Unix.

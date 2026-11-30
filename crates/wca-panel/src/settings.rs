@@ -7,9 +7,11 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -151,6 +153,8 @@ struct SpecJson {
     options: Option<Vec<String>>,
     #[serde(default)]
     env: Option<String>,
+    #[serde(default)]
+    default: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -164,8 +168,6 @@ struct SaveEnvelope {
     revision: i64,
     #[serde(default)]
     values: Map<String, Value>,
-    #[serde(default)]
-    filled: Vec<String>,
 }
 
 struct RawSettings {
@@ -203,9 +205,19 @@ fn env_map() -> Value {
 
 fn revision_of(object: &Map<String, Value>) -> Option<i64> {
     match object.get("revision") {
-        Some(Value::Number(number)) => number.as_i64(),
-        Some(Value::String(text)) => text.trim().parse::<i64>().ok(),
+        Some(Value::Number(number)) => number.as_i64().filter(|value| *value >= 0),
         _ => None,
+    }
+}
+
+fn corrupt_raw(warnings: Vec<String>) -> RawSettings {
+    RawSettings {
+        object: Map::new(),
+        revision: 0,
+        values: None,
+        filled: None,
+        file_state: "corrupt",
+        warnings,
     }
 }
 
@@ -261,10 +273,22 @@ fn read_raw(data_root: &Path) -> RawSettings {
             warnings,
         };
     };
-    let revision = revision_of(&object).unwrap_or_default();
-    if object.get("revision").is_some() && revision_of(&object).is_none() {
-        warnings.push("settings.json 的 revision 不是非负整数".to_string());
+    if let Some(version) = object.get("version") {
+        if version.as_i64() != Some(1) {
+            warnings.push("settings.json 的 version 不是 1".to_string());
+            return corrupt_raw(warnings);
+        }
     }
+    let revision = match object.get("revision") {
+        None => 0,
+        Some(_) => match revision_of(&object) {
+            Some(revision) => revision,
+            None => {
+                warnings.push("settings.json 的 revision 不是非负整数".to_string());
+                return corrupt_raw(warnings);
+            }
+        },
+    };
     let values = match object.get("values") {
         None => None,
         Some(Value::Object(values)) => Some(Value::Object(values.clone())),
@@ -388,8 +412,83 @@ pub fn load(data_root: &Path) -> Result<SettingsView, String> {
     })
 }
 
+/// Serialize panel saves so the revision check and the write are one critical
+/// section inside this process. The dsh-side writer is still authoritative; a
+/// stale revision from outside is caught by the check below.
+struct SettingsLock {
+    path: PathBuf,
+    token: String,
+}
+
+impl Drop for SettingsLock {
+    fn drop(&mut self) {
+        if fs::read_to_string(&self.path)
+            .map(|content| content.trim() == self.token)
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn acquire_settings_lock(data_root: &Path) -> Result<SettingsLock, SaveError> {
+    let path = data_root.join(".settings.lock");
+    let token = format!(
+        "{} {}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default()
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                let _ = writeln!(file, "{token}");
+                return Ok(SettingsLock { path, token });
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                // A crashed panel process must not block writes forever.
+                let owner = fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|content| content.split_whitespace().next()?.parse::<u32>().ok());
+                if let Some(pid) = owner {
+                    if !Path::new("/proc").join(pid.to_string()).exists() {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err(SaveError::Conflict(
+                        "另一个保存正在进行，请稍后再试".to_string(),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => {
+                return Err(SaveError::Io(format!("无法锁定 settings.json：{error}")));
+            }
+        }
+    }
+}
+
+fn same_value(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::String(a), Value::String(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Save the submitted form through `wca-core`, preserving unrelated blocks.
+///
+/// Only rows whose submitted value differs from the stored (or default) value
+/// enter the patch. Writing all twelve rows back would turn defaults and env
+/// fallbacks into explicit file values and silently disable the layering.
 pub fn save(data_root: &Path, form: &BTreeMap<String, String>) -> Result<SettingsView, SaveError> {
+    let _lock = acquire_settings_lock(data_root)?;
     let raw = read_raw(data_root);
     if raw.file_state == "corrupt" {
         return Err(SaveError::Invalid(
@@ -402,23 +501,32 @@ pub fn save(data_root: &Path, form: &BTreeMap<String, String>) -> Result<Setting
         .unwrap_or_default();
     let given = given
         .parse::<i64>()
-        .map_err(|_| SaveError::Invalid("缺少有效的设置版本，请刷新面板后再保存".to_string()))?;
+        .ok()
+        .filter(|value| *value >= 0)
+        .ok_or_else(|| SaveError::Invalid("缺少有效的设置版本，请刷新面板后再保存".to_string()))?;
     if given != raw.revision {
         return Err(SaveError::Conflict("别人改过了，刷新再改".to_string()));
     }
     let specs = core_json(&SettingsRequest::Specs).map_err(SaveError::Invalid)?;
+    let specs: SpecsEnvelope = serde_json::from_value(specs)
+        .map_err(|error| SaveError::Invalid(format!("无法解析 settings specs：{error}")))?;
+    let values = raw
+        .values
+        .clone()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let current = values.as_object().cloned().unwrap_or_default();
     let mut patch = Map::new();
     for (key, value) in form {
         if key == "revision" {
             continue;
         }
-        let kind = specs
-            .get("specs")
-            .and_then(|value| value.get(key))
-            .and_then(|value| value.get("type"))
-            .and_then(Value::as_str)
-            .unwrap_or("string");
-        let normalized = match kind {
+        let Some(spec_value) = specs.specs.get(key) else {
+            continue;
+        };
+        let spec: SpecJson = serde_json::from_value(spec_value.clone())
+            .map_err(|error| SaveError::Invalid(format!("无法解析设置项 {key}：{error}")))?;
+        let submitted = match spec.kind.as_str() {
             "boolean" => Value::Bool(value == "true"),
             "integer" => value
                 .trim()
@@ -427,38 +535,59 @@ pub fn save(data_root: &Path, form: &BTreeMap<String, String>) -> Result<Setting
                 .unwrap_or_else(|_| Value::String(value.clone())),
             _ => Value::String(value.clone()),
         };
-        patch.insert(key.clone(), normalized);
+        let stored = current
+            .get(key)
+            .cloned()
+            .or(spec.default)
+            .unwrap_or(Value::Null);
+        if !same_value(&submitted, &stored) {
+            patch.insert(key.clone(), submitted);
+        }
     }
-    let values = raw
-        .values
-        .clone()
-        .filter(Value::is_object)
-        .unwrap_or_else(|| Value::Object(Map::new()));
     let saved = core_json(&SettingsRequest::Save {
         current: raw.revision,
         values,
-        patch: Some(Value::Object(patch)),
+        patch: Some(Value::Object(patch.clone())),
     })
     .map_err(SaveError::Invalid)?;
     let saved: SaveEnvelope = serde_json::from_value(saved)
         .map_err(|error| SaveError::Invalid(format!("无法解析保存结果：{error}")))?;
+    let mut explicit = current;
+    for key in patch.keys() {
+        let normalized = saved
+            .values
+            .get(key)
+            .cloned()
+            .ok_or_else(|| SaveError::Invalid(format!("保存结果缺少设置项 {key}")))?;
+        explicit.insert(key.clone(), normalized);
+    }
+    // `filled` is the set of spec keys that are absent from `values`; core's
+    // resolver uses it to decide whether the env/config layer still applies.
+    let filled: Vec<String> = specs
+        .specs
+        .keys()
+        .filter(|key| !explicit.contains_key(*key))
+        .cloned()
+        .collect();
     let mut object = raw.object;
     object.insert("version".to_string(), Value::Number(1.into()));
     object.insert("revision".to_string(), Value::Number(saved.revision.into()));
-    object.insert("values".to_string(), Value::Object(saved.values));
+    object.insert("values".to_string(), Value::Object(explicit));
     if !object.contains_key("templates") {
         object.insert("templates".to_string(), Value::Object(Map::new()));
     }
-    if saved.filled.is_empty() {
+    if filled.is_empty() {
         object.remove("filled");
     } else {
         object.insert(
             "filled".to_string(),
-            Value::Array(saved.filled.into_iter().map(Value::String).collect()),
+            Value::Array(filled.into_iter().map(Value::String).collect()),
         );
     }
-    write_json(&settings_path(data_root), &Value::Object(object))
+    let path = settings_path(data_root);
+    write_json(&path, &Value::Object(object))
         .map_err(|error| SaveError::Io(format!("写入 settings.json 失败：{error}")))?;
+    drop(_lock);
     load(data_root).map_err(SaveError::Io)
 }
 

@@ -43,26 +43,43 @@ impl ReviewError {
 
 struct LockGuard {
     path: PathBuf,
+    nonce: String,
 }
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        // Only remove the lock we created: another process may have reaped it
+        // and installed its own lock at the same path in the meantime.
+        if fs::read_to_string(&self.path)
+            .map(|content| content.trim() == self.nonce)
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
 fn acquire_lock(inbox_root: &Path, id: &str) -> Result<LockGuard, ReviewError> {
     let path = inbox_root.join(format!(".{id}.lock"));
     let deadline = Instant::now() + LOCK_WAIT;
+    let nonce = format!(
+        "{} {} {}",
+        std::process::id(),
+        Utc::now().to_rfc3339(),
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default()
+    );
     loop {
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut file) => {
-                let _ = writeln!(file, "{} {}", std::process::id(), Utc::now().to_rfc3339());
-                return Ok(LockGuard { path });
+                let _ = writeln!(file, "{nonce}");
+                return Ok(LockGuard { path, nonce });
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 if is_stale(&path) {
-                    let _ = fs::remove_file(&path);
+                    reap_stale(&path);
                     continue;
                 }
                 if Instant::now() >= deadline {
@@ -75,7 +92,18 @@ fn acquire_lock(inbox_root: &Path, id: &str) -> Result<LockGuard, ReviewError> {
     }
 }
 
+fn lock_pid(path: &Path) -> Option<u32> {
+    let content = fs::read_to_string(path).ok()?;
+    content.split_whitespace().next()?.parse().ok()
+}
+
 fn is_stale(path: &Path) -> bool {
+    // A dead owner is definitely stale; a live owner is never stolen merely
+    // because its write is slow (the old mtime-only check did exactly that).
+    if let Some(pid) = lock_pid(path) {
+        // A live owner is never stolen, however slow its write is.
+        return !Path::new("/proc").join(pid.to_string()).exists();
+    }
     let modified = fs::metadata(path).and_then(|meta| meta.modified());
     match modified {
         Ok(modified) => SystemTime::now()
@@ -83,6 +111,22 @@ fn is_stale(path: &Path) -> bool {
             .map(|age| age > LOCK_STALE)
             .unwrap_or(false),
         Err(_) => false,
+    }
+}
+
+fn reap_stale(path: &Path) {
+    // Rename first, then delete: a fresh lock created by another process
+    // between the check and the delete is never unlinked.
+    let unique = path.with_extension(format!(
+        "reap-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default()
+    ));
+    if fs::rename(path, &unique).is_ok() {
+        let _ = fs::remove_file(unique);
     }
 }
 

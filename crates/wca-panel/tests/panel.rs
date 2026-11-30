@@ -39,7 +39,7 @@ fn fixture() -> (TempDir, std::path::PathBuf) {
             "body": "First paragraph with <script>alert(1)</script>.\n\nSecond paragraph.",
             "createdAt": "2026-11-30T10:00:00Z",
             "at": "2026-11-30T10:00:00Z",
-            "review": [{"kind": "issue", "body": "needs work", "at": "2026-11-30T11:00:00Z"}]
+            "review": [{"kind": "issue", "text": "needs work", "at": "2026-11-30T11:00:00Z"}]
         }),
     );
     write_item(
@@ -411,27 +411,16 @@ async fn step2_pages_save_and_review() {
         .unwrap();
     assert!(projects.contains("alpha"));
     assert!(projects.contains(":3099"));
+    // Checkout path is <projects root>/<worker>, never the registry's spv root.
+    assert!(!projects.contains(&format!("{}/spv/alpha", dir.path().display())));
+    assert!(projects.contains("/bioagentforge/alpha") || projects.contains("/srv/projects/alpha"));
 
     let save = client
         .post(format!("{base}/settings"))
         .header(reqwest::header::COOKIE, &cookie)
         .header("x-wca-request", "1")
         .header("HX-Request", "true")
-        .form(&[
-            ("revision", "3"),
-            ("panel.port", "3095"),
-            ("webui.style", "fluid"),
-            ("spv.surface", "tui"),
-            ("spv.webPort", "3081"),
-            ("inbox.intervalSeconds", "60"),
-            ("merge.installRepo", "wheelchair-agent"),
-            ("merge.autoMerge", "false"),
-            ("injection.intervalMs", "1000"),
-            ("injection.maxBodyChars", "12000"),
-            ("work.keep", "3"),
-            ("work.keepDays", "0"),
-            ("work.sweepOnMount", "true"),
-        ])
+        .form(&[("revision", "3"), ("panel.port", "3095")])
         .send()
         .await
         .unwrap();
@@ -444,6 +433,14 @@ async fn step2_pages_save_and_review() {
             .unwrap();
     assert_eq!(stored["revision"], 4);
     assert_eq!(stored["values"]["panel.port"], 3095);
+    // An unrelated save must not pin defaults or drop the env/config fallback.
+    assert!(stored["values"].get("spv.surface").is_none());
+    assert!(stored["values"].get("injection.maxBodyChars").is_none());
+    let filled = stored["filled"]
+        .as_array()
+        .expect("filled must remain an array");
+    assert!(filled.iter().any(|key| key == "spv.surface"));
+    assert!(filled.iter().any(|key| key == "injection.maxBodyChars"));
     assert_eq!(stored["templates"]["worker"], "keep me");
     assert_eq!(stored["hooks"]["items"][0]["id"], "hook-audit");
 

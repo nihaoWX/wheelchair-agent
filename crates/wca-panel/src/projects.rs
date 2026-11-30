@@ -239,15 +239,32 @@ fn count(value: Option<&Value>) -> i64 {
     }
 }
 
+/// `SPV_PROJECTS_ROOT` or `<home>/bioagentforge`, matching
+/// `src/shared/deployments.js:projectsRootOf`.
+fn projects_root_from(env_value: Option<&str>, home: Option<&str>) -> PathBuf {
+    if let Some(value) = env_value.map(str::trim).filter(|value| !value.is_empty()) {
+        return PathBuf::from(value);
+    }
+    PathBuf::from(home.unwrap_or("")).join("bioagentforge")
+}
+
+fn projects_root() -> PathBuf {
+    projects_root_from(
+        std::env::var("SPV_PROJECTS_ROOT").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
 /// Build the projects view from the two registries and the local probes.
 pub fn load(data_root: &Path) -> ProjectsView {
     let (projects, project_warning) = read_spv_projects(data_root);
     let (deployments, deployment_warning) = read_deployments(data_root);
     let mut views = Vec::with_capacity(projects.len());
+    let checkout_root = projects_root();
     for (root, workers) in projects {
         let mut worker_views = Vec::with_capacity(workers.len());
         for project in workers {
-            let path = Path::new(&root).join(&project);
+            let path = checkout_root.join(&project);
             let deployment = deployments.get(&project);
             let port = deployment.and_then(|deployment| deployment.port);
             let (running, queued, state, reason) = match port {
@@ -312,6 +329,22 @@ mod tests {
         assert_eq!(
             port_of(Some(&Value::String("3081".to_string()))),
             Some(3081)
+        );
+    }
+
+    #[test]
+    fn checkout_paths_use_the_projects_root() {
+        assert_eq!(
+            projects_root_from(Some("/srv/projects"), Some("/home/me")),
+            PathBuf::from("/srv/projects")
+        );
+        assert_eq!(
+            projects_root_from(None, Some("/home/me")),
+            PathBuf::from("/home/me/bioagentforge")
+        );
+        assert_eq!(
+            projects_root_from(Some("  "), Some("/home/me")),
+            PathBuf::from("/home/me/bioagentforge")
         );
     }
 }
