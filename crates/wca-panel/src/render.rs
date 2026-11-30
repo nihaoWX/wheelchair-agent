@@ -19,7 +19,7 @@ fn parse_stamp(value: &str) -> Option<DateTime<Local>> {
         .map(|stamp| stamp.with_timezone(&Local))
 }
 
-fn stamp_label(value: &str) -> String {
+pub(crate) fn stamp_label(value: &str) -> String {
     match parse_stamp(value) {
         Some(stamp) => stamp.format("%m月%d日 %H:%M").to_string(),
         None if value.trim().is_empty() => "时间未知".to_string(),
@@ -103,7 +103,7 @@ fn body_href(item: &Item) -> String {
     format!("/items/{}/body", item.id)
 }
 
-fn head(title: &str, subtitle: &str) -> Markup {
+pub(crate) fn head(title: &str, subtitle: &str) -> Markup {
     html! {
         header class="wca-head" {
             div {
@@ -114,7 +114,7 @@ fn head(title: &str, subtitle: &str) -> Markup {
     }
 }
 
-fn document(content: Markup) -> Markup {
+pub(crate) fn document(content: Markup) -> Markup {
     html! {
         (DOCTYPE)
         html lang="zh-CN" {
@@ -122,23 +122,44 @@ fn document(content: Markup) -> Markup {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 meta name="color-scheme" content="light dark";
+                meta name="htmx-config" content=r#"{"responseHandling":[{"code":"[23]..","swap":true},{"code":"[45]..","swap":true,"error":false}]}"#;
                 title { "wheelchair-agent · 面板" }
                 link rel="stylesheet" href="/assets/tokens.css";
                 link rel="stylesheet" href="/assets/panel.css";
                 script src="/assets/htmx.min.js" defer="defer" {}
             }
-            body {
+            body hx-headers=r#"{"x-wca-request":"1"}"# {
                 (content)
             }
         }
     }
 }
 
-fn card(item: &Item) -> Markup {
+pub(crate) fn nav(active: &str) -> Markup {
+    html! {
+        nav class="wca-nav" aria-label="面板页面" {
+            span class="wca-nav-label" { "面板" }
+            div class="wca-tabs" role="tablist" {
+                a class="wca-tab" href="/" role="tab"
+                    aria-selected=(if active == "inbox" { "true" } else { "false" }) { "收件箱" }
+                a class="wca-tab" href="/settings" role="tab"
+                    aria-selected=(if active == "settings" { "true" } else { "false" }) { "设置" }
+                a class="wca-tab" href="/hooks" role="tab"
+                    aria-selected=(if active == "hooks" { "true" } else { "false" }) { "插口" }
+                a class="wca-tab" href="/projects" role="tab"
+                    aria-selected=(if active == "projects" { "true" } else { "false" }) { "项目" }
+            }
+        }
+    }
+}
+
+fn card_markup(item: &Item, out_of_band: bool) -> Markup {
     let status = item.status();
     let summary = summary(item.body.as_deref());
     html! {
-        article class="wca-letter" data-kind=(item.kind()) data-status=(status.as_data_status()) {
+        article id={ "item-" (item.id) } class="wca-letter" data-kind=(item.kind())
+            data-status=(status.as_data_status())
+            hx-swap-oob=(if out_of_band { "outerHTML" } else { "false" }) {
             div class="wca-letter-head" {
                 div class="wca-letter-origin" {
                     span class="wca-letter-glyph" { (kind_glyph(item)) }
@@ -197,6 +218,14 @@ fn card(item: &Item) -> Markup {
     }
 }
 
+fn card(item: &Item) -> Markup {
+    card_markup(item, false)
+}
+
+pub fn card_oob(item: &Item) -> Markup {
+    card_markup(item, true)
+}
+
 fn reviews(item: &Item) -> Markup {
     html! {
         @if !item.review.is_empty() {
@@ -211,8 +240,8 @@ fn reviews(item: &Item) -> Markup {
                             }
                             span class="wca-review-time" { (stamp_label(review.at.as_deref().unwrap_or(""))) }
                         }
-                        @if !review.body.trim().is_empty() {
-                            p class="wca-review-text" { (review.body) }
+                        @if !review.text.trim().is_empty() {
+                            p class="wca-review-text" { (review.text) }
                         }
                     }
                 }
@@ -221,11 +250,11 @@ fn reviews(item: &Item) -> Markup {
     }
 }
 
-fn full_card(item: &Item) -> Markup {
+pub(crate) fn full_card(item: &Item) -> Markup {
     let status = item.status();
     let blocks = paragraphs(item.body.as_deref());
     html! {
-        article class="wca-letter" data-kind=(item.kind()) data-status=(status.as_data_status()) {
+        article id={ "detail-item-" (item.id) } class="wca-letter" data-kind=(item.kind()) data-status=(status.as_data_status()) {
             div class="wca-letter-head" {
                 div class="wca-letter-origin" {
                     span class="wca-letter-glyph" { (kind_glyph(item)) }
@@ -282,6 +311,22 @@ fn full_card(item: &Item) -> Markup {
                     a class="wca-open" href=(url) target="_blank" rel="noopener noreferrer" { "打开 GitHub" }
                 }
             }
+            form class="wca-issue-box" id={ "review-form-" (item.id) }
+                method="post"
+                action={ "/items/" (item.id) "/review" }
+                hx-post={ "/items/" (item.id) "/review" }
+                hx-target={ "#detail-item-" (item.id) } hx-swap="outerHTML" {
+                label class="wca-field" {
+                    span class="wca-field-label" { "审阅说明（标记“有问题”时必填）" }
+                    textarea class="wca-comment" name="note" id={ "review-note-" (item.id) }
+                        placeholder="写一句说明；通过时可以留空" {}
+                }
+                div class="wca-actions" {
+                    button class="wca-btn" data-variant="primary" type="submit" name="kind" value="approve" { "通过" }
+                    button class="wca-btn" data-variant="outline" type="submit" name="kind" value="issue" { "有问题" }
+                }
+                p class="wca-form-error" id={ "review-error-" (item.id) } {}
+            }
         }
     }
 }
@@ -307,6 +352,7 @@ pub fn index_page(items: &[Item], now: DateTime<Local>) -> Markup {
     let count = items.len();
     document(html! {
         div class="wca-page" data-wca-style="fluid" {
+            (nav("inbox"))
             (head("wheelchair-agent", "本地只读面板"))
             section class="wca-feature" {
                 div class="wca-feature-head" {
@@ -344,6 +390,7 @@ pub fn index_page(items: &[Item], now: DateTime<Local>) -> Markup {
 pub fn item_page(item: &Item) -> Markup {
     document(html! {
         div class="wca-page" data-wca-style="fluid" {
+            (nav("inbox"))
             (head("wheelchair-agent", "收件箱 · 单条"))
             section class="wca-feature" {
                 div class="wca-feature-head" {
@@ -370,6 +417,7 @@ pub fn item_body(item: &Item) -> Markup {
 pub fn not_found_page() -> Markup {
     document(html! {
         div class="wca-page" data-wca-style="fluid" {
+            (nav("inbox"))
             (head("wheelchair-agent", "本地只读面板"))
             section class="wca-feature" {
                 div class="wca-feature-head" {

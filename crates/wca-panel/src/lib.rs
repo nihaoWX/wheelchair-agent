@@ -1,24 +1,31 @@
-//! The read-only SSR inbox panel.
+//! The SSR panel: inbox, settings, hooks and projects.
 //!
-//! The panel is a separate local process from the dsh webui. It serves one
-//! inbox page and a couple of htmx partials; all state lives in the existing
-//! inbox JSON files, which are read and never written here.
+//! The panel is a separate local process from the dsh webui. Its data plane is
+//! the existing JSON files; settings validation is delegated to `wca-core`.
+//! The only writes are one settings save and one review entry.
 
 pub mod auth;
+pub mod hooks;
 pub mod inbox;
+pub mod pages;
+pub mod projects;
 pub mod render;
+pub mod review;
+pub mod settings;
+pub mod store;
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Path, Query, RawForm, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
-use axum::http::{HeaderValue, StatusCode};
-use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
 use axum::{middleware, Router};
 use chrono::Local;
-use maud::Markup;
+use maud::{html, Markup};
 use tower_http::compression::CompressionLayer;
 
 pub use inbox::{read_item, read_items, resolve_data_root, resolve_inbox_root, Item};
@@ -36,6 +43,7 @@ pub const HTMX_JS: &str = include_str!("../assets/htmx.min.js");
 #[derive(Clone)]
 pub struct AppState {
     pub token: Arc<str>,
+    pub data_root: PathBuf,
     pub inbox_root: PathBuf,
     /// Exact `host:port` this process was started with; cookies from another
     /// authority (for example a previous port) do not authenticate.
@@ -45,11 +53,13 @@ pub struct AppState {
 impl AppState {
     pub fn new(
         token: impl Into<String>,
+        data_root: PathBuf,
         inbox_root: PathBuf,
         authority: impl Into<String>,
     ) -> Self {
         Self {
             token: Arc::from(token.into()),
+            data_root,
             inbox_root,
             authority: Arc::from(authority.into()),
         }
@@ -71,6 +81,16 @@ fn html_response(status: StatusCode, label: &str, markup: Markup) -> Response {
         axum::http::header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    response.headers_mut().insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        ),
+    );
     response
 }
 
@@ -81,6 +101,39 @@ fn server_error(error: std::io::Error) -> Response {
         "panel could not read the inbox\n",
     )
         .into_response()
+}
+
+fn page_error(title: &str, message: &str) -> Response {
+    html_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "page error",
+        pages::error_page(title, message),
+    )
+}
+
+fn parse_form(body: &[u8]) -> Result<BTreeMap<String, String>, String> {
+    serde_urlencoded::from_bytes::<BTreeMap<String, String>>(body)
+        .map_err(|error| format!("invalid urlencoded form: {error}"))
+}
+
+fn is_htmx(headers: &HeaderMap) -> bool {
+    headers
+        .get("hx-request")
+        .and_then(|value| value.to_str().ok())
+        == Some("true")
+}
+
+fn set_hx(response: &mut Response, retarget: Option<&str>, reswap: Option<&str>) {
+    if let Some(retarget) = retarget {
+        if let Ok(value) = HeaderValue::from_str(retarget) {
+            response.headers_mut().insert("hx-retarget", value);
+        }
+    }
+    if let Some(reswap) = reswap {
+        if let Ok(value) = HeaderValue::from_str(reswap) {
+            response.headers_mut().insert("hx-reswap", value);
+        }
+    }
 }
 
 async fn index(State(state): State<AppState>) -> Response {
@@ -136,16 +189,167 @@ async fn item_body(
     }
 }
 
+async fn settings_page(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let view = match settings::load(&state.data_root) {
+        Ok(view) => view,
+        Err(error) => return page_error("设置读取失败", &error),
+    };
+    let (message, tone) = if query.contains_key("saved") {
+        ("已保存；页面已显示重新解析后的值。", "success")
+    } else if view.file_state == "missing" {
+        ("还没有 settings.json；第一次保存会创建它。", "")
+    } else {
+        ("修改后点击“保存设置”。保存会先校验 revision。", "")
+    };
+    html_response(
+        StatusCode::OK,
+        "GET /settings",
+        pages::settings_page(&view, message, tone),
+    )
+}
+
+async fn settings_save(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawForm(body): RawForm,
+) -> Response {
+    let htmx = is_htmx(&headers);
+    let form = match parse_form(&body) {
+        Ok(form) => form,
+        Err(message) => return page_error("表单无法解析", &message),
+    };
+    match settings::save(&state.data_root, &form) {
+        Ok(view) => {
+            if htmx {
+                html_response(
+                    StatusCode::OK,
+                    "POST /settings",
+                    pages::settings_fragment(&view),
+                )
+            } else {
+                Redirect::to("/settings?saved=1").into_response()
+            }
+        }
+        Err(error) => {
+            let (status, message) = match error {
+                settings::SaveError::Conflict(message) => (StatusCode::CONFLICT, message),
+                settings::SaveError::Invalid(message) => {
+                    (StatusCode::UNPROCESSABLE_ENTITY, message)
+                }
+                settings::SaveError::Io(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
+            };
+            if htmx {
+                let mut response =
+                    html_response(status, "POST /settings", pages::review_error(&message));
+                set_hx(&mut response, Some("#settings-status"), Some("innerHTML"));
+                response
+            } else {
+                match settings::load(&state.data_root) {
+                    Ok(view) => html_response(
+                        status,
+                        "POST /settings",
+                        pages::settings_page(&view, &message, "error"),
+                    ),
+                    Err(load_error) => page_error("设置读取失败", &load_error),
+                }
+            }
+        }
+    }
+}
+
+async fn hooks_page(State(state): State<AppState>) -> Response {
+    let view = hooks::load(&state.data_root);
+    html_response(StatusCode::OK, "GET /hooks", pages::hooks_page(&view))
+}
+
+async fn projects_page(State(state): State<AppState>) -> Response {
+    let data_root = state.data_root.clone();
+    match tokio::task::spawn_blocking(move || projects::load(&data_root)).await {
+        Ok(view) => html_response(StatusCode::OK, "GET /projects", pages::projects_page(&view)),
+        Err(error) => page_error("项目页读取失败", &format!("后台任务失败：{error}")),
+    }
+}
+
+async fn review_submit(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    RawForm(body): RawForm,
+) -> Response {
+    let htmx = is_htmx(&headers);
+    let form = match parse_form(&body) {
+        Ok(form) => form,
+        Err(message) => return page_error("表单无法解析", &message),
+    };
+    let kind = form.get("kind").map(String::as_str).unwrap_or_default();
+    let note = form.get("note").map(String::as_str).unwrap_or_default();
+    match review::append(&state.inbox_root, &id, kind, note) {
+        Ok(item) => {
+            if htmx {
+                let markup = html! {
+                    (render::full_card(&item))
+                    (render::card_oob(&item))
+                };
+                html_response(StatusCode::OK, "POST /items/{id}/review", markup)
+            } else {
+                Redirect::to(&format!("/items/{id}")).into_response()
+            }
+        }
+        Err(error) => {
+            let status = match error {
+                review::ReviewError::NotFound => StatusCode::NOT_FOUND,
+                review::ReviewError::Locked => StatusCode::CONFLICT,
+                review::ReviewError::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
+                review::ReviewError::Inconsistent(_) | review::ReviewError::Io(_) => {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            };
+            let message = error.message();
+            if htmx {
+                let mut response = html_response(
+                    status,
+                    "POST /items/{id}/review",
+                    pages::review_error(&message),
+                );
+                set_hx(
+                    &mut response,
+                    Some(&format!("#review-error-{id}")),
+                    Some("innerHTML"),
+                );
+                response
+            } else {
+                html_response(
+                    status,
+                    "POST /items/{id}/review",
+                    pages::error_page("审阅没有写进去", &message),
+                )
+            }
+        }
+    }
+}
+
 fn static_asset(body: &'static str, content_type: HeaderValue) -> Response {
     let mut response = body.into_response();
     response.headers_mut().insert(CONTENT_TYPE, content_type);
-    response.headers_mut().insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=3600"),
-    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
     response.headers_mut().insert(
         axum::http::header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        ),
     );
     response
 }
@@ -178,8 +382,12 @@ async fn not_found() -> Response {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/settings", get(settings_page).post(settings_save))
+        .route("/hooks", get(hooks_page))
+        .route("/projects", get(projects_page))
         .route("/items/{id}", get(item_page))
         .route("/items/{id}/body", get(item_body))
+        .route("/items/{id}/review", post(review_submit))
         .route("/assets/panel.css", get(panel_css))
         .route("/assets/tokens.css", get(tokens_css))
         .route("/assets/htmx.min.js", get(htmx_js))

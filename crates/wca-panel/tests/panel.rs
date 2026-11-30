@@ -80,6 +80,56 @@ fn fixture() -> (TempDir, std::path::PathBuf) {
     fs::write(inbox.join("broken.json"), b"{not json").unwrap();
     fs::write(inbox.join(".hidden.json"), b"{}").unwrap();
     fs::write(inbox.join("README.txt"), b"not an item").unwrap();
+
+    // Step 2 fixtures: a sparse settings file with blocks that must survive a
+    // save, one custom hook and one failed run, and one registered deployment.
+    fs::write(
+        dir.path().join("settings.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "revision": 3,
+            "values": {"panel.port": 3086, "work.keep": 3},
+            "filled": ["spv.surface", "spv.webPort", "injection.maxBodyChars", "work.keepDays", "work.sweepOnMount"],
+            "templates": {"worker": "keep me"},
+            "hooks": {
+                "enabled": true,
+                "items": [{"id": "hook-audit", "event": "ticket.started", "name": "audit", "enabled": true, "script": "echo audit"}]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("records")).unwrap();
+    fs::write(
+        dir.path().join("records/hooks.jsonl"),
+        concat!(
+            "{\"ts\":\"2026-11-30T09:00:00Z\",\"event\":\"ticket.started\",\"eventId\":\"ticket.started\",\"hookId\":\"hook-audit\",\"name\":\"audit\",\"durationMs\":12,\"exit\":1,\"stderr\":\"boom\"}\n",
+            "{\"ts\":\"2026-11-30T09:01:00Z\",\"event\":\"ticket.delivered\",\"eventId\":\"ticket.delivered\",\"hookId\":\"builtin:injection\",\"name\":\"inject\",\"durationMs\":8,\"exit\":0}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("spv-projects.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "spvProjects": [{"root": dir.path().join("spv").to_string_lossy(), "workers": ["alpha"]}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("deployments.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "deployments": [{
+                "project": "alpha", "profile": "wca-alpha", "stateDir": dir.path().join("state").to_string_lossy(),
+                "queueDir": dir.path().join("queue").to_string_lossy(), "port": 3099, "installedSha": "abc1234",
+                "repository": "nihaoWX/wheelchair-agent"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     (dir, inbox)
 }
 
@@ -87,7 +137,7 @@ async fn start() -> (String, String, TempDir, AppState) {
     let (dir, inbox) = fixture();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let authority = listener.local_addr().unwrap().to_string();
-    let state = AppState::new(TOKEN, inbox, authority.clone());
+    let state = AppState::new(TOKEN, dir.path().to_path_buf(), inbox, authority.clone());
     let app = router(state.clone());
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -264,6 +314,8 @@ async fn auth_redirect_ssr_assets_and_htmx_partial() {
     let html = response.text().await.unwrap();
     assert!(html.contains("Second paragraph."));
     assert!(html.contains("needs work"));
+    assert!(html.contains("hx-target=\"#detail-item-nihaoWX-wheelchair-agent-7\""));
+    assert!(html.contains("id=\"detail-item-nihaoWX-wheelchair-agent-7\""));
 
     let response = client
         .get(format!("{base}/items/nihaoWX-wheelchair-agent-7/body"))
@@ -309,4 +361,152 @@ async fn auth_redirect_ssr_assets_and_htmx_partial() {
         "gzip",
         "CompressionLayer must gzip the SSR page"
     );
+}
+
+#[tokio::test]
+async fn step2_pages_save_and_review() {
+    let (base, _authority, dir, _state) = start().await;
+    let client = Client::builder().redirect(Policy::none()).build().unwrap();
+    let auth = client
+        .get(format!("{base}/settings?token={TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth.status(), StatusCode::SEE_OTHER);
+    let cookie = cookie_header(&auth);
+
+    let settings = client
+        .get(format!("{base}/settings"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(settings.status(), StatusCode::OK);
+    let settings = settings.text().await.unwrap();
+    assert!(settings.contains("revision 3"));
+    assert!(settings.contains("独立面板端口"));
+    assert!(settings.contains("SPV_PANEL_PORT"));
+
+    let hooks = client
+        .get(format!("{base}/hooks"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(hooks.matches("class=\"wca-hooks-event\"").count(), 9);
+    assert!(hooks.contains("audit"));
+    assert!(hooks.contains("失败"));
+
+    let projects = client
+        .get(format!("{base}/projects"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(projects.contains("alpha"));
+    assert!(projects.contains(":3099"));
+
+    let save = client
+        .post(format!("{base}/settings"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("x-wca-request", "1")
+        .header("HX-Request", "true")
+        .form(&[
+            ("revision", "3"),
+            ("panel.port", "3095"),
+            ("webui.style", "fluid"),
+            ("spv.surface", "tui"),
+            ("spv.webPort", "3081"),
+            ("inbox.intervalSeconds", "60"),
+            ("merge.installRepo", "wheelchair-agent"),
+            ("merge.autoMerge", "false"),
+            ("injection.intervalMs", "1000"),
+            ("injection.maxBodyChars", "12000"),
+            ("work.keep", "3"),
+            ("work.keepDays", "0"),
+            ("work.sweepOnMount", "true"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save.status(), StatusCode::OK);
+    let save = save.text().await.unwrap();
+    assert!(save.contains("已保存"));
+    assert!(save.contains("revision 4"));
+    let stored: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(stored["revision"], 4);
+    assert_eq!(stored["values"]["panel.port"], 3095);
+    assert_eq!(stored["templates"]["worker"], "keep me");
+    assert_eq!(stored["hooks"]["items"][0]["id"], "hook-audit");
+
+    let stale = client
+        .post(format!("{base}/settings"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("x-wca-request", "1")
+        .header("HX-Request", "true")
+        .form(&[("revision", "3"), ("panel.port", "3096")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert!(stale.text().await.unwrap().contains("别人改过了"));
+
+    let approved = client
+        .post(format!("{base}/items/nihaoWX-wheelchair-agent-7/review"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("x-wca-request", "1")
+        .header("HX-Request", "true")
+        .form(&[("kind", "approve"), ("note", "ship it")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approved.status(), StatusCode::OK);
+    let approved = approved.text().await.unwrap();
+    assert!(approved.contains("hx-swap-oob=\"outerHTML\""));
+    assert!(approved.contains("data-status=\"approved\""));
+    let item: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(dir.path().join("inbox/nihaoWX-wheelchair-agent-7.json")).unwrap(),
+    )
+    .unwrap();
+    let reviews = item["review"].as_array().unwrap();
+    assert_eq!(reviews.last().unwrap()["kind"], "approve");
+    assert_eq!(reviews.last().unwrap()["text"], "ship it");
+
+    let empty = client
+        .post(format!("{base}/items/nihaoWX-wheelchair-agent-7/review"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("x-wca-request", "1")
+        .header("HX-Request", "true")
+        .form(&[("kind", "issue"), ("note", "")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(empty.text().await.unwrap().contains("请写一句说明"));
+
+    let no_csrf_settings = client
+        .post(format!("{base}/settings"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .form(&[("revision", "4"), ("panel.port", "3098")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_csrf_settings.status(), StatusCode::FORBIDDEN);
+
+    let no_csrf = client
+        .post(format!("{base}/items/nihaoWX-wheelchair-agent-7/review"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .form(&[("kind", "approve"), ("note", "")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
 }
