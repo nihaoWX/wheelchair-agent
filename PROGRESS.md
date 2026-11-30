@@ -72,3 +72,9 @@
    验证 bili 六个工具可见。
 3. 按清单继续清 HARNESS 重述（`hooks.js:4` 的旧指针与守卫 allowlist 已随 `#87` 清空）。
 4. 发布前：核心按平台预编译、`CORE_BINARY`/`CORE_ARTIFACT_REL` 按 `process.platform`/`arch` 拼名。
+5. **Rust 面板三步走**：①`crates/wca-panel` 骨架 + 收件箱 SSR（token/cookie、CSRF 头、gzip、CSS 原样抽出） ②其余三页 + 写操作 ③dsh 侧换 `<iframe>` 薄适配。
+   第 3 步必须**一并清掉旧前端**，否则会留两套：删 `webui/src/`（18 模块）与生成的 `webui/lib/client.js`、
+   `build/build-webui.mjs` 与 `build/minify-webui.mjs`、`tests/test-webui-build.mjs`、守卫 G3（生成物自证）与
+   G4（拷贝表 vs 真实依赖）、`install.sh` 的 `render_webui_into` pair 表与相关 `--check` 项、`tests/budgets.json`
+   里的 `webui/src/**` 条目、`package.json` 的 `build:webui`、CSS 防漂移测试；保留并瘦身 `webui/lib/index.js`
+   （iframe URL 路由 + section）。HARNESS 侧同步改 `ARCHITECTURE/layout.md`、`webui/index.md`、`webui/screenshots.md`（我写）。
