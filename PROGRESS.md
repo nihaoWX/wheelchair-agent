@@ -16,6 +16,7 @@
 
 # Completed
 
+- `#91` Rust 面板四页齐（设置/插口/项目 + 收件箱）：设置走 `wca-core` 的 specs/revision（409 冲突、只写差值、`filled` 保留回退），审阅决定按 `items.js` 的 `{at,kind,text}` 锁内追加，插口只读、项目页探活计数；**写操作无副作用**（不发通知、不跑 hook、不合并）（`61e1077`）
 - `#90` Rust 面板骨架：`crates/wca-panel` → `wheelchair-agent-panel`（axum + maud + vendored htmx，只读收件箱 SSR、token/cookie + CSRF、gzip，默认 3086）（`87efdcd`）
 - `#89` 产物体积 233,863 → 184,179 B：生成时去独占行注释/缩进，模板（CSS）逐字节不动 + 190 KiB 守卫（`660b667`）
 - `#87` restart 五步顺序固化成 golden + `plan.js` 纯度断言 + 最后一条旧指针清理（`08dc4fd`）
@@ -47,7 +48,7 @@
 # In Progress
 
 - **下一次冷安装**：已装副本停在 `2d9946e`，`#89` 的压缩产物还没进去（步骤见 Next Steps）。
-- **面板迁移**：Rust SSR 第 1 步（`#90` 骨架 + 收件箱）已合并；第 2 步（其余三页 + 写操作）待派。
+- **面板迁移**：Rust SSR 第 1、2 步已合并（`#90` 骨架 + 收件箱，`#91` 其余三页 + 两件写操作）；第 3 步（dsh 侧换 `<iframe>`、把审阅决定的副作用接回去、删旧前端）待派。
 
 # Known Issues
 
@@ -74,6 +75,7 @@
 3. 按清单继续清 HARNESS 重述（`hooks.js:4` 的旧指针与守卫 allowlist 已随 `#87` 清空）。
 4. 发布前：核心按平台预编译、`CORE_BINARY`/`CORE_ARTIFACT_REL` 按 `process.platform`/`arch` 拼名。
 5. **Rust 面板三步走**：①`crates/wca-panel` 骨架 + 收件箱 SSR（token/cookie、CSRF 头、gzip、CSS 原样抽出） ②其余三页 + 写操作 ③dsh 侧换 `<iframe>` 薄适配。
+   **第 3 步还要补一条写侧接线**：Rust 面板只写权威数据（条目 JSON），`issue` 决定的通知（`prIssue`/`spvObjection` 模板 → spv outbox）、`inbox.approved`/`inbox.issue` 插口事件、跨部署转发仍在 dsh 侧，所以面板写完后要留一个可被 dsh 侧 drain 的凭据（计划 `<data root>/records/review-notices/<id>-<index>.json`，文件名即幂等键，照 `hook-events` spool 的形状做），否则在 Rust 面板点「有问题」不会有任何东西到达 SPV。
    第 3 步必须**一并清掉旧前端**，否则会留两套：删 `webui/src/`（18 模块）与生成的 `webui/lib/client.js`、
    `build/build-webui.mjs` 与 `build/minify-webui.mjs`、`tests/test-webui-build.mjs`、守卫 G3（生成物自证）与
    G4（拷贝表 vs 真实依赖）、`install.sh` 的 `render_webui_into` pair 表与相关 `--check` 项、`tests/budgets.json`
