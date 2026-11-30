@@ -135,3 +135,14 @@ body {
 	text-decoration: underline;
 	text-underline-offset: 3px;
 }
+
+/*
+ * Standalone documents scroll at the document level. panel.css keeps the
+ * dsh-hosted frame's fixed height, which would make a long settings page
+ * scroll inside a 900px box and clip a full-page capture.
+ */
+body .wca-page {
+	height: auto;
+	min-height: 100vh;
+	overflow: visible;
+}

@@ -154,7 +154,12 @@ async fn serve(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync
     let token = generate_token()?;
     write_token_file(&token_file, &token)?;
     let url = format!("http://{authority}/?token={token}");
-    let state = AppState::new(token, inbox_root.clone(), authority.clone());
+    let state = AppState::new(
+        token,
+        data_root.clone(),
+        inbox_root.clone(),
+        authority.clone(),
+    );
     eprintln!(
         "[panel] listening on http://{authority} (inbox: {}, token file: {})",
         inbox_root.display(),

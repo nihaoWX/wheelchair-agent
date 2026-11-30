@@ -24,8 +24,9 @@ const MAX_ITEM_BYTES: u64 = 4 * 1024 * 1024;
 pub struct Review {
     #[serde(default, deserialize_with = "tolerant_string")]
     pub kind: String,
-    #[serde(default, deserialize_with = "tolerant_string")]
-    pub body: String,
+    /// `items.js` writes the review text as `text`; older records used `body`.
+    #[serde(default, alias = "body", deserialize_with = "tolerant_string")]
+    pub text: String,
     #[serde(default, deserialize_with = "tolerant_opt_string")]
     pub at: Option<String>,
 }
@@ -385,7 +386,7 @@ pub fn read_item(root: &Path, id: &str) -> io::Result<Option<Item>> {
     Ok(Some(item))
 }
 
-pub fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     if bytes.is_empty() || bytes.len() > ID_PATTERN_MAX {
         return false;
