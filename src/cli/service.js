@@ -472,6 +472,7 @@ async function commandService(argv) {
   // registry), and never let its result change the deployments' exit code.
   if (all && (action === 'stop' || action === 'start')) {
     process.stdout.write(`${await panelAllLine(action)}\n`)
+    { const { panelUiAllLine } = await import('./panel.js'); process.stdout.write(`${await panelUiAllLine(action)}\n`) }
     const spvLine = await spvAllLine(action)
     if (spvLine !== null) process.stdout.write(`${spvLine}\n`)
   }

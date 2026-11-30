@@ -213,6 +213,7 @@ fn settings_defaults_are_ordered_and_complete() {
             "work.keep",
             "work.keepDays",
             "work.sweepOnMount",
+            "panel.uiPort",
         ]
     );
     assert_eq!(values["webui.style"], "fluid");

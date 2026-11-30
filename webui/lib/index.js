@@ -25,6 +25,9 @@
  * `$SPV_INBOX_INTERVAL_SECONDS` (default 60s; 0 pauses), and the loop re-resolves it before every
  * schedule, so the operator can pause or resume it from the Settings section without a restart.
  */
+import { readFile, stat } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+
 import {
   INBOX_INTERVAL_DEFAULT,
   defaultProjectsRoot,
@@ -39,6 +42,8 @@ import { AUTO_MERGE_TIMEOUT_MS, createAutoMergeEffect } from './core/auto-merge-
 import { DEFAULT_STATE_DIR, resolveRoot } from './core/paths.js'
 import { resolveSettings } from './shared/settings.js'
 import { planWork, resolveWorkRoot } from './shared/work.js'
+
+const RUST_PANEL_PATH = '/wheelchair-rust-panel'
 
 export const name = 'wheelchair-agent-webui'
 export const inject = ['webServer', 'connection']
@@ -162,6 +167,36 @@ export function apply(ctx, config = {}) {
       `wheelchair-agent-webui: ${label} ${route.path}`,
     )
   }
+
+  // The dsh page is only an iframe host: the Rust panel owns its DOM and auth cookie. The host reads
+  // the token on every request (never bundles it) so a restart with a rotated token needs only a reload.
+  const rustPanel = async (req, res) => {
+    if (rejected(ctx, req, res)) return
+    try {
+      const snapshot = resolveSettings()
+      const port = Number(snapshot.values['panel.uiPort'] ?? snapshot.effective['panel.uiPort'])
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('panel.uiPort is not a valid port')
+      const file = join(dirname(snapshot.file), 'panel-token')
+      const info = await stat(file)
+      if ((info.mode & 0o777) !== 0o600) throw new Error('panel-token must have mode 0600')
+      const token = (await readFile(file, 'utf8')).trim()
+      if (token === '') throw new Error('panel-token is empty')
+      const body = JSON.stringify({ url: `http://127.0.0.1:${port}/?token=${encodeURIComponent(token)}` })
+      res.statusCode = 200
+      res.setHeader('content-type', 'application/json; charset=utf-8')
+      res.setHeader('cache-control', 'no-store')
+      res.end(body)
+    } catch (error) {
+      res.statusCode = 503
+      res.setHeader('content-type', 'application/json; charset=utf-8')
+      res.setHeader('cache-control', 'no-store')
+      res.end(JSON.stringify({ error: String(error?.message ?? error) }))
+    }
+  }
+  ctx.effect(
+    () => ctx.webServer.register({ kind: 'exact', path: RUST_PANEL_PATH, handler: rustPanel }),
+    `wheelchair-agent-webui: GET ${RUST_PANEL_PATH}`,
+  )
 
   // The live interval seam: called before every schedule. A configured value is still validated once
   // (invalid config warns and falls back to 60s rather than failing the panel); the settings file is

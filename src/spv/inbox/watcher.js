@@ -3,14 +3,16 @@
 
 import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
+import { mkdir, readFile, readdir, rename } from 'node:fs/promises'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 
 import { ownDeployment, projectForRepo } from '../ownership.js'
+import { resolveData } from '../../shared/home.js'
 import { KEY_SPECS, resolveSettings } from '../../shared/settings.js'
 import { mergeDecision } from './gates.js'
 import { handleMergedPull } from './merge.js'
-import { fireHook, readPanelSettings } from './notices.js'
+import { deliverReviewEntry, fireHook, readPanelSettings } from './notices.js'
 import {
   ITEM_FIELDS,
   defaultProjectsRoot,
@@ -175,6 +177,65 @@ function resolveInboxIntervalSeconds(configured, { home, stateDir, env = process
  * and re-checks after ~1s, so enabling it again also needs no restart. Without the seam the old fixed
  * `intervalSeconds` contract holds (positive number, invalid values throw).
  */
+/**
+ * Deliver one pending Rust-panel review credential. The file name is the
+ * idempotency key; a failed delivery stays in place for the next 5s tick.
+ */
+async function drainReviewNotices({ root, inboxRoot = resolveInboxRoot(), log = () => {}, deliver = deliverReviewEntry } = {}) {
+  const dataRoot = root ?? resolveData({ migrate: false }).root
+  const dir = join(dataRoot, 'records', 'review-notices')
+  let names
+  try {
+    names = await readdir(dir)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { delivered: 0, failed: 0, skipped: 0 }
+    throw error
+  }
+  let delivered = 0
+  let failed = 0
+  let skipped = 0
+  for (const name of names.sort()) {
+    if (!name.endsWith('.json')) continue
+    const path = join(dir, name)
+    let value
+    try {
+      value = JSON.parse(await readFile(path, 'utf8'))
+    } catch (error) {
+      failed += 1
+      log(`review credential ${name}: unreadable (${error.message}); kept for retry`)
+      continue
+    }
+    if (
+      value === null || typeof value !== 'object' || Array.isArray(value) ||
+      typeof value.id !== 'string' || value.id === '' ||
+      !Number.isInteger(value.index) || value.index < 0 ||
+      (value.kind !== 'approve' && value.kind !== 'issue') || typeof value.text !== 'string'
+    ) {
+      skipped += 1
+      log(`review credential ${name}: invalid shape; kept for inspection`)
+      continue
+    }
+    try {
+      await deliver(inboxRoot, { id: value.id, kind: value.kind, text: value.text, index: value.index })
+    } catch (error) {
+      failed += 1
+      log(`review credential ${name}: delivery failed (${error.message}); kept for retry`)
+      continue
+    }
+    const consumed = join(dir, 'consumed')
+    await mkdir(consumed, { recursive: true })
+    try {
+      await rename(path, join(consumed, name))
+    } catch (error) {
+      failed += 1
+      log(`review credential ${name}: delivered but could not archive (${error.message})`)
+      continue
+    }
+    delivered += 1
+  }
+  return { delivered, failed, skipped }
+}
+
 function startInboxWatcher({
   root,
   rootOf,
@@ -185,6 +246,7 @@ function startInboxWatcher({
   log = () => {},
   unref = false,
   once = false,
+  dataRoot,
 } = {}) {
   if (rootOf !== undefined && typeof rootOf !== 'function') {
     throw new Error('rootOf must be a function returning the inbox root.')
@@ -232,6 +294,7 @@ function startInboxWatcher({
   }
   let stopped = false
   let timer
+  let drainTimer
   let wake
   const done = new Promise(resolve => { wake = resolve })
   const poll = async () => {
@@ -240,6 +303,18 @@ function startInboxWatcher({
     } catch (error) {
       warn(`warning: poll failed: ${messageOf(error)}`)
     }
+  }
+  const deliveryRoot = () => dataRoot ?? resolveData({ migrate: false }).root
+  const drain = async () => {
+    if (stopped) return
+    try {
+      await drainReviewNotices({ root: deliveryRoot(), inboxRoot: currentRoot(), log: warn })
+    } catch (error) {
+      warn(`warning: review delivery failed: ${messageOf(error)}`)
+    }
+    if (stopped) return
+    drainTimer = setTimeout(() => { void drain() }, 5000)
+    if (unref) drainTimer.unref?.()
   }
   const tick = async () => {
     if (stopped) {
@@ -253,6 +328,7 @@ function startInboxWatcher({
       wake()
       return
     }
+    void drain()
     timer = setTimeout(() => { void tick() }, delay)
     if (unref) timer.unref?.()
   }
@@ -263,6 +339,7 @@ function startInboxWatcher({
       if (stopped) return
       stopped = true
       if (timer !== undefined) clearTimeout(timer)
+      if (drainTimer !== undefined) clearTimeout(drainTimer)
       wake()
     },
   }
@@ -417,6 +494,7 @@ async function watch({ root, rootOf, projectsRoot = defaultProjectsRoot(), inter
 export {
   INBOX_INTERVAL_DEFAULT,
   discoverRepos,
+  drainReviewNotices,
   resolveInboxIntervalSeconds,
   startInboxWatcher,
   pollOnce,

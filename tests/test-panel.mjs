@@ -13,8 +13,8 @@
  * Run with `node tests/test-panel.mjs`.
  */
 import assert from 'node:assert/strict'
-import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -373,11 +373,42 @@ async function testCheck(box) {
   check('profiles sync repairs the overlay', installCheck(box).status === 0)
 }
 
+
+async function testRustPanelUi(box) {
+  const session = `wca-panel-ui-test-${process.pid}`
+  const port = '3998'
+  const extra = { SPV_PANEL_UI_SESSION: session }
+  const token = join(box.data, 'panel-token')
+  try {
+    const start = cli(box, ['panel', 'ui', 'start', '--port', port], extra)
+    check('panel ui start exits 0', start.status === 0, start.stderr)
+    check('panel ui start names the port', new RegExp(`panel ui: started on http://127\\.0\\.0\\.1:${port}/`).test(start.stdout), start.stdout)
+    const tokenReady = await waitFor(
+      async () => existsSync(token) && (statSync(token).mode & 0o777) === 0o600,
+      value => value === true,
+      5_000,
+    )
+    check('panel ui writes a 0600 token', tokenReady === true, String(existsSync(token)))
+    const status = cli(box, ['panel', 'ui', 'status', '--port', port], extra)
+    check('panel ui status exits 0', status.status === 0, status.stderr)
+    check('panel ui status names the pid and token', /panel ui: pid \d+ \(tmux /.test(status.stdout) && /panel ui: token readable \(0600\)/.test(status.stdout), status.stdout)
+    check('panel ui status checks the unauthenticated 401', /panel ui: check http 401/.test(status.stdout), status.stdout)
+    const stop = cli(box, ['panel', 'ui', 'stop'], extra)
+    check('panel ui stop exits 0', stop.status === 0, stop.stderr)
+    const after = cli(box, ['panel', 'ui', 'status', '--port', port], extra)
+    check('panel ui stopped status says not running', /panel ui: not running/.test(after.stdout), after.stdout)
+  } finally {
+    try { execFileSync('tmux', ['kill-session', '-t', session], { stdio: 'ignore' }) } catch { /* already gone */ }
+    try { rmSync(token, { force: true }) } catch { /* ignore */ }
+  }
+}
+
 async function main() {
   await testLegacyDetection()
   const box = await testProfile()
   if (FAIL === 0) {
     await testRunningPanel(box)
+  await testRustPanelUi(box)
     await testCheck(box)
   }
   rmSync(box.base, { recursive: true, force: true })

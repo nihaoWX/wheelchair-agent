@@ -7,6 +7,7 @@ import { DayGroup } from './inbox-view.js'
 import { activePreset, placeholderTokens, presetNameError, stagedChanges, templateDraftsOf, valueDraftsOf } from './settings-model.js'
 import { hookLabelError, hookRunTime, hookStatusText, nextHookLabels } from './hooks.js'
 import { PanelPage } from './panel.js'
+import { RustPanelPage } from './rust-panel.js'
 
 		export const inject = ["slots", "locale"];
 		/**
@@ -33,7 +34,7 @@ import { PanelPage } from './panel.js'
 				inject: () => ({
 					t
 				})
-			}, PanelPage));
+			}, RustPanelPage));
 		}
 		export function installExports(exports) {
 		exports.apply = apply;

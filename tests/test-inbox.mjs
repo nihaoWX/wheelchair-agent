@@ -27,6 +27,8 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { appendReview, createInboxHandler, createSpvMessage, readItem, readItems, writeItem } from '../src/spv/inbox.js'
+import { deliverReviewEntry, writeReviewEntry } from '../src/spv/inbox/notices.js'
+import { drainReviewNotices } from '../src/spv/inbox/watcher.js'
 import { resolveSettings, saveSettings } from '../src/shared/settings.js'
 import { defineSpvTools } from '../src/spv/tools.js'
 
@@ -607,8 +609,181 @@ async function testHookAfterApprove() {
     assert.equal(payload.itemId, item.id)
     assert.equal(payload.reviewIndex, 0)
     assert.equal(payload.comment, 'ok')
+    // The JS appendReview path must not create a Rust-panel credential.
+    const credentialNames = await readdir(join(process.env.WHEELCHAIR_AGENT_HOME, 'records', 'review-notices')).catch(error => {
+      if (error.code === 'ENOENT') return []
+      throw error
+    })
+    assert.deepEqual(credentialNames, [], 'appendReview does not pollute the credential directory')
   } finally {
     process.env.WHEELCHAIR_AGENT_HOME = savedHome
+  }
+}
+
+
+/** The split write/deliver pair and the durable credential drain must stay idempotent. */
+async function testSplitWriteDeliverAndCredentialDrain() {
+  const box = await sandbox()
+  useQueue(box.queue)
+  const item = {
+    id: 'acme-alpha-1',
+    kind: 'pr',
+    title: 'Split review delivery',
+    state: 'OPEN',
+    repo: 'acme/alpha',
+    pr: 1,
+    url: 'https://github.com/acme/alpha/pull/1',
+    review: [],
+  }
+  await writeItem(box.inbox, item)
+  const written = await writeReviewEntry(box.inbox, {
+    id: item.id,
+    kind: 'issue',
+    text: 'The split must keep the same outbox shape.',
+  })
+  assert.equal(written.item.review.length, 1, 'writeReviewEntry appends exactly once')
+  assert.deepEqual(await jsonNames(join(box.queue, 'outbox')), [], 'writeReviewEntry alone sends nothing')
+
+  const dataRoot = join(box.base, 'data')
+  const dir = join(dataRoot, 'records', 'review-notices')
+  await mkdir(dir, { recursive: true })
+  const name = `${item.id}-0-issue.json`
+  const credential = {
+    id: item.id,
+    index: 0,
+    kind: 'issue',
+    text: 'The split must keep the same outbox shape.',
+    at: written.item.review[0].at,
+    repo: item.repo,
+    pr: item.pr,
+  }
+  await writeFile(join(dir, name), `${JSON.stringify(credential)}\n`)
+
+  const first = await drainReviewNotices({ root: dataRoot, inboxRoot: box.inbox })
+  assert.equal(first.delivered, 1, 'the credential is delivered')
+  assert.equal(first.failed, 0)
+  const outbox = await jsonNames(join(box.queue, 'outbox'))
+  assert.equal(outbox.length, 1, 'deliverReviewEntry writes exactly one notice')
+  await readFile(join(dir, 'consumed', name), 'utf8')
+  const second = await drainReviewNotices({ root: dataRoot, inboxRoot: box.inbox })
+  assert.equal(second.delivered, 0, 'a consumed credential is not replayed')
+  assert.equal((await jsonNames(join(box.queue, 'outbox'))).length, 1, 'the notice is not duplicated')
+
+  // A failed delivery keeps the credential, and the next drain retries it.
+  await writeFile(join(dir, name), `${JSON.stringify(credential)}\n`)
+  const failing = await drainReviewNotices({
+    root: dataRoot,
+    inboxRoot: box.inbox,
+    deliver: async () => { throw new Error('outbox down') },
+  })
+  assert.equal(failing.failed, 1, 'a failed delivery is counted')
+  await readFile(join(dir, name), 'utf8')
+  const retried = await drainReviewNotices({ root: dataRoot, inboxRoot: box.inbox })
+  assert.equal(retried.delivered, 1, 'the retained credential is retried')
+  assert.equal((await jsonNames(join(box.queue, 'outbox'))).length, 1, 'the retry reuses the same notice id')
+
+  const approve = await writeReviewEntry(box.inbox, { id: item.id, kind: 'approve', text: 'looks good' })
+  assert.equal(approve.item.review.length, 2)
+  await deliverReviewEntry(box.inbox, { id: item.id, kind: 'approve', text: 'looks good', index: 1 })
+  assert.equal((await jsonNames(join(box.queue, 'outbox'))).length, 1, 'approve never writes a notice')
+}
+
+
+/** An approve credential must deliver `inbox.approved` exactly once and be retried after failure. */
+async function testApproveCredentialDrain() {
+  const box = await sandbox()
+  useQueue(box.queue)
+  const dataRoot = join(box.base, 'approve-data')
+  const token = join(box.base, 'approve-hook.txt')
+  const savedHome = process.env.WHEELCHAIR_AGENT_HOME
+  process.env.WHEELCHAIR_AGENT_HOME = dataRoot
+  try {
+    await mkdir(join(dataRoot, 'records'), { recursive: true })
+    const current = resolveSettings({ env: process.env })
+    saveSettings({
+      env: process.env,
+      revision: current.revision,
+      hooks: {
+        items: [{
+          id: 'hook-inbox-approved-0002',
+          event: 'inbox.approved',
+          name: 'approval record',
+          enabled: true,
+          script: `printf 'approved\n' >> ${JSON.stringify(token)}`,
+        }],
+      },
+    })
+    const item = {
+      id: 'acme-approval-1',
+      kind: 'pr',
+      title: 'Approve credential',
+      state: 'OPEN',
+      repo: 'acme/alpha',
+      pr: 1,
+      url: 'https://github.com/acme/alpha/pull/1',
+      review: [],
+    }
+    await writeItem(box.inbox, item)
+    const written = await writeReviewEntry(box.inbox, { id: item.id, kind: 'approve', text: 'looks good' })
+    const index = written.item.review.length - 1
+    const dir = join(dataRoot, 'records', 'review-notices')
+    await mkdir(dir, { recursive: true })
+    const name = `${item.id}-${index}-approve.json`
+    await writeFile(join(dir, name), `${JSON.stringify({
+      id: item.id,
+      index,
+      kind: 'approve',
+      text: 'looks good',
+      at: written.item.review[index].at,
+      repo: item.repo,
+      pr: item.pr,
+    })}\n`)
+
+    const first = await drainReviewNotices({ root: dataRoot, inboxRoot: box.inbox })
+    assert.equal(first.delivered, 1, 'the approve credential is delivered')
+    await readFile(join(dir, 'consumed', name), 'utf8')
+    const second = await drainReviewNotices({ root: dataRoot, inboxRoot: box.inbox })
+    assert.equal(second.delivered, 0, 'the consumed approve credential is not replayed')
+
+    const records = join(dataRoot, 'records', 'hooks.jsonl')
+    const deadline = Date.now() + 8000
+    let count = 0
+    while (Date.now() < deadline) {
+      const text = await readFile(records, 'utf8').catch(() => '')
+      count = text.split('\n').filter(line => line.includes('"event":"inbox.approved"')).length
+      if (count >= 1) break
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    assert.equal(count, 1, 'inbox.approved is recorded exactly once for the delivery')
+
+    // A failed delivery keeps the file; the next drain retries and fires once.
+    const next = await writeReviewEntry(box.inbox, { id: item.id, kind: 'approve', text: 'ship it' })
+    const nextIndex = next.item.review.length - 1
+    const nextName = `${item.id}-${nextIndex}-approve.json`
+    await writeFile(join(dir, nextName), `${JSON.stringify({
+      id: item.id,
+      index: nextIndex,
+      kind: 'approve',
+      text: 'ship it',
+      at: next.item.review[nextIndex].at,
+      repo: item.repo,
+      pr: item.pr,
+    })}\n`)
+    const failing = await drainReviewNotices({
+      root: dataRoot,
+      inboxRoot: box.inbox,
+      deliver: async () => { throw new Error('hook records unwritable') },
+    })
+    assert.equal(failing.failed, 1, 'a failed approve delivery is counted')
+    await readFile(join(dir, nextName), 'utf8')
+    const retried = await drainReviewNotices({ root: dataRoot, inboxRoot: box.inbox })
+    assert.equal(retried.delivered, 1, 'the retained approve credential is retried')
+    await readFile(join(dir, 'consumed', nextName), 'utf8')
+    const after = await readFile(records, 'utf8')
+    assert.equal(after.split('\n').filter(line => line.includes('"event":"inbox.approved"')).length, 2, 'the retry adds exactly one more record')
+  } finally {
+    if (savedHome === undefined) delete process.env.WHEELCHAIR_AGENT_HOME
+    else process.env.WHEELCHAIR_AGENT_HOME = savedHome
   }
 }
 
@@ -631,6 +806,8 @@ try {
   await testRepeatedIssueDoesNotStack()
   await testLegacyPrTimeFilter()
   await testFilters()
+  await testSplitWriteDeliverAndCredentialDrain()
+  await testApproveCredentialDrain()
   await testRootProviderPerRequest()
   process.stdout.write('ok\n')
 } catch (error) {

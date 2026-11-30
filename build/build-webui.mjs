@@ -44,6 +44,7 @@ const ORDER = [
   'hooks-view',
   'projects',
   'panel',
+  'rust-panel',
   'entry',
 ]
 

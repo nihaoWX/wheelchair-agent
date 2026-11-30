@@ -5,6 +5,7 @@
 //! The only writes are one settings save and one review entry.
 
 pub mod auth;
+mod credential;
 pub mod hooks;
 pub mod inbox;
 pub mod pages;
@@ -82,13 +83,9 @@ fn html_response(status: StatusCode, label: &str, markup: Markup) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     response.headers_mut().insert(
-        axum::http::header::X_FRAME_OPTIONS,
-        HeaderValue::from_static("DENY"),
-    );
-    response.headers_mut().insert(
         axum::http::header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+            "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:*; base-uri 'none'; form-action 'self'",
         ),
     );
     response
@@ -155,7 +152,7 @@ async fn item_page(
         Ok(Some(item)) => html_response(
             StatusCode::OK,
             &format!("GET /items/{id}"),
-            render::item_page(&item),
+            render::item_page(&item, &state.data_root),
         ),
         Ok(None) => html_response(
             StatusCode::NOT_FOUND,
@@ -174,7 +171,7 @@ async fn item_body(
         Ok(Some(item)) => html_response(
             StatusCode::OK,
             &format!("GET /items/{id}/body"),
-            render::item_body(&item),
+            render::item_body(&item, &state.data_root),
         ),
         Ok(None) => (
             StatusCode::NOT_FOUND,
@@ -287,10 +284,32 @@ async fn review_submit(
     let kind = form.get("kind").map(String::as_str).unwrap_or_default();
     let note = form.get("note").map(String::as_str).unwrap_or_default();
     match review::append(&state.inbox_root, &id, kind, note) {
-        Ok(item) => {
+        Ok(written) => {
+            // Both decisions need a durable hand-off: issue delivers the one
+            // notice, approve fires `inbox.approved` and forwards. The file
+            // name is the idempotency key; a retry overwrites it.
+            let decided_kind = if kind.trim() == "approve" {
+                "approve"
+            } else {
+                "issue"
+            };
+            if let Err(message) = credential::write(
+                &state.data_root,
+                &written.item,
+                written.index,
+                decided_kind,
+                note.trim(),
+                &written.at,
+            ) {
+                return page_error(
+                    "审阅已保存，但投递没有排队",
+                    &format!("{message}。条目已写入；修复目录后重试会复用同一份审阅。"),
+                );
+            }
+            let item = written.item;
             if htmx {
                 let markup = html! {
-                    (render::full_card(&item))
+                    (render::full_card(&item, &state.data_root))
                     (render::card_oob(&item))
                 };
                 html_response(StatusCode::OK, "POST /items/{id}/review", markup)
@@ -342,13 +361,9 @@ fn static_asset(body: &'static str, content_type: HeaderValue) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     response.headers_mut().insert(
-        axum::http::header::X_FRAME_OPTIONS,
-        HeaderValue::from_static("DENY"),
-    );
-    response.headers_mut().insert(
         axum::http::header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+            "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:*; base-uri 'none'; form-action 'self'",
         ),
     );
     response

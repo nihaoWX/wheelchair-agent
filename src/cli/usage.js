@@ -155,7 +155,7 @@ reader actually resolves a path, not here.
 options:
   --json    print one JSON object for scripting`
 
-const PANEL_USAGE = `usage: wheelchair-agent panel [start|stop|status|sync] [--port <n>] [--foreground]
+const PANEL_USAGE = `usage: wheelchair-agent panel [start|stop|status|sync | ui start|stop|status] [--port <n>] [--foreground]
 
 The standalone wheelchair-agent panel is an instance of the shared "wca" dsh profile, running in tmux
 session "wca-panel" with the panel overlay (<data root>/deployments/panel.yml). The overlay disables
@@ -172,6 +172,8 @@ commands:
   status                       print the profile, drift, port, pid, URL and liveness
   sync                         align both profiles, the deployment registry and this overlay with
                                the install templates (same as "wheelchair-agent profiles sync")
+  ui start|stop|status         manage the Rust SSR panel (tmux "wca-panel-ui", settings "panel.uiPort",
+                               default 3086); status reports port, pid, token mode and HTTP
 
 options:
   --port <n>                   override this run's port (default: settings.json "panel.port", 3080)
