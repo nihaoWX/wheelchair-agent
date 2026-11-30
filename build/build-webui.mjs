@@ -8,14 +8,20 @@
  * of the normalized content and one combined digest.
  *
  * Usage:
- *   node build/build-webui.mjs            # regenerate webui/lib/client.js
- *   node build/build-webui.mjs --check    # verify it is current; non-zero when stale
- *   node build/build-webui.mjs --root DIR # operate on a copied tree (tests)
+ *   node build/build-webui.mjs              # regenerate and minify webui/lib/client.js
+ *   node build/build-webui.mjs --check      # verify it is current; non-zero when stale
+ *   node build/build-webui.mjs --root DIR   # operate on a copied tree (tests)
+ *   node build/build-webui.mjs --no-minify  # emit the readable concatenation (tests)
+ *
+ * The minification step lives in `build/minify-webui.mjs`; it removes whole-line comments,
+ * leading indentation, blank lines and trailing whitespace only, and leaves template literal
+ * bytes (the CSS) untouched. `--no-minify` exists so the equivalence test can compare both forms.
  */
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { minifyClientBundle } from './minify-webui.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = resolve(HERE, '..')
@@ -69,12 +75,13 @@ function sha256(text) {
 }
 
 function options(argv) {
-  const out = { check: false, root: REPO }
+  const out = { check: false, minify: true, root: REPO }
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--check') out.check = true
+    else if (argv[i] === '--no-minify') out.minify = false
     else if (argv[i] === '--root') out.root = resolve(argv[++i] ?? '')
     else if (argv[i] === '--help' || argv[i] === '-h') {
-      process.stdout.write('usage: node build/build-webui.mjs [--check] [--root DIR]\n')
+      process.stdout.write('usage: node build/build-webui.mjs [--check] [--root DIR] [--no-minify]\n')
       process.exit(0)
     } else {
       process.stderr.write(`build-webui: unknown option ${JSON.stringify(argv[i])}\n`)
@@ -84,7 +91,7 @@ function options(argv) {
   return out
 }
 
-const { check, root } = options(process.argv.slice(2))
+const { check, minify, root } = options(process.argv.slice(2))
 const sourceDir = join(root, 'webui', 'src')
 const artifact = join(root, 'webui', 'lib', 'client.js')
 
@@ -189,11 +196,20 @@ for (const body of bodies) {
   }
 }
 
-const generated = header + '\n' + PREFIX + bodies.map(body => body.text).join('') + SUFFIX
+const plain = header + '\n' + PREFIX + bodies.map(body => body.text).join('') + SUFFIX
+let generated = plain
+if (minify) {
+  try {
+    generated = minifyClientBundle(plain)
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error))
+  }
+}
 
 if (!check) {
   writeFileSync(artifact, generated)
-  process.stdout.write(`build-webui: wrote ${artifact.replace(`${root}/`, '')}\n`)
+  const minified = minify ? ` (minified from ${Buffer.byteLength(plain)} bytes)` : ''
+  process.stdout.write(`build-webui: wrote ${artifact.replace(`${root}/`, '')} — ${Buffer.byteLength(generated)} bytes${minified}\n`)
   process.exit(0)
 }
 
