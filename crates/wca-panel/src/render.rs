@@ -234,17 +234,16 @@ fn reviews(item: &Item, data_root: &Path) -> Markup {
                 div class="wca-reviews-title" { "审查意见 · " (item.review.len()) }
                 @for (index, review) in item.review.iter().enumerate() {
                     @let approved = review.kind.eq_ignore_ascii_case("approve");
-                    @let pending = !approved && crate::credential::pending(data_root, item, index, "issue");
+                    @let decided_kind = if approved { "approve" } else { "issue" };
+                    @let pending = crate::credential::pending(data_root, item, index, decided_kind);
                     div class="wca-review" {
                         div class="wca-review-head" {
                             span class="wca-tag" data-tone=(if approved { "success" } else { "danger" }) {
                                 @if approved { "批准" } @else { "意见" }
                             }
                             span class="wca-review-time" { (stamp_label(review.at.as_deref().unwrap_or(""))) }
-                            @if !approved {
-                                span class="wca-tag" data-tone=(if pending { "pending" } else { "success" }) {
-                                    @if pending { "待通知" } @else { "已通知" }
-                                }
+                            span class="wca-tag" data-tone=(if pending { "pending" } else { "success" }) {
+                                @if pending { "待投递" } @else { "已投递" }
                             }
                         }
                         @if !review.text.trim().is_empty() {

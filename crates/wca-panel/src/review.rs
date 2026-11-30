@@ -210,32 +210,30 @@ pub fn append(
             "收件箱记录的 review 不是数组".to_string(),
         ));
     };
-    // Repeating an identical issue comment is a retry, not a second review:
-    // reuse the last review (and its credential filename), matching the dsh
-    // `appendReview` idempotency contract. Approve deliberately appends.
-    let repeated = if kind == "issue" {
-        reviews.last().and_then(|last| {
-            let same_kind = last
-                .get("kind")
-                .and_then(Value::as_str)
-                .map(|value| !value.eq_ignore_ascii_case("approve"))
-                .unwrap_or(false);
-            let same_text = last.get("text").and_then(Value::as_str) == Some(note);
-            if same_kind && same_text {
-                Some((
-                    reviews.len().saturating_sub(1),
-                    last.get("at")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                ))
+    // Repeating an identical decision is a retry, not a second review: reuse
+    // the last entry (and its credential filename). This covers approve too,
+    // so a double-clicked approval fires `inbox.approved` and forwards once.
+    let repeated = reviews.last().and_then(|last| {
+        let last_kind = last.get("kind").and_then(Value::as_str).map(|value| {
+            if value.eq_ignore_ascii_case("approve") {
+                "approve"
             } else {
-                None
+                "issue"
             }
-        })
-    } else {
-        None
-    };
+        });
+        let same_text = last.get("text").and_then(Value::as_str) == Some(note);
+        if last_kind == Some(kind) && same_text {
+            Some((
+                reviews.len().saturating_sub(1),
+                last.get("at")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            ))
+        } else {
+            None
+        }
+    });
     let (index, at) = if let Some(existing) = repeated {
         existing
     } else {
@@ -301,6 +299,18 @@ mod tests {
         fs::write(dir.path().join("abc.json"), br#"{"id":"abc","review":[]}"#).expect("write");
         let first = append(dir.path(), "abc", "issue", "same").expect("first");
         let second = append(dir.path(), "abc", "issue", "same").expect("retry");
+        assert_eq!(first.index, 0);
+        assert_eq!(second.index, 0);
+        assert_eq!(first.at, second.at);
+        assert_eq!(second.item.review.len(), 1);
+    }
+
+    #[test]
+    fn repeating_an_identical_approval_reuses_the_same_review() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("abc.json"), br#"{"id":"abc","review":[]}"#).expect("write");
+        let first = append(dir.path(), "abc", "approve", "ok").expect("first");
+        let second = append(dir.path(), "abc", "approve", "ok").expect("retry");
         assert_eq!(first.index, 0);
         assert_eq!(second.index, 0);
         assert_eq!(first.at, second.at);

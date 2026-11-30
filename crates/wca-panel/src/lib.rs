@@ -285,20 +285,26 @@ async fn review_submit(
     let note = form.get("note").map(String::as_str).unwrap_or_default();
     match review::append(&state.inbox_root, &id, kind, note) {
         Ok(written) => {
-            if kind.trim() == "issue" {
-                if let Err(message) = credential::write(
-                    &state.data_root,
-                    &written.item,
-                    written.index,
-                    "issue",
-                    note.trim(),
-                    &written.at,
-                ) {
-                    return page_error(
-                        "审阅已保存，但通知没有排队",
-                        &format!("{message}。条目已写入；修复目录后重试会复用同一份审阅。"),
-                    );
-                }
+            // Both decisions need a durable hand-off: issue delivers the one
+            // notice, approve fires `inbox.approved` and forwards. The file
+            // name is the idempotency key; a retry overwrites it.
+            let decided_kind = if kind.trim() == "approve" {
+                "approve"
+            } else {
+                "issue"
+            };
+            if let Err(message) = credential::write(
+                &state.data_root,
+                &written.item,
+                written.index,
+                decided_kind,
+                note.trim(),
+                &written.at,
+            ) {
+                return page_error(
+                    "审阅已保存，但投递没有排队",
+                    &format!("{message}。条目已写入；修复目录后重试会复用同一份审阅。"),
+                );
             }
             let item = written.item;
             if htmx {
