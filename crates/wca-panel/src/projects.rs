@@ -29,7 +29,6 @@ pub struct WorkerView {
     pub state: &'static str,
     pub reason: Option<String>,
     pub deployment_url: Option<String>,
-    pub panel_url: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -263,7 +262,6 @@ pub fn load(data_root: &Path) -> ProjectsView {
                     Err(reason) => (None, None, "unavailable", Some(reason)),
                 },
             };
-            let panel_url = port.map(|port| format!("http://127.0.0.1:{port}/"));
             worker_views.push(WorkerView {
                 project: project.clone(),
                 path: path.to_string_lossy().into_owned(),
@@ -273,7 +271,6 @@ pub fn load(data_root: &Path) -> ProjectsView {
                 state,
                 reason,
                 deployment_url: deployment_url(&project),
-                panel_url,
             });
         }
         views.push(ProjectView {

@@ -325,14 +325,10 @@ fn worker(worker: &WorkerView) -> Markup {
             @if let Some(reason) = worker.reason.as_deref() {
                 p class="wca-setting-note" { (reason) }
             }
-            @if worker.deployment_url.is_some() || worker.panel_url.is_some() {
-                div class="wca-project-jump" {
-                    @if let Some(url) = worker.deployment_url.as_deref() {
-                        a href=(url) target="_blank" rel="noopener noreferrer" { "打开该部署" }
-                    }
-                    @if let Some(url) = worker.panel_url.as_deref() {
-                        @if worker.deployment_url.is_some() { " · " }
-                        a href=(url) target="_blank" rel="noopener noreferrer" { "打开面板" }
+            @if worker.state == "ok" {
+                @if let Some(url) = worker.deployment_url.as_deref() {
+                    p class="wca-project-jump" {
+                        a href=(url) target="_blank" rel="noopener noreferrer" { "打开该部署的完整 UI" }
                     }
                 }
             }
