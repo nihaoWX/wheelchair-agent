@@ -1,0 +1,30 @@
+[package]
+name = "wca-panel"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "wheelchair-agent-panel"
+path = "src/main.rs"
+
+[lib]
+name = "wca_panel"
+path = "src/lib.rs"
+
+[dependencies]
+axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+getrandom = "0.2"
+hex = "0.4"
+maud = "0.27"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+tower-http = { version = "0.6", features = ["compression-gzip"] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -1,0 +1,137 @@
+/*
+ * Standalone fallback for the host tokens that assets/panel.css consumes.
+ *
+ * The panel is a separate process from the dsh webui, so it cannot inherit the
+ * host's :root variables. This file mirrors the dsh light theme and adds the
+ * dark overrides under prefers-color-scheme. panel.css itself stays byte-for-byte
+ * identical to the webui source; only this token sheet and the tiny reset /
+ * htmx-detail glue below are panel-local.
+ */
+
+:root {
+	color-scheme: light dark;
+
+	--dsw-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Helvetica, Arial, sans-serif;
+	--ds-font-family-code: "SF Mono", "JetBrains Mono", "Fira Code", Consolas, "Liberation Mono", Menlo, Courier, "PingFang SC", "Microsoft YaHei";
+	--dsw-font-markdown-base: 14px / 24px var(--dsw-font-family);
+	--dsw-font-markdown-base-strong: 600 14px / 24px var(--dsw-font-family);
+	--dsw-font-markdown-code: 12px / 19px var(--ds-font-family-code);
+	--dsw-font-markdown-code-block-small: 11px / 16px var(--ds-font-family-code);
+	--dsw-font-markdown-h1: 700 21px / 30px var(--dsw-font-family);
+	--dsw-font-markdown-h2: 700 19px / 28px var(--dsw-font-family);
+	--dsw-font-markdown-h3: 700 18px / 26px var(--dsw-font-family);
+	--dsw-font-markdown-h4: 600 14px / 24px var(--dsw-font-family);
+	--dsw-font-markdown-table: 13px / 22px var(--dsw-font-family);
+	--dsw-font-markdown-table-head: 500 13px / 22px var(--dsw-font-family);
+
+	--dsw-radius-sm: 8px;
+	--dsw-radius-md: 12px;
+	--dsw-radius-lg: 16px;
+
+	--dsw-focus-ring-color: rgb(65 118 230 / 45%);
+	--dsw-focus-ring-width: 2px;
+
+	--dsw-alias-bg-base: #fff;
+	--dsw-alias-bg-layer-1: #fff;
+	--dsw-alias-bg-layer-3: #fff;
+	--dsw-alias-bg-module-platform: #f5f6f7;
+	--dsw-alias-border-l1: #0000000a;
+	--dsw-alias-border-l2: #0000001a;
+	--dsw-alias-border-l3: #0000001f;
+	--dsw-alias-border-l4: #00000029;
+	--dsw-alias-button-primary-fill: #0f1115;
+	--dsw-alias-button-primary-hover: #43454a;
+	--dsw-alias-interactive-bg-hover: #2631480f;
+	--dsw-alias-label-caption: #adb2b8;
+	--dsw-alias-label-dimmed: #e1e5ee;
+	--dsw-alias-label-primary: #0f1115;
+	--dsw-alias-label-primary-foreground: #fff;
+	--dsw-alias-label-secondary: #61666b;
+	--dsw-alias-label-tertiary: #81858c;
+	--dsw-alias-link: #4176e6;
+	--dsw-alias-markdown-code-block: #f9fafb;
+	--dsw-alias-markdown-inline-code: #fafafa;
+	--dsw-alias-state-business-primary: #4176e6;
+	--dsw-alias-state-error-primary: #ec1313;
+	--dsw-alias-state-success-primary: #22c55e;
+	--dsw-alias-state-warn-primary: #f59e0b;
+}
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--dsw-focus-ring-color: rgb(122 170 255 / 55%);
+		--dsw-alias-bg-base: #151517;
+		--dsw-alias-bg-layer-1: #232324;
+		--dsw-alias-bg-layer-3: #353638;
+		--dsw-alias-bg-module-platform: #353638;
+		--dsw-alias-border-l1: #ffffff0f;
+		--dsw-alias-border-l2: #ffffff1f;
+		--dsw-alias-border-l3: #ffffff29;
+		--dsw-alias-border-l4: #fff3;
+		--dsw-alias-button-primary-fill: #f9fafb;
+		--dsw-alias-button-primary-hover: #ebeef2;
+		--dsw-alias-interactive-bg-hover: #ffffff14;
+		--dsw-alias-label-caption: #81858c;
+		--dsw-alias-label-dimmed: #43454a;
+		--dsw-alias-label-primary: #f9fafb;
+		--dsw-alias-label-primary-foreground: #0f1115;
+		--dsw-alias-label-secondary: #cfd3d6;
+		--dsw-alias-label-tertiary: #adb2b8;
+		--dsw-alias-link: #7aaaff;
+		--dsw-alias-markdown-code-block: #1b1b1c;
+		--dsw-alias-markdown-inline-code: #292929;
+		--dsw-alias-state-business-primary: #7aaaff;
+		--dsw-alias-state-error-primary: #f25a5a;
+		--dsw-alias-state-success-primary: #22c55e;
+		--dsw-alias-state-warn-primary: #f59e0b;
+	}
+}
+
+/* The host page normally supplies these resets; the standalone page needs them. */
+html,
+body {
+	height: 100%;
+	margin: 0;
+	padding: 0;
+}
+
+*,
+*::before,
+*::after {
+	box-sizing: border-box;
+}
+
+a {
+	color: var(--dsw-alias-link);
+	text-decoration: none;
+}
+
+a:hover {
+	text-decoration: underline;
+}
+
+body {
+	background: var(--dsw-alias-bg-base);
+	color: var(--dsw-alias-label-primary);
+	font-family: var(--dsw-font-family);
+	-webkit-font-smoothing: antialiased;
+}
+
+/* htmx detail surface: the old single-file bundle had no partial-load target. */
+#inbox-detail:empty {
+	display: none;
+}
+
+#inbox-detail {
+	margin: 4px 0;
+}
+
+.wca-letter-title a {
+	color: inherit;
+	text-decoration: none;
+}
+
+.wca-letter-title a:hover {
+	text-decoration: underline;
+	text-underline-offset: 3px;
+}
