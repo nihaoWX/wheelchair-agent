@@ -460,7 +460,7 @@ try {
     assert.equal(result.stdout.trim().split('\n').length, 1)
     const parsed = JSON.parse(result.stdout)
     assert.equal(parsed.version, INSTALL_STAMP_VERSION)
-    assert.deepEqual(Object.keys(parsed.components), ['preset', 'webui', 'bin', 'core'])
+    assert.deepEqual(Object.keys(parsed.components), ['preset', 'webui', 'bin', 'core', 'panel'])
     assert.equal(parsed.components.preset.digest, fingerprintComponents({ presetDir }).components.preset.digest)
   })
 
@@ -484,7 +484,20 @@ try {
     assert.equal(stamp.commit, 'abc123')
     assert.equal(stamp.targets.presetDir, '/opt/preset')
     assert.ok(!Number.isNaN(Date.parse(stamp.installedAt)), 'installedAt is an ISO timestamp')
-    assert.deepEqual(Object.keys(stamp.components), ['preset', 'webui', 'bin', 'core'])
+    assert.deepEqual(Object.keys(stamp.components), ['preset', 'webui', 'bin', 'core', 'panel'])
+  })
+
+  await check('readStamp accepts a legacy four-component stamp and compare reports panel added', async () => {
+    const legacy = JSON.parse(await readFile(stampFile, 'utf8'))
+    delete legacy.components.panel
+    const legacyFile = join(sandbox, 'legacy-stamp.json')
+    await writeFile(legacyFile, `${JSON.stringify(legacy)}\n`, { mode: 0o644 })
+    const read = readStamp(legacyFile)
+    assert.notEqual(read, null)
+    assert.equal(read.commit, 'abc123')
+    const comparison = compareFingerprints(read, readStamp(stampFile))
+    assert.equal(comparison.same, false)
+    assert.deepEqual(comparison.changes.map(change => change.component), ['panel'])
   })
 
   await check('cli: verify exits 0 when everything matches, comments included', async () => {

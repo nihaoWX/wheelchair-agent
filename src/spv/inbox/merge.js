@@ -57,7 +57,8 @@ function describeInstallChanges(pending) {
     const sample = names.slice(0, 3).join(', ')
     const more = names.length > 3 ? `, +${names.length - 3} more` : ''
     const noun = change.count === 1 ? 'file' : 'files'
-    parts.push(`${change.component} (${change.count} ${noun}: ${sample}${more})`)
+    const label = change.component === 'panel' ? 'the panel binary' : change.component === 'core' ? 'the core binary' : change.component
+    parts.push(`${label} (${change.count} ${noun}: ${sample}${more})`)
   }
   return parts.join('; ')
 }
