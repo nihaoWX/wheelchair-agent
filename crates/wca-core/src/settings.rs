@@ -198,6 +198,17 @@ const SPECS: &[Spec] = &[
         label_zh: "服务启动时自动回收",
         label_en: "Reclaim at mount",
     },
+    Spec {
+        key: "panel.uiPort",
+        kind: Kind::Integer,
+        default: Default::Integer(3086),
+        env: None,
+        min: Some(1),
+        max: Some(65535),
+        options: None,
+        label_zh: "Rust 面板端口",
+        label_en: "Rust panel port",
+    },
 ];
 
 fn spec_for(key: &str) -> Option<&'static Spec> {
@@ -994,6 +1005,7 @@ mod tests {
                 "work.keep",
                 "work.keepDays",
                 "work.sweepOnMount",
+                "panel.uiPort",
             ]
         );
         assert_eq!(default_value(&SPECS[0]), json("3080"));
@@ -1003,6 +1015,7 @@ mod tests {
         assert_eq!(default_value(&SPECS[4]), json("60"));
         assert_eq!(default_value(&SPECS[9]), json("0"));
         assert_eq!(default_value(&SPECS[11]), json("true"));
+        assert_eq!(default_value(&SPECS[12]), json("3086"));
     }
 
     #[test]
@@ -1031,13 +1044,13 @@ mod tests {
         assert_eq!(
             data["values"],
             json(
-                "{\"panel.port\":3080,\"spv.surface\":\"tui\",\"spv.webPort\":3081,\"webui.style\":\"fluid\",\"inbox.intervalSeconds\":60,\"merge.installRepo\":\"wheelchair-agent\",\"merge.autoMerge\":false,\"injection.intervalMs\":1000,\"injection.maxBodyChars\":12000,\"work.keep\":0,\"work.keepDays\":0,\"work.sweepOnMount\":true}"
+                "{\"panel.port\":3080,\"spv.surface\":\"tui\",\"spv.webPort\":3081,\"webui.style\":\"fluid\",\"inbox.intervalSeconds\":60,\"merge.installRepo\":\"wheelchair-agent\",\"merge.autoMerge\":false,\"injection.intervalMs\":1000,\"injection.maxBodyChars\":12000,\"work.keep\":0,\"work.keepDays\":0,\"work.sweepOnMount\":true,\"panel.uiPort\":3086}"
             )
         );
         assert_eq!(
             data["filled"],
             json(
-                "[\"panel.port\",\"spv.surface\",\"spv.webPort\",\"webui.style\",\"inbox.intervalSeconds\",\"merge.installRepo\",\"merge.autoMerge\",\"injection.intervalMs\",\"injection.maxBodyChars\",\"work.keep\",\"work.keepDays\",\"work.sweepOnMount\"]"
+                "[\"panel.port\",\"spv.surface\",\"spv.webPort\",\"webui.style\",\"inbox.intervalSeconds\",\"merge.installRepo\",\"merge.autoMerge\",\"injection.intervalMs\",\"injection.maxBodyChars\",\"work.keep\",\"work.keepDays\",\"work.sweepOnMount\",\"panel.uiPort\"]"
             )
         );
     }
@@ -1166,7 +1179,7 @@ mod tests {
         assert_eq!(
             data["fill"]["filled"],
             json(
-                "[\"panel.port\",\"spv.surface\",\"spv.webPort\",\"webui.style\",\"inbox.intervalSeconds\",\"merge.installRepo\",\"merge.autoMerge\",\"injection.intervalMs\",\"injection.maxBodyChars\",\"work.keepDays\",\"work.sweepOnMount\"]"
+                "[\"panel.port\",\"spv.surface\",\"spv.webPort\",\"webui.style\",\"inbox.intervalSeconds\",\"merge.installRepo\",\"merge.autoMerge\",\"injection.intervalMs\",\"injection.maxBodyChars\",\"work.keepDays\",\"work.sweepOnMount\",\"panel.uiPort\"]"
             )
         );
         assert_eq!(data["values"], json("{\"work.keep\":3}"));
@@ -1246,7 +1259,7 @@ mod tests {
         assert_eq!(
             data["filled"],
             json(
-                "[\"panel.port\",\"spv.surface\",\"spv.webPort\",\"inbox.intervalSeconds\",\"merge.installRepo\",\"merge.autoMerge\",\"injection.intervalMs\",\"injection.maxBodyChars\",\"work.sweepOnMount\"]"
+                "[\"panel.port\",\"spv.surface\",\"spv.webPort\",\"inbox.intervalSeconds\",\"merge.installRepo\",\"merge.autoMerge\",\"injection.intervalMs\",\"injection.maxBodyChars\",\"work.sweepOnMount\",\"panel.uiPort\"]"
             )
         );
     }

@@ -262,6 +262,11 @@ async fn auth_redirect_ssr_assets_and_htmx_partial() {
         .to_str()
         .unwrap()
         .starts_with("text/html"));
+    assert!(response.headers().get("x-frame-options").is_none());
+    assert!(response.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .contains("frame-ancestors 'self' http://127.0.0.1:*"));
     let html = response.text().await.unwrap();
     assert!(html.contains("wheelchair-agent"));
     assert!(html.contains("Fix &lt;b&gt;HTML&lt;/b&gt; escaping"));
@@ -476,6 +481,35 @@ async fn step2_pages_save_and_review() {
     let reviews = item["review"].as_array().unwrap();
     assert_eq!(reviews.last().unwrap()["kind"], "approve");
     assert_eq!(reviews.last().unwrap()["text"], "ship it");
+
+    let issued = client
+        .post(format!("{base}/items/nihaoWX-wheelchair-agent-7/review"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("x-wca-request", "1")
+        .header("HX-Request", "true")
+        .form(&[("kind", "issue"), ("note", "Please add a regression test.")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issued.status(), StatusCode::OK);
+    let issued = issued.text().await.unwrap();
+    assert!(
+        issued.contains("待通知"),
+        "the item page reports the pending credential"
+    );
+    let credential: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(
+            dir.path()
+                .join("records/review-notices/nihaoWX-wheelchair-agent-7-2-issue.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(credential["id"], "nihaoWX-wheelchair-agent-7");
+    assert_eq!(credential["index"], 2);
+    assert_eq!(credential["kind"], "issue");
+    assert_eq!(credential["text"], "Please add a regression test.");
+    assert_eq!(credential["pr"], 7);
 
     let empty = client
         .post(format!("{base}/items/nihaoWX-wheelchair-agent-7/review"))

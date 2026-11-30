@@ -140,8 +140,21 @@ fn parse_kind(kind: &str) -> Result<&'static str, ReviewError> {
     }
 }
 
+/// One appended review and where it sits in the item's review array.
+#[derive(Debug)]
+pub struct WrittenReview {
+    pub item: Item,
+    pub index: usize,
+    pub at: String,
+}
+
 /// Append one review entry and return the refreshed item.
-pub fn append(inbox_root: &Path, id: &str, kind: &str, note: &str) -> Result<Item, ReviewError> {
+pub fn append(
+    inbox_root: &Path,
+    id: &str,
+    kind: &str,
+    note: &str,
+) -> Result<WrittenReview, ReviewError> {
     if !valid_id(id) {
         return Err(ReviewError::NotFound);
     }
@@ -197,19 +210,50 @@ pub fn append(inbox_root: &Path, id: &str, kind: &str, note: &str) -> Result<Ite
             "收件箱记录的 review 不是数组".to_string(),
         ));
     };
-    let mut entry = Map::new();
-    entry.insert(
-        "at".to_string(),
-        Value::String(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)),
-    );
-    entry.insert("kind".to_string(), Value::String(kind.to_string()));
-    entry.insert("text".to_string(), Value::String(note.to_string()));
-    reviews.push(Value::Object(entry));
-    write_json(&path, &Value::Object(object))
-        .map_err(|error| ReviewError::Io(format!("写入收件箱记录失败：{error}")))?;
-    read_item(inbox_root, id)
+    // Repeating an identical issue comment is a retry, not a second review:
+    // reuse the last review (and its credential filename), matching the dsh
+    // `appendReview` idempotency contract. Approve deliberately appends.
+    let repeated = if kind == "issue" {
+        reviews.last().and_then(|last| {
+            let same_kind = last
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(|value| !value.eq_ignore_ascii_case("approve"))
+                .unwrap_or(false);
+            let same_text = last.get("text").and_then(Value::as_str) == Some(note);
+            if same_kind && same_text {
+                Some((
+                    reviews.len().saturating_sub(1),
+                    last.get("at")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                ))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let (index, at) = if let Some(existing) = repeated {
+        existing
+    } else {
+        let index = reviews.len();
+        let at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let mut entry = Map::new();
+        entry.insert("at".to_string(), Value::String(at.clone()));
+        entry.insert("kind".to_string(), Value::String(kind.to_string()));
+        entry.insert("text".to_string(), Value::String(note.to_string()));
+        reviews.push(Value::Object(entry));
+        write_json(&path, &Value::Object(object))
+            .map_err(|error| ReviewError::Io(format!("写入收件箱记录失败：{error}")))?;
+        (index, at)
+    };
+    let item = read_item(inbox_root, id)
         .map_err(|error| ReviewError::Io(format!("读取收件箱记录失败：{error}")))?
-        .ok_or(ReviewError::NotFound)
+        .ok_or(ReviewError::NotFound)?;
+    Ok(WrittenReview { item, index, at })
 }
 
 #[cfg(test)]
@@ -240,7 +284,8 @@ mod tests {
             .expect("json"),
         )
         .expect("write");
-        let item = append(dir.path(), "abc", "issue", " needs a test ").expect("append");
+        let written = append(dir.path(), "abc", "issue", " needs a test ").expect("append");
+        let item = written.item;
         assert_eq!(item.review.len(), 2);
         assert_eq!(item.review[1].kind, "issue");
         assert_eq!(item.review[1].text, "needs a test");
@@ -248,6 +293,18 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("parse");
         assert_eq!(raw["unknown"]["keep"], true);
         assert_eq!(raw["review"][0]["body"], "old");
+    }
+
+    #[test]
+    fn repeating_an_identical_issue_reuses_the_same_review() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("abc.json"), br#"{"id":"abc","review":[]}"#).expect("write");
+        let first = append(dir.path(), "abc", "issue", "same").expect("first");
+        let second = append(dir.path(), "abc", "issue", "same").expect("retry");
+        assert_eq!(first.index, 0);
+        assert_eq!(second.index, 0);
+        assert_eq!(first.at, second.at);
+        assert_eq!(second.item.review.len(), 1);
     }
 
     #[test]

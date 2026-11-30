@@ -434,6 +434,7 @@ const EXPECTED_DEFAULTS = {
   'work.keep': 0,
   'work.keepDays': 0,
   'work.sweepOnMount': true,
+  'panel.uiPort': 3086,
 }
 
 function prItem(overrides = {}) {

@@ -23,7 +23,7 @@ pub const SETTINGS_FILE: &str = "settings.json";
 
 /// Display order and headings for the page. Keys come from `wca-core`.
 pub const GROUPS: &[(&str, &[&str])] = &[
-    ("面板", &["panel.port"]),
+    ("面板", &["panel.port", "panel.uiPort"]),
     ("外观", &["webui.style"]),
     ("SPV", &["spv.surface", "spv.webPort"]),
     ("收件箱", &["inbox.intervalSeconds"]),
@@ -623,9 +623,9 @@ mod tests {
             .iter()
             .flat_map(|(_, keys)| keys.iter().copied())
             .collect();
-        assert_eq!(keys.len(), 12);
+        assert_eq!(keys.len(), 13);
         assert_eq!(keys[0], "panel.port");
-        assert_eq!(keys[11], "work.sweepOnMount");
+        assert_eq!(keys[12], "work.sweepOnMount");
     }
 
     #[test]

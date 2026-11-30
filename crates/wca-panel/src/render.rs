@@ -5,6 +5,7 @@
 //! the tokens and the small htmx detail-container glue in `assets/tokens.css`.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use chrono::{DateTime, Local};
 use maud::{html, Markup, DOCTYPE};
@@ -226,19 +227,25 @@ pub fn card_oob(item: &Item) -> Markup {
     card_markup(item, true)
 }
 
-fn reviews(item: &Item) -> Markup {
+fn reviews(item: &Item, data_root: &Path) -> Markup {
     html! {
         @if !item.review.is_empty() {
             div class="wca-reviews" {
                 div class="wca-reviews-title" { "审查意见 · " (item.review.len()) }
-                @for review in &item.review {
+                @for (index, review) in item.review.iter().enumerate() {
                     @let approved = review.kind.eq_ignore_ascii_case("approve");
+                    @let pending = !approved && crate::credential::pending(data_root, item, index, "issue");
                     div class="wca-review" {
                         div class="wca-review-head" {
                             span class="wca-tag" data-tone=(if approved { "success" } else { "danger" }) {
                                 @if approved { "批准" } @else { "意见" }
                             }
                             span class="wca-review-time" { (stamp_label(review.at.as_deref().unwrap_or(""))) }
+                            @if !approved {
+                                span class="wca-tag" data-tone=(if pending { "pending" } else { "success" }) {
+                                    @if pending { "待通知" } @else { "已通知" }
+                                }
+                            }
                         }
                         @if !review.text.trim().is_empty() {
                             p class="wca-review-text" { (review.text) }
@@ -250,7 +257,7 @@ fn reviews(item: &Item) -> Markup {
     }
 }
 
-pub(crate) fn full_card(item: &Item) -> Markup {
+pub(crate) fn full_card(item: &Item, data_root: &Path) -> Markup {
     let status = item.status();
     let blocks = paragraphs(item.body.as_deref());
     html! {
@@ -303,7 +310,7 @@ pub(crate) fn full_card(item: &Item) -> Markup {
                         p { (block) }
                     }
                 }
-                (reviews(item))
+                (reviews(item, data_root))
             }
             div class="wca-letter-foot" {
                 a class="wca-open" href=(detail_href(item)) { "固定链接" }
@@ -387,7 +394,7 @@ pub fn index_page(items: &[Item], now: DateTime<Local>) -> Markup {
     })
 }
 
-pub fn item_page(item: &Item) -> Markup {
+pub fn item_page(item: &Item, data_root: &Path) -> Markup {
     document(html! {
         div class="wca-page" data-wca-style="fluid" {
             (nav("inbox"))
@@ -403,15 +410,15 @@ pub fn item_page(item: &Item) -> Markup {
                     }
                 }
                 div class="wca-feature-body" {
-                    (full_card(item))
+                    (full_card(item, data_root))
                 }
             }
         }
     })
 }
 
-pub fn item_body(item: &Item) -> Markup {
-    full_card(item)
+pub fn item_body(item: &Item, data_root: &Path) -> Markup {
+    full_card(item, data_root)
 }
 
 pub fn not_found_page() -> Markup {
@@ -493,7 +500,7 @@ mod tests {
             body: Some("<b>hello</b>".into()),
             ..Default::default()
         };
-        let markup = item_page(&item).into_string();
+        let markup = item_page(&item, Path::new("/tmp")).into_string();
         assert!(markup.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!markup.contains("<script>alert(1)</script>"));
         assert!(markup.contains("&lt;b&gt;hello&lt;/b&gt;"));

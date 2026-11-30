@@ -27,6 +27,8 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { appendReview, createInboxHandler, createSpvMessage, readItem, readItems, writeItem } from '../src/spv/inbox.js'
+import { deliverReviewEntry, writeReviewEntry } from '../src/spv/inbox/notices.js'
+import { drainReviewNotices } from '../src/spv/inbox/watcher.js'
 import { resolveSettings, saveSettings } from '../src/shared/settings.js'
 import { defineSpvTools } from '../src/spv/tools.js'
 
@@ -612,6 +614,74 @@ async function testHookAfterApprove() {
   }
 }
 
+
+/** The split write/deliver pair and the durable credential drain must stay idempotent. */
+async function testSplitWriteDeliverAndCredentialDrain() {
+  const box = await sandbox()
+  useQueue(box.queue)
+  const item = {
+    id: 'acme-alpha-1',
+    kind: 'pr',
+    title: 'Split review delivery',
+    state: 'OPEN',
+    repo: 'acme/alpha',
+    pr: 1,
+    url: 'https://github.com/acme/alpha/pull/1',
+    review: [],
+  }
+  await writeItem(box.inbox, item)
+  const written = await writeReviewEntry(box.inbox, {
+    id: item.id,
+    kind: 'issue',
+    text: 'The split must keep the same outbox shape.',
+  })
+  assert.equal(written.item.review.length, 1, 'writeReviewEntry appends exactly once')
+  assert.deepEqual(await jsonNames(join(box.queue, 'outbox')), [], 'writeReviewEntry alone sends nothing')
+
+  const dataRoot = join(box.base, 'data')
+  const dir = join(dataRoot, 'records', 'review-notices')
+  await mkdir(dir, { recursive: true })
+  const name = `${item.id}-0-issue.json`
+  const credential = {
+    id: item.id,
+    index: 0,
+    kind: 'issue',
+    text: 'The split must keep the same outbox shape.',
+    at: written.item.review[0].at,
+    repo: item.repo,
+    pr: item.pr,
+  }
+  await writeFile(join(dir, name), `${JSON.stringify(credential)}\n`)
+
+  const first = await drainReviewNotices({ root: dataRoot, inboxRoot: box.inbox })
+  assert.equal(first.delivered, 1, 'the credential is delivered')
+  assert.equal(first.failed, 0)
+  const outbox = await jsonNames(join(box.queue, 'outbox'))
+  assert.equal(outbox.length, 1, 'deliverReviewEntry writes exactly one notice')
+  await readFile(join(dir, 'consumed', name), 'utf8')
+  const second = await drainReviewNotices({ root: dataRoot, inboxRoot: box.inbox })
+  assert.equal(second.delivered, 0, 'a consumed credential is not replayed')
+  assert.equal((await jsonNames(join(box.queue, 'outbox'))).length, 1, 'the notice is not duplicated')
+
+  // A failed delivery keeps the credential, and the next drain retries it.
+  await writeFile(join(dir, name), `${JSON.stringify(credential)}\n`)
+  const failing = await drainReviewNotices({
+    root: dataRoot,
+    inboxRoot: box.inbox,
+    deliver: async () => { throw new Error('outbox down') },
+  })
+  assert.equal(failing.failed, 1, 'a failed delivery is counted')
+  await readFile(join(dir, name), 'utf8')
+  const retried = await drainReviewNotices({ root: dataRoot, inboxRoot: box.inbox })
+  assert.equal(retried.delivered, 1, 'the retained credential is retried')
+  assert.equal((await jsonNames(join(box.queue, 'outbox'))).length, 1, 'the retry reuses the same notice id')
+
+  const approve = await writeReviewEntry(box.inbox, { id: item.id, kind: 'approve', text: 'looks good' })
+  assert.equal(approve.item.review.length, 2)
+  await deliverReviewEntry(box.inbox, { id: item.id, kind: 'approve', text: 'looks good', index: 1 })
+  assert.equal((await jsonNames(join(box.queue, 'outbox'))).length, 1, 'approve never writes a notice')
+}
+
 // ------------------------------------------------------------------- main
 
 try {
@@ -631,6 +701,7 @@ try {
   await testRepeatedIssueDoesNotStack()
   await testLegacyPrTimeFilter()
   await testFilters()
+  await testSplitWriteDeliverAndCredentialDrain()
   await testRootProviderPerRequest()
   process.stdout.write('ok\n')
 } catch (error) {

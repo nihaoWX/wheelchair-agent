@@ -1,6 +1,11 @@
-import { existsSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, statSync } from 'node:fs'
+import { createConnection } from 'node:net'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 
-import { UsageError, load, DSH_HOME, STATE_DIR, DATA_ROOT } from './io.js'
+import { resolveSettings } from '../shared/settings.js'
+import { UsageError, load, DSH_HOME, STATE_DIR, DATA_ROOT, PRESET_DIR, ROOT } from './io.js'
 import { panelOverlayPath, panelArgs, runServiceManager } from './service.js'
 import { PANEL_USAGE } from './usage.js'
 
@@ -48,6 +53,7 @@ async function commandPanel(argv) {
   const panel = await load('src', 'spv', 'panel-instance.js')
   const profiles = await load('src', 'spv', 'profiles.js')
   let action = 'start'
+  let ui = false
   let foreground = false
   let port
   const words = []
@@ -70,12 +76,33 @@ async function commandPanel(argv) {
     } else if (word.startsWith('-')) throw new UsageError(`unknown panel option ${JSON.stringify(word)}`)
     else words.push(word)
   }
-  if (words.length > 1) throw new UsageError('panel takes one of start|stop|status|sync')
-  if (words[0] === 'stop') action = 'stop'
+  if (words.length > 2) throw new UsageError('panel takes one of start|stop|status|sync, or ui start|stop|status')
+  if (words[0] === 'ui') {
+    ui = true
+    action = words[1] ?? 'status'
+    if (!['start', 'stop', 'status'].includes(action)) {
+      throw new UsageError(`unknown panel ui command ${JSON.stringify(words[1])}`)
+    }
+  } else if (words[0] === 'stop') action = 'stop'
   else if (words[0] === 'status') action = 'status'
   else if (words[0] === 'sync') action = 'sync'
   else if (words[0] === 'start') action = 'start'
   else if (words[0] !== undefined) throw new UsageError(`unknown panel command ${JSON.stringify(words[0])}`)
+
+  if (ui) {
+    if (action === 'status') {
+      for (const line of await panelUiStatus({ port })) process.stdout.write(`${line}\n`)
+      process.exit(0)
+    }
+    if (action === 'stop') {
+      const result = panelUiStop()
+      process.stdout.write(`${result.message}\n`)
+      process.exit(result.ok ? 0 : 1)
+    }
+    const result = await panelUiStart({ port })
+    process.stdout.write(`${result.message}\n`)
+    process.exit(result.ok ? 0 : 1)
+  }
 
   if (action === 'sync') {
     const report = profiles.syncProfiles({ dshHome: DSH_HOME, dataRoot: DATA_ROOT, stateDir: STATE_DIR })
@@ -121,6 +148,145 @@ async function commandPanel(argv) {
     }))
   }
   process.exit(runServiceManager(await panelArgs('start', { port: chosen })))
+}
+
+
+const UI_SESSION = process.env.SPV_PANEL_UI_SESSION || 'wca-panel-ui'
+const UI_BINARY = 'wheelchair-agent-panel'
+
+/** The installable location first, then the paths a development checkout and a manual install use. */
+function uiBinary() {
+  const binDir = process.env.SPV_BIN_DIR || join(homedir(), '.local', 'bin')
+  for (const candidate of [
+    join(PRESET_DIR, 'bin', UI_BINARY),
+    join(binDir, UI_BINARY),
+    join(ROOT, 'target', 'release', UI_BINARY),
+    join(ROOT, 'target', 'debug', UI_BINARY),
+  ]) {
+    if (existsSync(candidate)) return candidate
+  }
+  return join(PRESET_DIR, 'bin', UI_BINARY)
+}
+
+function uiPort(override) {
+  if (override !== undefined) {
+    if (!Number.isInteger(override) || override < 1 || override > 65535) {
+      throw new UsageError(`invalid --port ${JSON.stringify(override)}`)
+    }
+    return override
+  }
+  const settings = resolveSettings()
+  const value = Number(settings.values['panel.uiPort'] ?? settings.effective['panel.uiPort'])
+  if (!Number.isInteger(value) || value < 1 || value > 65535) {
+    throw new UsageError('panel.uiPort must be an integer between 1 and 65535')
+  }
+  return value
+}
+
+function uiTmux(args) {
+  return execFileSync('tmux', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+}
+
+function uiRunning() {
+  try {
+    uiTmux(['has-session', '-t', UI_SESSION])
+    return true
+  } catch {
+    return false
+  }
+}
+
+function uiPid() {
+  try {
+    const pid = Number(uiTmux(['list-panes', '-t', UI_SESSION, '-F', '#{pane_pid}']).trim().split('\n')[0])
+    return Number.isInteger(pid) && pid > 0 ? pid : null
+  } catch {
+    return null
+  }
+}
+
+function uiPortOpen(port) {
+  return new Promise(resolve => {
+    const socket = createConnection({ host: '127.0.0.1', port })
+    const done = value => {
+      socket.destroy()
+      resolve(value)
+    }
+    socket.setTimeout(700)
+    socket.once('connect', () => done(true))
+    socket.once('timeout', () => done(false))
+    socket.once('error', () => done(false))
+  })
+}
+
+function uiPortOwner(port) {
+  try {
+    return execFileSync('lsof', ['-ti', `tcp:${port}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim().split('\n')[0] || null
+  } catch {
+    return null
+  }
+}
+
+export async function panelUiStart({ port: override } = {}) {
+  const port = uiPort(override)
+  const binary = uiBinary()
+  if (!existsSync(binary)) return { ok: false, message: `panel ui: binary missing at ${binary} (place wheelchair-agent-panel beside the core)` }
+  if (uiRunning()) return { ok: true, message: `panel ui: already running${uiPid() === null ? '' : ` (pid ${uiPid()})`}` }
+  if (await uiPortOpen(port)) {
+    const owner = uiPortOwner(port)
+    return { ok: false, message: `panel ui: port ${port} is already owned${owner === null ? '' : ` by pid ${owner}`}; stop that process (kill -INT ${owner ?? '<pid>'}) or set panel.uiPort in settings` }
+  }
+  try {
+    uiTmux(['new-session', '-d', '-s', UI_SESSION, binary, '--port', String(port), '--data-root', DATA_ROOT])
+  } catch (error) {
+    return { ok: false, message: `panel ui: could not start tmux session: ${error.message}` }
+  }
+  const pid = uiPid()
+  return { ok: true, message: `panel ui: started on http://127.0.0.1:${port}/${pid === null ? '' : ` (pid ${pid})`}` }
+}
+
+export function panelUiStop() {
+  if (!uiRunning()) return { ok: true, message: 'panel ui: not running' }
+  const pid = uiPid()
+  try {
+    uiTmux(['kill-session', '-t', UI_SESSION])
+  } catch (error) {
+    return { ok: false, message: `panel ui: could not stop tmux session: ${error.message}` }
+  }
+  return { ok: true, message: `panel ui: stopped${pid === null ? '' : ` (pid ${pid})`}` }
+}
+
+export async function panelUiStatus({ port: override } = {}) {
+  const port = uiPort(override)
+  const lines = [`panel ui: port ${port}`]
+  if (!uiRunning()) {
+    lines.push('panel ui: not running')
+    return lines
+  }
+  const pid = uiPid()
+  lines.push(`panel ui: pid ${pid ?? 'unknown'} (tmux ${UI_SESSION})`)
+  try {
+    const mode = statSync(join(DATA_ROOT, 'panel-token')).mode & 0o777
+    lines.push(`panel ui: token ${mode === 0o600 ? 'readable (0600)' : `mode 0${mode.toString(8)} (expected 0600)`}`)
+  } catch {
+    lines.push('panel ui: token missing')
+  }
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/`, { redirect: 'manual', signal: AbortSignal.timeout(2000) })
+    lines.push(`panel ui: check http ${response.status}`)
+  } catch {
+    lines.push('panel ui: check http unreachable')
+  }
+  return lines
+}
+
+/** The note-only line for service start/stop --all. */
+export async function panelUiAllLine(action) {
+  try {
+    return action === 'start' ? (await panelUiStart()).message : panelUiStop().message
+  } catch (error) {
+    return `panel ui: ${error.message}`
+  }
 }
 
 export { commandPanel }

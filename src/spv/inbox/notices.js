@@ -202,28 +202,8 @@ function fireHook(event, payload, eventId) {
   }
 }
 
-/**
- * 追加一条审查决定，返回 `{ item, task }`；`task` 恒为 `null`（保留字段以兼容旧调用方）。
- *
- * 两种决定（`kind`）：
- *   - `approve`：通过，评论**可选**，只写 review，不发消息；评论是操作者接受的理由，留给以后看。
- *   - `issue`：有问题，评论必填，写 review 后发**恰好一条** `notice` 到 spv outbox，交给 SPV 入口会话：
- *       pr          → thread `inbox-<pr>`，正文来自 `prIssue` 模板；
- *       spv_message → thread 是信件自己的 thread，正文来自 `spvObjection` 模板。
- *     两条路径都不派 worker 任务；SPV 收到后自己决定讨论还是派活。
- * 旧数据里的 `question` / `fix` 只在 UI 读取时归一成 `issue`，这里不再写入旧 kind。
- *
- * 同一个 item 上重复提交完全相同的 issue 评论时，复用最后一条 review 的 index 与 notice id，只覆盖
- * 那一个 outbox 文件，不再追加第二条 review/notice；这既让 HTTP 重试幂等，也让「review 已落盘但通知
- * 写失败」之后的重试仍能把通知补上。
- *
- * 整个 read → 校验 → append → write 都在该 item 的跨进程锁内；watcher 的 read-modify-write 也在同一把
- * 锁里，所以两边不会用陈旧读取覆盖对方的改动。
- *
- * 顺序是刻意的：thread、通知正文与评论先全部校验，再落盘，最后发消息。发消息失败时评论仍在，调用方
- * 拿到带原 item 的 502；校验失败则什么都不写，避免面板报错后重试又重复一条评论。
- */
-async function appendReview(root, { id, kind, text } = {}) {
+/** Validate the public review input once; returns the normalized fields. */
+function reviewInput({ id, kind, text } = {}) {
   const itemId = checkItemId(id)
   const reviewKind = String(kind ?? '').trim()
   if (reviewKind !== 'approve' && reviewKind !== 'issue') {
@@ -235,7 +215,146 @@ async function appendReview(root, { id, kind, text } = {}) {
   if (comment.length > REVIEW_LIMIT) {
     throw invalid(`text is ${comment.length} characters, over the ${REVIEW_LIMIT} limit.`)
   }
-  // 一次调用只解析一次设置：同一份评论派生出的通知正文用同一版模板，坏文件也只影响这一次读取。
+  return { itemId, reviewKind, approve, comment }
+}
+
+/** The index and write decision for a review against the item's current review array. */
+function reviewPosition(review, approve, comment) {
+  const last = review[review.length - 1]
+  const lastKind = String(last?.kind ?? '').trim().toLowerCase()
+  const repeated = !approve && last !== undefined && lastKind !== 'approve' && String(last?.text ?? '') === comment
+  return { repeated, reviewIndex: repeated ? review.length - 1 : review.length }
+}
+
+/** Validate and render the notification before anything is written (the old ordering). */
+function prepareIssue(item, itemId, comment, settings) {
+  if (kindOf(item) === 'spv_message') {
+    let thread
+    try {
+      thread = checkThread(item.thread)
+    } catch (error) {
+      throw invalid(
+        `inbox item ${JSON.stringify(itemId)} has no valid thread (thread: ${JSON.stringify(item.thread)}). ` +
+          `Cannot notify SPV: ${messageOf(error)} Nothing was saved.`,
+      )
+    }
+    const notice = noticeText(item, comment, settings)
+    if (String(notice).trim() === '') {
+      throw invalid(`inbox item ${JSON.stringify(itemId)} rendered an empty notice; nothing was saved.`)
+    }
+    return { thread, notice }
+  }
+  if (!Number.isInteger(item.pr) || item.pr <= 0) {
+    throw invalid(
+      `inbox item ${JSON.stringify(itemId)} has no valid PR number (pr: ${JSON.stringify(item.pr)}). ` +
+        'Nothing was saved; delete the item so the watcher recreates it, then retry.',
+    )
+  }
+  if (typeof item.repo !== 'string' || !REPO_PATTERN.test(item.repo)) {
+    throw invalid(
+      `inbox item ${JSON.stringify(itemId)} has no valid repo (repo: ${JSON.stringify(item.repo)}). ` +
+        'Nothing was saved; delete the item so the watcher recreates it, then retry.',
+    )
+  }
+  let thread
+  try {
+    thread = checkThread(`inbox-${item.pr}`)
+  } catch (error) {
+    throw invalid(`inbox item ${JSON.stringify(itemId)} cannot notify SPV: ${messageOf(error)} Nothing was saved.`)
+  }
+  const notice = prIssueText(item, comment, settings)
+  if (String(notice).trim() === '') {
+    throw invalid(`inbox item ${JSON.stringify(itemId)} rendered an empty notice; nothing was saved.`)
+  }
+  return { thread, notice }
+}
+
+async function deliverApprove({ item, comment, reviewIndex, at }) {
+  const target = forwardTarget(item)
+  if (target !== null) await forwardOrFail({ target, item, verdict: 'approve', comment, reviewedAt: at })
+  fireHook(
+    'inbox.approved',
+    {
+      itemId: item.id,
+      kind: kindOf(item),
+      ...(Number.isInteger(item.pr) ? { pr: item.pr } : {}),
+      ...(typeof item.repo === 'string' ? { repo: item.repo } : {}),
+      reviewIndex,
+      comment,
+      at,
+    },
+    `inbox.approved:${item.id}:${reviewIndex}`,
+  )
+}
+
+async function deliverIssue({ item, comment, reviewIndex, settings }) {
+  const target = forwardTarget(item)
+  if (target !== null) {
+    const reviewedAt = new Date().toISOString()
+    const messageId = await forwardOrFail({ target, item, verdict: 'issue', comment, reviewedAt })
+    fireHook(
+      'inbox.issue',
+      {
+        itemId: item.id,
+        kind: kindOf(item),
+        pr: item.pr,
+        repo: item.repo,
+        reviewIndex,
+        comment,
+        messageId,
+        thread: checkThread(`inbox-${item.pr}`),
+        at: reviewedAt,
+      },
+      `inbox.issue:${item.id}:${reviewIndex}`,
+    )
+    return
+  }
+
+  const { thread, notice } = prepareIssue(item, item.id, comment, settings)
+  const noticeAt = new Date().toISOString()
+  const messageId = `inbox-${item.id}-review-${reviewIndex}`
+  try {
+    await writeMessage(dirsOf(resolveRoot()), {
+      id: messageId,
+      source: 'spv',
+      thread,
+      kind: 'notice',
+      text: notice,
+      at: noticeAt,
+    })
+  } catch (error) {
+    const failure = new Error(
+      `the review was saved on "${item.id}", but could not be sent to the spv outbox: ${messageOf(error)}. ` +
+        `fix: check that the queue at ${resolveRoot()} exists (the superagent spv Source creates it) and retry; ` +
+        'the saved comment is not lost.',
+    )
+    failure.code = 'INBOX_DISPATCH'
+    failure.item = item
+    throw failure
+  }
+  fireHook(
+    'inbox.issue',
+    {
+      itemId: item.id,
+      kind: kindOf(item),
+      ...(Number.isInteger(item.pr) ? { pr: item.pr } : {}),
+      ...(typeof item.repo === 'string' ? { repo: item.repo } : {}),
+      reviewIndex,
+      comment,
+      messageId,
+      thread,
+      at: noticeAt,
+    },
+    `inbox.issue:${item.id}:${reviewIndex}`,
+  )
+}
+
+/**
+ * 追加一条审查决定，返回 `{ item, task }`；`task` 恒为 `null`（保留字段以兼容旧调用方）。
+ * 写入与投递共用同一把锁；`writeReviewEntry` 只写条目，`deliverReviewEntry` 只投递。
+ */
+async function reviewEntry(root, input, deliver) {
+  const { itemId, reviewKind, approve, comment } = reviewInput(input)
   const settings = readPanelSettings()
 
   return withItemLock(root, itemId, async () => {
@@ -244,149 +363,123 @@ async function appendReview(root, { id, kind, text } = {}) {
     if (item.id !== itemId) throw inconsistent(root, itemId, item)
 
     const review = Array.isArray(item.review) ? item.review : []
+    const { repeated, reviewIndex } = reviewPosition(review, approve, comment)
+    const prepared = approve ? null : prepareIssue(item, itemId, comment, settings)
+    const at = new Date().toISOString()
+
     if (approve) {
-      // 评论只记录：它不会发通知。空评论与旧行为一致，仍然允许。
-      const at = new Date().toISOString()
-      const reviewIndex = review.length
+      if (!deliver) {
+        item.review = [...review, { at, kind: 'approve', text: comment }]
+        await writeItem(root, item)
+        return { item, task: null }
+      }
       item.review = [...review, { at, kind: 'approve', text: comment }]
       await writeItem(root, item)
-      const target = forwardTarget(item)
-      if (target !== null) await forwardOrFail({ target, item, verdict: 'approve', comment, reviewedAt: at })
-      fireHook(
-        'inbox.approved',
-        {
-          itemId: item.id,
-          kind: kindOf(item),
-          ...(Number.isInteger(item.pr) ? { pr: item.pr } : {}),
-          ...(typeof item.repo === 'string' ? { repo: item.repo } : {}),
-          reviewIndex,
-          comment,
-          at,
-        },
-        `inbox.approved:${item.id}:${reviewIndex}`,
-      )
+      await deliverApprove({ item, comment, reviewIndex, at })
       return { item, task: null }
     }
 
-    // A PR owned by another deployment: forward the verdict into that deployment's queue instead of
-    // notifying this one. The owning side injects it as a result, so the review lands on the right ticket.
-    const target = forwardTarget(item)
-    if (target !== null) {
-      const last = review[review.length - 1]
-      const lastKind = String(last?.kind ?? '').trim().toLowerCase()
-      const repeated = last !== undefined && lastKind !== 'approve' && String(last?.text ?? '') === comment
-      const reviewIndex = repeated ? review.length - 1 : review.length
-      if (!repeated) {
-        item.review = [...review, { at: new Date().toISOString(), kind: 'issue', text: comment }]
-        await writeItem(root, item)
-      }
-      const reviewedAt = new Date().toISOString()
-      const messageId = await forwardOrFail({ target, item, verdict: 'issue', comment, reviewedAt })
-      fireHook(
-        'inbox.issue',
-        {
-          itemId: item.id,
-          kind: kindOf(item),
-          pr: item.pr,
-          repo: item.repo,
-          reviewIndex,
-          comment,
-          messageId,
-          thread: checkThread(`inbox-${item.pr}`),
-          at: reviewedAt,
-        },
-        `inbox.issue:${item.id}:${reviewIndex}`,
-      )
-      return { item, task: null }
-    }
-
-    let thread
-    let notice
-    if (kindOf(item) === 'spv_message') {
-      try {
-        thread = checkThread(item.thread)
-      } catch (error) {
-        throw invalid(
-          `inbox item ${JSON.stringify(itemId)} has no valid thread (thread: ${JSON.stringify(item.thread)}). ` +
-            `Cannot notify SPV: ${messageOf(error)} Nothing was saved.`,
-        )
-      }
-      notice = noticeText(item, comment, settings)
-    } else {
-      if (!Number.isInteger(item.pr) || item.pr <= 0) {
-        throw invalid(
-          `inbox item ${JSON.stringify(itemId)} has no valid PR number (pr: ${JSON.stringify(item.pr)}). ` +
-            'Nothing was saved; delete the item so the watcher recreates it, then retry.',
-        )
-      }
-      if (typeof item.repo !== 'string' || !REPO_PATTERN.test(item.repo)) {
-        throw invalid(
-          `inbox item ${JSON.stringify(itemId)} has no valid repo (repo: ${JSON.stringify(item.repo)}). ` +
-            'Nothing was saved; delete the item so the watcher recreates it, then retry.',
-        )
-      }
-      try {
-        thread = checkThread(`inbox-${item.pr}`)
-      } catch (error) {
-        throw invalid(
-          `inbox item ${JSON.stringify(itemId)} cannot notify SPV: ${messageOf(error)} Nothing was saved.`,
-        )
-      }
-      notice = prIssueText(item, comment, settings)
-    }
-    if (String(notice).trim() === '') {
-      throw invalid(`inbox item ${JSON.stringify(itemId)} rendered an empty notice; nothing was saved.`)
-    }
-
-    const last = review[review.length - 1]
-    const lastKind = String(last?.kind ?? '').trim().toLowerCase()
-    const repeated = last !== undefined && lastKind !== 'approve' && String(last?.text ?? '') === comment
-    const reviewIndex = repeated ? review.length - 1 : review.length
-    const messageId = `inbox-${itemId}-review-${reviewIndex}`
     if (!repeated) {
-      item.review = [...review, { at: new Date().toISOString(), kind: 'issue', text: comment }]
+      item.review = [...review, { at, kind: 'issue', text: comment }]
       await writeItem(root, item)
     }
-
-    const noticeAt = new Date().toISOString()
-    try {
-      await writeMessage(dirsOf(resolveRoot()), {
-        id: messageId,
-        source: 'spv',
-        thread,
-        kind: 'notice',
-        text: notice,
-        at: noticeAt,
-      })
-    } catch (error) {
-      const failure = new Error(
-        `the review was saved on "${item.id}", but could not be sent to the spv outbox: ${messageOf(error)}. ` +
-          `fix: check that the queue at ${resolveRoot()} exists (the superagent spv Source creates it) and retry; ` +
-          'the saved comment is not lost.',
-      )
-      failure.code = 'INBOX_DISPATCH'
-      failure.item = item
-      throw failure
+    if (deliver) {
+      if (prepared !== null) {
+        // prepareIssue already rendered and validated this exact item/comment; reuse the text.
+        const target = forwardTarget(item)
+        if (target !== null) {
+          const reviewedAt = new Date().toISOString()
+          const messageId = await forwardOrFail({ target, item, verdict: 'issue', comment, reviewedAt })
+          fireHook(
+            'inbox.issue',
+            {
+              itemId: item.id,
+              kind: kindOf(item),
+              pr: item.pr,
+              repo: item.repo,
+              reviewIndex,
+              comment,
+              messageId,
+              thread: checkThread(`inbox-${item.pr}`),
+              at: reviewedAt,
+            },
+            `inbox.issue:${item.id}:${reviewIndex}`,
+          )
+        } else {
+          const { thread, notice } = prepared
+          const noticeAt = new Date().toISOString()
+          const messageId = `inbox-${item.id}-review-${reviewIndex}`
+          try {
+            await writeMessage(dirsOf(resolveRoot()), {
+              id: messageId,
+              source: 'spv',
+              thread,
+              kind: 'notice',
+              text: notice,
+              at: noticeAt,
+            })
+          } catch (error) {
+            const failure = new Error(
+              `the review was saved on "${item.id}", but could not be sent to the spv outbox: ${messageOf(error)}. ` +
+                `fix: check that the queue at ${resolveRoot()} exists (the superagent spv Source creates it) and retry; ` +
+                'the saved comment is not lost.',
+            )
+            failure.code = 'INBOX_DISPATCH'
+            failure.item = item
+            throw failure
+          }
+          fireHook(
+            'inbox.issue',
+            {
+              itemId: item.id,
+              kind: kindOf(item),
+              ...(Number.isInteger(item.pr) ? { pr: item.pr } : {}),
+              ...(typeof item.repo === 'string' ? { repo: item.repo } : {}),
+              reviewIndex,
+              comment,
+              messageId,
+              thread,
+              at: noticeAt,
+            },
+            `inbox.issue:${item.id}:${reviewIndex}`,
+          )
+        }
+      }
     }
-    fireHook(
-      'inbox.issue',
-      {
-        itemId: item.id,
-        kind: kindOf(item),
-        ...(Number.isInteger(item.pr) ? { pr: item.pr } : {}),
-        ...(typeof item.repo === 'string' ? { repo: item.repo } : {}),
-        reviewIndex,
-        comment,
-        messageId,
-        thread,
-        at: noticeAt,
-      },
-      // Namespaced by event, NOT the notice's message id: the queue reader maps that same message to
-      // ticket.attention and the cursor is global, so using it here would swallow the queue occurrence.
-      `inbox.issue:${item.id}:${reviewIndex}`,
-    )
     return { item, task: null }
   })
 }
 
-export { appendReview, fireHook, readPanelSettings }
+/** Write the review entry only; delivery is left to `deliverReviewEntry` (the Rust-credential path). */
+async function writeReviewEntry(root, input) {
+  return reviewEntry(root, input, false)
+}
+
+/** Deliver an already-written review entry without appending another one. */
+async function deliverReviewEntry(root, { id, kind, text, index } = {}) {
+  const { itemId, reviewKind, approve, comment } = reviewInput({ id, kind, text })
+  const settings = readPanelSettings()
+  return withItemLock(root, itemId, async () => {
+    const item = await readItem(root, itemId)
+    if (item === undefined) throw notFound(itemId, root)
+    if (item.id !== itemId) throw inconsistent(root, itemId, item)
+    const review = Array.isArray(item.review) ? item.review : []
+    const at = Number.isInteger(index) ? index : review.length - 1
+    const entry = review[at]
+    if (entry === undefined || String(entry.kind ?? '').trim().toLowerCase() !== reviewKind || String(entry.text ?? '') !== comment) {
+      throw invalid(`review entry ${at} on inbox item ${JSON.stringify(itemId)} does not match the delivery request.`)
+    }
+    if (approve) {
+      await deliverApprove({ item, comment, reviewIndex: at, at: String(entry.at ?? '') })
+    } else {
+      await deliverIssue({ item, comment, reviewIndex: at, settings })
+    }
+    return { item, task: null }
+  })
+}
+
+async function appendReview(root, input) {
+  return reviewEntry(root, input, true)
+}
+
+export { appendReview, deliverReviewEntry, fireHook, readPanelSettings, writeReviewEntry }
