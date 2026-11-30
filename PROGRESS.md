@@ -7,7 +7,8 @@
 - **三份自建 dsh profile**：`wca` / `wca-spv-tui` / `wca-spv-web`；`profiles sync|check` 渲染与校验，
   数据根按 `--home` 隔离（默认 `~/.wheelchair-agent`）。
 - **面板** `webui` 是独立插件包，浏览器只加载**一个** `webui/lib/client.js`；真源已拆到 `webui/src/`（18 模块），
-  由 `build/build-webui.mjs` 生成并自证（`GENERATED` 头 + 逐源 sha256 + `--check`）。
+  由 `build/build-webui.mjs` 生成、自证（`GENERATED` 头 + 逐源 sha256 + `--check`）并在生成时压缩到 184 KB
+  （`build/minify-webui.mjs`，模板字面量逐字节保留）。
 - **流程**：SPV preset 纯增量（普通 dsh 会话 + `spv_*`）；hooks 三个事件 + 两个 `ticket.delivered` 内建效果
   （归档、自动合并）；inbox 轮询部署上的 PR；重启链固定五步（guard → 停服务 → 停 SPV 链 → install → 起服务）。
 - **HARNESS**：`ARCHITECTURE.md` 只留定义与分册索引，细节在 `ARCHITECTURE/*.md` 与 `decisions/<主题>.md`；
@@ -15,6 +16,7 @@
 
 # Completed
 
+- `#89` 产物体积 233,863 → 184,179 B：生成时去独占行注释/缩进，模板（CSS）逐字节不动 + 190 KiB 守卫（`660b667`）
 - `#87` restart 五步顺序固化成 golden + `plan.js` 纯度断言 + 最后一条旧指针清理（`08dc4fd`）
 - `#88` `service detach`（`--all`/`--dry-run`/`--off`，用户级瞬时 unit + 私有 tmux socket）与重启链末步 `service open`（`444e98f`）
 - `#86` 决策册拆六册 + `PROGRESS.md` 压回快照 + G5 体量守卫（`a5074d9`）
@@ -43,8 +45,8 @@
 
 # In Progress
 
-- **下一次冷安装**：已装副本停在 `f8bd82c`，`#82`/`#83`/`#85` 都还没生效（步骤见 Next Steps）。
-- **本票 P5**：`PROGRESS.md` 与 `ARCHITECTURE/decisions.md` 瘦身；完成后没有待派的产品票。
+- **下一次冷安装**：已装副本停在 `2d9946e`，`#89` 的压缩产物还没进去（步骤见 Next Steps）。
+- 可维护性五批（P1–P5）已全部合并，没有在跑的产品票。
 
 # Known Issues
 

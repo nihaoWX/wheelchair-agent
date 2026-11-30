@@ -211,6 +211,7 @@ notice）、`--check` 只读地比"装进去的 == checkout"（过期 `exit 2`�
 3. **新增被 webui 侧 import 的文件，必须同步 `install.sh` 的两张拷贝表**（`render_into` 的 `src/` 清单与 `render_webui_into` 的 `pair` 表，约 475/565 行）。漏一行，装出来的面板就 `MODULE_NOT_FOUND`，而 `npm test` 察觉不到——`tests/test-install.sh` 是唯一会抓到它的地方。
 4. `grep -rn "runCore(\[" src/shared` **必须永远是 5 行**（`work-plan`/`queue-op`/`schema-check`/`settings`/`hooks`）。新开第六个跨进程入口要另开决定，不能顺手加。
 5. **`webui/lib/client.js` 是生成物**（`#83` 起）。真源是 `webui/src/` 的 18 个模块，拼装顺序写在 `build/build-webui.mjs` 的 `ORDER` 里；浏览器只认单文件（`window.__ModuleLoader__` 加载），所以 `npm test` / `install.sh --check` 都跑 `node build/build-webui.mjs --check`，产物首行带 `GENERATED` 与逐源 sha256。生成器只剥**两tab** 的 `export ` 与**行首无缩进**的单行 `import { … } from './x.js'`；任何残留 `import`/`export` 行会让构建**非零退出并点名 `webui/src/<文件>.js:<行号>`**（这条是 `#83` 打回时补的：一个 tab 的 `export` 曾经悄悄进了 bundle，落在 factory 函数体里等于浏览器语法错误、面板白屏，而所有检查全绿）。`import` 只能指向 `ORDER` 里**更早**的模块（反向引用是 TDZ 隐患）。
+6. **产物在生成时压缩**（`#89` 起，`build/minify-webui.mjs`）。只删三样：独占行的 `//` 注释、独占行的 `/* … */` 段、行首缩进与空行、行尾空白；**模板字面量逐字节保留**（`css-head.js`/`css-tail.js` 那 41 KB CSS 里有 `url(https://…)` 与 `/* */`，模板内的 `${…}` 表达式也一并不动），因此压缩器要跟踪字符串、正则与模板上下文。独占行开头的块注释如果**在带代码的那一行闭合**，构建直接报错点名行号而不是猜边界。别指望传输层：dsh 的静态服务**不 gzip**（带 `Accept-Encoding: gzip` 取回来字节数一样），也别想把 CSS 挪成独立文件——插件资产路由只服务 `<pkg>/client.js`（`…/package.json`、`…/lib/index.js` 都是 404）。所以想再瘦只能动内容（i18n、Markdown），那是另一件事。`--no-minify` 输出可读拼接体，供等价性测试比对；G3 另有产物上限 **190 KiB**（184,179 B 是压缩后基线），超了先分清是加了功能还是压缩器退化了。
 
 | 想加的东西 | 放哪 |
 |---|---|
