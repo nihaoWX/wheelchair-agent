@@ -18,12 +18,14 @@
 
 # Completed
 
+- `#97` 收件箱列表/卡片对齐原版：按天分组 + 104px 日期栏、四个状态段带计数 + Refresh、类型/仓库/时间
+  三类**服务端**过滤（含自定义区间）、`+N −M K files`、描述折叠并渲染 Markdown（零依赖、原始 HTML 转义、
+  只允许 http(s) 链接）（`b8081b4`）
 - `#96` `profiles` 把手工装的第三方插件当"用户的东西"而不是漂移：`check` 只在**模板行缺失/乱序**时报 problem，
   多出来的报 `note: … keeps N extra bundle(s) added by hand`（退出码不变）；`sync` 写回模板行 + extras，
   并保留用户加的 `package.json` 字段（`7aa92ad`）
-- `#95` 自托管 Hindsight：`scripts/install-hindsight.sh` + `docs/setup/hindsight.md`——镜像钉 `1.3.0`+digest、
-  `stop_grace_period: 75s`、`.env` 600、插件只进 `wca`/`wca-spv-tui`、`coding-agent.json` 由部署注册表推导并带
-  反向闸（覆盖 stateDir 或面板即拒绝写盘）（`b271534`）
+- `#95` 自托管 Hindsight：`install-hindsight.sh` + `docs/setup/hindsight.md`——镜像钉 `1.3.0`+digest、
+  `.env` 600、插件只进 `wca`/`wca-spv-tui`、`coding-agent.json` 由部署注册表推导并带反向闸（`b271534`）
 - `#94` 面板外壳回落原版：`head → nav` 顺序（tab 不再贴顶）、`data-wca-style` 从 `webui.style` 读、iframe 补
   `allow-popups`（外链能开）、项目页三端点并发（`/state` + `/overview` + `/tickets?state=working`）并列出在跑工单、
   文案进 `copy.rs` 的 zh/en 字典 + `?lang=`（`51c7670`）
@@ -62,9 +64,7 @@
 
 # In Progress
 
-- **下一次冷安装**：已装副本停在 `2d9946e`（步骤见 Next Steps）。
-- **面板对齐原版第二单**：外壳层已回落（`#94`），剩下列表与卡片（日期栏、Filters 行 + 三个下拉、
-  chip、`+N −M K files`、折叠描述、行内「通过」「有问题」）。
+- **下一次冷安装**：已装副本停在 `2d9946e`，`#89`–`#97` 全在等这一次（步骤见 Next Steps）。
 
 # Known Issues
 

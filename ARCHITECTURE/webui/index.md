@@ -367,3 +367,21 @@ survives a re-install unchanged.
 - 设置页（路由、设置文件、优先级、模板与预设）：`ARCHITECTURE/webui/settings.md`
 - 面板第三段「插口」：`ARCHITECTURE/webui/hooks.md`
 - 各次改动的截图证据：`ARCHITECTURE/webui/screenshots.md`
+
+## 收件箱的列表与卡片形态（`#97`）
+
+Rust 面板的收件箱已对齐 `44d1cf3^`（退休 JS 版）的形态，这是**行为契约**，改版时按它比对：
+
+- **按天分组**：外层 `.wca-days`，每天一个 `.wca-day`，左侧 `.wca-day-rail` 固定 `104px`
+  （`grid-template-columns: 104px minmax(0, 1fr)`），标签 "Dec 1, 2026" / "12月1日"，新日期在前。
+- **状态段 + 计数**：`All / Pending review / Issues / Approved` 四个链接带 `.wca-segment-count`，
+  计数按**全集**（不受当前 status 过滤影响），另有 `Refresh`。
+- **三类服务端过滤**：`.wca-filterbar` 的三个下拉 `kind`（PR / SPV decision）、`repo`、`time`
+  （All / Last 24 hours / Last 7 days / Custom range → 出现 `since`/`until` 日期输入）。
+  过滤全部在服务端做（URL 即真相，刷新后不变），非法值退回该过滤器的默认值而不是报错。
+- **卡片**：kind 图标 + `即 kind` 标签 + `repo #N` + 状态标签（Open/Merged）+ 右侧状态胶囊；
+  标题链到条目页；`+N −M K files`（**为 0 的分量不显示**）；`PR description` / `Decision note`
+  用 `<details>` 折叠；底部 `Approve` 与 `Flag issue`（内联表单，`hx-post` 局部替换）、右下 `Open PR`。
+- **Markdown**：`crates/wca-panel/src/markdown.rs` 是零依赖子集（标题/段落/强调/行内代码/围栏代码/列表/引用/
+  分隔线/链接），**原始 HTML 一律转义**、图片与表格不渲染、链接只允许 `http(s)` 且带
+  `rel="noopener noreferrer"`；深度上限 24/16 防递归耗尽。`PR body` 不再以原文漏进卡片。
