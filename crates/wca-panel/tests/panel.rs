@@ -36,7 +36,7 @@ fn fixture() -> (TempDir, std::path::PathBuf) {
             "deletions": 3,
             "changedFiles": 2,
             "url": "https://github.com/nihaoWX/wheelchair-agent/pull/7",
-            "body": "First paragraph with <script>alert(1)</script>.\n\nSecond paragraph.",
+            "body": "## What changed\n\nFirst paragraph with <script>alert(1)</script>.\n\nSecond paragraph.\n\n- one\n  - two\n\n[docs](https://example.com)",
             "createdAt": "2026-11-30T10:00:00Z",
             "at": "2026-11-30T10:00:00Z",
             "review": [{"kind": "issue", "text": "needs work", "at": "2026-11-30T11:00:00Z"}]
@@ -249,7 +249,7 @@ async fn auth_redirect_ssr_assets_and_htmx_partial() {
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
 
     let response = client
-        .get(format!("{base}/"))
+        .get(format!("{base}/?status=all"))
         .header(reqwest::header::COOKIE, &cookie)
         .send()
         .await
@@ -280,8 +280,18 @@ async fn auth_redirect_ssr_assets_and_htmx_partial() {
     assert!(html.contains("Unsafe link"));
     assert!(!html.contains("javascript:alert(1)"));
     assert!(html.contains("data-status=\"pending\""));
-    assert!(html.contains("hx-get=\"/items/nihaoWX-wheelchair-agent-7/body\""));
-    assert!(html.contains("hx-target=\"#inbox-item-body-nihaoWX-wheelchair-agent-7\""));
+    assert!(html.contains("class=\"wca-day-rail\""));
+    assert!(html.contains("Nov 30, 2026"));
+    assert!(html.contains("class=\"wca-segment\""));
+    assert!(html.contains("data-wca-autosubmit"));
+    assert!(html.contains("<details class=\"wca-disclosure\">"));
+    assert!(html.contains("<h2>What changed</h2>"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!html.contains("## What changed"));
+    assert!(html.contains("+12"));
+    assert!(html.contains("−3"));
+    assert!(html.contains("2 files"));
+    assert!(!html.contains("−0"));
     assert!(html.contains("/assets/htmx.min.js"));
     assert!(html.contains("/assets/panel.css"));
     assert!(!html.contains("broken"));
@@ -366,6 +376,77 @@ async fn auth_redirect_ssr_assets_and_htmx_partial() {
         "gzip",
         "CompressionLayer must gzip the SSR page"
     );
+}
+
+#[tokio::test]
+async fn inbox_filters_counts_markdown_and_empty_states() {
+    let (base, _authority, _dir, _state) = start().await;
+    let client = Client::builder().redirect(Policy::none()).build().unwrap();
+    let response = client
+        .get(format!("{base}/?token={TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    let cookie = cookie_header(&response);
+
+    async fn get(client: &Client, base: &str, cookie: &str, path: &str) -> String {
+        let response = client
+            .get(format!("{base}{path}"))
+            .header(reqwest::header::COOKIE, cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "GET {path}");
+        response.text().await.unwrap()
+    }
+
+    // The old panel opened on "pending"; the issue card stays hidden until its
+    // pill is selected, while the counts still describe the whole base set.
+    let html = get(&client, &base, &cookie, "/").await;
+    assert!(!html.contains("Fix &lt;b&gt;HTML"));
+    assert!(html.contains("Legacy item"));
+    assert!(html.contains(">All</span><span class=\"wca-segment-count\">4</span>"));
+    assert!(html.contains(">Pending review</span><span class=\"wca-segment-count\">3</span>"));
+
+    let html = get(&client, &base, &cookie, "/?status=all").await;
+    assert!(html.contains("Fix &lt;b&gt;HTML"));
+    assert!(html.contains("<h2>What changed</h2>"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!html.contains("## What changed"));
+    assert!(html.contains("<details class=\"wca-disclosure\">"));
+    assert!(html.contains("PR description"));
+    assert!(html.contains("+12"));
+    assert!(html.contains("−3"));
+    assert!(html.contains("2 files"));
+    assert!(!html.contains("−0"));
+    assert!(html.contains("wca-day-rail"));
+    assert!(html.contains("Nov 30, 2026"));
+
+    let html = get(&client, &base, &cookie, "/?status=all&kind=spv_message").await;
+    assert!(html.contains("Migration direction"));
+    assert!(!html.contains("Fix &lt;b&gt;HTML"));
+    assert!(html.contains(">All</span><span class=\"wca-segment-count\">1</span>"));
+    let repo = html.find("name=\"repo\"").expect("repository select");
+    assert!(html[repo..repo + 200].contains("disabled"));
+
+    // Illegal values do not fail the page; they fall back to the defaults.
+    let html = get(
+        &client,
+        &base,
+        &cookie,
+        "/?status=banana&kind=nope&repo=nope%2Fnope&time=year",
+    )
+    .await;
+    assert!(!html.contains("Fix &lt;b&gt;HTML"));
+    assert!(html.contains("Legacy item"));
+
+    let html = get(&client, &base, &cookie, "/?status=approved").await;
+    assert!(html.contains("No letters in this filter."));
+
+    let html = get(&client, &base, &cookie, "/?status=all&lang=zh").await;
+    assert!(html.contains("11月30日"));
+    assert!(html.contains("筛选"));
+    assert!(html.contains("PR 说明"));
 }
 
 #[tokio::test]
