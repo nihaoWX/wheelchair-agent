@@ -327,7 +327,7 @@ function testDriftRepair() {
     const overlayFile = join(box.data, 'deployments', 'panel.yml')
     writeFileSync(overlayFile, readFileSync(overlayFile, 'utf8').replace(/\n\s+disabled: true/, '\n      enabled: true'))
     const status = checkProfiles(box)
-    check('check reports the drifted bundle list', status.problems.some(problem => /bundles/.test(problem.problem)), profiles.formatCheckReport(status))
+    check('check reports the drifted bundle list', status.problems.some(problem => /missing template bundle\(s\): dsh-context/.test(problem.problem)), profiles.formatCheckReport(status))
     check('check reports the missing dsh-tui link', status.problems.some(problem => /wca-spv-tui/.test(problem.problem)), profiles.formatCheckReport(status))
     check('check reports the overlay drift', status.problems.some(problem => /panel overlay/.test(problem.problem)), profiles.formatCheckReport(status))
     const report = sync(box)
@@ -339,6 +339,91 @@ function testDriftRepair() {
       existsSync(join(box.dsh, 'profiles', 'wca-spv-tui', 'node_modules', '@deepseek-harness-tui')),
     )
     check('sync restored the overlay', checkProfiles(box).ok, profiles.formatCheckReport(checkProfiles(box)))
+  } finally {
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
+function testUserInstalledBundles() {
+  const box = makeBox()
+  const extra = '@vectorize-io/hindsight-coding-agents'
+  try {
+    sync(box)
+    const wcaFile = join(box.dsh, 'profiles', 'wca', 'package.json')
+    const tuiFile = join(box.dsh, 'profiles', 'wca-spv-tui', 'package.json')
+    // What installing a third-party dsh plugin by profile looks like: one dependency plus one bundle row.
+    for (const file of [wcaFile, tuiFile]) {
+      const manifest = JSON.parse(readFileSync(file, 'utf8'))
+      manifest.dependencies[extra] = '0.9.0'
+      manifest.userSection = { keep: true }
+      manifest.dsh.profile.userOption = 'mine'
+      manifest.dsh.profile.bundles.splice(2, 0, extra)
+      writeJson(file, manifest)
+    }
+
+    const before = readFileSync(wcaFile, 'utf8')
+    const status = checkProfiles(box)
+    const checkText = profiles.formatCheckReport(status)
+    check('check accepts an extra bundle installed by hand', status.ok, checkText)
+    check(
+      'check notes the extra bundle instead of drift',
+      /profile "wca" keeps 1 extra bundle\(s\) added by hand: @vectorize-io\/hindsight-coding-agents/.test(checkText),
+      checkText,
+    )
+    check(
+      'check notes the extra bundle on wca-spv-tui too',
+      /profile "wca-spv-tui" keeps 1 extra bundle\(s\) added by hand: @vectorize-io\/hindsight-coding-agents/.test(checkText),
+      checkText,
+    )
+    check('check left the profile byte-identical', readFileSync(wcaFile, 'utf8') === before)
+    const cli = spawnSync(process.execPath, [CLI, 'check', '--dsh-home', box.dsh, '--data-root', box.data], {
+      env: envFor(box),
+      encoding: 'utf8',
+    })
+    check('the check CLI exits 0 with extras', cli.status === 0, `${cli.status}\n${cli.stdout}\n${cli.stderr}`)
+    check('the CLI prints the extras note', /extra bundle\(s\) added by hand/.test(cli.stdout), cli.stdout)
+
+    const report = sync(box)
+    const syncText = profiles.formatSyncReport(report)
+    const synced = JSON.parse(readFileSync(wcaFile, 'utf8'))
+    check('sync moved the extra bundle behind the template rows', JSON.stringify(synced.dsh.profile.bundles) === JSON.stringify([...WCA_BUNDLES, extra]), syncText)
+    check('sync kept the extra dependency', synced.dependencies[extra] === '0.9.0', syncText)
+    check('sync kept a user field at the top level', synced.userSection?.keep === true, syncText)
+    check('sync kept a user field inside dsh.profile', synced.dsh.profile.userOption === 'mine', syncText)
+    check('sync reports the kept extras', /keeps 1 extra bundle\(s\) added by hand/.test(syncText), syncText)
+    check('sync reports the wca package changed', report.profiles.wca.packageChanged === true, syncText)
+    const afterFirst = readFileSync(wcaFile, 'utf8')
+    check('a second sync is a no-op', sync(box).changed === false)
+    check('a second sync leaves the package byte-identical', readFileSync(wcaFile, 'utf8') === afterFirst)
+
+    // A lost template row is still drift next to an extra, and sync restores it in template order.
+    const drifted = JSON.parse(readFileSync(wcaFile, 'utf8'))
+    drifted.dsh.profile.bundles = drifted.dsh.profile.bundles.filter(name => name !== 'dsh-context')
+    writeJson(wcaFile, drifted)
+    const missing = checkProfiles(box)
+    const missingText = profiles.formatCheckReport(missing)
+    check('check still reports a missing template bundle next to extras', !missing.ok, missingText)
+    check('the missing-bundle problem names the row', /missing template bundle\(s\): dsh-context/.test(missingText), missingText)
+    check('the missing-bundle fix still says profiles sync', /fix: run "wheelchair-agent profiles sync"/.test(missingText), missingText)
+    sync(box)
+    check(
+      'sync restores the missing row before the extra',
+      JSON.stringify(JSON.parse(readFileSync(wcaFile, 'utf8')).dsh.profile.bundles) === JSON.stringify([...WCA_BUNDLES, extra]),
+    )
+
+    // Moving a template row is still drift; extras do not excuse it.
+    const shuffled = JSON.parse(readFileSync(wcaFile, 'utf8'))
+    ;[shuffled.dsh.profile.bundles[0], shuffled.dsh.profile.bundles[1]] = [
+      shuffled.dsh.profile.bundles[1],
+      shuffled.dsh.profile.bundles[0],
+    ]
+    writeJson(wcaFile, shuffled)
+    const order = checkProfiles(box)
+    check(
+      'check still reports template rows out of order',
+      !order.ok && /lists the template bundles in a different order/.test(profiles.formatCheckReport(order)),
+      profiles.formatCheckReport(order),
+    )
   } finally {
     rmSync(box.base, { recursive: true, force: true })
   }
@@ -669,6 +754,7 @@ async function main() {
   testBothProfilesAndLeftovers()
   testOnlyOldProfileChecksRed()
   testDriftRepair()
+  testUserInstalledBundles()
   testLinkRecordAndPrune()
   testMissingDshTuiDonor()
   testTerminalProfileRename()
