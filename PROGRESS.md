@@ -1,25 +1,32 @@
 # Current State
 
-- **一个入口**：`bin/wheelchair-agent.mjs`（仅路径解析 + 子命令表）→ `src/cli/` 按命令族分册；`src/shared`、
-  `src/spv` 是纯函数库，Rust 核心独立进程（`build/artifacts/…-linux-x64`），没有 JS 兜底。
-- **一仓一部署**：`deployment`/`spv-project` 命令 + 注册表；派单前必须先写对 `policy.sources.spv.allowed`
-  与 `executor.prepare`（`#64`），项目路径唯一归属、判等用 `realpath`（`#66`）。
+- **一个入口**：`bin/wheelchair-agent.mjs`（路径解析 + 子命令表）→ `src/cli/` 分册；`src/{shared,spv}` 是纯
+  函数库，Rust 核心独立进程（`build/artifacts/…-linux-x64`），无 JS 兜底。
+- **一仓一部署**：`deployment`/`spv-project` 注册表；派单前必须写对 `policy.sources.spv.allowed` 与
+  `executor.prepare`（`#64`），项目路径唯一归属、判等用 `realpath`（`#66`）。
 - **三份自建 dsh profile**：`wca` / `wca-spv-tui` / `wca-spv-web`；`profiles sync|check` 渲染与校验，
   数据根按 `--home` 隔离（默认 `~/.wheelchair-agent`）。
 - **面板**是 Rust 进程 `wheelchair-agent-panel`（axum + maud + vendored htmx，SSR，默认 3086，只绑本机，
   token/cookie + CSRF 头 + gzip）；dsh 侧只剩 103 行 `webui/lib/client.js` 注册侧栏 section 并用 iframe 嵌入；
   旧前端（`webui/src/`、生成器、压缩器）已随 `#93` 删除。
-- **流程**：SPV preset 纯增量（普通 dsh 会话 + `spv_*`）；hooks 三个事件 + 两个 `ticket.delivered` 内建效果
-  （归档、自动合并）；inbox 轮询部署上的 PR；重启链固定五步（guard → 停服务 → 停 SPV 链 → install → 起服务）。
+- **流程**：SPV preset 纯增量（普通 dsh 会话 + `spv_*`）；hooks 三事件 + 两个 `ticket.delivered` 内建效果
+  （归档、自动合并）；inbox 轮询部署上的 PR；重启链固定五步。
 - **HARNESS**：`ARCHITECTURE.md` 只留定义与分册索引，细节在 `ARCHITECTURE/*.md` 与 `decisions/<主题>.md`；
   `tests/test-guards.mjs` 把模块体量、单一真源、生成物、安装拷贝表与文档体量变成 CI 守卫。
+- **记忆**：自托管 Hindsight（docker `127.0.0.1:8888`）只给 spv 与 worker 挂——靠 `optInPaths` 划界，
+  orchestrator 与面板天然在外（`docs/setup/hindsight.md`，`#95`）。
 
 # Completed
 
+- `#95` 自托管 Hindsight：`scripts/install-hindsight.sh` + `docs/setup/hindsight.md`——镜像钉 `1.3.0`+digest、
+  `stop_grace_period: 75s`、`.env` 600、插件只进 `wca`/`wca-spv-tui`、`coding-agent.json` 由部署注册表推导并带
+  反向闸（覆盖 stateDir 或面板即拒绝写盘）（`b271534`）
 - `#94` 面板外壳回落原版：`head → nav` 顺序（tab 不再贴顶）、`data-wca-style` 从 `webui.style` 读、iframe 补
   `allow-popups`（外链能开）、项目页三端点并发（`/state` + `/overview` + `/tickets?state=working`）并列出在跑工单、
   文案进 `copy.rs` 的 zh/en 字典 + `?lang=`（`51c7670`）
-- `#93` Rust 面板入装 + 旧前端退休：`wheelchair-agent-panel` 与 core 同目录、一份 `core-stamp.json` 管两个二进制、`install-stamp` 五项（旧四项戳只报 panel 变化）、`--check` 按内容比对；`webui/src/`、生成链、`css_drift`、G3/G4 全删，只剩 103 行手写 `client.js` + 265 行 `index.js`（+322/−15,392）（`44d1cf3`）
+- `#93` Rust 面板入装 + 旧前端退休：panel 与 core 同目录、一份 `core-stamp.json` 管两个二进制、`install-stamp`
+  五项、`--check` 按内容比对；`webui/src/`、生成链、`css_drift`、G3/G4 全删，只剩 103 行 `client.js` +
+  265 行 `index.js`（+322/−15,392）（`44d1cf3`）
 - `#92` Rust 面板接进 dsh：section 换 iframe（现读 token）、`appendReview` 拆成写入/投递、审阅决定经 `records/review-notices/<id>-<index>-<kind>.json` 幂等交回 dsh 侧（`issue` → notice，`approve` → 插口 + 转发）、`panel.uiPort`(3086) 与 `panel ui`（tmux `wca-panel-ui`）（`b644b19`）
 - `#91` Rust 面板四页齐（设置/插口/项目 + 收件箱）：设置走 `wca-core` 的 specs/revision（409 冲突、只写差值、`filled` 保留回退），审阅决定按 `items.js` 的 `{at,kind,text}` 锁内追加，插口只读、项目页探活计数；**写操作无副作用**（不发通知、不跑 hook、不合并）（`61e1077`）
 - `#90` Rust 面板骨架：`crates/wca-panel` → `wheelchair-agent-panel`（axum + maud + vendored htmx，只读收件箱 SSR、token/cookie + CSRF、gzip，默认 3086）（`87efdcd`）
@@ -52,23 +59,23 @@
 
 # In Progress
 
-- **下一次冷安装**：已装副本停在 `2d9946e`，`#89` 的压缩产物还没进去（步骤见 Next Steps）。
-- **面板对齐原版第二单**：外壳层已回落（`#94`：`head → nav` 顺序、样式从设置读、外链可弹、项目页三端点），
-  剩下**列表与卡片**（日期分组与左侧日期栏、Filters 行与三个下拉、kind/状态 chip、`+N −M K files`、
-  可折叠描述且不把 PR 正文原样漏进卡片、行内「通过」「有问题」）。
+- **下一次冷安装**：已装副本停在 `2d9946e`（步骤见 Next Steps）。
+- **面板对齐原版第二单**：外壳层已回落（`#94`），剩下列表与卡片（日期栏、Filters 行 + 三个下拉、
+  chip、`+N −M K files`、折叠描述、行内「通过」「有问题」）。
 
 # Known Issues
 
+- **`profiles sync` 会冲掉第三方插件行**：`bundles` 被当全集校验，`check` 对多出的行报 problem 并建议
+  `profiles sync`，而 sync 按模板重写 `package.json` 会删掉它（插件静默不加载）。修法在 `5ab1c7e6`
+  （子集校验 + 保留 extras）；修好前每次 `sync` 后跑 `install-hindsight.sh --plugin`。
 - **没有部署在跑时 `merge.autoMerge`、inbox 轮询、冷安装提醒都不触发**：钩子住在部署宿主里，不是 bug，
   但和“自动合并”的承诺放在一起像坏了。
-- **宿主 systemd 在 WSL2 时钟跳变时 SIGABRT**（logind/resolved/timesyncd 开机约 191 秒），logind 一崩就
-  销毁 session scope；`wsl --update` / 避免宿主睡眠仍是待试项。
+- **宿主 systemd 在 WSL2 时钟跳变时 SIGABRT**（logind 一崩就销毁 session scope）；`wsl --update` 仍是待试项。
 - **`dsh-superagent` 没有 HARNESS**：`docs/007-architecture.md`（71KB）在充当 ARCHITECTURE；拆分前先改
   `tests/docs.spec.ts` 里硬编码的路径。
 - **冷安装多一步前置**：需要 `bash build/build-core.sh`（cargo + crates.io）；`src/shared/queue.js` 与
   `install.sh` 仍写死 `linux-x64`，发布前要按平台预编译并拼名。
-- **直接敲 `spv` 没有部署身份**：启动器无法反查会话属于哪份部署，只能提示 `wheelchair-agent spv --project <p>`；
-  “薄壳”与“唯一部署兜底”二选一（后者与 `#48` 冲突，需操作者定夺）。
+- **直接敲 `spv` 没有部署身份**：只能提示 `spv --project <p>`；“薄壳”与“唯一部署兜底”二选一（需操作者定夺）。
 - **HARNESS 仍有约 55 处规则重述**：单一出处清单与第一批清理记录在 `#55`/`#56` 的 PR 描述里。
 - **`tests/test-inbox-refresh.mjs` 偶发 `.git/index.lock` 残留**：它自己的沙箱仓里 git 没退干净，重跑即过（`#88` 审单时见过一次，连跑三次不复现）；不是产品缺陷。
 

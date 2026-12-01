@@ -91,3 +91,28 @@ worker 环境里的 `DSH_SUPERAGENT_GITHUB_REPOSITORY` 永远是面板那一个�
 三条配置绕行路已实测堵死（关 github Source 会停在 `setupPending`；`spv` 声明同名变量只是并排渲染两行；
 编排器 API 锁死在配置仓库）。**已定方向：不与环境变量对抗，改为给 worker 一份它读得到的 `AGENTS.md`，
 说明这个项目该不该推送。** 实现是 `commands/prepare.sh` + `install.sh`；六条约束记在 `ARCHITECTURE/preset.md`。
+
+## 记忆系统按路径挂，不按 profile 名挂（`#95`）
+
+自托管 Hindsight（docker，`127.0.0.1:8888`/`9999`）只给 **spv 与 worker** 挂记忆，orchestrator 与面板不挂。
+
+**判据是路径，不是 profile**：插件在 `~/.hindsight/coding-agent.json` 里配 `optInOnly: true` +
+`optInPaths` = 四个部署的 `<stateDir>/work` + spv 根（`/home/nihao/bioagentforge`）。orchestrator 会话的
+workspace 是部署的 `stateDir` **本身**（`dsh-superagent/src/app/runtime.ts:218`），worker 会话的 workspace 是
+`ticket.execution.directory`（`src/executor/dsh.ts:354`/`:482`）——只 opt-in `work/` 前缀，orchestrator 与面板
+就天然落在外面，不需要给它们单独裁 profile。插件侧 `isOptedIn()` 是前缀匹配且 **fail closed**
+（`hindsight-integrations/coding-agents/src/core/bank.ts:265`）。
+
+**为什么不靠 profile 区分**：`wca` 同时承载 orchestrator、worker 与面板（三者共享一份 profile、不同实例/overlay），
+按 profile 名挂记忆必然把面板和 orchestrator 一起带上。装插件时仍写进 profile 的 `dsh.profile.bundles`
+（dsh 的正规装法），但"谁能用"由 `optInPaths` 决定。
+
+**安全闸**：生成 `coding-agent.json` 的脚本会拒绝任何覆盖 `stateDir` 本身或 `~/.wheelchair-agent/panel` 的
+`optInPaths`——宁可写盘失败，也不要把记忆发给 orchestrator 或面板。
+
+**bank 划分**：`mapPathToBank` 按部署 work 前缀最长匹配 → `wca::<部署 slug>`，加 `wca::spv`。不靠插件的
+`{gitProject}` 模板，因为我们的 prepare 是 `git clone`（独立仓库），而 `{gitProject}` 只对 linked worktree 共享。
+
+**代价与已知缺口**：LLM 走 commandcode `deepseek/deepseek-v4.1-flash`（`retain`/`reflect` 都调 LLM，
+retain 异步），`recall` 不调 LLM；`profiles sync` 会把 bundles 行按模板重写掉，见 Known Issues 里的
+`profiles-extras` 单。
