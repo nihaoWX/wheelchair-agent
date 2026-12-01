@@ -7,8 +7,10 @@
 pub mod auth;
 mod copy;
 mod credential;
+mod filters;
 pub mod hooks;
 pub mod inbox;
+mod markdown;
 pub mod pages;
 pub mod projects;
 pub mod render;
@@ -175,7 +177,13 @@ async fn index(
         Ok(items) => html_response(
             StatusCode::OK,
             "GET /",
-            render::index_page(&items, Local::now(), lang, &style),
+            render::index_page(
+                &items,
+                Local::now(),
+                lang,
+                &style,
+                &filters::Filters::parse(&query, &items),
+            ),
         ),
         Err(error) => server_error(error, lang),
     }

@@ -14,11 +14,10 @@ use chrono::{DateTime, Local};
 use maud::{html, Markup, DOCTYPE};
 
 use crate::copy::Lang;
+use crate::filters::{available_kinds, available_repos, kind_value, Filters, StatusFilter, TimeFilter};
 use crate::inbox::Item;
 
-const SUMMARY_CHARS: usize = 160;
-
-fn parse_stamp(value: &str) -> Option<DateTime<Local>> {
+pub(crate) fn parse_stamp(value: &str) -> Option<DateTime<Local>> {
     DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|stamp| stamp.with_timezone(&Local))
@@ -46,56 +45,123 @@ fn day_key(value: &str) -> String {
 }
 
 fn day_label(value: &str, lang: Lang) -> String {
-    let unknown = lang.text("date.unknown");
+    let unknown = lang.text("day.unknown");
     match parse_stamp(value) {
         Some(stamp) => {
             if lang.is_zh() {
-                stamp.format("%Y年%m月%d日").to_string()
+                stamp.format("%-m月%-d日").to_string()
             } else {
-                stamp.format("%B %-d, %Y").to_string()
+                stamp.format("%b %-d, %Y").to_string()
             }
         }
         None => unknown.to_string(),
     }
 }
 
-fn summary(body: Option<&str>) -> String {
-    let text = body
-        .unwrap_or("")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut chars = text.chars();
-    let head: String = chars.by_ref().take(SUMMARY_CHARS).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
+fn kind_glyph(item: &Item) -> Markup {
+    if item.is_message() {
+        html! {
+            svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor"
+                stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" {
+                path d="M2.5 3.2h7v5.2H6.2L4 10.2v-1.8H2.5z";
+                circle cx="4.6" cy="5.8" r="0.6" fill="currentColor" stroke="none";
+                circle cx="7.4" cy="5.8" r="0.6" fill="currentColor" stroke="none";
+            }
+        }
     } else {
-        head
+        html! {
+            svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor"
+                stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" {
+                circle cx="3" cy="3" r="1.4";
+                circle cx="3" cy="9" r="1.4";
+                circle cx="9" cy="3" r="1.4";
+                path d="M3 4.4v4.2M9 4.4v1.2c0 1.4-1.2 2.4-2.6 2.4H4.4";
+            }
+        }
     }
 }
 
-fn paragraphs(body: Option<&str>) -> Vec<String> {
-    let body = body.unwrap_or("").replace("\r\n", "\n");
-    body.split("\n\n")
-        .map(str::trim)
-        .filter(|block| !block.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-fn kind_glyph(item: &Item) -> &'static str {
-    if item.is_message() {
-        "✉"
-    } else {
-        "↗"
+fn kind_label(value: &str, lang: Lang) -> String {
+    match value {
+        "spv_message" => lang.text("kind.spv_message").to_string(),
+        "pr" => lang.text("kind.pr").to_string(),
+        other => other.to_ascii_uppercase().replace('_', " "),
     }
 }
 
-fn kind_label(item: &Item, lang: Lang) -> &'static str {
+fn body_keys(item: &Item) -> (&'static str, &'static str) {
     if item.is_message() {
-        lang.text("kind.spv_message")
+        ("card.letter", "card.letterEmpty")
     } else {
-        lang.text("kind.pr")
+        ("card.body", "card.bodyEmpty")
+    }
+}
+
+fn body_markup(item: &Item, lang: Lang) -> Markup {
+    let (_, empty_key) = body_keys(item);
+    let body = item.body.as_deref().unwrap_or("");
+    html! {
+        @if body.trim().is_empty() {
+            p class="wca-empty" { (lang.text(empty_key)) }
+        } @else {
+            (crate::markdown::render(body))
+        }
+    }
+}
+
+fn body_disclosure(item: &Item, lang: Lang) -> Markup {
+    let (label_key, _) = body_keys(item);
+    html! {
+        details class="wca-disclosure" {
+            summary class="wca-disclosure-toggle" {
+                svg class="wca-chevron" width="10" height="10" viewBox="0 0 10 10" fill="none"
+                    stroke="currentColor" stroke-width="1.4" stroke-linecap="round"
+                    stroke-linejoin="round" aria-hidden="true" {
+                    path d="M3.5 2.5 6.5 5l-3 2.5";
+                }
+                span { (lang.text(label_key)) }
+            }
+            div class="wca-disclosure-inner wca-md" { (body_markup(item, lang)) }
+        }
+    }
+}
+
+fn state_tag(item: &Item, lang: Lang) -> Markup {
+    let Some(state) = state_text(item, lang) else {
+        return Markup::default();
+    };
+    let tone = item.state_tone();
+    match item.url.as_deref().and_then(web_href) {
+        Some(url) => html! {
+            a class="wca-tag wca-state-tag" data-tone=(tone) href=(url) target="_blank"
+                rel="noopener noreferrer" { (state) }
+        },
+        None => html! {
+            span class="wca-tag wca-state-tag" data-tone=(tone) { (state) }
+        },
+    }
+}
+
+fn diff_markup(item: &Item, lang: Lang) -> Markup {
+    let has_lines = item.additions.unwrap_or(0) != 0 || item.deletions.unwrap_or(0) != 0;
+    html! {
+        @if item.pr.is_some() && has_lines {
+            span class="wca-meta-diff" {
+                @if let Some(additions) = item.additions {
+                    span class="wca-diff wca-added" { "+" (additions) }
+                }
+                @if let Some(deletions) = item.deletions {
+                    " "
+                    span class="wca-diff wca-removed" { "−" (deletions) }
+                }
+                @if let Some(files) = item.changed_files {
+                    " "
+                    span {
+                        (lang.format("card.files", &[("count", &files.to_string())]))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -134,14 +200,6 @@ fn web_href(value: &str) -> Option<&str> {
 
 fn detail_href(item: &Item) -> String {
     format!("/items/{}", item.id)
-}
-
-fn body_href(item: &Item) -> String {
-    format!("/items/{}/body", item.id)
-}
-
-fn body_target(item: &Item) -> String {
-    format!("#inbox-item-body-{}", item.id)
 }
 
 pub(crate) fn head(title: &str, subtitle: &str) -> Markup {
@@ -199,9 +257,57 @@ pub(crate) fn nav(active: &str, lang: Lang) -> Markup {
     }
 }
 
+fn review_form(item: &Item, lang: Lang, full: bool) -> Markup {
+    let status = item.status();
+    let (target, form_id, error_id, note_id) = if full {
+        (
+            format!("#detail-item-{}", item.id),
+            format!("review-form-{}", item.id),
+            format!("review-error-{}", item.id),
+            format!("review-note-{}", item.id),
+        )
+    } else {
+        (
+            format!("#item-{}", item.id),
+            format!("card-review-form-{}", item.id),
+            format!("review-error-{}", item.id),
+            format!("card-review-note-{}", item.id),
+        )
+    };
+    let action = lang.link(&format!("/items/{}/review", item.id));
+    html! {
+        form class="wca-issue-box wca-card-review" id=(form_id) method="post" action=(action)
+            hx-post=(action) hx-target=(target) hx-swap="outerHTML" data-wca-review-form
+            data-issue-empty=(lang.text("form.issueEmpty")) {
+            @if lang.explicit() {
+                input type="hidden" name="lang" value=(if lang.is_zh() { "zh" } else { "en" });
+            }
+            div class="wca-actions wca-card-actions" {
+                button class="wca-btn" data-variant="outline" type="submit" name="kind" value="approve"
+                    disabled[status == crate::inbox::Status::Approved] {
+                    (lang.text("form.pass"))
+                }
+                details class="wca-card-flag" {
+                    summary class="wca-btn" data-variant="primary" { (lang.text("form.issue")) }
+                    div class="wca-card-flag-body" {
+                        label class="wca-field" {
+                            span class="wca-field-label" { (lang.text("review.label")) }
+                            textarea class="wca-comment" name="note" id=(note_id) rows="2"
+                                placeholder=(lang.text("review.placeholder")) data-wca-issue-note {}
+                        }
+                        button class="wca-btn" data-variant="primary" type="submit" name="kind" value="issue" {
+                            (lang.text("form.submit"))
+                        }
+                    }
+                }
+            }
+            p class="wca-form-error" id=(error_id) data-wca-form-error {}
+        }
+    }
+}
+
 fn card_markup(item: &Item, out_of_band: bool, lang: Lang) -> Markup {
     let status = item.status();
-    let summary = summary(item.body.as_deref());
     html! {
         article id={ "item-" (item.id) } class="wca-letter" data-kind=(item.kind())
             data-status=(status.as_data_status())
@@ -209,7 +315,7 @@ fn card_markup(item: &Item, out_of_band: bool, lang: Lang) -> Markup {
             div class="wca-letter-head" {
                 div class="wca-letter-origin" {
                     span class="wca-letter-glyph" { (kind_glyph(item)) }
-                    span class="wca-kind" { (kind_label(item, lang)) }
+                    span class="wca-kind" { (kind_label(kind_value(item), lang)) }
                     @if let Some(repo) = item.repo.as_deref().filter(|value| !value.is_empty()) {
                         span class="wca-repo" {
                             strong { (repo) }
@@ -222,9 +328,7 @@ fn card_markup(item: &Item, out_of_band: bool, lang: Lang) -> Markup {
                     } @else {
                         span class="wca-repo" { (lang.text("card.inbox")) }
                     }
-                    @if let Some(state) = state_text(item, lang) {
-                        span class="wca-tag wca-state-tag" data-tone=(item.state_tone()) { (state) }
-                    }
+                    (state_tag(item, lang))
                 }
                 span class="wca-status-pill" data-tone=(status.as_data_tone()) { (status.label(lang)) }
             }
@@ -234,61 +338,17 @@ fn card_markup(item: &Item, out_of_band: bool, lang: Lang) -> Markup {
                 }
             }
             p class="wca-meta" {
-                @if item.pr.is_some()
-                    && (item.additions.is_some() || item.deletions.is_some() || item.changed_files.is_some())
-                {
-                    span class="wca-meta-diff" {
-                        span class="wca-diff wca-added" { "+" (item.additions.unwrap_or(0)) }
-                        " "
-                        span class="wca-diff wca-removed" { "−" (item.deletions.unwrap_or(0)) }
-                        " "
-                        span {
-                            (lang.format("card.files", &[("count", &item.changed_files.unwrap_or(0).to_string())]))
-                        }
-                    }
-                }
+                (diff_markup(item, lang))
                 time class="wca-letter-time" datetime=(item.display_time()) { (stamp_label(item.display_time(), lang)) }
             }
-            @if !summary.is_empty() {
-                div class="wca-letter-body" {
-                    p { (summary) }
-                }
+            div class="wca-letter-body" {
+                (body_disclosure(item, lang))
             }
             div class="wca-letter-foot" {
-                a class="wca-open" href=(lang.link(&detail_href(item))) hx-get=(lang.link(&body_href(item)))
-                    hx-target=(body_target(item)) hx-swap="innerHTML" { (lang.text("card.viewBody")) }
+                (review_form(item, lang, false))
                 @if let Some(url) = item.url.as_deref().and_then(web_href) {
                     a class="wca-open" href=(url) target="_blank" rel="noopener noreferrer" { (lang.text("card.open")) }
                 }
-            }
-            div id={ "inbox-item-body-" (item.id) } class="wca-letter-detail" {}
-            form class="wca-issue-box wca-card-review" id={ "card-review-form-" (item.id) }
-                method="post"
-                action=(lang.link(&format!("/items/{}/review", item.id)))
-                hx-post=(lang.link(&format!("/items/{}/review", item.id)))
-                hx-target={ "#item-" (item.id) } hx-swap="outerHTML" {
-                @if lang.explicit() {
-                    input type="hidden" name="lang" value=(if lang.is_zh() { "zh" } else { "en" });
-                }
-                div class="wca-actions wca-card-actions" {
-                    button class="wca-btn" data-variant="outline" type="submit" name="kind" value="approve" {
-                        (lang.text("form.pass"))
-                    }
-                    details class="wca-card-flag" {
-                        summary class="wca-btn" data-variant="primary" { (lang.text("form.issue")) }
-                        div class="wca-card-flag-body" {
-                            label class="wca-field" {
-                                span class="wca-field-label" { (lang.text("review.label")) }
-                                textarea class="wca-comment" name="note" id={ "card-review-note-" (item.id) }
-                                    rows="2" placeholder=(lang.text("review.placeholder")) {}
-                            }
-                            button class="wca-btn" data-variant="primary" type="submit" name="kind" value="issue" {
-                                (lang.text("form.issue"))
-                            }
-                        }
-                    }
-                }
-                p class="wca-form-error" id={ "review-error-" (item.id) } {}
             }
         }
     }
@@ -337,29 +397,20 @@ pub(crate) fn reviews(item: &Item, data_root: &Path, lang: Lang) -> Markup {
 /// whole second card: the old panel expanded the PR description inside the
 /// letter, and a nested `<article>` would break the grid's semantics.
 pub fn detail_body(item: &Item, data_root: &Path, lang: Lang) -> Markup {
-    let blocks = paragraphs(item.body.as_deref());
     html! {
-        div class="wca-md" {
-            @if blocks.is_empty() {
-                p class="wca-empty" { (lang.text("card.noBody")) }
-            }
-            @for block in &blocks {
-                p { (block) }
-            }
-        }
+        div class="wca-md" { (body_markup(item, lang)) }
         (reviews(item, data_root, lang))
     }
 }
 
 pub(crate) fn full_card(item: &Item, data_root: &Path, lang: Lang) -> Markup {
     let status = item.status();
-    let blocks = paragraphs(item.body.as_deref());
     html! {
         article id={ "detail-item-" (item.id) } class="wca-letter" data-kind=(item.kind()) data-status=(status.as_data_status()) {
             div class="wca-letter-head" {
                 div class="wca-letter-origin" {
                     span class="wca-letter-glyph" { (kind_glyph(item)) }
-                    span class="wca-kind" { (kind_label(item, lang)) }
+                    span class="wca-kind" { (kind_label(kind_value(item), lang)) }
                     @if let Some(repo) = item.repo.as_deref().filter(|value| !value.is_empty()) {
                         span class="wca-repo" {
                             strong { (repo) }
@@ -372,9 +423,7 @@ pub(crate) fn full_card(item: &Item, data_root: &Path, lang: Lang) -> Markup {
                     } @else {
                         span class="wca-repo" { (lang.text("card.inbox")) }
                     }
-                    @if let Some(state) = state_text(item, lang) {
-                        span class="wca-tag wca-state-tag" data-tone=(item.state_tone()) { (state) }
-                    }
+                    (state_tag(item, lang))
                 }
                 span class="wca-status-pill" data-tone=(status.as_data_tone()) { (status.label(lang)) }
             }
@@ -382,65 +431,30 @@ pub(crate) fn full_card(item: &Item, data_root: &Path, lang: Lang) -> Markup {
                 @if item.title.trim().is_empty() { (lang.text("card.untitled")) } @else { (item.title) }
             }
             p class="wca-meta" {
-                @if item.pr.is_some()
-                    && (item.additions.is_some() || item.deletions.is_some() || item.changed_files.is_some())
-                {
-                    span class="wca-meta-diff" {
-                        span class="wca-diff wca-added" { "+" (item.additions.unwrap_or(0)) }
-                        " "
-                        span class="wca-diff wca-removed" { "−" (item.deletions.unwrap_or(0)) }
-                        " "
-                        span {
-                            (lang.format("card.files", &[("count", &item.changed_files.unwrap_or(0).to_string())]))
-                        }
-                    }
-                }
+                (diff_markup(item, lang))
                 time class="wca-letter-time" datetime=(item.display_time()) { (stamp_label(item.display_time(), lang)) }
             }
             div class="wca-letter-body" {
-                div class="wca-md" {
-                    @if blocks.is_empty() {
-                        p class="wca-empty" { (lang.text("card.noBody")) }
-                    }
-                    @for block in &blocks {
-                        p { (block) }
-                    }
-                }
+                div class="wca-md" { (body_markup(item, lang)) }
                 (reviews(item, data_root, lang))
             }
             div class="wca-letter-foot" {
-                a class="wca-open" href=(lang.link(&detail_href(item))) { (lang.text("card.permalink")) }
+                (review_form(item, lang, true))
                 @if let Some(url) = item.url.as_deref().and_then(web_href) {
                     a class="wca-open" href=(url) target="_blank" rel="noopener noreferrer" { (lang.text("card.open")) }
                 }
-            }
-            form class="wca-issue-box" id={ "review-form-" (item.id) }
-                method="post"
-                action=(lang.link(&format!("/items/{}/review", item.id)))
-                hx-post=(lang.link(&format!("/items/{}/review", item.id)))
-                hx-target={ "#detail-item-" (item.id) } hx-swap="outerHTML" {
-                @if lang.explicit() {
-                    input type="hidden" name="lang" value=(if lang.is_zh() { "zh" } else { "en" });
-                }
-                label class="wca-field" {
-                    span class="wca-field-label" { (lang.text("review.label")) }
-                    textarea class="wca-comment" name="note" id={ "review-note-" (item.id) }
-                        placeholder=(lang.text("review.placeholder")) {}
-                }
-                div class="wca-actions" {
-                    button class="wca-btn" data-variant="primary" type="submit" name="kind" value="approve" { (lang.text("form.pass")) }
-                    button class="wca-btn" data-variant="outline" type="submit" name="kind" value="issue" { (lang.text("form.issue")) }
-                }
-                p class="wca-form-error" id={ "review-error-" (item.id) } {}
             }
         }
     }
 }
 
-fn groups(items: &[Item], lang: Lang) -> Vec<(String, String, Vec<&Item>)> {
+fn groups<'a, I>(items: I, lang: Lang) -> Vec<(String, String, Vec<&'a Item>)>
+where
+    I: IntoIterator<Item = &'a Item>,
+{
     // `groupByDay` in `webui/src/inbox.js` keys into a Map, so the same day is
     // one section even when items with a missing `at` sit between its entries.
-    let mut groups: Vec<(String, String, Vec<&Item>)> = Vec::new();
+    let mut groups: Vec<(String, String, Vec<&'a Item>)> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for item in items {
         let key = day_key(item.display_time());
@@ -453,14 +467,129 @@ fn groups(items: &[Item], lang: Lang) -> Vec<(String, String, Vec<&Item>)> {
     groups
 }
 
-pub fn index_page(items: &[Item], now: DateTime<Local>, lang: Lang, style: &str) -> Markup {
-    let grouped = groups(items, lang);
-    let count = items.len();
-    let updated = if lang.is_zh() {
-        now.format("%m月%d日 %H:%M").to_string()
+fn filter_kind_label(value: &str, lang: Lang) -> String {
+    if value == "all" {
+        lang.text("filter.kind.all").to_string()
     } else {
-        now.format("%b %d, %H:%M").to_string()
-    };
+        kind_label(value, lang)
+    }
+}
+
+fn inbox_filters(
+    items: &[Item],
+    filters: &Filters,
+    view: &crate::filters::View<'_>,
+    now: DateTime<Local>,
+    lang: Lang,
+) -> Markup {
+    let counts = [
+        (StatusFilter::All, view.all),
+        (StatusFilter::Pending, view.pending),
+        (StatusFilter::Issue, view.issue),
+        (StatusFilter::Approved, view.approved),
+    ];
+    let kinds = available_kinds(items);
+    let repos = available_repos(items);
+    let times = [
+        TimeFilter::All,
+        TimeFilter::Day,
+        TimeFilter::Week,
+        TimeFilter::Custom,
+    ];
+    let updated = now.format("%H:%M:%S").to_string();
+    html! {
+        div class="wca-inbox-filters" {
+            div class="wca-filter-row" {
+                div class="wca-segmented" role="group" aria-label=(lang.text("filter.label")) {
+                    @for (status, count) in counts {
+                        a class="wca-segment" href=(filters.with_status(status).url(lang))
+                            aria-pressed=(if filters.status == status { "true" } else { "false" }) {
+                            span { (lang.text(status.label_key())) }
+                            span class="wca-segment-count" { (count) }
+                        }
+                    }
+                }
+                a class="wca-btn" data-variant="outline" href=(filters.url(lang)) {
+                    (lang.text("refresh"))
+                }
+            }
+            form class="wca-filterbar" method="get" action="/" data-wca-filters {
+                @if lang.explicit() {
+                    input type="hidden" name="lang" value=(if lang.is_zh() { "zh" } else { "en" });
+                }
+                input type="hidden" name="status" value=(filters.status.as_str());
+                label class="wca-field" {
+                    span class="wca-field-label" { (lang.text("filter.kind")) }
+                    select class="wca-select" name="kind" data-wca-autosubmit {
+                        option value="all" selected[filters.kind == "all"] {
+                            (lang.text("filter.kind.all"))
+                        }
+                        @for kind in &kinds {
+                            option value=(kind) selected[filters.kind == *kind] {
+                                (filter_kind_label(kind, lang))
+                            }
+                        }
+                    }
+                }
+                label class="wca-field" {
+                    span class="wca-field-label" { (lang.text("filter.repo")) }
+                    select class="wca-select" name="repo" data-wca-autosubmit
+                        disabled[filters.kind == "spv_message"] {
+                        option value="all" selected[filters.repo == "all"] {
+                            (lang.text("filter.repo.all"))
+                        }
+                        @for repo in &repos {
+                            option value=(repo) selected[filters.repo == *repo] { (repo) }
+                        }
+                    }
+                }
+                label class="wca-field" {
+                    span class="wca-field-label" { (lang.text("filter.time")) }
+                    select class="wca-select" name="time" data-wca-autosubmit {
+                        @for time in times {
+                            option value=(time.as_str()) selected[filters.time == time] {
+                                (lang.text(time.label_key()))
+                            }
+                        }
+                    }
+                }
+                @if filters.time == TimeFilter::Custom {
+                    label class="wca-field" {
+                        span class="wca-field-label" { (lang.text("filter.time.since")) }
+                        input class="wca-date" type="date" name="since" data-wca-autosubmit
+                            value=(filters.since.map(|date| date.format("%Y-%m-%d").to_string()).unwrap_or_default());
+                    }
+                    label class="wca-field" {
+                        span class="wca-field-label" { (lang.text("filter.time.until")) }
+                        input class="wca-date" type="date" name="until" data-wca-autosubmit
+                            value=(filters.until.map(|date| date.format("%Y-%m-%d").to_string()).unwrap_or_default());
+                    }
+                }
+                noscript {
+                    button class="wca-btn" data-variant="outline" type="submit" {
+                        (lang.text("filter.label"))
+                    }
+                }
+                p class="wca-filter-stats" {
+                    (lang.format("status.loaded", &[
+                        ("count", &view.items.len().to_string()),
+                        ("time", &updated),
+                    ]))
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn index_page(
+    items: &[Item],
+    now: DateTime<Local>,
+    lang: Lang,
+    style: &str,
+    filters: &Filters,
+) -> Markup {
+    let view = filters.view(items, now);
+    let grouped = groups(view.items.iter().copied(), lang);
     document(
         html! {
             div class="wca-page" data-wca-style=(style) {
@@ -472,22 +601,22 @@ pub fn index_page(items: &[Item], now: DateTime<Local>, lang: Lang, style: &str)
                             h2 class="wca-feature-title" { (lang.text("feature.inbox.title")) }
                             p class="wca-feature-desc" { (lang.text("feature.inbox.description")) }
                         }
-                        div class="wca-toolbar" {
-                            span class="wca-status" {
-                                (lang.format("status.loaded", &[
-                                    ("count", &count.to_string()),
-                                    ("time", &updated),
-                                ]))
-                            }
-                        }
                     }
                     div class="wca-feature-body" {
-                        @if items.is_empty() {
-                            p class="wca-empty" { (lang.text("inbox.empty")) }
+                        (inbox_filters(items, filters, &view, now, lang))
+                        @if view.items.is_empty() {
+                            @if items.is_empty() {
+                                p class="wca-empty" { (lang.text("inbox.empty")) }
+                            } @else {
+                                p class="wca-empty" { (lang.text("filter.empty")) }
+                            }
                         } @else {
                             div class="wca-days" {
                                 @for (key, label, entries) in &grouped {
                                     section class="wca-day" data-day=(key) aria-label=(label) {
+                                        div class="wca-day-rail" {
+                                            span class="wca-day-label" { (label) }
+                                        }
                                         div class="wca-cards" {
                                             @for item in entries {
                                                 (card(item, lang))
@@ -564,12 +693,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn summary_collapses_whitespace_and_truncates() {
-        let text = format!("{}\n\nsecond", "word ".repeat(80));
-        let value = summary(Some(&text));
-        assert!(value.ends_with('…'));
-        assert!(value.chars().count() <= SUMMARY_CHARS + 1);
-        assert!(!value.contains('\n'));
+    fn card_body_is_collapsed_markdown_and_escapes_raw_html() {
+        let item = Item {
+            id: "abc".into(),
+            title: "T".into(),
+            body: Some("## What changed\n\n<script>alert(1)</script>\n\n- one\n  - two".into()),
+            ..Default::default()
+        };
+        let markup = card_markup(&item, false, Lang::english()).into_string();
+        assert!(markup.contains("<details class=\"wca-disclosure\">"));
+        assert!(!markup.contains("<details class=\"wca-disclosure\" open"));
+        assert!(markup.contains("<h2>What changed</h2>"));
+        assert!(markup.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!markup.contains("<script>alert(1)</script>"));
+        assert!(!markup.contains("## What changed"));
+    }
+
+    #[test]
+    fn diff_is_absent_without_line_data() {
+        let mut item = Item {
+            id: "a".into(),
+            pr: Some(1),
+            ..Default::default()
+        };
+        let markup = card_markup(&item, false, Lang::english()).into_string();
+        assert!(!markup.contains("wca-meta-diff"));
+
+        item.additions = Some(0);
+        item.deletions = Some(0);
+        item.changed_files = Some(3);
+        let markup = card_markup(&item, false, Lang::english()).into_string();
+        assert!(!markup.contains("wca-meta-diff"));
+
+        item.deletions = None;
+        item.additions = Some(5);
+        let markup = card_markup(&item, false, Lang::english()).into_string();
+        assert!(markup.contains("+5"));
+        assert!(!markup.contains("−0"));
+    }
+
+    #[test]
+    fn empty_inbox_and_empty_filter_have_distinct_copy() {
+        let lang = Lang::english();
+        let filters = crate::filters::Filters::default();
+        let empty = index_page(&[], Local::now(), lang, "fluid", &filters).into_string();
+        assert!(empty.contains(lang.text("inbox.empty")));
+        assert!(!empty.contains(lang.text("filter.empty")));
+
+        let item = Item {
+            id: "a".into(),
+            at: Some("2026-11-30T10:00:00Z".into()),
+            review: vec![crate::inbox::Review {
+                kind: "approve".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let filtered = index_page(&[item], Local::now(), lang, "fluid", &filters).into_string();
+        assert!(filtered.contains(lang.text("filter.empty")));
+        assert!(!filtered.contains(lang.text("inbox.empty")));
     }
 
     #[test]
@@ -656,7 +838,14 @@ mod tests {
         };
         let now = Local::now();
         assert_blank_anchors_are_safe(
-            &index_page(&[item.clone()], now, Lang::english(), "fluid").into_string(),
+            &index_page(
+                &[item.clone()],
+                now,
+                Lang::english(),
+                "fluid",
+                &crate::filters::Filters::default(),
+            )
+            .into_string(),
         );
         assert_blank_anchors_are_safe(
             &item_page(&item, Path::new("/tmp"), Lang::english(), "fluid").into_string(),
