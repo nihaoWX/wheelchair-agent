@@ -275,13 +275,13 @@ async fn auth_redirect_ssr_assets_and_htmx_partial() {
     assert!(html.contains("data-status=\"issue\""));
     assert!(html.contains("data-tone=\"danger\""));
     assert!(html.contains("Migration direction"));
-    assert!(html.contains("线程：spv:rust-webui"));
+    assert!(html.contains("Thread: spv:rust-webui"));
     assert!(html.contains("Legacy item"));
     assert!(html.contains("Unsafe link"));
     assert!(!html.contains("javascript:alert(1)"));
     assert!(html.contains("data-status=\"pending\""));
     assert!(html.contains("hx-get=\"/items/nihaoWX-wheelchair-agent-7/body\""));
-    assert!(html.contains("hx-target=\"#inbox-detail\""));
+    assert!(html.contains("hx-target=\"#inbox-item-body-nihaoWX-wheelchair-agent-7\""));
     assert!(html.contains("/assets/htmx.min.js"));
     assert!(html.contains("/assets/panel.css"));
     assert!(!html.contains("broken"));
@@ -369,6 +369,61 @@ async fn auth_redirect_ssr_assets_and_htmx_partial() {
 }
 
 #[tokio::test]
+async fn pages_speak_english_and_chinese() {
+    let (base, _authority, _dir, _state) = start().await;
+    let client = Client::builder().redirect(Policy::none()).build().unwrap();
+    let auth = client
+        .get(format!("{base}/settings?token={TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    let cookie = cookie_header(&auth);
+
+    let english = client
+        .get(format!("{base}/"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(english.contains("<html lang=\"en\">"));
+    assert!(english.contains(">Inbox<"));
+    assert!(!english.contains(">收件箱<"));
+    assert!(english.contains("data-wca-style=\"fluid\""));
+
+    let chinese = client
+        .get(format!("{base}/?lang=zh"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(chinese.contains("<html lang=\"zh-CN\">"));
+    assert!(chinese.contains(">收件箱<"));
+    assert!(chinese.contains("href=\"/settings?lang=zh\""));
+
+    let negotiated = client
+        .get(format!("{base}/"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .header(
+            reqwest::header::ACCEPT_LANGUAGE,
+            "en-US,en;q=0.9,zh-TW;q=0.8",
+        )
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(negotiated.contains(">收件箱<"), "any zh tag wins");
+    assert!(negotiated.contains("<html lang=\"zh-CN\">"));
+}
+
+#[tokio::test]
 async fn step2_pages_save_and_review() {
     let (base, _authority, dir, _state) = start().await;
     let client = Client::builder().redirect(Policy::none()).build().unwrap();
@@ -383,6 +438,7 @@ async fn step2_pages_save_and_review() {
     let settings = client
         .get(format!("{base}/settings"))
         .header(reqwest::header::COOKIE, &cookie)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "zh-CN")
         .send()
         .await
         .unwrap();
@@ -395,6 +451,7 @@ async fn step2_pages_save_and_review() {
     let hooks = client
         .get(format!("{base}/hooks"))
         .header(reqwest::header::COOKIE, &cookie)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "zh-CN")
         .send()
         .await
         .unwrap()
@@ -423,6 +480,7 @@ async fn step2_pages_save_and_review() {
     let save = client
         .post(format!("{base}/settings"))
         .header(reqwest::header::COOKIE, &cookie)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "zh-CN")
         .header("x-wca-request", "1")
         .header("HX-Request", "true")
         .form(&[("revision", "3"), ("panel.port", "3095")])
@@ -430,6 +488,8 @@ async fn step2_pages_save_and_review() {
         .await
         .unwrap();
     assert_eq!(save.status(), StatusCode::OK);
+    assert_eq!(save.headers()["hx-retarget"], "body");
+    assert_eq!(save.headers()["hx-reswap"], "innerHTML");
     let save = save.text().await.unwrap();
     assert!(save.contains("已保存"));
     assert!(save.contains("revision 4"));
@@ -449,17 +509,47 @@ async fn step2_pages_save_and_review() {
     assert_eq!(stored["templates"]["worker"], "keep me");
     assert_eq!(stored["hooks"]["items"][0]["id"], "hook-audit");
 
+    // Saving `webui.style` must repaint the current page: the response is a
+    // whole-body swap, so the `.wca-page` style attribute changes immediately.
+    let restyled = client
+        .post(format!("{base}/settings"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "zh-CN")
+        .header("x-wca-request", "1")
+        .header("HX-Request", "true")
+        .form(&[("revision", "4"), ("webui.style", "minimal")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restyled.status(), StatusCode::OK);
+    assert_eq!(restyled.headers()["hx-retarget"], "body");
+    let restyled = restyled.text().await.unwrap();
+    assert!(restyled.contains("data-wca-style=\"minimal\""));
+    assert!(restyled.contains("已保存"));
+
     let stale = client
         .post(format!("{base}/settings"))
         .header(reqwest::header::COOKIE, &cookie)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "zh-CN")
         .header("x-wca-request", "1")
         .header("HX-Request", "true")
-        .form(&[("revision", "3"), ("panel.port", "3096")])
+        .form(&[("revision", "4"), ("panel.port", "3096")])
         .send()
         .await
         .unwrap();
     assert_eq!(stale.status(), StatusCode::CONFLICT);
     assert!(stale.text().await.unwrap().contains("别人改过了"));
+
+    let index = client
+        .get(format!("{base}/"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(index.contains("data-wca-style=\"minimal\""));
 
     let approved = client
         .post(format!("{base}/items/nihaoWX-wheelchair-agent-7/review"))
@@ -530,6 +620,7 @@ async fn step2_pages_save_and_review() {
     let issued = client
         .post(format!("{base}/items/nihaoWX-wheelchair-agent-7/review"))
         .header(reqwest::header::COOKIE, &cookie)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "zh-CN")
         .header("x-wca-request", "1")
         .header("HX-Request", "true")
         .form(&[("kind", "issue"), ("note", "Please add a regression test.")])
@@ -559,6 +650,7 @@ async fn step2_pages_save_and_review() {
     let empty = client
         .post(format!("{base}/items/nihaoWX-wheelchair-agent-7/review"))
         .header(reqwest::header::COOKIE, &cookie)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "zh-CN")
         .header("x-wca-request", "1")
         .header("HX-Request", "true")
         .form(&[("kind", "issue"), ("note", "")])

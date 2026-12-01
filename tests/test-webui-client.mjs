@@ -13,7 +13,11 @@ vm.runInNewContext(source, {
 assert.ok(loaded, 'the client registers with window.__ModuleLoader__')
 assert.equal(loaded.id, 'wheelchair-agent-webui')
 
-const react = { useState: () => [null, () => {}], useEffect: () => {} }
+const react = {
+  useState: () => [{ loading: true, url: "", error: "" }, () => {}],
+  useEffect: () => {},
+  useRef: () => ({ current: null }),
+}
 const exports = loaded.factory(specifier => {
   if (specifier === 'react') return react
   if (specifier === 'react/jsx-runtime') {
@@ -42,4 +46,13 @@ assert.deepEqual(registered.map(([name]) => name).sort(), ['main', 'sidebar.pane
 assert.equal(registered.find(([name]) => name === 'sidebar.panellist')[1], 'wheelchair-agent')
 assert.equal(registered.find(([name]) => name === 'main')[1], 'wheelchair-agent')
 assert.equal(effects.length, 1)
-console.log('PASS  the dsh client entry registers only the sidebar section and the Rust iframe page')
+const page = registered.find(([name]) => name === 'main')[2]
+const iframe = page()
+assert.equal(iframe.type, 'iframe')
+const sandbox = String(iframe.props.sandbox).split(/\s+/)
+for (const token of ['allow-scripts', 'allow-forms', 'allow-popups', 'allow-same-origin']) {
+  assert.ok(sandbox.includes(token), `iframe sandbox must include ${token}`)
+}
+assert.ok(sandbox.includes('allow-popups-to-escape-sandbox'))
+assert.equal(iframe.props.referrerPolicy, 'no-referrer')
+console.log('PASS  the dsh client entry registers the Rust iframe with a popup-capable sandbox')

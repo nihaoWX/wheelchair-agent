@@ -1,31 +1,46 @@
 //! Read-only projects page: SPV projects -> workers -> their deployments.
 //!
 //! The source of truth is the two JSON registries the dsh plugin already
-//! maintains. We only read them; liveness is a short GET against the local
-//! orchestrator overview endpoint, with the same headers the original panel
-//! uses, and failures are displayed as "unavailable" rather than hidden.
+//! maintains. Liveness mirrors the old panel's `probeDeployment()`: three
+//! concurrent GETs per deployment (`state`, `overview`, `tickets`), so one
+//! stopped deployment becomes a readable `unavailable` row instead of a 500
+//! or a serial 3x timeout.
 
 use std::collections::BTreeMap;
 use std::env;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::copy::Lang;
 use crate::store::read_capped;
 
-const PROBE_TIMEOUT: Duration = Duration::from_millis(600);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+const SPV_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TicketView {
+    pub id: String,
+    pub title: String,
+    pub stage: String,
+    pub action: Option<String>,
+}
 
 #[derive(Clone, Debug)]
 pub struct WorkerView {
     pub project: String,
     pub path: String,
     pub port: Option<u16>,
-    pub running: Option<i64>,
     pub queued: Option<i64>,
+    pub workers: Option<i64>,
+    pub running_tickets: Vec<TicketView>,
+    pub setup_problem: Option<String>,
     pub state: &'static str,
     pub reason: Option<String>,
     pub deployment_url: Option<String>,
@@ -39,8 +54,17 @@ pub struct ProjectView {
 }
 
 #[derive(Clone, Debug)]
+pub struct SpvView {
+    pub surface: String,
+    pub port: Option<u16>,
+    pub running: bool,
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ProjectsView {
     pub projects: Vec<ProjectView>,
+    pub spv: SpvView,
     pub warning: Option<String>,
 }
 
@@ -48,6 +72,16 @@ pub struct ProjectsView {
 struct Deployment {
     port: Option<u16>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Probe {
+    pub running_tickets: Vec<TicketView>,
+    pub queued: i64,
+    pub workers: i64,
+    pub setup_problem: Option<String>,
+}
+
+type ProbeResult = Result<Probe, String>;
 
 fn read_json(path: &Path, limit: u64) -> Result<Value, String> {
     let text = read_capped(path, limit).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -65,21 +99,30 @@ fn port_of(value: Option<&Value>) -> Option<u16> {
     }
 }
 
-fn read_deployments(data_root: &Path) -> (BTreeMap<String, Deployment>, Option<String>) {
+fn read_deployments(
+    data_root: &Path,
+    lang: Lang,
+) -> (BTreeMap<String, Deployment>, Option<String>) {
     let path = data_root.join("deployments.json");
     let value = match read_json(&path, 2 * 1024 * 1024) {
         Ok(value) => value,
         Err(error) => {
             return (
                 BTreeMap::new(),
-                Some(format!("读取 deployments.json 失败：{error}")),
+                Some(lang.format(
+                    "projects.readFailed",
+                    &[("file", "deployments.json"), ("error", &error)],
+                )),
             )
         }
     };
     let Some(rows) = value.get("deployments").and_then(Value::as_array) else {
         return (
             BTreeMap::new(),
-            Some("deployments.json 没有 deployments 数组".to_string()),
+            Some(lang.format(
+                "projects.malformed",
+                &[("file", "deployments.json"), ("field", "deployments")],
+            )),
         );
     };
     let mut deployments = BTreeMap::new();
@@ -100,21 +143,27 @@ fn read_deployments(data_root: &Path) -> (BTreeMap<String, Deployment>, Option<S
     (deployments, None)
 }
 
-fn read_spv_projects(data_root: &Path) -> (Vec<(String, Vec<String>)>, Option<String>) {
+fn read_spv_projects(data_root: &Path, lang: Lang) -> (Vec<(String, Vec<String>)>, Option<String>) {
     let path = data_root.join("spv-projects.json");
     let value = match read_json(&path, 2 * 1024 * 1024) {
         Ok(value) => value,
         Err(error) => {
             return (
                 Vec::new(),
-                Some(format!("读取 spv-projects.json 失败：{error}")),
+                Some(lang.format(
+                    "projects.readFailed",
+                    &[("file", "spv-projects.json"), ("error", &error)],
+                )),
             )
         }
     };
     let Some(rows) = value.get("spvProjects").and_then(Value::as_array) else {
         return (
             Vec::new(),
-            Some("spv-projects.json 没有 spvProjects 数组".to_string()),
+            Some(lang.format(
+                "projects.malformed",
+                &[("file", "spv-projects.json"), ("field", "spvProjects")],
+            )),
         );
     };
     let mut projects = Vec::new();
@@ -173,33 +222,105 @@ fn slug(project: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
+fn last_token_url(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .map(|word| {
+            word.trim_matches(|ch: char| {
+                ch == '"' || ch == '\'' || ch == ')' || ch == ']' || ch == '>' || ch == ','
+            })
+        })
+        .filter(|word| {
+            (word.starts_with("http://") || word.starts_with("https://"))
+                && (word.contains("?token=") || word.contains("&token="))
+        })
+        .last()
+        .map(str::to_string)
+}
+
 fn deployment_url(project: &str) -> Option<String> {
     let directory = dsh_home()?.join(".artifacts");
     let name = format!("wca-{}.log", slug(project));
     let path = directory.join(name);
     let text = read_capped(&path, MAX_LOG_BYTES).ok()?;
-    text.split_whitespace()
-        .rfind(|word| word.starts_with("http://") || word.starts_with("https://"))
-        .map(|word| {
-            word.trim_matches(|ch: char| {
-                ch == '"' || ch == '\'' || ch == ')' || ch == ']' || ch == '>' || ch == ','
-            })
-            .to_string()
-        })
+    last_token_url(&text)
 }
 
-fn probe(port: u16) -> Result<(i64, i64), String> {
+fn spv_url() -> Option<String> {
+    let directory = dsh_home()?.join(".artifacts");
+    let path = directory.join("wca-spv.log");
+    let text = read_capped(&path, MAX_LOG_BYTES).ok()?;
+    last_token_url(&text)
+}
+
+fn count(value: Option<&Value>) -> i64 {
+    match value {
+        Some(Value::Number(number)) => number.as_i64().unwrap_or(0).max(0),
+        Some(Value::Array(rows)) => i64::try_from(rows.len()).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// `setup.problem` is a string in some builds and `{detail}` / `{message}` in
+/// others; the old `setupProblemText()` prefers `detail`, then `message`.
+fn setup_problem(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    match value {
+        Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        Value::Object(object) => {
+            for key in ["detail", "message", "problem"] {
+                if let Some(text) = object.get(key).and_then(Value::as_str) {
+                    if !text.trim().is_empty() {
+                        return Some(text.trim().to_string());
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn running_tickets(value: &Value) -> Vec<TicketView> {
+    let items = value
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    items
+        .iter()
+        .filter(|item| item.get("stage").and_then(Value::as_str) == Some("working"))
+        .map(|item| TicketView {
+            id: item
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            title: item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            stage: "working".to_string(),
+            action: item
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        })
+        .collect()
+}
+
+fn http_get(port: u16, path: &str, timeout: Duration) -> Result<(u16, Value), String> {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&address, PROBE_TIMEOUT)
-        .map_err(|error| format!("无法连接端口 {port}：{error}"))?;
-    let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(PROBE_TIMEOUT));
+    let mut stream = TcpStream::connect_timeout(&address, timeout)
+        .map_err(|error| format!("connect 127.0.0.1:{port}: {error}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
     let request = format!(
-        "GET /orchestrator/api/overview HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nx-orchestrator-request: 1\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nx-orchestrator-request: 1\r\nConnection: close\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
-        .map_err(|error| format!("请求端口 {port} 失败：{error}"))?;
+        .map_err(|error| format!("write 127.0.0.1:{port}{path}: {error}"))?;
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 16 * 1024];
     loop {
@@ -207,36 +328,89 @@ fn probe(port: u16) -> Result<(i64, i64), String> {
             Ok(0) => break,
             Ok(read) => {
                 bytes.extend_from_slice(&buffer[..read]);
-                if bytes.len() > 1024 * 1024 {
-                    return Err(format!("端口 {port} 的响应过大"));
+                if bytes.len() > MAX_RESPONSE_BYTES {
+                    return Err(format!("127.0.0.1:{port}{path}: response too large"));
                 }
             }
-            Err(error) => return Err(format!("读取端口 {port} 的响应失败：{error}")),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(format!("127.0.0.1:{port}{path}: timed out"))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(format!("127.0.0.1:{port}{path}: timed out"))
+            }
+            Err(error) => return Err(format!("127.0.0.1:{port}{path}: {error}")),
         }
     }
     let text = String::from_utf8_lossy(&bytes);
     let (headers, body) = text
         .split_once("\r\n\r\n")
-        .ok_or_else(|| format!("端口 {port} 返回了无法解析的 HTTP 响应"))?;
-    if !headers.lines().next().unwrap_or_default().contains(" 200 ") {
-        return Err(format!("端口 {port} 的 overview 不是 200"));
+        .ok_or_else(|| format!("127.0.0.1:{port}{path}: malformed HTTP response"))?;
+    let status = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| format!("127.0.0.1:{port}{path}: malformed HTTP status"))?;
+    if status != 200 {
+        return Err(format!("HTTP {status} from 127.0.0.1:{port}{path}"));
     }
     let value: Value = serde_json::from_str(body)
-        .map_err(|error| format!("端口 {port} 的 overview 不是合法 JSON：{error}"))?;
-    let executor = value.get("executor").and_then(Value::as_object);
-    let running = count(executor.and_then(|executor| executor.get("running")));
-    let queued = count(executor.and_then(|executor| executor.get("queued")));
-    Ok((running, queued))
+        .map_err(|error| format!("127.0.0.1:{port}{path}: invalid JSON: {error}"))?;
+    Ok((status, value))
 }
 
-/// The overview exposes a number in some builds and an array in others; the
-/// original panel accepts both (`src/spv/projects-view.js:100`).
-fn count(value: Option<&Value>) -> i64 {
-    match value {
-        Some(Value::Number(number)) => number.as_i64().unwrap_or(0).max(0),
-        Some(Value::Array(rows)) => i64::try_from(rows.len()).unwrap_or(0),
-        _ => 0,
+/// Three concurrent GETs, matching `probeDeployment()` exactly.
+pub(crate) fn probe_deployment(port: u16) -> ProbeResult {
+    let (sender, receiver) = mpsc::channel();
+    let paths = [
+        "/orchestrator/api/state",
+        "/orchestrator/api/overview",
+        "/orchestrator/api/tickets?state=working&limit=20",
+    ];
+    for path in paths {
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let result = http_get(port, path, PROBE_TIMEOUT);
+            let _ = sender.send((path, result));
+        });
     }
+    drop(sender);
+    let mut responses: Vec<(&'static str, Result<(u16, Value), String>)> = Vec::with_capacity(3);
+    let deadline = Instant::now() + PROBE_TIMEOUT * 2;
+    for _ in 0..3 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("127.0.0.1:{port}: timed out"));
+        }
+        match receiver.recv_timeout(remaining) {
+            Ok(result) => responses.push(result),
+            Err(_) => return Err(format!("127.0.0.1:{port}: timed out")),
+        }
+    }
+    // Responses arrive in completion order, so keep the path alongside each.
+    let mut state = None;
+    let mut overview = None;
+    let mut tickets = None;
+    for (path, response) in responses {
+        let (_, value) = response?;
+        if path.ends_with("/state") {
+            state = Some(value);
+        } else if path.ends_with("/overview") {
+            overview = Some(value);
+        } else {
+            tickets = Some(value);
+        }
+    }
+    let overview = overview.ok_or_else(|| format!("127.0.0.1:{port}: no overview response"))?;
+    let tickets = tickets.ok_or_else(|| format!("127.0.0.1:{port}: no tickets response"))?;
+    let state = state.ok_or_else(|| format!("127.0.0.1:{port}: no state response"))?;
+    let executor = overview.get("executor");
+    Ok(Probe {
+        running_tickets: running_tickets(&tickets),
+        queued: count(executor.and_then(|executor| executor.get("queued"))),
+        workers: count(executor.and_then(|executor| executor.get("running"))),
+        setup_problem: setup_problem(state.get("setup").and_then(|setup| setup.get("problem"))),
+    })
 }
 
 /// `SPV_PROJECTS_ROOT` or `<home>/bioagentforge`, matching
@@ -255,36 +429,71 @@ fn projects_root() -> PathBuf {
     )
 }
 
-/// Build the projects view from the two registries and the local probes.
-pub fn load(data_root: &Path) -> ProjectsView {
-    let (projects, project_warning) = read_spv_projects(data_root);
-    let (deployments, deployment_warning) = read_deployments(data_root);
+/// Any HTTP status proves the SPV web host is listening (dsh replies 401/303).
+fn probe_any_status(port: u16, timeout: Duration) -> bool {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let request = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buffer = [0u8; 64];
+    match stream.read(&mut buffer) {
+        Ok(read) if read > 0 => {
+            let text = String::from_utf8_lossy(&buffer[..read]);
+            text.starts_with("HTTP/")
+        }
+        _ => false,
+    }
+}
+
+/// Build the projects view from the two registries, the settings and the live probes.
+pub fn load(data_root: &Path, lang: Lang, spv_surface: &str, spv_port: u16) -> ProjectsView {
+    load_inner(data_root, lang, spv_surface, spv_port, projects_root())
+}
+
+fn load_inner(
+    data_root: &Path,
+    lang: Lang,
+    spv_surface: &str,
+    spv_port: u16,
+    checkout_root: PathBuf,
+) -> ProjectsView {
+    let (projects, project_warning) = read_spv_projects(data_root, lang);
+    let (deployments, deployment_warning) = read_deployments(data_root, lang);
     let mut views = Vec::with_capacity(projects.len());
-    let checkout_root = projects_root();
     for (root, workers) in projects {
         let mut worker_views = Vec::with_capacity(workers.len());
         for project in workers {
             let path = checkout_root.join(&project);
             let deployment = deployments.get(&project);
             let port = deployment.and_then(|deployment| deployment.port);
-            let (running, queued, state, reason) = match port {
+            let (probe, state, reason) = match port {
                 None => (
                     None,
-                    None,
                     "unavailable",
-                    Some("没有部署记录或缺少端口".to_string()),
+                    Some(lang.text("projects.missingPort").to_string()),
                 ),
-                Some(port) => match probe(port) {
-                    Ok((running, queued)) => (Some(running), Some(queued), "ok", None),
-                    Err(reason) => (None, None, "unavailable", Some(reason)),
+                Some(port) => match probe_deployment(port) {
+                    Ok(probe) => (Some(probe), "ok", None),
+                    Err(reason) => (None, "unavailable", Some(reason)),
                 },
             };
             worker_views.push(WorkerView {
                 project: project.clone(),
                 path: path.to_string_lossy().into_owned(),
                 port,
-                running,
-                queued,
+                queued: probe.as_ref().map(|probe| probe.queued),
+                workers: probe.as_ref().map(|probe| probe.workers),
+                running_tickets: probe
+                    .as_ref()
+                    .map(|probe| probe.running_tickets.clone())
+                    .unwrap_or_default(),
+                setup_problem: probe.and_then(|probe| probe.setup_problem),
                 state,
                 reason,
                 deployment_url: deployment_url(&project),
@@ -296,8 +505,25 @@ pub fn load(data_root: &Path) -> ProjectsView {
             workers: worker_views,
         });
     }
+    let surface = if spv_surface == "web" { "web" } else { "tui" };
+    let spv = if surface == "web" {
+        SpvView {
+            surface: surface.to_string(),
+            port: Some(spv_port),
+            running: probe_any_status(spv_port, SPV_PROBE_TIMEOUT),
+            url: spv_url(),
+        }
+    } else {
+        SpvView {
+            surface: surface.to_string(),
+            port: None,
+            running: false,
+            url: None,
+        }
+    };
     ProjectsView {
         projects: views,
+        spv,
         warning: project_warning.or(deployment_warning),
     }
 }
@@ -305,6 +531,92 @@ pub fn load(data_root: &Path) -> ProjectsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_orchestrator(delay_tickets: bool) -> u16 {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake orchestrator");
+        let port = listener.local_addr().expect("fake address").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(3) {
+                let Ok(mut stream) = stream else { continue };
+                let mut buffer = [0u8; 4096];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                if delay_tickets && path.contains("/tickets") {
+                    std::thread::sleep(Duration::from_millis(1200));
+                }
+                let body = if path.contains("/state") {
+                    r#"{"setup":{"problem":{"detail":"setup detail","message":"ignored"}}}"#
+                } else if path.contains("/overview") {
+                    r#"{"executor":{"running":2,"queued":1}}"#
+                } else {
+                    r#"{"items":[{"id":"t1","title":"Fix the panel","stage":"working"},{"id":"t2","title":"later","stage":"queued"}]}"#
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn load_probes_three_endpoints_and_keeps_other_workers_alive() {
+        use std::fs;
+
+        let alpha = fake_orchestrator(false);
+        let beta = fake_orchestrator(true);
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory.path().join("spv-projects.json"),
+            r#"{"spvProjects":[{"root":"/nonexistent/spv","workers":["alpha","beta"]}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            directory.path().join("deployments.json"),
+            format!(
+                r#"{{"deployments":[{{"project":"alpha","port":{alpha}}},{{"project":"beta","port":{beta}}}]}}"#
+            ),
+        )
+        .unwrap();
+
+        let view = load_inner(
+            directory.path(),
+            Lang::english(),
+            "tui",
+            3081,
+            directory.path().join("checkouts"),
+        );
+        assert_eq!(view.projects.len(), 1);
+        let workers = &view.projects[0].workers;
+        assert_eq!(workers.len(), 2);
+
+        let alpha = &workers[0];
+        assert_eq!(alpha.state, "ok");
+        assert_eq!(alpha.workers, Some(2));
+        assert_eq!(alpha.queued, Some(1));
+        assert_eq!(alpha.setup_problem.as_deref(), Some("setup detail"));
+        assert_eq!(alpha.running_tickets.len(), 1);
+        assert_eq!(alpha.running_tickets[0].title, "Fix the panel");
+
+        let beta = &workers[1];
+        assert_eq!(beta.state, "unavailable");
+        assert!(
+            beta.reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("timed out"),
+            "slow tickets probe: {:?}",
+            beta.reason
+        );
+        assert_eq!(beta.running_tickets.len(), 0);
+    }
 
     #[test]
     fn slugs_match_the_log_file_convention() {
@@ -346,5 +658,48 @@ mod tests {
             projects_root_from(Some("  "), Some("/home/me")),
             PathBuf::from("/home/me/bioagentforge")
         );
+    }
+
+    #[test]
+    fn token_urls_must_carry_a_token() {
+        assert_eq!(
+            last_token_url("open http://127.0.0.1:3080/?token=abc now"),
+            Some("http://127.0.0.1:3080/?token=abc".to_string())
+        );
+        assert_eq!(last_token_url("http://127.0.0.1:3080/"), None);
+        assert_eq!(
+            last_token_url("http://x/?token=a and http://y/?token=b"),
+            Some("http://y/?token=b".to_string())
+        );
+    }
+
+    #[test]
+    fn setup_problem_prefers_detail() {
+        assert_eq!(
+            setup_problem(Some(&serde_json::json!({"detail": "missing binary"}))),
+            Some("missing binary".to_string())
+        );
+        assert_eq!(
+            setup_problem(Some(&serde_json::json!({"message": "no token"}))),
+            Some("no token".to_string())
+        );
+        assert_eq!(
+            setup_problem(Some(&Value::from("plain"))),
+            Some("plain".to_string())
+        );
+        assert_eq!(setup_problem(Some(&Value::from(""))), None);
+    }
+
+    #[test]
+    fn running_tickets_filter_working_stage() {
+        let value = serde_json::json!({"items": [
+            {"id": "a", "title": "first", "stage": "working"},
+            {"id": "b", "title": "later", "stage": "queued"},
+            {"id": "c", "stage": "working"}
+        ]});
+        let tickets = running_tickets(&value);
+        assert_eq!(tickets.len(), 2);
+        assert_eq!(tickets[0].title, "first");
+        assert_eq!(tickets[1].id, "c");
     }
 }

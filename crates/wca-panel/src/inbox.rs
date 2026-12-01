@@ -147,12 +147,12 @@ impl Status {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Status::Pending => "待审",
-            Status::Approved => "已批",
-            Status::Issue => "有问题",
-        }
+    pub fn label(self, lang: crate::copy::Lang) -> &'static str {
+        lang.text(match self {
+            Status::Pending => "status.pending",
+            Status::Approved => "status.approved",
+            Status::Issue => "status.issue",
+        })
     }
 }
 
