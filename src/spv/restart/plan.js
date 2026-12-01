@@ -143,7 +143,8 @@ function resolveProfile({ env = process.env } = {}) {
  * Whether these argv launch a dsh session with `presetPatch`.
  *
  * This is the same runtime fact `commands/superagent-service.py probe` uses: the installed launcher execs
- * `dsh-tui --patch <preset>/preset-default.patch.yml`, and the dsh child keeps the argument. Symlinks are
+ * `dsh --profile wca-spv-tui --patch <preset>/preset-default.patch.yml` (or the `dsh-tui` fallback, whose
+ * dsh child keeps the same argument), so that path in argv is what identifies the session. Symlinks are
  * compared through their targets.
  */
 function presetPatchUsed(argv, presetPatch) {
@@ -413,13 +414,21 @@ function pidOf(entry) {
   return Number(entry?.pid)
 }
 
-/** The pid whose argv selects `--profile dsh-tui`, preferring that one for the TUI's cwd. */
+/**
+ * The dsh profiles an SPV TUI chain can name: `wca-spv-tui` from the launcher's direct `dsh` boot, and
+ * `dsh-tui` from the pre-install fallback and from older sessions that started before the fix.
+ */
+const SPV_TUI_PROFILES = new Set(['wca-spv-tui', 'dsh-tui'])
+
+/** The pid whose argv selects one of {@link SPV_TUI_PROFILES}, preferring that one for the TUI's cwd. */
 function tuiCwd({ chain, procRoot, fallback }) {
   const candidates = []
   for (const pid of chain) {
     const argv = cmdlineOf(procRoot, pid)
     const hasProfile = argv.some((word, index) =>
-      word === '--profile' ? argv[index + 1] === 'dsh-tui' : word === '--profile=dsh-tui')
+      word === '--profile'
+        ? SPV_TUI_PROFILES.has(argv[index + 1])
+        : word.startsWith('--profile=') && SPV_TUI_PROFILES.has(word.slice('--profile='.length)))
     candidates.push({ pid, hasProfile })
   }
   candidates.sort((left, right) => Number(right.hasProfile) - Number(left.hasProfile))

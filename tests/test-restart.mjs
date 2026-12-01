@@ -197,9 +197,9 @@ async function closedUrl() {
 function chainArgv(presetPatch, index) {
   if (index % 3 === 0) return ['node', '/opt/dsh-tui/bin.js', '--patch', presetPatch]
   if (index % 3 === 1) {
-    return ['node', '/opt/dsh-tui/lib/index.js', `--patch=${presetPatch}`, '--profile', 'dsh-tui']
+    return ['node', '/opt/dsh/bin.js', '--profile', 'wca-spv-tui', '--patch', presetPatch]
   }
-  return ['node', '/opt/dsh/bin.js', '--profile', 'dsh-tui', '--patch', presetPatch]
+  return ['node', '/opt/dsh/bin.js', '--profile', 'dsh-tui', `--patch=${presetPatch}`]
 }
 
 /** A throwaway sandbox with fake executables and a fake checkout. */
@@ -665,6 +665,10 @@ async function testDryRunPlan() {
     assert.ok(text.includes(`bash ${join(box.checkout, 'install.sh')}`), 'the plan shows install.sh')
     assert.ok(text.includes('wheelchair-agent service start'), 'the plan shows service start')
     assert.ok(text.includes(`tmux new-session -d -s ${TMUX_SESSION}`), 'the plan shows the tmux relaunch')
+    assert.ok(
+      text.includes(`-c ${box.tuiCwd}`),
+      'the tmux relaunch starts in the cwd of the process on --profile wca-spv-tui',
+    )
     assert.ok(
       text.includes(`${process.execPath} ${box.presetCli} spv`),
       'the plan shows the absolute installed-preset CLI launch command, not the checkout CLI',
@@ -2027,7 +2031,7 @@ exit 0
   const text = output(result)
   assert.match(
     text,
-    /restart: the resumed SPV session did not start \(dsh-tui exited 3\); starting a fresh one\./,
+    /restart: the resumed SPV session did not start \(the TUI host exited 3\); starting a fresh one\./,
   )
   assert.match(text, /fresh-started/)
   assert.deepEqual(

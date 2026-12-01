@@ -623,8 +623,8 @@ export async function runSpvSession(options = {}) {
       return 1
     }
 
-    // A resume this loop added, rejected by dsh-tui: say so and start a fresh session instead of leaving
-    // the operator at a shell. Only once, and only for an immediately failing resume launch.
+    // A resume this loop added, rejected by the TUI host: say so and start a fresh session instead of
+    // leaving the operator at a shell. Only once, and only for an immediately failing resume launch.
     if (
       addedResume &&
       !retriedResume &&
@@ -633,7 +633,7 @@ export async function runSpvSession(options = {}) {
       now() - launchedAt < RESUME_FAIL_MS
     ) {
       retriedResume = true
-      say(`restart: the resumed SPV session did not start (dsh-tui exited ${closed.status}); starting a fresh one.`)
+      say(`restart: the resumed SPV session did not start (the TUI host exited ${closed.status}); starting a fresh one.`)
       // Fresh means fresh: never put the operator's original (possibly stale) session flags back.
       launchArgv = stripResumeArgs(launcherArgv)
       addedResume = false

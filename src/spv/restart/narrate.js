@@ -189,9 +189,11 @@ function allPlanLines({ entries, installProject, checkout, logFile, pre, noInsta
   const launch = pre?.launch ?? ['wheelchair-agent', 'spv']
   const agent = pre?.agent ?? ['wheelchair-agent']
   const launchArgv = resume?.ok ? [...launch, '--resume', resume.id] : launch
+  const cwd = pre?.cwd ?? process.cwd()
   lines.push(
     `  5. wait for the "wheelchair-agent spv" terminal to claim the relaunch; if it does not, relaunch the TUI ` +
-      `in tmux session ${TMUX_SESSION} (tmux new-session -d -s ${TMUX_SESSION}) with ${display(launchArgv)}`,
+      `in tmux session ${TMUX_SESSION} (tmux new-session -d -s ${TMUX_SESSION} -c ${cwd}) with ` +
+      `${display(launchArgv)}`,
   )
   lines.push(
     `  last:      ${display([...agent, 'service', 'open'])} (the panel, on the token the start above ` +

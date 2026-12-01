@@ -66,9 +66,11 @@ bash scripts/install-hindsight.sh --plugin # install.sh / profiles sync 之后�
 插件在 dsh 进程启动时加载，所以：
 
 - **worker**：spv 下次 fork worker 时自然是新进程，自动带上插件，不需要动正在跑的 worker。
-- **spv**：当前 spv 跑的是 `dsh --profile dsh-tui --patch ~/.dsh/.agent-presets/spv/preset-default.patch.yml`，
-  **不是** `wca-spv-tui`，所以本次装进 `wca-spv-tui` 的插件不会出现在当前 spv 会话里。
-  要让 spv 有记忆，需要把 spv 切到 `wca-spv-tui`（或另行决定把插件加进 `dsh-tui` profile）——这是人的决定，脚本不擅自改。
+- **spv**：SPV 启动器直接
+  `dsh --profile wca-spv-tui --patch ~/.dsh/.agent-presets/spv/preset-default.patch.yml`
+  （`wca-spv-tui` 尚未安装时回退到 `dsh-tui`），所以新建的 spv 会话会加载装进 `wca-spv-tui` 的插件。
+  已经跑着的 spv 仍是旧进程，要带上插件需要重启一次（`/restart-wheelchair-agent`，或重新 `wheelchair-agent spv`）；
+  本脚本不重启任何服务，也不会把插件装进 `dsh-tui`。
 - **orchestrator / 面板**：不装、不重启。面板跑 `wca` profile，但它工作目录在 `~/.wheelchair-agent/panel`，不在 opt-in 列表里。
 
 ## 5. profile 漂移（重要）
