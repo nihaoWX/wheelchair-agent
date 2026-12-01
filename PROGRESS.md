@@ -6,9 +6,9 @@
   与 `executor.prepare`（`#64`），项目路径唯一归属、判等用 `realpath`（`#66`）。
 - **三份自建 dsh profile**：`wca` / `wca-spv-tui` / `wca-spv-web`；`profiles sync|check` 渲染与校验，
   数据根按 `--home` 隔离（默认 `~/.wheelchair-agent`）。
-- **面板** `webui` 是独立插件包，浏览器只加载**一个** `webui/lib/client.js`；真源已拆到 `webui/src/`（18 模块），
-  由 `build/build-webui.mjs` 生成、自证（`GENERATED` 头 + 逐源 sha256 + `--check`）并在生成时压缩到 184 KB
-  （`build/minify-webui.mjs`，模板字面量逐字节保留）。
+- **面板**是 Rust 进程 `wheelchair-agent-panel`（axum + maud + vendored htmx，SSR，默认 3086，只绑本机，
+  token/cookie + CSRF 头 + gzip）；dsh 侧只剩 103 行 `webui/lib/client.js` 注册侧栏 section 并用 iframe 嵌入；
+  旧前端（`webui/src/`、生成器、压缩器）已随 `#93` 删除。
 - **流程**：SPV preset 纯增量（普通 dsh 会话 + `spv_*`）；hooks 三个事件 + 两个 `ticket.delivered` 内建效果
   （归档、自动合并）；inbox 轮询部署上的 PR；重启链固定五步（guard → 停服务 → 停 SPV 链 → install → 起服务）。
 - **HARNESS**：`ARCHITECTURE.md` 只留定义与分册索引，细节在 `ARCHITECTURE/*.md` 与 `decisions/<主题>.md`；
@@ -16,6 +16,9 @@
 
 # Completed
 
+- `#94` 面板外壳回落原版：`head → nav` 顺序（tab 不再贴顶）、`data-wca-style` 从 `webui.style` 读、iframe 补
+  `allow-popups`（外链能开）、项目页三端点并发（`/state` + `/overview` + `/tickets?state=working`）并列出在跑工单、
+  文案进 `copy.rs` 的 zh/en 字典 + `?lang=`（`51c7670`）
 - `#93` Rust 面板入装 + 旧前端退休：`wheelchair-agent-panel` 与 core 同目录、一份 `core-stamp.json` 管两个二进制、`install-stamp` 五项（旧四项戳只报 panel 变化）、`--check` 按内容比对；`webui/src/`、生成链、`css_drift`、G3/G4 全删，只剩 103 行手写 `client.js` + 265 行 `index.js`（+322/−15,392）（`44d1cf3`）
 - `#92` Rust 面板接进 dsh：section 换 iframe（现读 token）、`appendReview` 拆成写入/投递、审阅决定经 `records/review-notices/<id>-<index>-<kind>.json` 幂等交回 dsh 侧（`issue` → notice，`approve` → 插口 + 转发）、`panel.uiPort`(3086) 与 `panel ui`（tmux `wca-panel-ui`）（`b644b19`）
 - `#91` Rust 面板四页齐（设置/插口/项目 + 收件箱）：设置走 `wca-core` 的 specs/revision（409 冲突、只写差值、`filled` 保留回退），审阅决定按 `items.js` 的 `{at,kind,text}` 锁内追加，插口只读、项目页探活计数；**写操作无副作用**（不发通知、不跑 hook、不合并）（`61e1077`）
@@ -50,7 +53,9 @@
 # In Progress
 
 - **下一次冷安装**：已装副本停在 `2d9946e`，`#89` 的压缩产物还没进去（步骤见 Next Steps）。
-- **面板迁移**：三步走全部合并（`#90` 骨架、`#91` 三页与写操作、`#92` iframe + 投递凭据 + `panel ui`、`#93` 入装 + 删旧前端）。**只等一次冷安装**让 `#89`–`#93` 生效。
+- **面板对齐原版第二单**：外壳层已回落（`#94`：`head → nav` 顺序、样式从设置读、外链可弹、项目页三端点），
+  剩下**列表与卡片**（日期分组与左侧日期栏、Filters 行与三个下拉、kind/状态 chip、`+N −M K files`、
+  可折叠描述且不把 PR 正文原样漏进卡片、行内「通过」「有问题」）。
 
 # Known Issues
 
@@ -76,10 +81,8 @@
    验证 bili 六个工具可见。
 3. 按清单继续清 HARNESS 重述（`hooks.js:4` 的旧指针与守卫 allowlist 已随 `#87` 清空）。
 4. 发布前：核心按平台预编译、`CORE_BINARY`/`CORE_ARTIFACT_REL` 按 `process.platform`/`arch` 拼名。
-5. **Rust 面板三步走**：①`crates/wca-panel` 骨架 + 收件箱 SSR（token/cookie、CSRF 头、gzip、CSS 原样抽出） ②其余三页 + 写操作 ③dsh 侧换 `<iframe>` 薄适配。
-   **写侧接线（`#92` 已落地）**：Rust 面板只写权威数据（条目 JSON）+ 一份幂等凭据 `records/review-notices/<id>-<index>-<kind>.json`，dsh 侧 `drainReviewNotices()` 读到就 `deliverReviewEntry()` 并把文件 rename 进 `consumed/`（失败保留重试）。`issue` 发恰好一条 notice、`approve` 只 fire 插口与跨部署转发——两种决定都要落凭据，只落 `issue` 会让「通过」静默丢掉 hook 与转发（`#92` 审出来的缺口）。
-   第 3 步必须**一并清掉旧前端**，否则会留两套：删 `webui/src/`（18 模块）与生成的 `webui/lib/client.js`、
-   `build/build-webui.mjs` 与 `build/minify-webui.mjs`、`tests/test-webui-build.mjs`、守卫 G3（生成物自证）与
-   G4（拷贝表 vs 真实依赖）、`install.sh` 的 `render_webui_into` pair 表与相关 `--check` 项、`tests/budgets.json`
-   里的 `webui/src/**` 条目、`package.json` 的 `build:webui`、CSS 防漂移测试；保留并瘦身 `webui/lib/index.js`
-   （iframe URL 路由 + section）。HARNESS 侧同步改 `ARCHITECTURE/layout.md`、`webui/index.md`、`webui/screenshots.md`（我写）。
+5. **Rust 面板对齐原版**：外壳层已合并（`#94`）。第二单做列表与卡片（日期分组、Filters 行、chip、
+   `+N −M K files`、可折叠描述、行内两个决定按钮），第三单再谈页面内部细节。
+   **写侧接线契约**（`#92`）：Rust 面板只写权威数据 + 幂等凭据 `records/review-notices/<id>-<index>-<kind>.json`，
+   dsh 侧 `drainReviewNotices()` 投递后 rename 进 `consumed/`；`issue` 与 `approve` **都必须落凭据**，只落 `issue`
+   会让「通过」静默丢掉插口与跨部署转发。

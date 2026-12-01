@@ -1,3 +1,16 @@
+# 面板（webui）
+
+> **现状（`#92`–`#94` 之后，2026-12-01）**：面板界面已由 Rust 进程 `wheelchair-agent-panel` **服务端渲染**
+> （`crates/wca-panel/`，axum + maud + vendored htmx，默认 `panel.uiPort` = 3086，只绑 `127.0.0.1`，
+> token/cookie + CSRF 头 + gzip）。dsh 侧只剩 103 行手写的 `webui/lib/client.js`：注册侧栏 section，
+> 再用 `<iframe>` 把那个进程嵌进来。旧的 JS 前端（`webui/src/` 18 模块、生成器、压缩器）已随 `#93` 删除。
+>
+> **因此本文以下章节描述的是已退休的 JS 实现**（`lib/client.js` 里的 React 组件、Markup、CSS、filters 状态机）。
+> 它们仍然是**行为契约**——审阅语义、两种信件、过滤器含义、自动刷新、合并与冷安装通知、布局与样式规则——
+> 但**代码位置不再是真源**：现在的实现看 `crates/wca-panel/src/`，外壳与交互的约定看
+> `decisions/webui.md` 的 `#94` 条，样式唯一真源是 `crates/wca-panel/assets/panel.css`（+ `tokens.css`）。
+> 面板的视觉对齐仍在进行：外壳已回落（`#94`），列表与卡片是下一单。
+
 # `wheelchair-agent-webui` — the wheelchair-agent UI home panel
 
 An **independent dsh web client plugin package**. It adds the `wheelchair-agent` **feature host** to

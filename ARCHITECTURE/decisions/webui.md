@@ -90,6 +90,12 @@ dark 截图），`tests/test-settings.mjs` 的 CSS/轮询/草稿断言，`tests/
 
 ## 面板前端改成生成物：`webui/src/*` 是真源，`webui/lib/client.js` 是产物（`#83`，2026-11-29）
 
+> **已被 `#93` 取代**：面板迁到 Rust SSR 后，`webui/src/` 的 18 个模块、生成器、压缩器与它们的守卫一起删除，
+> 只剩 103 行手写的 `webui/lib/client.js`。保留本节是为了记住两个结论：浏览器只认宿主加载的那一个
+> `client.js`（所以"运行侧单文件、作者侧多文件"必须靠构建），以及**闸门自己也会漏**——只剥两个 tab 的
+> `export ` 让一个 tab 的写法混进产物，是打回一次才发现的。
+
+
 **问题**：`webui/lib/client.js` 长到 5,958 代码行、0 个 `export`、0 个顶层函数——一个闭包里塞了 i18n 610 行、
 Markdown 600 行、内联 CSS 1,150 行、收件箱 825 行、设置 1,400 行。改一行要在六万行里找，review 也没法按主题看。
 
@@ -100,11 +106,22 @@ Markdown 600 行、内联 CSS 1,150 行、收件箱 825 行、设置 1,400 行�
 包的 `lib/`，宿主不跑打包器、也没有 ES module 解析；多文件 + `import` 会在浏览器里 404。生成物是唯一能
 "作者侧多文件、运行侧单文件"的形态。
 
-**等价判据**（都进 CI）：字符串字面量全树多重集差集为 0、CSS 模板逐字节相同、i18n 键集合一致、四段面板截图
-sha256 成对相同、重跑生成零 diff、`--check` 与 `install.sh --check` 都跑。
+**等价判据**：字符串字面量全树多重集差集为 0、CSS 模板逐字节相同、i18n 键集合一致、截图 sha256 成对相同、
+重跑生成零 diff。**代价**是多一步构建，用闸门抵：产物首行 `GENERATED` + 逐源 sha256，`--check` 不一致即非零退出。
 
-**取舍**：多了一步构建。代价用闸门抵掉——产物首行 `GENERATED` + 逐源 sha256，`--check` 不一致就非零退出；
-"改了源码忘重新生成"由 `tests/test-webui-build.mjs` 直接钉死。`#83` 第一次提交就暴露了闸门本身的漏洞
-（只剥两 tab 的 `export `，一个 tab 的 `export` 能悄悄进 bundle 变浏览器语法错误），所以生成器现在**生成后
-逐行扫描**任何残留 `import`/`export` 并点名 `webui/src/<文件>.js:<行号>`，同时校验 `import` 只能指向
-`ORDER` 里更早的模块（反向引用是 TDZ 隐患，构建期看不见）。
+## 面板外壳必须与 dsh 托管时同形，且样式只有一个来源（`#94`，2026-12-01）
+
+用户一眼看出"tab 贴顶、比原版差一截"，根因不是审美而是三处结构性偏差：`nav` 渲染在 `head` **之前**（于是
+`.wca-head` 上那句 `padding-top: calc(28px + var(--dsh-frame-top-clearance))` 落到了 tab 下面）、
+`data-wca-style="fluid"` 是**写死字面量**（设置里换样式毫无反应）、以及 iframe 的 sandbox 缺 `allow-popups`
+（所有外链都是 `target="_blank"`，浏览器直接吞掉，点「打开 GitHub」毫无反馈）。
+
+**约定**：①外壳顺序固定 `head → nav → feature`，那条顶部留白属于**第一个**元素，不许挪到容器上；
+②`data-wca-style` **只能**来自 `webui_style()`（读 `webui.style` 的生效值），任何字面量都算 bug；
+③iframe sandbox 至少含 `allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox`，
+且渲染测试断言所有 `target="_blank"` 都带 `rel="noopener noreferrer"`；④界面文案进 `copy.rs` 的 zh/en 字典，
+`?lang=` → `Accept-Language` → 默认英文，代码里出现的裸中文字面量只允许是日期格式与不展示的错误细节。
+
+**为什么把"交互全坏"当成同一类问题处理**：用户报的是"换主题点了没反应"，但同一份代码里还有外链被 sandbox
+吞掉、项目页只问了一个端点所以永远是空的。它们都不是渲染 bug，而是"面板以为自己接上了宿主，其实没有"。
+所以验收要求逐元素交互清单（点了之后观察到什么），而不是截图对比。
