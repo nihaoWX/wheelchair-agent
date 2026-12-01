@@ -25,7 +25,30 @@ import {
   templateDependencies,
   writeIfChanged,
 } from './render.js'
+import { diffProfileBundles } from './bundles.js'
 import { applyLinks, desiredLinks } from './links.js'
+
+/**
+ * Keep fields a person added to the profile's package.json (extra metadata, cordis config); the fields
+ * this tool owns win, and unknown `dsh`/`dsh.profile` keys survive.
+ */
+function preserveUserFields(rendered, current) {
+  return {
+    ...current,
+    name: rendered.name,
+    private: rendered.private,
+    dependencies: rendered.dependencies,
+    dsh: {
+      ...(current?.dsh ?? {}),
+      ...rendered.dsh,
+      profile: {
+        ...(current?.dsh?.profile ?? {}),
+        ...rendered.dsh.profile,
+        bundles: rendered.dsh.profile.bundles,
+      },
+    },
+  }
+}
 
 function syncOneProfile({ id, dshHome, env, template, stateDir, port, notes, problems }) {
   const dir = join(dshHome, 'profiles', id)
@@ -39,6 +62,13 @@ function syncOneProfile({ id, dshHome, env, template, stateDir, port, notes, pro
       ? { ...current.dependencies }
       : null
   const dependencies = preservedDependencies ?? templateDependencies(template, { env, profileDir: existed ? dir : null })
+  // A profile is the person's too: keep bundle rows they added by hand (a third-party dsh plugin) while
+  // restoring the template rows and order. A new profile starts from the template alone.
+  const currentBundles = Array.isArray(current?.dsh?.profile?.bundles)
+    ? current.dsh.profile.bundles.filter(name => typeof name === 'string')
+    : null
+  const bundleDiff = currentBundles === null ? null : diffProfileBundles(template.bundles, currentBundles)
+  const bundles = bundleDiff === null ? [...template.bundles] : bundleDiff.merged
   const desired = desiredLinks({ id, dir, dshHome, dependencies })
 
   if (!existed && desired.critical) {
@@ -49,9 +79,10 @@ function syncOneProfile({ id, dshHome, env, template, stateDir, port, notes, pro
 
   if (!existed) mkdirSync(join(dir, 'node_modules'), { recursive: true })
 
+  const rendered = renderProfilePackage(template, dependencies, bundles)
   const packageChanged = writeIfChanged(
     join(dir, 'package.json'),
-    jsonText(renderProfilePackage(template, dependencies)),
+    jsonText(current === null ? rendered : preserveUserFields(rendered, current)),
   )
   const patchChanged = writeIfChanged(
     join(dir, PROFILE_PATCH_FILE),
@@ -61,6 +92,11 @@ function syncOneProfile({ id, dshHome, env, template, stateDir, port, notes, pro
 
   problems.push(...desired.problems)
   const links = applyLinks({ profileId: id, dir, links: desired.links, problems })
+  if (bundleDiff !== null && bundleDiff.extras.length > 0) {
+    notes.push(
+      `profile "${id}" keeps ${bundleDiff.extras.length} extra bundle(s) added by hand: ${bundleDiff.extras.join(', ')}`,
+    )
+  }
   return {
     id,
     dir,
@@ -68,7 +104,7 @@ function syncOneProfile({ id, dshHome, env, template, stateDir, port, notes, pro
     created: !existed,
     packageChanged,
     patchChanged,
-    bundleCount: template.bundles.length,
+    bundleCount: bundles.length,
     links,
   }
 }

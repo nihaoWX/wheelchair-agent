@@ -24,9 +24,10 @@ import {
   resolveSpvSurface,
   resolveSpvWebOverlayTemplate,
 } from './render.js'
+import { diffProfileBundles } from './bundles.js'
 import { desiredLinks, existsAsSymlink, linkTarget, readLinkRecord } from './links.js'
 
-function compareProfile({ id, dir, dshHome, template, stateDir, port }) {
+function compareProfile({ id, dir, dshHome, template, stateDir, port, notes = [] }) {
   const problems = []
   const fix = 'run "wheelchair-agent profiles sync"'
   if (!existsSync(dir)) {
@@ -42,8 +43,21 @@ function compareProfile({ id, dir, dshHome, template, stateDir, port }) {
       problems.push({ problem: `profile "${id}" is named ${JSON.stringify(current.name)}, expected ${JSON.stringify(template.manifest.name)}`, fix })
     }
     const bundles = current?.dsh?.profile?.bundles
-    if (!Array.isArray(bundles) || bundles.join('\n') !== template.bundles.join('\n')) {
-      problems.push({ problem: `profile "${id}" bundles do not match the template`, fix })
+    if (!Array.isArray(bundles) || bundles.some(name => typeof name !== 'string')) {
+      problems.push({ problem: `profile "${id}" bundles are not a list of names`, fix })
+    } else {
+      // Extra rows are what a person installed by hand (a third-party dsh plugin), not drift: only a
+      // lost template row or a reordering of the template rows is a problem.
+      const diff = diffProfileBundles(template.bundles, bundles)
+      if (diff.missing.length > 0) {
+        problems.push({ problem: `profile "${id}" is missing template bundle(s): ${diff.missing.join(', ')}`, fix })
+      }
+      if (diff.outOfOrder) {
+        problems.push({ problem: `profile "${id}" lists the template bundles in a different order`, fix })
+      }
+      if (diff.extras.length > 0) {
+        notes.push(`profile "${id}" keeps ${diff.extras.length} extra bundle(s) added by hand: ${diff.extras.join(', ')}`)
+      }
     }
   }
   const patchFile = join(dir, PROFILE_PATCH_FILE)
@@ -199,7 +213,8 @@ function checkProfiles(options = {}) {
         template: templates.profiles[WCA_PROFILE_ID],
         stateDir,
         port,
-          }),
+        notes,
+      }),
     )
   }
   if (!existsSync(tuiDir) && existsSync(legacyTui)) {
@@ -221,7 +236,8 @@ function checkProfiles(options = {}) {
         template: templates.profiles[WCA_SPV_TUI_PROFILE_ID],
         stateDir,
         port,
-          }),
+        notes,
+      }),
     )
   }
 
@@ -240,7 +256,8 @@ function checkProfiles(options = {}) {
           template: templates.profiles[WCA_SPV_WEB_PROFILE_ID],
           stateDir,
           port,
-              }),
+          notes,
+        }),
       )
     }
     problems.push(

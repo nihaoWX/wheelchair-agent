@@ -240,9 +240,9 @@ function renderPatch(text, { stateDir, port }) {
 
 /**
  * Render one profile's `package.json`: the template name/private/dsh block, the machine's dependency
- * values (preserved from the profile being migrated) and the template bands.
+ * values (preserved from the profile being migrated) and the merged bundle rows.
  */
-function renderProfilePackage(template, dependencies) {
+function renderProfilePackage(template, dependencies, bundles = template.bundles) {
   const manifest = template.manifest
   return {
     name: manifest.name,
@@ -252,7 +252,7 @@ function renderProfilePackage(template, dependencies) {
       ...(manifest.dsh ?? {}),
       profile: {
         ...(manifest.dsh?.profile ?? {}),
-        bundles: [...template.bundles],
+        bundles: [...bundles],
       },
     },
   }
