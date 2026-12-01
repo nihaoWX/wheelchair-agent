@@ -18,6 +18,9 @@
 
 # Completed
 
+- `#96` `profiles` 把手工装的第三方插件当"用户的东西"而不是漂移：`check` 只在**模板行缺失/乱序**时报 problem，
+  多出来的报 `note: … keeps N extra bundle(s) added by hand`（退出码不变）；`sync` 写回模板行 + extras，
+  并保留用户加的 `package.json` 字段（`7aa92ad`）
 - `#95` 自托管 Hindsight：`scripts/install-hindsight.sh` + `docs/setup/hindsight.md`——镜像钉 `1.3.0`+digest、
   `stop_grace_period: 75s`、`.env` 600、插件只进 `wca`/`wca-spv-tui`、`coding-agent.json` 由部署注册表推导并带
   反向闸（覆盖 stateDir 或面板即拒绝写盘）（`b271534`）
@@ -65,9 +68,6 @@
 
 # Known Issues
 
-- **`profiles sync` 会冲掉第三方插件行**：`bundles` 被当全集校验，`check` 对多出的行报 problem 并建议
-  `profiles sync`，而 sync 按模板重写 `package.json` 会删掉它（插件静默不加载）。修法在 `5ab1c7e6`
-  （子集校验 + 保留 extras）；修好前每次 `sync` 后跑 `install-hindsight.sh --plugin`。
 - **没有部署在跑时 `merge.autoMerge`、inbox 轮询、冷安装提醒都不触发**：钩子住在部署宿主里，不是 bug，
   但和“自动合并”的承诺放在一起像坏了。
 - **宿主 systemd 在 WSL2 时钟跳变时 SIGABRT**（logind 一崩就销毁 session scope）；`wsl --update` 仍是待试项。

@@ -99,3 +99,9 @@ worker 结果能进 web 形态的 spv 会话，靠的是 `src/spv/tools.js` 挂�
   这些都指向"跑一次 `install.sh`"或"跑一次 `profiles sync`"。
 - 并存态（新旧目录都在）一律是 **note** 而不是 problem：`profiles sync` 在目标已存在时故意不搬，
   把"并存"写成 problem 会让 `--check` 永远红。
+- **模板不是 `bundles` 的全集**（`#96`）：装第三方 dsh 插件就是往 profile 的 `dsh.profile.bundles` 加一行，
+  所以 `check` 只把"模板行缺失/乱序"当 problem，多出来的行报 `note: profile "wca" keeps N extra bundle(s)
+  added by hand: …`（退出码不变）；`sync` 写回**模板行 + extras**（extras 保持原有相对顺序），并保留
+  `package.json` 里用户自己加的字段（`preserveUserFields()`），`dependencies` 也保留。校验与合并的纯函数在
+  `src/spv/profiles/bundles.js`（`diffProfileBundles()`，第一个同名才算模板行、其余算 extras）。
+  理由：检查项给出的 `fix` 不能删用户数据——按模板全量重写会让插件"静默不加载"。

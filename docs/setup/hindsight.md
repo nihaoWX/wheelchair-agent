@@ -73,9 +73,10 @@ bash scripts/install-hindsight.sh --plugin # install.sh / profiles sync 之后�
 
 ## 5. profile 漂移（重要）
 
-`install.sh` / `wheelchair-agent profiles sync` 会用 `preset/profiles/{wca,wca-spv-tui}.package.json` 的模板
-**整体重写** profile 的 `dsh.profile.bundles`（只保留 dependencies）。本单没有改模板（边界：其余代码不动），
-所以每次同步后需要再跑一次 `bash scripts/install-hindsight.sh --plugin`；`--check` 会在插件行缺失时报出来。
+**`#96` 起不再是问题**：`profiles sync` 会保留你手工加进 `dsh.profile.bundles` 的行（写在模板行之后），
+`profiles check` 把它们当 `note` 而不是 drift（`note: profile "wca" keeps 1 extra bundle(s) added by hand: …`），
+`dependencies` 与 `package.json` 里你自己加的字段也一并保留。所以 `install.sh` / `profiles sync` 之后不需要
+再补 `--plugin`；只有你手动删掉那行、或换了 profile，才重跑 `bash scripts/install-hindsight.sh --plugin`。
 
 `wca-spv-tui` 是 linked profile（`node_modules` 里是符号链接 + `profile-links.json`），没有 pnpm-lock，
 `pnpm add` 会因 registry 上缺某个 `@deepseek-ai/*` 版本而失败。脚本对它的做法是：把插件包从 `wca` 借过来
