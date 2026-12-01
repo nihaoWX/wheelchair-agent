@@ -703,33 +703,58 @@ function testLauncherProfile() {
     writeFileSync(launcher, readFileSync(launcher, 'utf8').replaceAll('@SPV_HOME@', preset))
     const tools = join(box.base, 'tools')
     mkdirSync(tools, { recursive: true })
-    const out = join(box.base, 'launcher.out')
-    writeFileSync(
-      join(tools, 'dsh-tui'),
-      '#!/bin/sh\n{ echo "profile=${DSH_TUI_PROFILE-<unset>}"; echo "preset=${DSH_TUI_PRESET-<unset>}"; echo "argv=$*"; } > "$FAKE_OUT"\n',
-      { mode: 0o755 },
-    )
-    const run = extra =>
-      spawnSync('sh', [launcher], {
+    const dshOut = join(box.base, 'dsh.out')
+    const tuiOut = join(box.base, 'dsh-tui.out')
+    const recorder = file =>
+      '#!/bin/sh\n{ echo "profile=${DSH_TUI_PROFILE-<unset>}"; echo "preset=${DSH_TUI_PRESET-<unset>}"; ' +
+      `echo "argv=$*"; } > "$REC_${file}"\n`
+    writeFileSync(join(tools, 'dsh'), recorder('DSH_OUT'), { mode: 0o755 })
+    writeFileSync(join(tools, 'dsh-tui'), recorder('TUI_OUT'), { mode: 0o755 })
+    const run = (args = [], extra = {}) =>
+      spawnSync('sh', [launcher, ...args], {
         env: {
           ...envFor(box),
           PATH: `${tools}:${process.env.PATH ?? ''}`,
-          FAKE_OUT: out,
+          REC_DSH_OUT: dshOut,
+          REC_TUI_OUT: tuiOut,
           WHEELCHAIR_AGENT_SUPERVISED: '1',
           ...extra,
         },
         encoding: 'utf8',
       })
-    const present = run({})
+    const recorded = file => (existsSync(file) ? readFileSync(file, 'utf8') : '<not run>')
+    const present = run()
     check('the launcher succeeds with wca-spv-tui installed', present.status === 0, present.stderr)
-    const record = readFileSync(out, 'utf8')
+    const record = readFileSync(dshOut, 'utf8')
     check('the launcher exports DSH_TUI_PROFILE=wca-spv-tui', /^profile=wca-spv-tui$/m.test(record), record)
     check('the launcher keeps DSH_TUI_PRESET=spv', /^preset=spv$/m.test(record), record)
-    check('the launcher keeps the preset patch argument', /^argv=--patch .*preset-default\.patch\.yml$/m.test(record), record)
+    check(
+      'the launcher boots dsh on --profile wca-spv-tui with the preset patch',
+      /^argv=--profile wca-spv-tui --patch .*preset-default\.patch\.yml$/m.test(record),
+      record,
+    )
+    check('the launcher bypasses the dsh-tui wrapper when the profile is installed', !existsSync(tuiOut), recorded(tuiOut))
+    const resumed = run(['--resume', 'session-abc'])
+    check('the launcher still succeeds with --resume', resumed.status === 0, resumed.stderr)
+    check(
+      'the launcher forwards --resume after the preset patch',
+      /^argv=--profile wca-spv-tui --patch .*preset-default\.patch\.yml --resume session-abc$/m.test(readFileSync(dshOut, 'utf8')),
+      readFileSync(dshOut, 'utf8'),
+    )
+    const emptyBin = join(box.base, 'empty-bin')
+    mkdirSync(emptyBin, { recursive: true })
+    const noDsh = run([], { PATH: `${emptyBin}:/bin:/usr/bin` })
+    check('the launcher fails clearly when dsh is missing', noDsh.status === 1, noDsh.stderr)
+    check('the missing-dsh failure names dsh', /FAIL: the wca-spv-tui profile is installed but the dsh launcher is not on PATH/.test(noDsh.stderr), noDsh.stderr)
     rmSync(join(box.dsh, 'profiles', 'wca-spv-tui'), { recursive: true, force: true })
-    const absent = run({})
+    rmSync(dshOut, { force: true })
+    rmSync(tuiOut, { force: true })
+    const absent = run()
     check('the launcher still starts without wca-spv-tui', absent.status === 0, absent.stderr)
-    check('the fallback leaves DSH_TUI_PROFILE unset', /^profile=<unset>$/m.test(readFileSync(out, 'utf8')), readFileSync(out, 'utf8'))
+    check('the fallback does not boot dsh', !existsSync(dshOut), recorded(dshOut))
+    const fallback = readFileSync(tuiOut, 'utf8')
+    check('the fallback leaves DSH_TUI_PROFILE unset', /^profile=<unset>$/m.test(fallback), fallback)
+    check('the fallback still passes the preset patch to dsh-tui', /^argv=--patch .*preset-default\.patch\.yml$/m.test(fallback), fallback)
     check('the fallback prints one note', /note: profile wca-spv-tui is missing; falling back to the dsh-tui profile/.test(absent.stderr), absent.stderr)
   } finally {
     rmSync(box.base, { recursive: true, force: true })

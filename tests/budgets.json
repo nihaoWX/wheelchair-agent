@@ -85,7 +85,7 @@
     "reason": "explicit facade of the split restart orchestrator"
   },
   "src/spv/restart/plan.js": {
-    "lines": 598,
+    "lines": 601,
     "exports": 29,
     "reason": "pure planning book of the restart split: resolvers, /proc helpers, preflight and the five-step descriptor table"
   },

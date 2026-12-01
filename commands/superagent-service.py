@@ -171,10 +171,12 @@ def service_pids(profile, port, patch=None):
 def preset_patch_used(argv, preset_patch):
     """Return whether these argv launch a dsh session with `preset_patch`.
 
-    The SPV launcher (`~/.local/bin/spv`) execs
-    `dsh-tui --patch <preset>/preset-default.patch.yml`, and the dsh child it spawns keeps the same
-    argument, so that path in argv is the runtime fact that a live SPV session is loading the preset.
-    Symlinks are compared through their target, because the launcher may be reached through one.
+    The SPV launcher (`~/.local/bin/spv`) execs either
+    `dsh --profile wca-spv-tui --patch <preset>/preset-default.patch.yml` (the installed profile) or, when
+    that profile is missing, `dsh-tui --patch <preset>/preset-default.patch.yml` (whose dsh child keeps the
+    same argument). Both carry the path, so that path in argv is the runtime fact that a live SPV session is
+    loading the preset. Symlinks are compared through their target, because the launcher may be reached
+    through one.
     """
     if not preset_patch:
         return False
