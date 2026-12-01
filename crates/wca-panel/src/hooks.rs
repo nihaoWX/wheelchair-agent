@@ -11,68 +11,72 @@ use std::path::Path;
 use serde_json::{Map, Value};
 use wca_core::hooks::{run, HooksRequest};
 
+use crate::copy::Lang;
 use crate::store::{read_capped, MAX_SETTINGS_BYTES};
 
 struct EventDef {
     id: &'static str,
-    title: &'static str,
+    title_key: &'static str,
     builtins: &'static [(&'static str, &'static str)],
 }
 
 const EVENTS: &[EventDef] = &[
     EventDef {
         id: "ticket.started",
-        title: "worker 启动",
-        builtins: &[("builtin:prepare", "superagent 的 executor.prepare")],
+        title_key: "hooks.event.ticket.started",
+        builtins: &[("builtin:prepare", "hooks.builtin.prepare")],
     },
     EventDef {
         id: "ticket.acknowledged",
-        title: "worker 接单",
+        title_key: "hooks.event.ticket.acknowledged",
         builtins: &[],
     },
     EventDef {
         id: "ticket.delivered",
-        title: "worker 报告",
+        title_key: "hooks.event.ticket.delivered",
         builtins: &[
-            ("builtin:injection", "把 worker 的回信注入 SPV 会话"),
-            ("builtin:archiveSession", "归档 worker 会话"),
-            ("builtin:autoMerge", "交付后自动合并工单 PR"),
+            ("builtin:injection", "hooks.builtin.injection.delivered"),
+            ("builtin:archiveSession", "hooks.builtin.archiveSession"),
+            ("builtin:autoMerge", "hooks.builtin.autoMerge"),
         ],
     },
     EventDef {
         id: "ticket.attention",
-        title: "worker 需要人 / 停下来了",
-        builtins: &[("builtin:injection", "把 worker 的提问注入 SPV 会话")],
+        title_key: "hooks.event.ticket.attention",
+        builtins: &[("builtin:injection", "hooks.builtin.injection.attention")],
     },
     EventDef {
         id: "inbox.approved",
-        title: "收件箱：通过",
-        builtins: &[("builtin:reviewRecord", "把「通过」写进收件箱")],
+        title_key: "hooks.event.inbox.approved",
+        builtins: &[("builtin:reviewRecord", "hooks.builtin.reviewRecord")],
     },
     EventDef {
         id: "inbox.issue",
-        title: "收件箱：有问题",
+        title_key: "hooks.event.inbox.issue",
         builtins: &[
-            ("builtin:prIssue", "PR「有问题」转给 SPV"),
-            ("builtin:spvObjection", "质疑 SPV 的自主决定"),
+            ("builtin:prIssue", "hooks.builtin.prIssue"),
+            ("builtin:spvObjection", "hooks.builtin.spvObjection"),
         ],
     },
     EventDef {
         id: "inbox.merged",
-        title: "收件箱：PR 已合并",
+        title_key: "hooks.event.inbox.merged",
         builtins: &[
-            ("builtin:mergePull", "合并后 git pull --ff-only"),
-            ("builtin:coldInstallNotice", "冷安装提醒"),
+            ("builtin:mergePull", "hooks.builtin.mergePull"),
+            (
+                "builtin:coldInstallNotice",
+                "hooks.builtin.coldInstallNotice",
+            ),
         ],
     },
     EventDef {
         id: "spv.dispatch",
-        title: "SPV 派活",
+        title_key: "hooks.event.spv.dispatch",
         builtins: &[],
     },
     EventDef {
         id: "cron.spv_cron",
-        title: "SPV 轮询到点",
+        title_key: "hooks.event.cron.spv_cron",
         builtins: &[],
     },
 ];
@@ -80,7 +84,9 @@ const EVENTS: &[EventDef] = &[
 #[derive(Clone, Debug)]
 pub struct BuiltinRow {
     pub id: String,
-    pub label: String,
+    /// A label from `settings.json`; when `None`, render `label_key`.
+    pub label: Option<String>,
+    pub label_key: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -106,7 +112,7 @@ pub struct RunRow {
 #[derive(Clone, Debug)]
 pub struct EventView {
     pub id: &'static str,
-    pub title: &'static str,
+    pub title_key: &'static str,
     pub builtin: Vec<BuiltinRow>,
     pub custom: Vec<CustomRow>,
     pub runs: Vec<RunRow>,
@@ -142,7 +148,7 @@ struct HookSettings {
     warning: Option<String>,
 }
 
-fn read_settings(data_root: &Path) -> HookSettings {
+fn read_settings(data_root: &Path, lang: Lang) -> HookSettings {
     let path = data_root.join("settings.json");
     let text = match read_capped(&path, MAX_SETTINGS_BYTES) {
         Ok(text) => text,
@@ -163,7 +169,9 @@ fn read_settings(data_root: &Path) -> HookSettings {
                 timeout_ms: 10_000,
                 items: Vec::new(),
                 labels: BTreeMap::new(),
-                warning: Some(format!("读取 settings.json 失败：{error}")),
+                warning: Some(
+                    lang.format("hooks.warn.settingsRead", &[("error", &error.to_string())]),
+                ),
             }
         }
     };
@@ -176,7 +184,9 @@ fn read_settings(data_root: &Path) -> HookSettings {
                 timeout_ms: 10_000,
                 items: Vec::new(),
                 labels: BTreeMap::new(),
-                warning: Some(format!("settings.json 不是合法 JSON：{error}")),
+                warning: Some(
+                    lang.format("hooks.warn.settingsParse", &[("error", &error.to_string())]),
+                ),
             }
         }
     };
@@ -197,7 +207,7 @@ fn read_settings(data_root: &Path) -> HookSettings {
                 id,
                 event,
                 name: string(object.get("name"))
-                    .unwrap_or("未命名脚本")
+                    .unwrap_or(lang.text("hooks.custom.unnamed"))
                     .to_string(),
                 enabled: object
                     .get("enabled")
@@ -268,7 +278,7 @@ fn tail_text(text: &str) -> String {
     text.to_string()
 }
 
-fn read_runs(data_root: &Path) -> (Vec<RawRun>, Option<String>) {
+fn read_runs(data_root: &Path, lang: Lang) -> (Vec<RawRun>, Option<String>) {
     let request = HooksRequest::Records {
         root: Some(data_root.to_string_lossy().into_owned()),
         tail: Some(Value::from(500)),
@@ -278,7 +288,7 @@ fn read_runs(data_root: &Path) -> (Vec<RawRun>, Option<String>) {
         Err(error) => {
             return (
                 Vec::new(),
-                Some(format!("读取插口记录失败：{}", error.message)),
+                Some(lang.format("hooks.warn.records", &[("error", &error.message)])),
             )
         }
     };
@@ -335,22 +345,19 @@ fn read_runs(data_root: &Path) -> (Vec<RawRun>, Option<String>) {
 }
 
 /// Build the read-only hooks view from `settings.json` and the core records.
-pub fn load(data_root: &Path) -> HooksView {
-    let settings = read_settings(data_root);
-    let (mut runs, records_warning) = read_runs(data_root);
+pub fn load(data_root: &Path, lang: Lang) -> HooksView {
+    let settings = read_settings(data_root, lang);
+    let (mut runs, records_warning) = read_runs(data_root, lang);
     runs.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.index.cmp(&a.index)));
     let mut events = Vec::with_capacity(EVENTS.len());
     for event in EVENTS {
         let builtin = event
             .builtins
             .iter()
-            .map(|(id, fallback)| BuiltinRow {
+            .map(|(id, label_key)| BuiltinRow {
                 id: (*id).to_string(),
-                label: settings
-                    .labels
-                    .get(*id)
-                    .cloned()
-                    .unwrap_or_else(|| (*fallback).to_string()),
+                label: settings.labels.get(*id).cloned(),
+                label_key,
             })
             .collect();
         let custom = settings
@@ -375,7 +382,7 @@ pub fn load(data_root: &Path) -> HooksView {
             .collect();
         events.push(EventView {
             id: event.id,
-            title: event.title,
+            title_key: event.title_key,
             builtin,
             custom,
             runs,

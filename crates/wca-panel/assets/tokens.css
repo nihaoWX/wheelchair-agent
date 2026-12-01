@@ -126,6 +126,15 @@ body {
 	margin: 4px 0;
 }
 
+/* In-card expansion (old panel expanded the PR description inside the card). */
+.wca-letter-detail:empty {
+	display: none;
+}
+
+.wca-letter-detail {
+	margin: 4px 0;
+}
+
 .wca-letter-title a {
 	color: inherit;
 	text-decoration: none;
@@ -145,4 +154,56 @@ body .wca-page {
 	height: auto;
 	min-height: 100vh;
 	overflow: visible;
+}
+
+/* Inline review controls on inbox cards (old cards exposed Approve/Flag issue). */
+.wca-letter .wca-card-review {
+	margin-top: 2px;
+	padding: 10px 0 0;
+	gap: 6px;
+	border: 0;
+	border-top: .5px solid var(--dsw-alias-border-l2);
+	border-radius: 0;
+	background: transparent;
+}
+
+.wca-card-actions {
+	align-items: flex-start;
+}
+
+.wca-card-flag {
+	flex: 0 0 auto;
+}
+
+.wca-card-flag[open] {
+	flex: 1 1 100%;
+}
+
+.wca-card-flag > summary {
+	display: inline-flex;
+	align-items: center;
+	padding: 0 10px;
+	list-style: none;
+	cursor: pointer;
+	user-select: none;
+}
+
+.wca-card-flag > summary::-webkit-details-marker {
+	display: none;
+}
+
+.wca-card-flag-body {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	width: 100%;
+	margin-top: 8px;
+}
+
+.wca-card-flag-body .wca-comment {
+	min-height: 52px;
+}
+
+.wca-letter .wca-card-review .wca-form-error:empty {
+	display: none;
 }

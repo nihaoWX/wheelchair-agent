@@ -5,6 +5,7 @@
 //! The only writes are one settings save and one review entry.
 
 pub mod auth;
+mod copy;
 mod credential;
 pub mod hooks;
 pub mod inbox;
@@ -15,12 +16,14 @@ pub mod review;
 pub mod settings;
 pub mod store;
 
+use copy::Lang;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, RawForm, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::header::{ACCEPT_LANGUAGE, CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -40,6 +43,7 @@ pub const PANEL_CSS: &str = include_str!("../assets/panel.css");
 pub const TOKENS_CSS: &str = include_str!("../assets/tokens.css");
 /// Vendored htmx 2.0.4 with its BSD-2-Clause header prepended.
 pub const HTMX_JS: &str = include_str!("../assets/htmx.min.js");
+pub const PANEL_JS: &str = include_str!("../assets/panel.js");
 
 #[derive(Clone)]
 pub struct AppState {
@@ -91,21 +95,48 @@ fn html_response(status: StatusCode, label: &str, markup: Markup) -> Response {
     response
 }
 
-fn server_error(error: std::io::Error) -> Response {
+fn server_error(error: std::io::Error, lang: Lang) -> Response {
     eprintln!("[panel] inbox read failed: {error}");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        "panel could not read the inbox\n",
+        format!("{}\n", lang.text("error.readInbox")),
     )
         .into_response()
 }
 
-fn page_error(title: &str, message: &str) -> Response {
+fn page_error(title: &str, message: &str, lang: Lang) -> Response {
     html_response(
         StatusCode::INTERNAL_SERVER_ERROR,
         "page error",
-        pages::error_page(title, message),
+        pages::error_page(title, message, lang),
     )
+}
+
+fn request_lang(headers: &HeaderMap, query: Option<&HashMap<String, String>>) -> Lang {
+    let explicit = query
+        .and_then(|query| query.get("lang"))
+        .map(String::as_str);
+    let accept = headers
+        .get(ACCEPT_LANGUAGE)
+        .and_then(|value| value.to_str().ok());
+    Lang::resolve(explicit, accept)
+}
+
+fn form_lang(form: &BTreeMap<String, String>, headers: &HeaderMap) -> Lang {
+    let explicit = form.get("lang").map(String::as_str);
+    let accept = headers
+        .get(ACCEPT_LANGUAGE)
+        .and_then(|value| value.to_str().ok());
+    Lang::resolve(explicit, accept)
+}
+
+/// The shell settings, tolerant of a broken settings file: the panel itself
+/// must still render so the user can open the settings page and fix it.
+fn shell_settings(data_root: &std::path::Path) -> (String, String, u16) {
+    match settings::load(data_root, Lang::english()) {
+        Ok(view) => (view.webui_style(), view.spv_surface(), view.spv_web_port()),
+        Err(_) => ("fluid".to_string(), "tui".to_string(), 3081),
+    }
 }
 
 fn parse_form(body: &[u8]) -> Result<BTreeMap<String, String>, String> {
@@ -133,45 +164,58 @@ fn set_hx(response: &mut Response, retarget: Option<&str>, reswap: Option<&str>)
     }
 }
 
-async fn index(State(state): State<AppState>) -> Response {
+async fn index(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let lang = request_lang(&headers, Some(&query));
+    let (style, _, _) = shell_settings(&state.data_root);
     match read_items(&state.inbox_root) {
         Ok(items) => html_response(
             StatusCode::OK,
             "GET /",
-            render::index_page(&items, Local::now()),
+            render::index_page(&items, Local::now(), lang, &style),
         ),
-        Err(error) => server_error(error),
+        Err(error) => server_error(error, lang),
     }
 }
 
 async fn item_page(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
+    let lang = request_lang(&headers, Some(&query));
+    let (style, _, _) = shell_settings(&state.data_root);
     match read_item(&state.inbox_root, &id) {
         Ok(Some(item)) => html_response(
             StatusCode::OK,
             &format!("GET /items/{id}"),
-            render::item_page(&item, &state.data_root),
+            render::item_page(&item, &state.data_root, lang, &style),
         ),
         Ok(None) => html_response(
             StatusCode::NOT_FOUND,
             &format!("GET /items/{id}"),
-            render::not_found_page(),
+            render::not_found_page(lang, &style),
         ),
-        Err(error) => server_error(error),
+        Err(error) => server_error(error, lang),
     }
 }
 
 async fn item_body(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
+    let lang = request_lang(&headers, Some(&query));
     match read_item(&state.inbox_root, &id) {
         Ok(Some(item)) => html_response(
             StatusCode::OK,
             &format!("GET /items/{id}/body"),
-            render::item_body(&item, &state.data_root),
+            render::item_body(&item, &state.data_root, lang),
         ),
         Ok(None) => (
             StatusCode::NOT_FOUND,
@@ -179,32 +223,41 @@ async fn item_body(
                 CONTENT_TYPE,
                 HeaderValue::from_static("text/plain; charset=utf-8"),
             )],
-            "找不到这封信\n",
+            format!("{}\n", lang.text("notFound.letter")),
         )
             .into_response(),
-        Err(error) => server_error(error),
+        Err(error) => server_error(error, lang),
     }
 }
 
 async fn settings_page(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let view = match settings::load(&state.data_root) {
+    let lang = request_lang(&headers, Some(&query));
+    let view = match settings::load(&state.data_root, lang) {
         Ok(view) => view,
-        Err(error) => return page_error("设置读取失败", &error),
+        Err(error) => return page_error(lang.text("feature.settings.title"), &error, lang),
     };
     let (message, tone) = if query.contains_key("saved") {
-        ("已保存；页面已显示重新解析后的值。", "success")
+        (
+            lang.format(
+                "settings.saved",
+                &[("revision", &view.revision.to_string())],
+            ),
+            "success",
+        )
     } else if view.file_state == "missing" {
-        ("还没有 settings.json；第一次保存会创建它。", "")
+        (lang.text("settings.banner.missing").to_string(), "")
     } else {
-        ("修改后点击“保存设置”。保存会先校验 revision。", "")
+        (lang.text("settings.status.initial").to_string(), "")
     };
+    let style = view.webui_style();
     html_response(
         StatusCode::OK,
         "GET /settings",
-        pages::settings_page(&view, message, tone),
+        pages::settings_page(&view, &message, tone, lang, &style),
     )
 }
 
@@ -216,57 +269,120 @@ async fn settings_save(
     let htmx = is_htmx(&headers);
     let form = match parse_form(&body) {
         Ok(form) => form,
-        Err(message) => return page_error("表单无法解析", &message),
+        Err(message) => {
+            let lang = request_lang(&headers, None);
+            return page_error(lang.text("feature.settings.title"), &message, lang);
+        }
     };
-    match settings::save(&state.data_root, &form) {
+    let lang = form_lang(&form, &headers);
+    match settings::save(&state.data_root, &form, lang) {
         Ok(view) => {
+            let message = lang.format(
+                "settings.saved",
+                &[("revision", &view.revision.to_string())],
+            );
+            let style = view.webui_style();
             if htmx {
-                html_response(
+                // The style attribute lives on `.wca-page`, outside
+                // `#settings-form`; swapping the whole body is the only way
+                // htmx can repaint the page as the newly saved style.
+                let mut response = html_response(
                     StatusCode::OK,
                     "POST /settings",
-                    pages::settings_fragment(&view),
-                )
+                    pages::settings_body(&view, &message, "success", lang, &style),
+                );
+                set_hx(&mut response, Some("body"), Some("innerHTML"));
+                response
             } else {
-                Redirect::to("/settings?saved=1").into_response()
+                Redirect::to(&format!(
+                    "/settings?saved=1&lang={}",
+                    if lang.is_zh() { "zh" } else { "en" }
+                ))
+                .into_response()
             }
         }
         Err(error) => {
-            let (status, message) = match error {
-                settings::SaveError::Conflict(message) => (StatusCode::CONFLICT, message),
-                settings::SaveError::Invalid(message) => {
-                    (StatusCode::UNPROCESSABLE_ENTITY, message)
-                }
-                settings::SaveError::Io(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
+            let status = match error {
+                settings::SaveError::Conflict(_) => StatusCode::CONFLICT,
+                settings::SaveError::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
+                settings::SaveError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
+            let message = error.message(lang);
+            let tone = error.tone();
             if htmx {
-                let mut response =
-                    html_response(status, "POST /settings", pages::review_error(&message));
-                set_hx(&mut response, Some("#settings-status"), Some("innerHTML"));
-                response
+                // The tone lives on `#settings-status` itself, so a fragment
+                // swap could show the text but not its warning/error color.
+                // Repaint the page the same way a successful save does.
+                match settings::load(&state.data_root, lang) {
+                    Ok(view) => {
+                        let style = view.webui_style();
+                        let mut response = html_response(
+                            status,
+                            "POST /settings",
+                            pages::settings_body(&view, &message, tone, lang, &style),
+                        );
+                        set_hx(&mut response, Some("body"), Some("innerHTML"));
+                        response
+                    }
+                    Err(load_error) => {
+                        page_error(lang.text("feature.settings.title"), &load_error, lang)
+                    }
+                }
             } else {
-                match settings::load(&state.data_root) {
-                    Ok(view) => html_response(
-                        status,
-                        "POST /settings",
-                        pages::settings_page(&view, &message, "error"),
-                    ),
-                    Err(load_error) => page_error("设置读取失败", &load_error),
+                match settings::load(&state.data_root, lang) {
+                    Ok(view) => {
+                        let style = view.webui_style();
+                        html_response(
+                            status,
+                            "POST /settings",
+                            pages::settings_page(&view, &message, tone, lang, &style),
+                        )
+                    }
+                    Err(load_error) => {
+                        page_error(lang.text("feature.settings.title"), &load_error, lang)
+                    }
                 }
             }
         }
     }
 }
 
-async fn hooks_page(State(state): State<AppState>) -> Response {
-    let view = hooks::load(&state.data_root);
-    html_response(StatusCode::OK, "GET /hooks", pages::hooks_page(&view))
+async fn hooks_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let lang = request_lang(&headers, Some(&query));
+    let (style, _, _) = shell_settings(&state.data_root);
+    let view = hooks::load(&state.data_root, lang);
+    html_response(
+        StatusCode::OK,
+        "GET /hooks",
+        pages::hooks_page(&view, lang, &style),
+    )
 }
 
-async fn projects_page(State(state): State<AppState>) -> Response {
+async fn projects_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let lang = request_lang(&headers, Some(&query));
+    let (style, surface, port) = shell_settings(&state.data_root);
     let data_root = state.data_root.clone();
-    match tokio::task::spawn_blocking(move || projects::load(&data_root)).await {
-        Ok(view) => html_response(StatusCode::OK, "GET /projects", pages::projects_page(&view)),
-        Err(error) => page_error("项目页读取失败", &format!("后台任务失败：{error}")),
+    match tokio::task::spawn_blocking(move || projects::load(&data_root, lang, &surface, port))
+        .await
+    {
+        Ok(view) => html_response(
+            StatusCode::OK,
+            "GET /projects",
+            pages::projects_page(&view, lang, &style),
+        ),
+        Err(error) => page_error(
+            lang.text("feature.projects.title"),
+            &format!("background task failed: {error}"),
+            lang,
+        ),
     }
 }
 
@@ -279,11 +395,15 @@ async fn review_submit(
     let htmx = is_htmx(&headers);
     let form = match parse_form(&body) {
         Ok(form) => form,
-        Err(message) => return page_error("表单无法解析", &message),
+        Err(message) => {
+            let lang = request_lang(&headers, None);
+            return page_error(lang.text("error.badForm"), &message, lang);
+        }
     };
+    let lang = form_lang(&form, &headers);
     let kind = form.get("kind").map(String::as_str).unwrap_or_default();
     let note = form.get("note").map(String::as_str).unwrap_or_default();
-    match review::append(&state.inbox_root, &id, kind, note) {
+    match review::append(&state.inbox_root, &id, kind, note, lang) {
         Ok(written) => {
             // Both decisions need a durable hand-off: issue delivers the one
             // notice, approve fires `inbox.approved` and forwards. The file
@@ -300,21 +420,35 @@ async fn review_submit(
                 decided_kind,
                 note.trim(),
                 &written.at,
+                lang,
             ) {
                 return page_error(
-                    "审阅已保存，但投递没有排队",
-                    &format!("{message}。条目已写入；修复目录后重试会复用同一份审阅。"),
+                    lang.text("review.queuedFailed"),
+                    &lang.format("review.queuedFailedDetail", &[("error", &message)]),
+                    lang,
                 );
             }
             let item = written.item;
             if htmx {
-                let markup = html! {
-                    (render::full_card(&item, &state.data_root))
-                    (render::card_oob(&item))
+                let from_card = headers
+                    .get("HX-Target")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.starts_with("item-"));
+                let markup = if from_card {
+                    render::card(&item, lang)
+                } else {
+                    html! {
+                        (render::full_card(&item, &state.data_root, lang))
+                        (render::card_oob(&item, lang))
+                    }
                 };
                 html_response(StatusCode::OK, "POST /items/{id}/review", markup)
             } else {
-                Redirect::to(&format!("/items/{id}")).into_response()
+                Redirect::to(&format!(
+                    "/items/{id}?lang={}",
+                    if lang.is_zh() { "zh" } else { "en" }
+                ))
+                .into_response()
             }
         }
         Err(error) => {
@@ -326,7 +460,7 @@ async fn review_submit(
                     StatusCode::INTERNAL_SERVER_ERROR
                 }
             };
-            let message = error.message();
+            let message = error.message(lang);
             if htmx {
                 let mut response = html_response(
                     status,
@@ -343,7 +477,7 @@ async fn review_submit(
                 html_response(
                     status,
                     "POST /items/{id}/review",
-                    pages::error_page("审阅没有写进去", &message),
+                    pages::error_page(lang.text("review.failed"), &message, lang),
                 )
             }
         }
@@ -376,6 +510,13 @@ async fn panel_css() -> Response {
     )
 }
 
+async fn panel_js() -> Response {
+    static_asset(
+        PANEL_JS,
+        HeaderValue::from_static("text/javascript; charset=utf-8"),
+    )
+}
+
 async fn tokens_css() -> Response {
     static_asset(
         TOKENS_CSS,
@@ -390,8 +531,13 @@ async fn htmx_js() -> Response {
     )
 }
 
-async fn not_found() -> Response {
-    html_response(StatusCode::NOT_FOUND, "fallback", render::not_found_page())
+async fn not_found(headers: HeaderMap) -> Response {
+    let lang = request_lang(&headers, None);
+    html_response(
+        StatusCode::NOT_FOUND,
+        "fallback",
+        render::not_found_page(lang, "fluid"),
+    )
 }
 
 pub fn router(state: AppState) -> Router {
@@ -405,6 +551,7 @@ pub fn router(state: AppState) -> Router {
         .route("/items/{id}/review", post(review_submit))
         .route("/assets/panel.css", get(panel_css))
         .route("/assets/tokens.css", get(tokens_css))
+        .route("/assets/panel.js", get(panel_js))
         .route("/assets/htmx.min.js", get(htmx_js))
         .fallback(not_found)
         .with_state(state.clone())

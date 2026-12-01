@@ -17,25 +17,36 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use wca_core::settings::{run, SettingsRequest};
 
+use crate::copy::Lang;
 use crate::store::{read_capped, write_json, MAX_SETTINGS_BYTES};
 
 pub const SETTINGS_FILE: &str = "settings.json";
 
-/// Display order and headings for the page. Keys come from `wca-core`.
+/// Display order and copy keys for the page. Settings keys come from `wca-core`.
 pub const GROUPS: &[(&str, &[&str])] = &[
-    ("面板", &["panel.port", "panel.uiPort"]),
-    ("外观", &["webui.style"]),
-    ("SPV", &["spv.surface", "spv.webPort"]),
-    ("收件箱", &["inbox.intervalSeconds"]),
-    ("合并", &["merge.installRepo", "merge.autoMerge"]),
-    ("注入", &["injection.intervalMs", "injection.maxBodyChars"]),
-    ("清理", &["work.keep", "work.keepDays", "work.sweepOnMount"]),
+    ("settings.group.panel", &["panel.port", "panel.uiPort"]),
+    ("settings.group.style", &["webui.style"]),
+    ("settings.group.spv", &["spv.surface", "spv.webPort"]),
+    ("settings.group.inbox", &["inbox.intervalSeconds"]),
+    (
+        "settings.group.merge",
+        &["merge.installRepo", "merge.autoMerge"],
+    ),
+    (
+        "settings.group.injection",
+        &["injection.intervalMs", "injection.maxBodyChars"],
+    ),
+    (
+        "settings.group.work",
+        &["work.keep", "work.keepDays", "work.sweepOnMount"],
+    ),
 ];
 
 #[derive(Clone, Debug)]
 pub struct SettingRow {
     pub key: String,
-    pub label: String,
+    pub label_zh: String,
+    pub label_en: String,
     pub kind: String,
     pub stored: Value,
     pub effective: Value,
@@ -50,29 +61,53 @@ pub struct SettingRow {
 }
 
 impl SettingRow {
-    pub fn source_label(&self) -> &'static str {
-        match self.source.as_str() {
-            "file" => "文件",
-            "config" => "插件配置",
-            "env" => "环境变量",
-            _ => "默认",
+    pub fn label(&self, lang: Lang) -> &str {
+        let chosen = if lang.is_zh() {
+            &self.label_zh
+        } else {
+            &self.label_en
+        };
+        if chosen.trim().is_empty() {
+            &self.key
+        } else {
+            chosen
         }
     }
 
-    pub fn effective_text(&self) -> String {
-        value_text(&self.effective)
+    pub fn source_label(&self, lang: Lang) -> &'static str {
+        let key = match self.source.as_str() {
+            "file" => "settings.source.file",
+            "config" => "settings.source.config",
+            "env" => "settings.source.env",
+            _ => "settings.source.default",
+        };
+        lang.text(key)
     }
 
-    pub fn default_text(&self) -> String {
-        value_text(&self.default)
+    pub fn effective_text(&self, lang: Lang) -> String {
+        value_text(&self.effective, lang)
     }
 
-    pub fn stored_text(&self) -> String {
-        value_text(&self.stored)
+    pub fn default_text(&self, lang: Lang) -> String {
+        value_text(&self.default, lang)
+    }
+
+    pub fn stored_text(&self, lang: Lang) -> String {
+        value_text(&self.stored, lang)
     }
 
     pub fn is_on(&self) -> bool {
         self.effective.as_bool().unwrap_or(false)
+    }
+
+    /// A restart is required for these keys even though the file is read live
+    /// for the other rows.
+    pub fn restart_note(&self, lang: Lang) -> Option<&'static str> {
+        match self.key.as_str() {
+            "panel.port" | "panel.uiPort" => Some(lang.text("settings.restart.panel")),
+            "spv.surface" => Some(lang.text("settings.restart.spv")),
+            _ => None,
+        }
     }
 }
 
@@ -97,6 +132,27 @@ pub enum SaveError {
     Conflict(String),
     Invalid(String),
     Io(String),
+}
+
+impl SaveError {
+    /// A user-facing reason in the page language. The core's validation detail
+    /// is appended verbatim; the prefix is what says whether anything changed.
+    pub fn message(&self, lang: crate::copy::Lang) -> String {
+        match self {
+            SaveError::Conflict(_) => lang.text("settings.conflict.short").to_string(),
+            SaveError::Invalid(detail) => {
+                format!("{}: {detail}", lang.text("settings.invalid"))
+            }
+            SaveError::Io(detail) => format!("{}: {detail}", lang.text("settings.io")),
+        }
+    }
+
+    pub fn tone(&self) -> &'static str {
+        match self {
+            SaveError::Conflict(_) => "warn",
+            _ => "error",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -161,6 +217,8 @@ struct SpecJson {
 struct LabelJson {
     #[serde(default)]
     zh: String,
+    #[serde(default)]
+    en: String,
 }
 
 #[derive(Deserialize)]
@@ -221,7 +279,7 @@ fn corrupt_raw(warnings: Vec<String>) -> RawSettings {
     }
 }
 
-fn read_raw(data_root: &Path) -> RawSettings {
+fn read_raw(data_root: &Path, lang: Lang) -> RawSettings {
     let path = settings_path(data_root);
     let mut warnings = Vec::new();
     let text = match read_capped(&path, MAX_SETTINGS_BYTES) {
@@ -237,7 +295,7 @@ fn read_raw(data_root: &Path) -> RawSettings {
             }
         }
         Err(error) => {
-            warnings.push(format!("读取 settings.json 失败：{error}"));
+            warnings.push(lang.format("settings.warn.read", &[("error", &error.to_string())]));
             return RawSettings {
                 object: Map::new(),
                 revision: 0,
@@ -251,7 +309,7 @@ fn read_raw(data_root: &Path) -> RawSettings {
     let value: Value = match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(error) => {
-            warnings.push(format!("settings.json 不是合法 JSON：{error}"));
+            warnings.push(lang.format("settings.warn.parse", &[("error", &error.to_string())]));
             return RawSettings {
                 object: Map::new(),
                 revision: 0,
@@ -263,7 +321,7 @@ fn read_raw(data_root: &Path) -> RawSettings {
         }
     };
     let Value::Object(object) = value else {
-        warnings.push("settings.json 顶层不是对象".to_string());
+        warnings.push(lang.text("settings.warn.top").to_string());
         return RawSettings {
             object: Map::new(),
             revision: 0,
@@ -275,7 +333,7 @@ fn read_raw(data_root: &Path) -> RawSettings {
     };
     if let Some(version) = object.get("version") {
         if version.as_i64() != Some(1) {
-            warnings.push("settings.json 的 version 不是 1".to_string());
+            warnings.push(lang.text("settings.warn.version").to_string());
             return corrupt_raw(warnings);
         }
     }
@@ -284,7 +342,7 @@ fn read_raw(data_root: &Path) -> RawSettings {
         Some(_) => match revision_of(&object) {
             Some(revision) => revision,
             None => {
-                warnings.push("settings.json 的 revision 不是非负整数".to_string());
+                warnings.push(lang.text("settings.warn.revision").to_string());
                 return corrupt_raw(warnings);
             }
         },
@@ -293,11 +351,11 @@ fn read_raw(data_root: &Path) -> RawSettings {
         None => None,
         Some(Value::Object(values)) => Some(Value::Object(values.clone())),
         Some(Value::Null) => {
-            warnings.push("settings.json 的 values 是 null，按空值处理".to_string());
+            warnings.push(lang.text("settings.warn.nullValues").to_string());
             None
         }
         Some(_) => {
-            warnings.push("settings.json 的 values 不是对象，按空值处理".to_string());
+            warnings.push(lang.text("settings.warn.valuesType").to_string());
             None
         }
     };
@@ -307,7 +365,7 @@ fn read_raw(data_root: &Path) -> RawSettings {
             Some(Value::Array(items.clone()))
         }
         Some(_) => {
-            warnings.push("settings.json 的 filled 不是字符串数组，已忽略".to_string());
+            warnings.push(lang.text("settings.warn.filledType").to_string());
             None
         }
     };
@@ -321,23 +379,57 @@ fn read_raw(data_root: &Path) -> RawSettings {
     }
 }
 
-fn value_text(value: &Value) -> String {
+fn value_text(value: &Value, lang: Lang) -> String {
     match value {
         Value::Null => "—".to_string(),
-        Value::Bool(true) => "开".to_string(),
-        Value::Bool(false) => "关".to_string(),
+        Value::Bool(true) => lang.text("settings.on").to_string(),
+        Value::Bool(false) => lang.text("settings.off").to_string(),
         Value::String(text) => text.clone(),
         Value::Number(number) => number.to_string(),
         other => other.to_string(),
     }
 }
 
+impl SettingsView {
+    fn effective_string(&self, key: &str) -> Option<String> {
+        self.row(key)
+            .and_then(|row| row.effective.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    }
+
+    /// The standalone shell's `data-wca-style`; unknown values fall back to
+    /// the product default so a stale file cannot render an unstyled page.
+    pub fn webui_style(&self) -> String {
+        match self.effective_string("webui.style").as_deref() {
+            Some("minimal") => "minimal".to_string(),
+            _ => "fluid".to_string(),
+        }
+    }
+
+    pub fn spv_surface(&self) -> String {
+        match self.effective_string("spv.surface").as_deref() {
+            Some("web") => "web".to_string(),
+            _ => "tui".to_string(),
+        }
+    }
+
+    pub fn spv_web_port(&self) -> u16 {
+        self.row("spv.webPort")
+            .and_then(|row| row.effective.as_u64())
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port >= 1)
+            .unwrap_or(3081)
+    }
+}
+
 /// Read the file once and let `wca-core` resolve defaults, env and config.
-pub fn load(data_root: &Path) -> Result<SettingsView, String> {
-    let raw = read_raw(data_root);
+pub fn load(data_root: &Path, lang: Lang) -> Result<SettingsView, String> {
+    let raw = read_raw(data_root, lang);
     let specs_json = core_json(&SettingsRequest::Specs)?;
     let specs: SpecsEnvelope = serde_json::from_value(specs_json)
-        .map_err(|error| format!("无法解析 settings specs：{error}"))?;
+        .map_err(|error| lang.format("settings.error.specs", &[("error", &error.to_string())]))?;
     let resolve_json = core_json(&SettingsRequest::Resolve {
         values: raw.values.clone(),
         filled: raw.filled.clone(),
@@ -346,7 +438,7 @@ pub fn load(data_root: &Path) -> Result<SettingsView, String> {
         config: None,
     })?;
     let resolved: ResolveEnvelope = serde_json::from_value(resolve_json)
-        .map_err(|error| format!("无法解析 settings resolve：{error}"))?;
+        .map_err(|error| lang.format("settings.error.resolve", &[("error", &error.to_string())]))?;
     let stored = raw.values.clone().unwrap_or(Value::Object(Map::new()));
     let stored = stored.as_object().cloned().unwrap_or_default();
     let mut rows = Vec::with_capacity(resolved.rows.len());
@@ -356,14 +448,18 @@ pub fn load(data_root: &Path) -> Result<SettingsView, String> {
             .get(&row.key)
             .cloned()
             .and_then(|value| serde_json::from_value(value).ok());
-        let (kind, min, max, options, spec_env, label) = match spec {
+        let (kind, min, max, options, spec_env, label_zh, label_en) = match spec {
             Some(spec) => (
                 spec.kind,
                 spec.min,
                 spec.max,
                 spec.options.unwrap_or_default(),
                 spec.env,
-                spec.label.map(|label| label.zh).unwrap_or_default(),
+                spec.label
+                    .as_ref()
+                    .map(|label| label.zh.clone())
+                    .unwrap_or_default(),
+                spec.label.map(|label| label.en).unwrap_or_default(),
             ),
             None => (
                 "string".to_string(),
@@ -372,6 +468,7 @@ pub fn load(data_root: &Path) -> Result<SettingsView, String> {
                 Vec::new(),
                 None,
                 String::new(),
+                String::new(),
             ),
         };
         let stored_value = stored
@@ -379,10 +476,15 @@ pub fn load(data_root: &Path) -> Result<SettingsView, String> {
             .cloned()
             .unwrap_or_else(|| row.default.clone());
         rows.push(SettingRow {
-            label: if label.trim().is_empty() {
+            label_en: if label_en.trim().is_empty() {
                 row.key.clone()
             } else {
-                label
+                label_en
+            },
+            label_zh: if label_zh.trim().is_empty() {
+                row.key.clone()
+            } else {
+                label_zh
             },
             key: row.key,
             kind,
@@ -431,7 +533,7 @@ impl Drop for SettingsLock {
     }
 }
 
-fn acquire_settings_lock(data_root: &Path) -> Result<SettingsLock, SaveError> {
+fn acquire_settings_lock(data_root: &Path, lang: Lang) -> Result<SettingsLock, SaveError> {
     let path = data_root.join(".settings.lock");
     let token = format!(
         "{} {}",
@@ -467,7 +569,9 @@ fn acquire_settings_lock(data_root: &Path) -> Result<SettingsLock, SaveError> {
                 thread::sleep(Duration::from_millis(50));
             }
             Err(error) => {
-                return Err(SaveError::Io(format!("无法锁定 settings.json：{error}")));
+                return Err(SaveError::Io(
+                    lang.format("settings.error.lock", &[("error", &error.to_string())]),
+                ));
             }
         }
     }
@@ -487,12 +591,16 @@ fn same_value(left: &Value, right: &Value) -> bool {
 /// Only rows whose submitted value differs from the stored (or default) value
 /// enter the patch. Writing all twelve rows back would turn defaults and env
 /// fallbacks into explicit file values and silently disable the layering.
-pub fn save(data_root: &Path, form: &BTreeMap<String, String>) -> Result<SettingsView, SaveError> {
-    let _lock = acquire_settings_lock(data_root)?;
-    let raw = read_raw(data_root);
+pub fn save(
+    data_root: &Path,
+    form: &BTreeMap<String, String>,
+    lang: Lang,
+) -> Result<SettingsView, SaveError> {
+    let _lock = acquire_settings_lock(data_root, lang)?;
+    let raw = read_raw(data_root, lang);
     if raw.file_state == "corrupt" {
         return Err(SaveError::Invalid(
-            "settings.json 已损坏，刷新面板并先修复文件".to_string(),
+            lang.text("settings.error.corrupt").to_string(),
         ));
     }
     let given = form
@@ -503,13 +611,16 @@ pub fn save(data_root: &Path, form: &BTreeMap<String, String>) -> Result<Setting
         .parse::<i64>()
         .ok()
         .filter(|value| *value >= 0)
-        .ok_or_else(|| SaveError::Invalid("缺少有效的设置版本，请刷新面板后再保存".to_string()))?;
+        .ok_or_else(|| SaveError::Invalid(lang.text("settings.error.revision").to_string()))?;
     if given != raw.revision {
         return Err(SaveError::Conflict("别人改过了，刷新再改".to_string()));
     }
-    let specs = core_json(&SettingsRequest::Specs).map_err(SaveError::Invalid)?;
-    let specs: SpecsEnvelope = serde_json::from_value(specs)
-        .map_err(|error| SaveError::Invalid(format!("无法解析 settings specs：{error}")))?;
+    let specs = core_json(&SettingsRequest::Specs).map_err(|error| {
+        SaveError::Invalid(lang.format("settings.error.specs", &[("error", &error.to_string())]))
+    })?;
+    let specs: SpecsEnvelope = serde_json::from_value(specs).map_err(|error| {
+        SaveError::Invalid(lang.format("settings.error.specs", &[("error", &error.to_string())]))
+    })?;
     let values = raw
         .values
         .clone()
@@ -524,8 +635,12 @@ pub fn save(data_root: &Path, form: &BTreeMap<String, String>) -> Result<Setting
         let Some(spec_value) = specs.specs.get(key) else {
             continue;
         };
-        let spec: SpecJson = serde_json::from_value(spec_value.clone())
-            .map_err(|error| SaveError::Invalid(format!("无法解析设置项 {key}：{error}")))?;
+        let spec: SpecJson = serde_json::from_value(spec_value.clone()).map_err(|error| {
+            SaveError::Invalid(lang.format(
+                "settings.error.item",
+                &[("key", key), ("error", &error.to_string())],
+            ))
+        })?;
         let submitted = match spec.kind.as_str() {
             "boolean" => Value::Bool(value == "true"),
             "integer" => value
@@ -549,16 +664,17 @@ pub fn save(data_root: &Path, form: &BTreeMap<String, String>) -> Result<Setting
         values,
         patch: Some(Value::Object(patch.clone())),
     })
-    .map_err(SaveError::Invalid)?;
-    let saved: SaveEnvelope = serde_json::from_value(saved)
-        .map_err(|error| SaveError::Invalid(format!("无法解析保存结果：{error}")))?;
+    .map_err(|error| {
+        SaveError::Invalid(lang.format("settings.error.specs", &[("error", &error.to_string())]))
+    })?;
+    let saved: SaveEnvelope = serde_json::from_value(saved).map_err(|error| {
+        SaveError::Invalid(lang.format("settings.error.save", &[("error", &error.to_string())]))
+    })?;
     let mut explicit = current;
     for key in patch.keys() {
-        let normalized = saved
-            .values
-            .get(key)
-            .cloned()
-            .ok_or_else(|| SaveError::Invalid(format!("保存结果缺少设置项 {key}")))?;
+        let normalized = saved.values.get(key).cloned().ok_or_else(|| {
+            SaveError::Invalid(lang.format("settings.error.missing", &[("key", key)]))
+        })?;
         explicit.insert(key.clone(), normalized);
     }
     // `filled` is the set of spec keys that are absent from `values`; core's
@@ -585,10 +701,11 @@ pub fn save(data_root: &Path, form: &BTreeMap<String, String>) -> Result<Setting
         );
     }
     let path = settings_path(data_root);
-    write_json(&path, &Value::Object(object))
-        .map_err(|error| SaveError::Io(format!("写入 settings.json 失败：{error}")))?;
+    write_json(&path, &Value::Object(object)).map_err(|error| {
+        SaveError::Io(lang.format("settings.error.write", &[("error", &error.to_string())]))
+    })?;
     drop(_lock);
-    load(data_root).map_err(SaveError::Io)
+    load(data_root, lang).map_err(SaveError::Io)
 }
 
 /// Create a defaults file when none exists. Existing files are never touched.
@@ -630,8 +747,8 @@ mod tests {
 
     #[test]
     fn text_renders_booleans_like_the_panel() {
-        assert_eq!(value_text(&Value::Bool(true)), "开");
-        assert_eq!(value_text(&Value::Bool(false)), "关");
-        assert_eq!(value_text(&Value::Null), "—");
+        assert_eq!(value_text(&Value::Bool(true), Lang::chinese()), "开");
+        assert_eq!(value_text(&Value::Bool(false), Lang::chinese()), "关");
+        assert_eq!(value_text(&Value::Null, Lang::chinese()), "—");
     }
 }

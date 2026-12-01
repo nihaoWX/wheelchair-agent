@@ -31,6 +31,20 @@ window.__ModuleLoader__.load({
 
     function RustPanelPage() {
       const [state, setState] = react.useState({ loading: true, url: "", error: "" });
+      const frame = react.useRef(null);
+      // The panel is a fixed-height scroller; the iframe must fill the
+      // remaining viewport below the host header, whatever its height is.
+      react.useEffect(() => {
+        const fit = () => {
+          const node = frame.current;
+          if (node === null) return;
+          const top = node.getBoundingClientRect().top;
+          node.style.height = `${Math.max(0, window.innerHeight - top)}px`;
+        };
+        fit();
+        window.addEventListener("resize", fit);
+        return () => window.removeEventListener("resize", fit);
+      }, [state.url]);
       react.useEffect(() => {
         let alive = true;
         (async () => {
@@ -70,9 +84,10 @@ window.__ModuleLoader__.load({
         });
       }
       return jsx("iframe", {
+        ref: frame,
         title: "wheelchair-agent panel",
         src: state.url === "" ? "about:blank" : state.url,
-        sandbox: "allow-scripts allow-forms allow-same-origin",
+        sandbox: "allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox",
         referrerPolicy: "no-referrer",
         style: { display: "block", width: "100%", height: "calc(100vh - 75px)", border: "0", background: "transparent" }
       });

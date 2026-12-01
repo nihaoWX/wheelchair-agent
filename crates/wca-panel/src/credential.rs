@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
+use crate::copy::Lang;
 use crate::inbox::Item;
 use crate::store::write_json;
 
@@ -29,9 +30,11 @@ pub fn write(
     kind: &str,
     text: &str,
     at: &str,
+    lang: Lang,
 ) -> Result<PathBuf, String> {
     let dir = notices_dir(data_root);
-    fs::create_dir_all(&dir).map_err(|error| format!("无法创建审阅通知目录：{error}"))?;
+    fs::create_dir_all(&dir)
+        .map_err(|error| lang.format("credential.error.dir", &[("error", &error.to_string())]))?;
     let path = dir.join(file_name(item, index, kind));
     let payload = json!({
         "id": item.id,
@@ -42,7 +45,8 @@ pub fn write(
         "repo": item.repo,
         "pr": item.pr,
     });
-    write_json(&path, &payload).map_err(|error| format!("无法写入审阅通知凭据：{error}"))?;
+    write_json(&path, &payload)
+        .map_err(|error| lang.format("credential.error.write", &[("error", &error.to_string())]))?;
     Ok(path)
 }
 

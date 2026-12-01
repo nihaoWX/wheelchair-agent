@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Map, Value};
 
+use crate::copy::Lang;
 use crate::inbox::{read_item, valid_id, Item};
 use crate::store::{read_capped, write_json, MAX_ITEM_BYTES};
 
@@ -30,10 +31,10 @@ pub enum ReviewError {
 }
 
 impl ReviewError {
-    pub fn message(&self) -> String {
+    pub fn message(&self, lang: Lang) -> String {
         match self {
-            ReviewError::NotFound => "这条收件箱记录不存在".to_string(),
-            ReviewError::Locked => "这条记录正在被另一个操作修改，请稍后再试".to_string(),
+            ReviewError::NotFound => lang.text("review.error.notFound").to_string(),
+            ReviewError::Locked => lang.text("review.error.locked").to_string(),
             ReviewError::Invalid(message)
             | ReviewError::Inconsistent(message)
             | ReviewError::Io(message) => message.clone(),
@@ -59,7 +60,7 @@ impl Drop for LockGuard {
     }
 }
 
-fn acquire_lock(inbox_root: &Path, id: &str) -> Result<LockGuard, ReviewError> {
+fn acquire_lock(inbox_root: &Path, id: &str, lang: Lang) -> Result<LockGuard, ReviewError> {
     let path = inbox_root.join(format!(".{id}.lock"));
     let deadline = Instant::now() + LOCK_WAIT;
     let nonce = format!(
@@ -87,7 +88,11 @@ fn acquire_lock(inbox_root: &Path, id: &str) -> Result<LockGuard, ReviewError> {
                 }
                 thread::sleep(Duration::from_millis(50));
             }
-            Err(error) => return Err(ReviewError::Io(format!("无法锁定收件箱记录：{error}"))),
+            Err(error) => {
+                return Err(ReviewError::Io(
+                    lang.format("review.error.lock", &[("error", &error.to_string())]),
+                ))
+            }
         }
     }
 }
@@ -130,12 +135,12 @@ fn reap_stale(path: &Path) {
     }
 }
 
-fn parse_kind(kind: &str) -> Result<&'static str, ReviewError> {
+fn parse_kind(kind: &str, lang: Lang) -> Result<&'static str, ReviewError> {
     match kind {
         "approve" => Ok("approve"),
         "issue" => Ok("issue"),
         _ => Err(ReviewError::Invalid(
-            "审阅结果只能是 approve 或 issue".to_string(),
+            lang.text("review.error.kind").to_string(),
         )),
     }
 }
@@ -154,43 +159,52 @@ pub fn append(
     id: &str,
     kind: &str,
     note: &str,
+    lang: Lang,
 ) -> Result<WrittenReview, ReviewError> {
     if !valid_id(id) {
         return Err(ReviewError::NotFound);
     }
-    let kind = parse_kind(kind)?;
+    let kind = parse_kind(kind, lang)?;
     let note = note.trim();
     if kind == "issue" && note.is_empty() {
         return Err(ReviewError::Invalid(
-            "标记为“有问题”时请写一句说明".to_string(),
+            lang.text("review.error.noteRequired").to_string(),
         ));
     }
     if note.chars().count() > COMMENT_LIMIT {
-        return Err(ReviewError::Invalid(format!(
-            "说明不能超过 {COMMENT_LIMIT} 个字符"
+        return Err(ReviewError::Invalid(lang.format(
+            "review.error.noteLong",
+            &[("limit", &COMMENT_LIMIT.to_string())],
         )));
     }
-    let _guard = acquire_lock(inbox_root, id)?;
+    let _guard = acquire_lock(inbox_root, id, lang)?;
     let path = inbox_root.join(format!("{id}.json"));
     let text = match read_capped(&path, MAX_ITEM_BYTES) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(ReviewError::NotFound)
         }
-        Err(error) => return Err(ReviewError::Io(format!("无法读取收件箱记录：{error}"))),
+        Err(error) => {
+            return Err(ReviewError::Io(
+                lang.format("review.error.read", &[("error", &error.to_string())]),
+            ))
+        }
     };
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|error| ReviewError::Inconsistent(format!("收件箱记录不是合法 JSON：{error}")))?;
+    let value: Value = serde_json::from_str(&text).map_err(|error| {
+        ReviewError::Inconsistent(
+            lang.format("review.error.parse", &[("error", &error.to_string())]),
+        )
+    })?;
     let Value::Object(mut object) = value else {
         return Err(ReviewError::Inconsistent(
-            "收件箱记录的顶层不是对象".to_string(),
+            lang.text("review.error.top").to_string(),
         ));
     };
     match object.get("id") {
         Some(Value::String(existing)) if existing == id => {}
         Some(Value::String(_)) => {
             return Err(ReviewError::Inconsistent(
-                "收件箱记录的文件名和 id 不一致".to_string(),
+                lang.text("review.error.idMismatch").to_string(),
             ))
         }
         None => {
@@ -198,7 +212,7 @@ pub fn append(
         }
         Some(_) => {
             return Err(ReviewError::Inconsistent(
-                "收件箱记录的 id 不是字符串".to_string(),
+                lang.text("review.error.idType").to_string(),
             ))
         }
     }
@@ -207,7 +221,7 @@ pub fn append(
         .or_insert_with(|| Value::Array(Vec::new()));
     let Value::Array(reviews) = reviews else {
         return Err(ReviewError::Inconsistent(
-            "收件箱记录的 review 不是数组".to_string(),
+            lang.text("review.error.reviews").to_string(),
         ));
     };
     // Repeating an identical decision is a retry, not a second review: reuse
@@ -244,12 +258,15 @@ pub fn append(
         entry.insert("kind".to_string(), Value::String(kind.to_string()));
         entry.insert("text".to_string(), Value::String(note.to_string()));
         reviews.push(Value::Object(entry));
-        write_json(&path, &Value::Object(object))
-            .map_err(|error| ReviewError::Io(format!("写入收件箱记录失败：{error}")))?;
+        write_json(&path, &Value::Object(object)).map_err(|error| {
+            ReviewError::Io(lang.format("review.error.write", &[("error", &error.to_string())]))
+        })?;
         (index, at)
     };
     let item = read_item(inbox_root, id)
-        .map_err(|error| ReviewError::Io(format!("读取收件箱记录失败：{error}")))?
+        .map_err(|error| {
+            ReviewError::Io(lang.format("review.error.reread", &[("error", &error.to_string())]))
+        })?
         .ok_or(ReviewError::NotFound)?;
     Ok(WrittenReview { item, index, at })
 }
@@ -261,9 +278,12 @@ mod tests {
 
     #[test]
     fn kinds_are_limited_to_the_two_decisions() {
-        assert_eq!(parse_kind("approve").unwrap_or(""), "approve");
-        assert_eq!(parse_kind("issue").unwrap_or(""), "issue");
-        assert!(parse_kind("merge").is_err());
+        assert_eq!(
+            parse_kind("approve", Lang::english()).unwrap_or(""),
+            "approve"
+        );
+        assert_eq!(parse_kind("issue", Lang::english()).unwrap_or(""), "issue");
+        assert!(parse_kind("merge", Lang::english()).is_err());
     }
 
     #[test]
@@ -282,7 +302,14 @@ mod tests {
             .expect("json"),
         )
         .expect("write");
-        let written = append(dir.path(), "abc", "issue", " needs a test ").expect("append");
+        let written = append(
+            dir.path(),
+            "abc",
+            "issue",
+            " needs a test ",
+            Lang::english(),
+        )
+        .expect("append");
         let item = written.item;
         assert_eq!(item.review.len(), 2);
         assert_eq!(item.review[1].kind, "issue");
@@ -297,8 +324,8 @@ mod tests {
     fn repeating_an_identical_issue_reuses_the_same_review() {
         let dir = tempfile::tempdir().expect("tempdir");
         fs::write(dir.path().join("abc.json"), br#"{"id":"abc","review":[]}"#).expect("write");
-        let first = append(dir.path(), "abc", "issue", "same").expect("first");
-        let second = append(dir.path(), "abc", "issue", "same").expect("retry");
+        let first = append(dir.path(), "abc", "issue", "same", Lang::english()).expect("first");
+        let second = append(dir.path(), "abc", "issue", "same", Lang::english()).expect("retry");
         assert_eq!(first.index, 0);
         assert_eq!(second.index, 0);
         assert_eq!(first.at, second.at);
@@ -309,8 +336,8 @@ mod tests {
     fn repeating_an_identical_approval_reuses_the_same_review() {
         let dir = tempfile::tempdir().expect("tempdir");
         fs::write(dir.path().join("abc.json"), br#"{"id":"abc","review":[]}"#).expect("write");
-        let first = append(dir.path(), "abc", "approve", "ok").expect("first");
-        let second = append(dir.path(), "abc", "approve", "ok").expect("retry");
+        let first = append(dir.path(), "abc", "approve", "ok", Lang::english()).expect("first");
+        let second = append(dir.path(), "abc", "approve", "ok", Lang::english()).expect("retry");
         assert_eq!(first.index, 0);
         assert_eq!(second.index, 0);
         assert_eq!(first.at, second.at);
@@ -322,7 +349,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         fs::write(dir.path().join("abc.json"), br#"{"id":"abc","review":[]}"#).expect("write");
         assert!(matches!(
-            append(dir.path(), "abc", "issue", "   "),
+            append(dir.path(), "abc", "issue", "   ", Lang::english()),
             Err(ReviewError::Invalid(_))
         ));
     }
