@@ -44,7 +44,7 @@ rename 原子替换，损坏时按空账本处理并告警一次，不抛出。`
   只允许一次（账本、`outbox/`、`outbox/read/` 三处查重），并释放槽位。
 - `expireQuestions(root,now)`：把 `deadlineAt <= now` 的 question 标 `resolvedAt`，返回待通知列表。
 - `subspvStatus(root)`：`{queued, busy, lastReportAt, openQuestions, inbox}`；**只有 `busy`**，
-  不再有 `running` 或 “≤2”。`busy` 为真表示该 subspv 队列当前有任务（含已派工未 claim、processing）。
+  不再有 `running` 或 “≤2”。`busy` 为真表示该 subspv 队列当前有可唤醒或正在处理的任务（`queued-to-subspv`、`processing`，含已派工未 claim）；`waiting-slot` 排队中不算 busy。
 
 ## 工具与钩子
 

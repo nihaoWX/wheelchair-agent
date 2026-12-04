@@ -221,8 +221,8 @@ export async function subspvStatus(root, { thread } = {}) {
   const doneBusy = done.some(task => task.state === TASK_STATES.processing)
   const messages = await readOutboxMessages(root)
   const reports = messages.filter(message => message.kind === 'report')
-  // A report is consumed from outbox/ by the injector; the ledger keeps its timestamp, so status still
-  // reports the last one after the message has been read.
+  // A report is consumed from outbox/ by the injector. The local ledger holds the timestamp only in
+  // deployment-local mode; in SPV-wide mode `lastReportAt` covers reports still in outbox/ or read/.
   const ledgerReports = Object.values(state.tasks).map(task => task.reportAt).filter(value => typeof value === 'string')
   const lastReportAt = [...reports.map(message => message.at), ...ledgerReports].sort().at(-1) ?? null
   const questions = (await readQuestions(root)).filter(question => question.resolvedAt === undefined || question.resolvedAt === null)

@@ -8,10 +8,11 @@
  * task forward when a task ends. Nothing here wakes a session or starts a timer.
  */
 import { access, readdir } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
+import { resolveLegacyStateDir } from '../home.js'
 import { dirsOf, readTask, subspvQueueOp } from '../queue.js'
-import { MAX_RUNNING, readState, statePathOf, subspvRootOf, withStateLock, writeState } from './state.js'
+import { MAX_RUNNING, readState, statePathOf, withStateLock, writeState } from './state.js'
 
 export { DEFAULT_TIMEOUT_MS, THREAD_PATTERN, parseTask, taskSchema } from './schema.js'
 
@@ -165,12 +166,15 @@ export async function dispatchSubspvTask({ root, spvProject = null, task, now = 
  * (empty when there is nothing to promote). One call promotes at most one task: a report frees one
  * slot, and the serial subspv queue has one next task.
  *
- * `promoteWaitingTasks(spvProjectId, now)` locates the ledger from the project path. A caller that
- * already has a deployment entry (or a custom state dir) passes `{ root }` / `{ stateDir }`.
+ * `promoteWaitingTasks(spvProjectId, now)` defaults to the SPV project's ledger at
+ * `<stateDir>/subspv/state.json`, which is where `spv_dispatch_subspv` writes when the session has
+ * no deployment identity. A caller holding the ledger directory passes `{ root }`; a caller with a
+ * resolved state dir passes `{ stateDir }`.
  */
 export async function promoteWaitingTasks(spvProjectId, now = new Date().toISOString(), { root, stateDir } = {}) {
-  const queueRoot = root ?? subspvRootOf({ project: spvProjectId, stateDir })
-  const ledgerFile = statePathOf(queueRoot)
+  const spvStateDir = stateDir ?? resolveLegacyStateDir({})
+  const ledgerRoot = root ?? join(spvStateDir, 'subspv')
+  const ledgerFile = statePathOf(ledgerRoot)
   return withStateLock(ledgerFile, async () => {
     const state = await readState(ledgerFile)
     if (state.waiting.length === 0) return []

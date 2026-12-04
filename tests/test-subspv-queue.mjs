@@ -234,6 +234,34 @@ async function testPromotionPicksOldestWaiting() {
   assert.deepEqual(ledger.waiting, ['task-0003'])
 }
 
+async function testDonePromotesWaiting() {
+  const box = await sandbox()
+  const now = '2026-01-01T10:00:00.000Z'
+  for (const index of [1, 2, 3]) {
+    await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(index), now })
+  }
+  // The "done + promote" host path used to throw after writing the done file (missing `dirname`).
+  const done = await markSubspvTaskDone(box.root, 'task-0001', { now: '2026-01-01T10:05:00.000Z', promote: true })
+  assert.deepEqual(done.promoted.map(task => task.id), ['task-0003'], 'done promotes exactly one waiter')
+  const ledger = JSON.parse(await readFile(statePathOf(box.root), 'utf8'))
+  assert.deepEqual(ledger.running.sort(), ['task-0002', 'task-0003'])
+  assert.deepEqual(ledger.waiting, [])
+  const promotedFile = JSON.parse(await readFile(join(box.root, 'pending', 'task-0003.json'), 'utf8'))
+  assert.equal(promotedFile.state, 'queued-to-subspv')
+}
+
+async function testPromoteDefaultsToSpvStateDir() {
+  const box = await sandbox()
+  await withStateEnv(box, async () => {
+    for (const index of [1, 2, 3]) {
+      await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(index), now: '2026-01-01T10:00:00.000Z' })
+    }
+    await subspvMessageSpv(box.root, { kind: 'report', body: 'done', taskId: 'task-0001', now: '2026-01-01T10:05:00.000Z' })
+    const promoted = await promoteWaitingTasks('tools/alpha', '2026-01-01T10:06:00.000Z')
+    assert.deepEqual(promoted.map(task => task.id), ['task-0003'], 'the 2-arg form targets <stateDir>/subspv')
+  })
+}
+
 async function testCorruptStateReadsEmpty() {
   const box = await sandbox()
   await mkdir(box.root, { recursive: true })
@@ -336,7 +364,9 @@ async function testToolDispatchAndWaitingNote() {
     const added = await cli(box, ['deployment', 'add', 'tools/alpha', '--repo', 'nihaoWX/alpha', '--state-dir', box.state, '--queue-dir', box.queue, '--port', String(p.port)])
     assert.equal(added.status, 0, added.stderr)
     await withStateEnv(box, async () => {
-      const tools = defineSpvTools(join(box.state, 'spv'), {}, {})
+      // Production SPV sessions have no deployment identity: `apply()` leaves root undefined. The
+      // dispatch must still put the shared ledger under the SPV state dir, not under a deployment.
+      const tools = defineSpvTools(undefined, {}, { stateDir: box.state })
       const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
       assert.ok(dispatch)
       const sent = []
@@ -385,7 +415,9 @@ async function testDispatchWritesNoFileWhenAdmissionFails() {
     const added = await cli(box, ['deployment', 'add', 'tools/alpha', '--repo', 'nihaoWX/alpha', '--state-dir', box.state, '--queue-dir', box.queue, '--port', String(p.port)])
     assert.equal(added.status, 0, added.stderr)
     await withStateEnv(box, async () => {
-      const tools = defineSpvTools(join(box.state, 'spv'), {}, {})
+      // Production SPV sessions have no deployment identity: `apply()` leaves root undefined. The
+      // dispatch must still put the shared ledger under the SPV state dir, not under a deployment.
+      const tools = defineSpvTools(undefined, {}, { stateDir: box.state })
       const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
       await assert.rejects(
         () => dispatch.execute({ project: 'tools/alpha', goal: 'do it', acceptance: 'done' }, {}),
@@ -451,7 +483,9 @@ async function testToolSharesSlotBudgetAcrossDeployments() {
       assert.equal(added.status, 0, added.stderr)
     }
     await withStateEnv(box, async () => {
-      const tools = defineSpvTools(join(box.state, 'spv'), {}, {})
+      // Production SPV sessions have no deployment identity: `apply()` leaves root undefined. The
+      // dispatch must still put the shared ledger under the SPV state dir, not under a deployment.
+      const tools = defineSpvTools(undefined, {}, { stateDir: box.state })
       const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
       const sent = []
       for (const project of ['tools/alpha', 'tools/beta', 'tools/alpha']) {
@@ -492,6 +526,8 @@ async function testToolSharesSlotBudgetAcrossDeployments() {
 try {
   await testWriteClaimComplete()
   await testSlotBudgetAndPromotion()
+  await testDonePromotesWaiting()
+  await testPromoteDefaultsToSpvStateDir()
   await testPromotionPicksOldestWaiting()
   await testCorruptStateReadsEmpty()
   await testStatusBusy()

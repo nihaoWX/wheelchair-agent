@@ -27,6 +27,7 @@ import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 
 import { deploymentSlug, listDeployments, missingDeploymentError } from '../shared/deployments.js'
+import { resolveLegacyStateDir } from '../shared/home.js'
 import { writeHookSpoolEvent } from '../shared/hooks.js'
 import { dirsOf } from '../shared/queue.js'
 import { findSpvProjectOfWorker } from '../shared/spv-projects.js'
@@ -273,9 +274,12 @@ export function defineSpvTools(root, state, config = {}) {
         const queueRoot = subspvRootOf({ project, entry })
         // The two-slot budget belongs to the SPV project, not to this deployment. `queueRoot` is
         // this subspv project's queue; the ledger is the sibling `subspv/` directory under the SPV
-        // project's state dir, shared by every deployment the same SPV dispatches to.
-        const ledgerRoot = root === undefined ? undefined : join(dirname(root), 'subspv')
-        const spvProject = root === undefined ? project : spvProjectOf(root, project)
+        // project's state dir, shared by every deployment the same SPV dispatches to. A production
+        // SPV session has no deployment identity (`root === undefined`), so fall back to the SPV
+        // state dir the CLI itself uses rather than letting the ledger drift per deployment.
+        const spvStateDir = root === undefined ? resolveLegacyStateDir(config) : dirname(root)
+        const spvQueueRoot = root ?? join(spvStateDir, 'spv')
+        const spvProject = spvProjectOf(spvQueueRoot, project)
         const task = parseTask({
           id: randomUUID(),
           project,
@@ -292,7 +296,7 @@ export function defineSpvTools(root, state, config = {}) {
           root: queueRoot,
           spvProject,
           task,
-          stateFile: ledgerRoot === undefined ? undefined : statePathOf(ledgerRoot),
+          stateFile: statePathOf(join(spvStateDir, 'subspv')),
         })
         const summary = goal.length <= 200 ? goal : `${goal.slice(0, 197)}...`
         writeHookSpoolEvent(
