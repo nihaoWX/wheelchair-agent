@@ -19,14 +19,17 @@ commands:
                                transient user unit (systemd-run --user) so it no longer dies with this
                                session, and remembers that choice for later starts ("--off" forgets it,
                                "--dry-run" prints the plan)
+  subspv [start|stop|status] [--project <p>] [--port <n>] [--foreground]
+                               run the subspv host of one project (one long-lived session); not a
+                               deployment, never touched by "service --all"
   panel [start|stop|status|sync] [--port <n>] [--foreground]
                                run the standalone panel (127.0.0.1, default 3080): an instance of
                                the shared "wca" dsh profile plus an overlay that switches off every
                                deployment-only row, so it serves the inbox/settings/hooks/projects
                                routes without an orchestrator or a Source
-  profiles [sync|check]        align the "wca", "wca-spv-tui" and (on spv.surface=web) "wca-spv-web"
-                               profiles, the deployment registry and the overlays with the install
-                               templates; "panel sync" is an alias
+  profiles [sync|check]        align the "wca", "wca-spv-tui", "wca-subspv" and (on spv.surface=web)
+                               "wca-spv-web" profiles, the deployment registry and the overlays with
+                               the install templates; "panel sync" is an alias
   jobctl <submit|status|log|verify|cancel>
                                hand a long job to systemd so it outlives the worker's turn
   dispatch --project <p> --task <t> [--thread <n>] [--preset <id>]

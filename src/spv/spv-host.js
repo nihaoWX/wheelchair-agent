@@ -176,14 +176,22 @@ function dshBinary(env) {
 }
 
 /** Run the SPV browser host in the current terminal, teeing its output to the artifact log. */
-export function runSpvWebForeground({ overlay, port, stateDir, log, env = process.env } = {}) {
+export function runSpvWebForeground({
+  overlay,
+  port,
+  stateDir,
+  log,
+  env = process.env,
+  profile = SPV_WEB_PROFILE_ID,
+  portEnv = SPV_WEB_PORT_ENV,
+} = {}) {
   return new Promise(resolve => {
     mkdirSync(dirname(log), { recursive: true })
     const fd = openSync(log, 'a')
-    const child = spawn(dshBinary(env), ['--profile', SPV_WEB_PROFILE_ID, '--patch', overlay, '--no-open'], {
+    const child = spawn(dshBinary(env), ['--profile', profile, '--patch', overlay, '--no-open'], {
       env: {
         ...env,
-        [SPV_WEB_PORT_ENV]: String(port),
+        [portEnv]: String(port),
         DSH_SUPERAGENT_STATE_DIR: stateDir,
       },
       stdio: ['inherit', 'pipe', 'pipe'],

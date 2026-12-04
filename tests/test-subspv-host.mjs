@@ -1,0 +1,566 @@
+#!/usr/bin/env node
+/**
+ * tests/test-subspv-host.mjs — batch 3a: the SUBSPV host (one session per project, woken by hand).
+ *
+ * Three things are covered here, each without booting dsh:
+ *
+ *   1. the `wca-subspv` profile template: it renders, it bundles what the session controller needs, its
+ *      patch carries the `subspv-watch` row and none of the deployment-only plugins;
+ *   2. `src/spv/subspv-watch.js`: find-or-create resolves the recorded session, adopts the newest session
+ *      of the workspace, or creates exactly one (once, even under concurrent prompts), and one prompt
+ *      becomes one `sessionController.prompt` call in queue mode;
+ *   3. `src/spv/subspv-host.js` and `src/cli/subspv.js`: the per-project paths, the stable port, the
+ *      three status states, the service argv and the argument parser.
+ *
+ * 用法：node tests/test-subspv-host.mjs（任一断言失败则 exit 1）
+ */
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import * as render from '../src/spv/profiles/render.js'
+import * as writch from '../src/spv/subspv-watch.js'
+import * as host from '../src/spv/subspv-host.js'
+import { overlayPort, parseSubspvArgv } from '../src/cli/subspv.js'
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url))
+const TEMPLATE_DIR = join(ROOT, 'preset', 'profiles')
+const SANDBOXES = []
+
+let PASS = 0
+let FAIL = 0
+
+function check(name, condition, detail = '') {
+  if (condition) {
+    PASS += 1
+    process.stdout.write(`ok ${name}\n`)
+  } else {
+    FAIL += 1
+    process.stdout.write(`not ok ${name}${detail === '' ? '' : `: ${detail}`}\n`)
+  }
+}
+
+async function sandbox() {
+  const base = await mkdtemp(join(tmpdir(), 'wheelchair-agent-subspv-host-'))
+  SANDBOXES.push(base)
+  const box = {
+    base,
+    home: join(base, 'home'),
+    dsh: join(base, 'dsh'),
+    data: join(base, 'data'),
+    project: join(base, 'tools', 'alpha'),
+  }
+  for (const dir of [box.home, box.dsh, box.data, box.project]) await mkdir(dir, { recursive: true })
+  return box
+}
+
+function envFor(box) {
+  const env = { ...process.env }
+  for (const key of ['WHEELCHAIR_SUBSPV_PROJECT', 'WHEELCHAIR_SUBSPV_STATE_DIR', 'WHEELCHAIR_SUBSPV_PORT']) delete env[key]
+  return { ...env, HOME: box.home, DSH_HOME: box.dsh, WHEELCHAIR_AGENT_HOME: box.data }
+}
+
+/** The registry a subspv host checks before it starts: one deployment, this project. */
+async function registryOf(box, project = 'tools/alpha') {
+  const file = join(box.data, 'deployments.json')
+  await mkdir(dirname(file), { recursive: true })
+  await writeFile(
+    file,
+    `${JSON.stringify(
+      {
+        version: 1,
+        deployments: [
+          {
+            project,
+            profile: 'wca',
+            stateDir: join(box.data, 'state', 'superagent'),
+            queueDir: join(box.data, 'state', 'superagent', 'spv'),
+            port: 3082,
+            installedSha: null,
+            repository: 'nihaoWX/alpha',
+          },
+        ],
+      },
+      null,
+      2,
+    )}\n`,
+  )
+  return file
+}
+
+/* ---------------------------------------------------------------- profile template */
+
+async function testProfileTemplate() {
+  const templates = render.readProfileTemplates({ templateDir: TEMPLATE_DIR })
+  const template = templates.profiles[render.WCA_SUBSPV_PROFILE_ID]
+  check('the wca-subspv template is read', template !== undefined && template.id === 'wca-subspv')
+  check(
+    'the wca-subspv profile is the fourth PROFILE_IDS entry',
+    render.PROFILE_IDS.includes('wca-subspv') && render.SUBSPV_PROFILE_IDS.join() === 'wca-subspv',
+    JSON.stringify(render.PROFILE_IDS),
+  )
+  check(
+    'the subspv profile bundles web-app and no deployment plugin',
+    template.bundles.includes('@deepseek-ai/dsh-web-app') &&
+      !template.bundles.includes('dsh-superagent') &&
+      !template.bundles.includes('wheelchair-agent-webui'),
+    JSON.stringify(template.bundles),
+  )
+  const dependencies = render.templateDependencies(template, { env: envFor({ home: '/tmp/h' }) })
+  check(
+    'the subspv profile links wheelchair-agent through the placeholder',
+    /^link:/.test(dependencies['wheelchair-agent'] ?? ''),
+    JSON.stringify(dependencies),
+  )
+
+  const patch = render.renderPatch(template.patch, { stateDir: '/tmp/state/superagent', port: 3082 })
+  check('the subspv patch renders the port', /port:\s*3082/.test(patch), patch.slice(0, 200))
+  check('the subspv patch leaves no @PLACEHOLDER@ behind', !/@[A-Z_]+@/.test(patch), patch.match(/@[A-Z_]+@/g)?.join(' '))
+  check('the subspv patch mounts the subspv-watch row', /-\s*id:\s*subspv-watch/.test(patch), patch.slice(-400))
+  check(
+    'the subspv patch names the plugin the package exports',
+    /name:\s*["']?wheelchair-agent\/subspv-watch["']?/.test(patch),
+    patch.slice(-400),
+  )
+  check(
+    'the subspv patch reads the project from the host environment',
+    /project:\s*!!js process\.env\.WHEELCHAIR_SUBSPV_PROJECT/.test(patch),
+    patch.slice(-400),
+  )
+  check(
+    'the subspv patch reads the state dir from the host environment',
+    /stateDir:\s*!!js process\.env\.WHEELCHAIR_SUBSPV_STATE_DIR/.test(patch),
+    patch.slice(-400),
+  )
+  check('the subspv patch has the webserver row', /-\s*id:\s*webserver/.test(patch), patch.slice(0, 400))
+  check('the subspv patch has the commandcode row', /-\s*id:\s*llm-commandcode/.test(patch), patch.slice(0, 400))
+  check(
+    'the subspv patch carries no deployment-only plugin row',
+    !/-\s*id:\s*dsh-superagent\s*$/m.test(patch) && !/-\s*id:\s*wheelchair-spv\b/.test(patch),
+    patch,
+  )
+  check('the subspv patch grants full permission', /defaultPreset:\s*danger-full-access/.test(patch), patch.slice(0, 800))
+  check('the subspv patch has no machine-specific path', !patch.includes('/home/'), patch)
+}
+
+/* ---------------------------------------------------------------- subspv-watch */
+
+/** A fake `sessionController` that records what the plugin asked of it. */
+function fakeController({ items = [], created = 'session-new', failCreate = false } = {}) {
+  const calls = { list: 0, create: 0, prompt: [], follow: 0 }
+  let next = 0
+  const controller = {
+    async list() {
+      calls.list += 1
+      return { items }
+    },
+    async create(request) {
+      calls.create += 1
+      if (failCreate) throw new Error('create refused')
+      calls.createRequest = request
+      next += 1
+      return { sessionId: next === 1 ? created : `${created}-${next}` }
+    },
+    async prompt(request) {
+      calls.prompt.push(request)
+      return { accepted: true }
+    },
+    async *follow(request) {
+      calls.follow += 1
+      calls.followRequest = request
+      yield { type: 'snapshot', header: {}, cursor: 0, records: [], hasMore: false, projections: {} }
+      yield { type: 'event', event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'ok' }] } } } }
+    },
+  }
+  return { controller, calls }
+}
+
+/** The minimum `ctx` the plugin touches; `provide` records the entry 3b will call. */
+function fakeCtx(controller) {
+  const provided = {}
+  const effects = []
+  const warnings = []
+  return {
+    ctx: {
+      sessionController: controller,
+      effect(fn, name) {
+        effects.push(name)
+        fn()
+      },
+      provide(name, value) {
+        provided[name] = value
+      },
+      logger: { warn: text => warnings.push(String(text)) },
+    },
+    provided,
+    effects,
+    warnings,
+  }
+}
+
+async function testResolveSession() {
+  const items = [
+    { sessionId: 'a', cwd: 'tools/alpha', updatedAt: 10 },
+    { sessionId: 'b', cwd: 'tools/alpha', updatedAt: 30 },
+    { sessionId: 'c', cwd: 'tools/beta', updatedAt: 99 },
+    { sessionId: 'd', cwd: 'tools/alpha', updatedAt: 50, origin: 'subagent' },
+  ]
+  check('a recorded id that still exists wins', writch.resolveSession(items, { project: 'tools/alpha', recordedId: 'a' }) === 'a')
+  check(
+    'a recorded id from another checkout (copied ledger) is not adopted',
+    writch.recordedSession(items, 'c', 'tools/alpha') === null,
+  )
+  check(
+    'a recorded id that is gone falls back to the newest session of this workspace',
+    writch.resolveSession(items, { project: 'tools/alpha', recordedId: 'stale' }) === 'b',
+  )
+  check(
+    'a subagent session is never adopted',
+    writch.newestSessionOf(items, 'tools/alpha') === 'b',
+  )
+  check('another workspace is never adopted', writch.resolveSession(items, { project: 'tools/gamma', recordedId: null }) === null)
+  check('no sessions at all resolves to null', writch.resolveSession([], { project: 'tools/alpha', recordedId: null }) === null)
+}
+
+async function testPromptRequest() {
+  const request = writch.promptRequest({ sessionId: 's1', text: 'hello', requestId: 'r1' })
+  check('one prompt is one queue-mode request', request.mode === 'queue' && request.sessionId === 's1' && request.requestId === 'r1')
+  check(
+    'the content is one text part',
+    request.content.length === 1 && request.content[0].type === 'text' && request.content[0].text === 'hello',
+    JSON.stringify(request.content),
+  )
+  check('a generated request id is unique', writch.promptRequest({ sessionId: 's', text: 'x' }).requestId !== writch.promptRequest({ sessionId: 's', text: 'x' }).requestId)
+}
+
+async function testAssistantTexts() {
+  const frames = [
+    { type: 'snapshot', records: [] },
+    { type: 'assistant-stream', frame: { chunk: 'o' } },
+    { type: 'event', event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: ' ok ' }] } } } },
+    { type: 'event', event: { type: 'user/message', data: { message: { content: [{ type: 'text', text: 'no' }] } } } },
+    { type: 'event', event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'second' }] } } } },
+    null,
+  ]
+  check('only assistant message text is collected', JSON.stringify(writch.assistantTexts(frames)) === JSON.stringify(['ok', 'second']))
+  check('nothing collected reads as an empty list', JSON.stringify(writch.assistantTexts(undefined)) === '[]')
+}
+
+async function testWatchCreatesOnce() {
+  const box = await sandbox()
+  try {
+    const stateDir = join(box.dsh, 'state', 'superagent', 'subspv')
+    const { controller, calls } = fakeController({ items: [], created: 'session-1' })
+    const { ctx, provided, effects } = fakeCtx(controller)
+    // `apply` also kicks off resolution through `ctx.effect`; the fake runs it synchronously, so the
+    // promise settles on the next microtask.
+    writch.apply(ctx, { project: box.project, stateDir })
+    const id = await provided.subspvWatch.prompt('first')
+    check('a fresh host creates one session', calls.create === 1, JSON.stringify(calls))
+    check('the created session is bound in the working dir', calls.createRequest?.cwd === box.project, JSON.stringify(calls.createRequest))
+    check('the prompt goes to the created session', calls.prompt.length === 1 && calls.prompt[0].sessionId === id, JSON.stringify(calls.prompt))
+    check('the session id is exposed to the host', provided.subspvWatch.sessionId() === id)
+    await provided.subspvWatch.prompt('second')
+    check('a second prompt reuses the session', calls.create === 1 && calls.prompt.length === 2, JSON.stringify(calls))
+    const ledger = JSON.parse(await readFile(join(stateDir, 'state.json'), 'utf8'))
+    check('the ledger records the session id', ledger.session?.id === id, JSON.stringify(ledger))
+    check('mounting registers one effect', effects.length === 1 && /subspv-watch/.test(effects[0]), JSON.stringify(effects))
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+async function testWatchAdoptsRecorded() {
+  const box = await sandbox()
+  try {
+    const stateDir = join(box.dsh, 'state', 'superagent', 'subspv')
+    await mkdir(stateDir, { recursive: true })
+    await writeFile(join(stateDir, 'state.json'), `${JSON.stringify({ spvProject: 'tools/alpha', running: ['old'], session: { id: 'adopted' } }, null, 2)}\n`)
+    const { controller, calls } = fakeController({
+      items: [{ sessionId: 'adopted', cwd: box.project, updatedAt: 5 }],
+    })
+    const { ctx, provided } = fakeCtx(controller)
+    writch.apply(ctx, { project: box.project, stateDir })
+    const id = await provided.subspvWatch.prompt('ping')
+    check('the recorded session is adopted, not recreated', calls.create === 0 && id === 'adopted', JSON.stringify(calls))
+    check('the adopted session keeps its prompt', calls.prompt[0]?.sessionId === 'adopted')
+    const ledger = JSON.parse(await readFile(join(stateDir, 'state.json'), 'utf8'))
+    check('the rest of the ledger survives adoption', ledger.running?.join() === 'old' && ledger.session?.id === 'adopted', JSON.stringify(ledger))
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+async function testWatchAdoptsNewest() {
+  const box = await sandbox()
+  try {
+    const stateDir = join(box.dsh, 'state', 'superagent', 'subspv')
+    await mkdir(stateDir, { recursive: true })
+    await writeFile(join(stateDir, 'state.json'), `${JSON.stringify({ session: { id: 'deleted' } })}\n`)
+    const { controller, calls } = fakeController({
+      items: [
+        { sessionId: 'deleted', cwd: '/nowhere/other', updatedAt: 1 },
+        { sessionId: 'newest', cwd: box.project, updatedAt: 40 },
+      ],
+    })
+    const { ctx, provided } = fakeCtx(controller)
+    writch.apply(ctx, { project: box.project, stateDir })
+    const id = await provided.subspvWatch.prompt('hello')
+    check('a recorded id of another workspace is replaced by the workspace session', id === 'newest' && calls.create === 0, `${id} ${JSON.stringify(calls)}`)
+    const ledger = JSON.parse(await readFile(join(stateDir, 'state.json'), 'utf8'))
+    check('the replacement is persisted', ledger.session?.id === 'newest', JSON.stringify(ledger))
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+async function testWatchNeedsProject() {
+  const { ctx } = fakeCtx(fakeController().controller)
+  let message = ''
+  try {
+    writch.apply(ctx, {})
+  } catch (error) {
+    message = String(error?.message ?? error)
+  }
+  check('a host without a project refuses to mount', /needs a project/.test(message), message)
+}
+
+async function testWatchAsk() {
+  const box = await sandbox()
+  try {
+    const stateDir = join(box.dsh, 'state', 'superagent', 'subspv')
+    const { controller, calls } = fakeController({ items: [], created: 'session-ask' })
+    const { ctx, provided } = fakeCtx(controller)
+    writch.apply(ctx, { project: box.project, stateDir })
+    const answer = await provided.subspvWatch.ask('say ok')
+    check('ask returns the assistant text', answer.texts.join() === 'ok' && answer.sessionId === 'session-ask', JSON.stringify(answer.texts))
+    check('ask follows the addressed session with the assistant stream', calls.follow === 1 && calls.followRequest?.address?.sessionId === 'session-ask' && calls.followRequest?.assistantStream === true)
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/* ---------------------------------------------------------------- subspv-host */
+
+async function testPaths() {
+  const box = await sandbox()
+  try {
+    const env = envFor(box)
+    const paths = host.subspvPaths('tools/alpha', { env, dshHome: box.dsh })
+    check(
+      'the ledger is batch 2\'s SPV-wide subspv dir',
+      paths.statePath === join(box.dsh, 'state', 'superagent', 'subspv', 'state.json'),
+      paths.statePath,
+    )
+    check('the overlay lives beside the other deployment overlays', paths.overlay === join(box.data, 'deployments', 'subspv-alpha.yml'), paths.overlay)
+    check('the tmux session carries the slug', paths.session === 'wca-subspv-alpha', paths.session)
+    check('the log lives in the dsh artifacts dir', paths.log === join(box.dsh, '.artifacts', 'wca-subspv-alpha.log'), paths.log)
+    check('the session name is derived from the slug', host.subspvSessionName('research/beta-one') === 'wca-subspv-beta-one')
+    assert.throws(() => host.subspvSessionName(''), /cannot derive a subspv host name/)
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+async function testPort() {
+  const box = await sandbox()
+  try {
+    const preferred = host.subspvPort('tools/alpha')
+    check('the preferred port is inside the reserved block', preferred >= 3100 && preferred <= 3199, String(preferred))
+    check('the preferred port is stable across calls', host.subspvPort('tools/alpha') === preferred)
+    const taken = new Set([preferred])
+    const next = host.subspvPort('tools/alpha', { inUse: port => taken.has(port) })
+    check('an occupied preferred port is skipped', next !== preferred && next >= 3100 && next <= 3199, String(next))
+    const all = new Set()
+    for (let port = 3100; port <= 3199; port += 1) all.add(port)
+    assert.throws(() => host.subspvPort('tools/alpha', { inUse: port => all.has(port) }), /no free port/)
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+async function testOverlay() {
+  const box = await sandbox()
+  try {
+    const file = host.writeSubspvOverlay('tools/alpha', { env: envFor(box), dshHome: box.dsh })
+    check('the overlay is written where the paths say', file === join(box.data, 'deployments', 'subspv-alpha.yml'))
+    const text = await readFile(file, 'utf8')
+    check('the overlay names the project in a comment', text.includes('tools/alpha'), text.slice(0, 200))
+    check(
+      'the overlay renders the port from the host environment',
+      /port:\s*!!js Number\(process\.env\.WHEELCHAIR_SUBSPV_PORT \?\? \d+\)/.test(text),
+      text,
+    )
+    check('the overlay reads the project and state dir from the environment', /project:\s*!!js process\.env\.WHEELCHAIR_SUBSPV_PROJECT/.test(text) && /stateDir:\s*!!js process\.env\.WHEELCHAIR_SUBSPV_STATE_DIR/.test(text), text)
+    check('the overlay names the subspv-watch row', /-\s*id:\s*subspv-watch/.test(text), text)
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+async function testResolveProject() {
+  const box = await sandbox()
+  try {
+    const env = envFor(box)
+    assert.throws(() => host.resolveSubspvProject('tools/alpha', { env }), /cannot locate the deployment registry|no registered deployment/)
+    await registryOf(box)
+    const entry = host.resolveSubspvProject('tools/alpha', { env })
+    check('a registered deployment resolves', entry.project === 'tools/alpha', JSON.stringify(entry))
+    assert.throws(() => host.resolveSubspvProject('tools/beta', { env }), /no registered deployment "tools\/beta"/)
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+async function testServiceArgs() {
+  const args = host.subspvServiceArgs({
+    action: 'start',
+    overlay: '/data/deployments/subspv-alpha.yml',
+    port: 3123,
+    stateDir: '/data/state/superagent',
+    log: '/dsh/.artifacts/wca-subspv-alpha.log',
+    project: 'tools/alpha',
+  })
+  check('the service action comes first', args[0] === 'start', args.join(' '))
+  check('the host runs the spv manager mode', args[args.indexOf('--mode') + 1] === 'spv', args.join(' '))
+  check('the host runs the wca-subspv profile', args[args.indexOf('--profile') + 1] === 'wca-subspv', args.join(' '))
+  check('the overlay identifies the instance', args[args.indexOf('--patch') + 1] === '/data/deployments/subspv-alpha.yml', args.join(' '))
+  check('the tmux session carries the slug', args[args.indexOf('--session') + 1] === 'wca-subspv-alpha', args.join(' '))
+  check('the port and url agree', args[args.indexOf('--port') + 1] === '3123' && args[args.indexOf('--url') + 1] === 'http://127.0.0.1:3123/', args.join(' '))
+  check('the log and state dir are passed', args[args.indexOf('--log') + 1] === '/dsh/.artifacts/wca-subspv-alpha.log' && args[args.indexOf('--state-dir') + 1] === '/data/state/superagent', args.join(' '))
+}
+
+async function testHostState() {
+  const box = await sandbox()
+  try {
+    const paths = host.subspvPaths('tools/alpha', { env: envFor(box), dshHome: box.dsh })
+    await mkdir(dirname(paths.log), { recursive: true })
+    const free = host.subspvHostState({ project: 'tools/alpha', paths, port: 3123 })
+    check('nothing on the port and no token reads as free', free.state === 'free', JSON.stringify(free))
+
+    const token = 'http://127.0.0.1:3123/?token=abc123'
+    await writeFile(paths.log, `note: starting\nready: ${token}\n`)
+    const running = host.subspvHostState({
+      project: 'tools/alpha',
+      paths,
+      port: 3123,
+      probe: () => 200,
+      listenerPid: () => 4242,
+      cmdline: () => `node /usr/bin/dsh --profile wca-subspv --patch ${paths.overlay}`,
+      sessionId: 'session-1',
+    })
+    check('our token plus our command line reads as running', running.state === 'running', JSON.stringify(running))
+    check('the token URL and the check result are reported', running.url === token && running.check === 200, JSON.stringify(running))
+    check('the recorded session id is reported', running.sessionId === 'session-1')
+
+    const foreign = host.subspvHostState({
+      project: 'tools/alpha',
+      paths,
+      port: 3123,
+      probe: () => 200,
+      listenerPid: () => 4242,
+      cmdline: () => 'node /usr/bin/dsh --profile wca --patch /other/overlay.yml',
+    })
+    check('a foreign process on the port reads as occupied', foreign.state === 'occupied', JSON.stringify(foreign))
+    check('the occupied state reports the pid', foreign.pid === 4242)
+
+    const oursWithoutPid = host.subspvHostState({ project: 'tools/alpha', paths, port: 3123, probe: () => 200 })
+    check('our token without a listener pid still reads as running', oursWithoutPid.state === 'running', JSON.stringify(oursWithoutPid))
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+async function testSessionIdOf() {
+  const box = await sandbox()
+  try {
+    const paths = host.subspvPaths('tools/alpha', { env: envFor(box), dshHome: box.dsh })
+    check('a missing ledger has no session id', host.subspvSessionIdOf(paths) === null)
+    await mkdir(dirname(paths.statePath), { recursive: true })
+    await writeFile(paths.statePath, '{"session":{"id":"session-9"}}\n')
+    check('the ledger session id is read', host.subspvSessionIdOf(paths) === 'session-9')
+    await writeFile(paths.statePath, 'not json')
+    check('a corrupt ledger reads as no session id', host.subspvSessionIdOf(paths) === null)
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/* ---------------------------------------------------------------- CLI parsing */
+
+function testParseArgv() {
+  const plain = parseSubspvArgv([])
+  check('the default action is start', plain.action === 'start' && plain.project === undefined && plain.port === undefined)
+  const status = parseSubspvArgv(['status', '--project', 'tools/alpha'])
+  check('status takes a project', status.action === 'status' && status.project === 'tools/alpha')
+  const inline = parseSubspvArgv(['start', '--project=tools/alpha', '--port=3123', '--foreground'])
+  check('inline values and --foreground parse', inline.project === 'tools/alpha' && inline.port === 3123 && inline.foreground === true)
+  check('help wins without an action', parseSubspvArgv(['start', '--help']).help === true)
+  assert.throws(() => parseSubspvArgv(['start', 'extra']), /one of start\|stop\|status/)
+  assert.throws(() => parseSubspvArgv(['bogus']), /unknown subspv command/)
+  assert.throws(() => parseSubspvArgv(['start', '--port', 'abc']), /invalid --port/)
+  assert.throws(() => parseSubspvArgv(['start', '--port', '0']), /invalid --port/)
+  assert.throws(() => parseSubspvArgv(['start', '--nope']), /unknown subspv option/)
+  assert.throws(() => parseSubspvArgv(['start', '--project']), /--project needs a value/)
+}
+
+async function testOverlayPort() {
+  const box = await sandbox()
+  try {
+    const file = join(box.base, 'overlay.yml')
+    check('a missing overlay has no port', overlayPort(file) === null)
+    await writeFile(file, '- id: webserver\n  config:\n    port: !!js Number(process.env.WHEELCHAIR_SUBSPV_PORT ?? 3142)\n')
+    check('an env-driven overlay port is read', overlayPort(file) === 3142, String(overlayPort(file)))
+    await writeFile(file, '- id: webserver\n  config:\n    port: 3150\n')
+    check('a literal overlay port is read', overlayPort(file) === 3150)
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+async function testTemplateHygiene() {
+  for (const name of ['wca-subspv.package.json', 'wca-subspv.patch.yml']) {
+    const text = await readFile(join(TEMPLATE_DIR, name), 'utf8')
+    check(`template ${name} has no machine-specific path`, !text.includes('/home/'), name)
+  }
+  const manifest = JSON.parse(await readFile(join(TEMPLATE_DIR, 'wca-subspv.package.json'), 'utf8'))
+  check('the subspv profile is a dsh profile', manifest.name === 'dsh-profile-wca-subspv', manifest.name)
+  check('the subspv profile pins no account id', !JSON.stringify(manifest).includes('COMMANDCODE_API_KEY_3'))
+}
+
+async function main() {
+  assert.ok(existsSync(join(TEMPLATE_DIR, 'wca-subspv.package.json')), 'the wca-subspv template is missing')
+  await testTemplateHygiene()
+  await testProfileTemplate()
+  await testResolveSession()
+  await testPromptRequest()
+  await testAssistantTexts()
+  await testWatchCreatesOnce()
+  await testWatchAdoptsRecorded()
+  await testWatchAdoptsNewest()
+  await testWatchNeedsProject()
+  await testWatchAsk()
+  await testPaths()
+  await testPort()
+  await testOverlay()
+  await testResolveProject()
+  await testServiceArgs()
+  await testHostState()
+  await testSessionIdOf()
+  testParseArgv()
+  await testOverlayPort()
+  process.stdout.write(`\n${PASS} passed, ${FAIL} failed\n`)
+  process.exitCode = FAIL === 0 ? 0 : 1
+}
+
+try {
+  await main()
+} catch (error) {
+  process.stderr.write(`not ok: ${error?.stack ?? error}\n`)
+  process.exitCode = 1
+} finally {
+  for (const base of SANDBOXES) await rm(base, { recursive: true, force: true }).catch(() => {})
+}

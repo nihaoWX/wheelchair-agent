@@ -12,6 +12,7 @@ import {
   PROFILE_LINKS_FILE,
   WCA_PROFILE_ID,
   WCA_SPV_WEB_PROFILE_ID,
+  WCA_SUBSPV_PROFILE_ID,
   jsonText,
   readJson,
   writeIfChanged,
@@ -71,9 +72,9 @@ function desiredLinks({ id, dir, dshHome, dependencies }) {
     return { links, problems, critical }
   }
 
-  if (id === WCA_SPV_WEB_PROFILE_ID) {
-    // The browser SPV host has no dsh-tui scope and no orchestrator: it only needs the
-    // wheelchair-agent package (for the `spv` Source row) and the model/compression packages.
+  if (id === WCA_SPV_WEB_PROFILE_ID || id === WCA_SUBSPV_PROFILE_ID) {
+    // The browser SPV host and the subspv host have no dsh-tui scope and no orchestrator: they only need
+    // the wheelchair-agent package (for the `spv` / `subspv-watch` row) and the model/compression packages.
     let criticalMissing = false
     const wheelchair = dependencies['wheelchair-agent']
     if (typeof wheelchair === 'string' && wheelchair.startsWith('link:')) {
@@ -82,7 +83,7 @@ function desiredLinks({ id, dir, dshHome, dependencies }) {
       else {
         criticalMissing = true
         problems.push({
-          problem: `profile "wca-spv-web": wheelchair-agent links to ${target}, which does not exist`,
+          problem: `profile "${id}": wheelchair-agent links to ${target}, which does not exist`,
           fix: 'set DSH_WHEELCHAIR_AGENT_DIR to the wheelchair-agent checkout and rerun "wheelchair-agent profiles sync"',
         })
       }
@@ -97,7 +98,7 @@ function desiredLinks({ id, dir, dshHome, dependencies }) {
       else {
         criticalMissing = true
         problems.push({
-          problem: `profile "wca-spv-web" is missing ${name}`,
+          problem: `profile "${id}" is missing ${name}`,
           fix: 'install the wca profile first, then rerun "bash wheelchair-agent profiles sync"',
         })
       }

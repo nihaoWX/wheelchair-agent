@@ -587,7 +587,8 @@ def cmd_start(args):
         # tmux keeps the environment of the server that was already running, not the environment of
         # this command. Re-export what the panel resolves its profile and data root from so a panel
         # started from a sandbox (or from a shell with a custom DSH_HOME) boots the same instance.
-        for name in ('DSH_HOME', 'WHEELCHAIR_AGENT_HOME', 'SPV_PROJECTS_ROOT', 'HOME', 'PATH'):
+        for name in ('DSH_HOME', 'WHEELCHAIR_AGENT_HOME', 'SPV_PROJECTS_ROOT', 'HOME', 'PATH',
+                     'WHEELCHAIR_SUBSPV_PROJECT', 'WHEELCHAIR_SUBSPV_STATE_DIR'):
             value = os.environ.get(name)
             if value:
                 identity += f'{name}={shlex.quote(value)} '

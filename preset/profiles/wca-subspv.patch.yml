@@ -1,0 +1,79 @@
+# Machine configuration for the `wca-subspv` profile (the SUBSPV host: one session per spv project).
+#
+# It bundles the same surface as `wca-spv-web` (`dsh-base` over `dsh-web-app`) and none of
+# `dsh-superagent`, `wheelchair-agent-webui` or the wheelchair-spv Source row: a subspv session is
+# woken only by `spv_dispatch_subspv` through the queue, never by a user opening a browser tab.
+#
+# Why `dsh-web-app` and not `dsh-headless`: `ctx.sessionController` is mounted by the `dsh-web-app`
+# bundle (`@deepseek-ai/dsh-api-session-controller`); `dsh-headless` is a one-shot runner with no
+# session controller, so it cannot create or prompt a long-lived session. See ARCHITECTURE/subspv.md.
+#
+# The only own row is `subspv-watch`: it resolves (or creates) the project's single session and
+# exposes the in-process prompt entry the queue consumer (batch 3b) calls.
+#
+# The `@...@` placeholders are rendered by `wheelchair-agent profiles sync` / install.sh: this file
+# is a template, never a machine-specific profile.
+- id: webserver
+  config:
+    host: 127.0.0.1
+    port: @SERVICE_PORT@
+# The subspv session needs a model route. Without this row the profile falls back to
+# deepseek-official and every turn fails with MISSING_CREDENTIAL (no DEEPSEEK_API_KEY on this machine).
+- id: agent-default-model
+  config:
+    provider: commandcode
+    model: deepseek/deepseek-v4.1-flash
+    reasoningEffort: high
+- id: web
+  name: "@deepseek-ai/dsh-web"
+  config:
+    searchProvider: commandcode
+    fetchProvider: http
+- id: ui-settings-general
+  name: "@deepseek-ai/dsh-client-ui-settings-general"
+  config:
+    welcomeNoticeVersion: 2026-09-28.1
+- id: llm-commandcode
+  config:
+    apiKeyEnv: COMMANDCODE_API_KEY
+    # Pin the working account; credentials are referenced by env-var name, never written literally.
+    activeAccount: COMMANDCODE_API_KEY_3
+    transportMaxRetries: 50
+    accounts:
+      - label: zqliangjintaofc31
+        apiKeyEnv: COMMANDCODE_API_KEY_3
+    credentialCleanupRefs: []
+    accountEnrollmentTasks: []
+    modelAccountRules: []
+- id: permission
+  name: "@deepseek-ai/dsh-permission-presets"
+  config:
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+    defaultPreset: danger-full-access
+- id: ui-theme
+  name: "@deepseek-ai/dsh-client-ui-theme"
+  config:
+    preference: dark
+# The subspv host's own plugin. It is a whole-process row, like the SPV host's rows: the isolation is
+# the dedicated process and profile, not a per-session agent preset.
+#
+# Both values follow the running host, never the profile: one `wca-subspv` profile serves every subspv
+# project, so the project checkout and its state dir arrive through the process environment that
+# `wheelchair-agent subspv start` exports (`WHEELCHAIR_SUBSPV_PROJECT` / `WHEELCHAIR_SUBSPV_STATE_DIR`).
+# Keeping them as `!!js` expressions also means a stale value can never pin the wrong project: the
+# plugin reads whatever this process was started for.
+- insert:
+    - id: subspv-watch
+      name: "wheelchair-agent/subspv-watch"
+      config:
+        project: !!js process.env.WHEELCHAIR_SUBSPV_PROJECT
+        stateDir: !!js process.env.WHEELCHAIR_SUBSPV_STATE_DIR

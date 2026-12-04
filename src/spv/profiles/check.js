@@ -14,6 +14,7 @@ import {
   WCA_PROFILE_ID,
   WCA_SPV_TUI_PROFILE_ID,
   WCA_SPV_WEB_PROFILE_ID,
+  WCA_SUBSPV_PROFILE_ID,
   readJson,
   readPackageOrNull,
   readProfileTemplates,
@@ -191,6 +192,7 @@ function checkProfiles(options = {}) {
   const wcaDir = join(dshHome, 'profiles', WCA_PROFILE_ID)
   const tuiDir = join(dshHome, 'profiles', WCA_SPV_TUI_PROFILE_ID)
   const webDir = join(dshHome, 'profiles', WCA_SPV_WEB_PROFILE_ID)
+  const subspvDir = join(dshHome, 'profiles', WCA_SUBSPV_PROFILE_ID)
   const legacy = join(dshHome, 'profiles', LEGACY_SUPERAGENT_PROFILE_ID)
   const legacyTui = join(dshHome, 'profiles', LEGACY_WCA_TUI_PROFILE_ID)
 
@@ -272,6 +274,25 @@ function checkProfiles(options = {}) {
     )
   }
 
+  if (!existsSync(subspvDir)) {
+    problems.push({
+      problem: `profile "${WCA_SUBSPV_PROFILE_ID}" is missing`,
+      fix: 'run "bash install.sh" or "wheelchair-agent profiles sync" to render it',
+    })
+  } else {
+    problems.push(
+      ...compareProfile({
+        id: WCA_SUBSPV_PROFILE_ID,
+        dir: subspvDir,
+        dshHome,
+        template: templates.profiles[WCA_SUBSPV_PROFILE_ID],
+        stateDir,
+        port,
+        notes,
+      }),
+    )
+  }
+
   if (existsSync(legacy) && existsSync(wcaDir)) {
     notes.push(`profiles/${LEGACY_SUPERAGENT_PROFILE_ID} is unused by any deployment and can be deleted by hand`)
   }
@@ -339,8 +360,8 @@ function formatCheckReport(report) {
   if (report.ok) {
     lines.unshift(
       report.surface === 'web'
-        ? 'ok: the wca, wca-spv-tui and wca-spv-web profiles, deployments and overlays match (spv.surface=web)'
-        : 'ok: the wca and wca-spv-tui profiles, deployments and panel overlay match (spv.surface=tui)',
+        ? 'ok: the wca, wca-spv-tui, wca-spv-web and wca-subspv profiles, deployments and overlays match (spv.surface=web)'
+        : 'ok: the wca, wca-spv-tui and wca-subspv profiles, deployments and panel overlay match (spv.surface=tui)',
     )
   }
   return lines.join('\n')
