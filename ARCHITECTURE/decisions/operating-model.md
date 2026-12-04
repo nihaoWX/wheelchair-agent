@@ -147,3 +147,14 @@ ticket → launch），所以"规划与思考"全压在 spv 身上——spv 的�
 - **让测试能盯住崩溃分支**：修的时候要求"把修复回退 → 测试必须红"，mutation 是这类缺陷唯一可靠的证据。
 - **我不会为此关掉自动合并**：它是操作者要的模型（合完进收件箱审查）；代价是我必须在**合并后**也读一遍
   新增的分支，而不是只看 CI。
+
+## subspv 的宿主用 `dsh-web-app` 而不是 `dsh-headless`（`#102`）
+
+批次的初稿写"headless 面"，实现时发现 `ctx.sessionController`（`@deepseek-ai/dsh-api-session-controller`）
+只由 **`dsh-web-app`** 挂载（`dsh-web-app/cordis.patch.yml:121-122`）：`dsh-headless` 是一次性 runner，没有
+会话控制器，建不了、也喂不了长会话。所以 `wca-subspv` 的 surface 是 `dsh-base` + `dsh-web-app`，只是**不带**
+`wheelchair-webui`／`wheelchair-spv`／`dsh-superagent` —— 一个 subspv 宿主要是被浏览器打开，看到的是空 harness。
+
+- 代价：每个 subspv 宿主会占一个回环端口（3100–3199，按 slug 取首个空闲），即使没人访问。
+- 换来的：会话可以跨宿主重启复用（`controller.list` 认领 + `create` 只调一次），并且 `prompt`/`follow`
+  都是正式 API，不用碰 dsh 内部实现。

@@ -21,17 +21,18 @@
 
 # Completed
 
-- `#99` 用户可见文案"orchestrator 项目"→"subspv 项目"（CLI/`install.sh --check`/Rust 面板中英，
-  `describe()` 打 `subspvProjects=`），内部键 `workers` 与两个旗标别名不动（`dc45246`）
+- `#99` 用户可见文案"orchestrator 项目"→"subspv 项目"，`describe()` 打 `subspvProjects=`，
+  内部键 `workers` 与两个旗标别名不动（`dc45246`）
 - `#100` subspv 队列与协议：`<stateDir>/subspv/{pending,done,outbox,inbox,questions,state.json}`（全走 Rust
-  `queue-op`）、任务 schema、`spv_dispatch_subspv`/`subspv_message_spv`/`subspv_notify`/`subspv_status`、
-  两个新插口事件、注入器认 subspv outbox、**每 spv 项目 2 槽**其余 `waiting-slot`（`136dd60`）
-- `#101` 修 `promoteWaitingTasks()` 引用未声明 `queueRoot`（账本记录缺 `file` 时提升会在锁内抛
-  `ReferenceError`）：改为与账本同源推导 + 缺字段测试，mutation 复现过（`d068d7a`）
-- `#97` 收件箱列表/卡片对齐原版：按天分组 + 104px 日期栏、四段计数 + Refresh、类型/仓库/时间**服务端**过滤、
-  `+N −M K files`、描述折叠并渲染 Markdown（零依赖、HTML 转义、只放行 http(s)）（`b8081b4`）
-- `#96` `profiles` 把手工装的第三方插件当"用户的东西"：`check` 只在模板行缺失/乱序时报 problem，多出来的报
-  `note: … keeps N extra bundle(s) added by hand`；`sync` 写回模板行 + extras 并保留用户加的字段（`7aa92ad`）
+  `queue-op`）、任务 schema、四个 subspv 工具、两个新插口事件、**每 spv 项目 2 槽**其余 `waiting-slot`（`136dd60`）
+- `#102`/`#103` subspv 宿主（批次 3a）：第四份 profile `wca-subspv`（base + `dsh-web-app`，因为
+  `ctx.sessionController` 只由它挂载）、`subspv-watch` 插件（认领/创建会话 + `prompt`/`ask`）、
+  `wheelchair-agent subspv start|stop|status`（tmux `wca-subspv-<slug>`、端口 3100–3199）、
+  账本与批次 2 同一个 `<SPV stateDir>/subspv/state.json`（`34b4692`/`d5436d8`）
+- `#97` 收件箱列表/卡片对齐原版：按天分组 + 日期栏、四段计数 + Refresh、**服务端**过滤（类型/仓库/时间）、
+  `+N −M K files`、描述折叠并渲染 Markdown（零依赖、转义、只放行 http(s)）（`b8081b4`）
+- `#96` `profiles` 把手工装的插件当"用户的东西"：`check` 只在模板行缺失/乱序时报 problem、多出来的报 note，
+  `sync` 写回模板行 + extras 并保留用户加的字段（`7aa92ad`）
 - `#95` 自托管 Hindsight：`install-hindsight.sh` + `docs/setup/hindsight.md`——镜像钉 `1.3.0`+digest、
   `.env` 600、插件只进 `wca`/`wca-spv-tui`、`coding-agent.json` 由部署注册表推导并带反向闸（`b271534`）
 - `#94` 面板外壳回落原版：`head → nav` 顺序、`data-wca-style` 从 `webui.style` 读、iframe 补

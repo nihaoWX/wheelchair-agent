@@ -52,6 +52,7 @@
 | 自托管 Hindsight：只给 spv 与 worker 挂记忆、`optInPaths` 反向闸、profile 漂移风险 | `docs/setup/hindsight.md` |
 | AGENTS.md 模板（项目开发 / 研究任务） | `docs/agentsmd-examples/` |
 | 会话归档：dsh 原生归档是什么、为什么移动目录不行、`ticket.delivered`→`ticket.ended` 的缺口 | `docs/dsh/session-archive.md` |
+| subspv 这一层：profile、宿主进程、账本与会话、与 spv Source 的区别、已知缺口 | `ARCHITECTURE/subspv.md` |
 | superagent 源码 | `~/opt/dsh-plugins/dsh-superagent/`（独立仓库，在 bioagentforge 工作区之外） |
 
 ## 目录布局（压缩版）
