@@ -14,6 +14,8 @@
  * 这个模块同时被 CLI（`wheelchair-agent wca-box …`）、`wca_box` / `wca_box_resolve` 工具和以后接
  * worker 失败的自动入库复用，所以里面的函数不带任何 `process.exit`，错误一律抛出（带 `code`）。
  */
+import { join } from 'node:path'
+
 import { resolveData } from './home.js'
 import { mailboxOp } from './queue.js'
 
@@ -60,8 +62,11 @@ function limit(value) {
  * 在这里创建目录：只有真正写入时才由 Rust 建。
  */
 export function resolveBoxRoot({ env = process.env, home, stateDir } = {}) {
-  const data = resolveData({ env, home, stateDir })
-  return { root: data.root, dir: `${data.root}/${BOX_NAME}` }
+  // `migrate: false`: the mailbox only wants the paths, and the one-shot inbox migration must stay on
+  // the commands that really consume it (`where`, `prepare`, …). Read-only here matters too — resolving
+  // a root must not be the reason a first write creates the legacy directory.
+  const data = resolveData({ env, home, stateDir, migrate: false })
+  return { root: data.root, dir: join(data.root, BOX_NAME) }
 }
 
 function request(root, op) {

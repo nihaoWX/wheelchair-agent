@@ -139,8 +139,9 @@ export function boxResolveTool({ boxRoot }) {
     description:
       'Close an entry in the wheelchair-agent mailbox (or reopen it with reopen:true). Marking an ' +
       'already-resolved entry resolved again is not an error and changes nothing. The anomaly reminder counts ' +
-      'only unresolved entries, so the next `wca_box` call stops reporting this one; a reopened entry is ' +
-      'reported again. Pass note to record why.',
+      'only unresolved entries, so the next `wca_box` call stops reporting this one. The cursor remembers ids ' +
+      'already reported, so reopening an entry that was already reported does not report it again; reopening ' +
+      'one that was resolved before its first report does. Pass note to record why.',
     parameters: {
       type: 'object',
       additionalProperties: false,

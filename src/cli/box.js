@@ -165,9 +165,9 @@ async function commandRemind(root, argv, json) {
     process.stdout.write('no new entries\n')
     return
   }
-  const header = reminderText(report)
-  if (header !== '') process.stdout.write(`${header}\n`)
-  for (const line of report.summary) process.stdout.write(`- ${line}\n`)
+  // `reminderText` already renders the header and one `- id  [kind] title` line per entry, so it is the
+  // whole reminder; repeating `report.summary` here would print every line twice.
+  process.stdout.write(`${reminderText(report)}\n`)
   process.stdout.write(`${report.new} new (${Object.entries(report.byKind).map(([k, n]) => `${k}=${n}`).join(', ')})\n`)
 }
 
