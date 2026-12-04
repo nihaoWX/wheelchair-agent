@@ -12,6 +12,7 @@
 //! Exit status is 0 for `{"ok":true,...}` and non-zero for `{"ok":false,...}`. Malformed input is a
 //! normal `Result` path, never a panic.
 
+pub mod mailbox;
 pub mod git;
 pub mod hooks;
 pub mod plan;
@@ -114,6 +115,10 @@ pub fn schema_bundle() -> Value {
         },
         "hooks": {
             "request": schemars::schema_for!(hooks::HooksRequest),
+            "response": schemars::schema_for!(Envelope<Value>),
+        },
+        "box": {
+            "request": schemars::schema_for!(mailbox::BoxRequest),
             "response": schemars::schema_for!(Envelope<Value>),
         },
     })

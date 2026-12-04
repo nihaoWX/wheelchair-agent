@@ -23,6 +23,10 @@
 - `#104` subspv 批次 3b：`subspv-consumer` 把队列接到宿主（扫 `pending/` → claim → `ask` → 关闭 → 提升；
   失败留证据仍提升、无 `report` 写"没回话"、`question` 到期催一次），`subspv-ensure` 派活前按需起宿主，
   `subspv-tools` 把三个工具挂进工具表（`10cbd76`）
+- `#105` `wca-box` 第一批：Rust `wca-box` 子命令（`box.jsonl` + id 游标 `cursor.json` + 跨进程锁；`reopen`
+  会删掉游标里的 id 让它再提醒一次；`unresolvedAnomalies` 数整个信箱的 open anomaly；`detail` 截断 1 KB）
+  + `src/shared/box.js` 薄壳 + `wca_box`/`wca_box_resolve`（spv 表第 8 个工具族，subspv 宿主同注册）
+  + CLI `wheelchair-agent wca-box`。worker 失败自动入库按计划留给 `error-injection`
 - `#102`/`#103` subspv 宿主（批次 3a）：profile `wca-subspv`（base + `dsh-web-app`，`ctx.sessionController`
   只由它挂载）+ `subspv-watch`（认领/创建会话、`prompt`/`ask`）+ `subspv start|stop|status`（tmux
   `wca-subspv-<slug>`、端口 3100–3199），账本与批次 2 同一个 `<SPV stateDir>/subspv/state.json`
@@ -84,4 +88,6 @@
 2. 建 `dsh-superagent` HARNESS，拆 `007` 并 repoint `tests/docs.spec.ts:17-38`；冷安装后在 worker 工具表里
    验证 bili 六个工具可见。
 3. 按清单继续清 HARNESS 重述。
-4. 发布前：核心按平台预编译、`CORE_BINARY`/`CORE_ARTIFACT_REL` 按 `process.platform`/`arch` 拼名。
+4. `wca-box` 批次 2（`error-injection` 单）：worker 失败路径调 `addEntry(..., kind: 'anomaly')`，并按"谁派
+   的注给谁"投递；第一批只落了信箱本体、工具与调用时提醒。
+5. 发布前：核心按平台预编译、`CORE_BINARY`/`CORE_ARTIFACT_REL` 按 `process.platform`/`arch` 拼名。

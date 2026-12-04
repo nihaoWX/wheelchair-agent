@@ -1,7 +1,7 @@
 {
   "src/cli/index.js": {
-    "lines": 20,
-    "exports": 24,
+    "lines": 21,
+    "exports": 25,
     "reason": "explicit facade of the split CLI"
   },
   "src/cli/io.js": {

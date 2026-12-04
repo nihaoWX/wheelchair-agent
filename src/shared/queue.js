@@ -87,8 +87,18 @@ export function runCore(args, input) {
 export const QUEUE_NAME = 'spv'
 
 
+/**
+ * The single place `src/**` crosses into the Rust core, for both subcommands that share it.
+ *
+ * The guard in `tests/test-guards.mjs` allows exactly one `runCore` call site per shared entry
+ * point, so every new core subcommand (currently `queue-op` and `wca-box`) comes through here.
+ */
+function coreOp(command, request) {
+  return runCore([command], JSON.stringify(request))
+}
+
 function queueOp(request) {
-  return runCore(['queue-op'], JSON.stringify(request))
+  return coreOp('queue-op', request)
 }
 
 /**
@@ -142,4 +152,15 @@ export async function quarantineTask(file, dirs) {
 /** Write one outbox message atomically, keyed by its id so a repeated send overwrites instead of duplicating. */
 export async function writeMessage(dirs, message) {
   queueOp({ op: 'write-message', dirs, message })
+}
+
+/**
+ * One raw `wca-box` request, for the mailbox primitives (`src/shared/box.js`).
+ *
+ * The mailbox lives in `crates/wca-core/src/mailbox.rs` and, like `queue-op`, crosses the single
+ * `runCore` boundary above so a new mailbox operation is still one process hop. Callers pass the
+ * kebab-case `op` documented in that module.
+ */
+export function mailboxOp(request) {
+  return coreOp('wca-box', request)
 }
