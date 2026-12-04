@@ -22,8 +22,9 @@ export const SUBSPV_USAGE = `usage: wheelchair-agent subspv [start|stop|status] 
 The SUBSPV host of one project. A subspv is our own layer, one session per project, woken only by
 "spv_dispatch_subspv"; this host is the process that owns that session. It runs in tmux session
 "wca-subspv-<slug>" with the "wca-subspv" profile and the overlay
-<data root>/deployments/subspv-<slug>.yml, and keeps its ledger and session id under
-<data root>/state/subspv/<slug>/state.json.
+<data root>/deployments/subspv-<slug>.yml, and keeps its session id in the ledger
+<SPV stateDir>/subspv/state.json — the same file "spv_dispatch_subspv" keeps its slots in, where the
+host only adds the "session" field.
 
 It is not a deployment: it never enters deployments.json and "service start/stop --all" never touches
 it. The SPV side starts it on demand when a task is dispatched (queue wiring is batch 3b); this command
