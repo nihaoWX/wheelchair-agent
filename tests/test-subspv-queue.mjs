@@ -15,7 +15,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createServer } from 'node:http'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -430,7 +430,64 @@ async function testNotifyWritesUserInbox() {
   assert.match(stored.body, /由 subspv 合并/)
 }
 
-// ---------------------------------------------------------------- main
+async function testToolSharesSlotBudgetAcrossDeployments() {
+  const box = await sandbox()
+  const stateBeta = join(box.base, 'state-beta')
+  const queueBeta = join(stateBeta, 'spv')
+  const p = await panel()
+  const pBeta = await panel()
+  try {
+    for (const [project, stateDir, queueDir, port] of [
+      ['tools/alpha', box.state, box.queue, p.port],
+      ['tools/beta', stateBeta, queueBeta, pBeta.port],
+    ]) {
+      const added = await cli(box, [
+        'deployment', 'add', project,
+        '--repo', `nihaoWX/${project.split('/').at(-1)}`,
+        '--state-dir', stateDir,
+        '--queue-dir', queueDir,
+        '--port', String(port),
+      ])
+      assert.equal(added.status, 0, added.stderr)
+    }
+    await withStateEnv(box, async () => {
+      const tools = defineSpvTools(join(box.state, 'spv'), {}, {})
+      const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
+      const sent = []
+      for (const project of ['tools/alpha', 'tools/beta', 'tools/alpha']) {
+        sent.push(await dispatch.execute({ project, goal: `goal ${project}`, acceptance: 'done' }, {}))
+      }
+      // Two different subspv deployments consume ONE SPV project's two slots.
+      assert.deepEqual(sent.map(value => value.state), ['queued-to-subspv', 'queued-to-subspv', 'waiting-slot'])
+      const sharedLedger = join(box.state, 'subspv', 'state.json')
+      const ledger = JSON.parse(await readFile(sharedLedger, 'utf8'))
+      assert.equal(ledger.spvProject, box.state, 'the ledger names the SPV project, never the subspv deployment')
+      assert.deepEqual(ledger.running, [sent[0].id, sent[1].id])
+      assert.deepEqual(ledger.waiting, [sent[2].id])
+
+      // The second deployment's queue has no ledger of its own: the state file is SPV-wide.
+      const rootBeta = join(stateBeta, 'subspv')
+      await assert.rejects(access(join(rootBeta, 'state.json')), 'the deployment queue must not grow a local ledger')
+      await claimSubspvTask(rootBeta, sent[1].id, { now: '2026-01-01T10:01:00.000Z' })
+      assert.equal((await subspvStatus(rootBeta)).busy, true, 'a claimed task keeps busy=true without a local ledger')
+
+      // A report written from the other deployment frees the shared slot and can promote the waiter.
+      await subspvMessageSpv(rootBeta, {
+        kind: 'report', body: 'done', taskId: sent[1].id, now: '2026-01-01T10:02:00.000Z',
+      })
+      const afterReport = JSON.parse(await readFile(sharedLedger, 'utf8'))
+      assert.deepEqual(afterReport.running, [sent[0].id])
+      assert.deepEqual(afterReport.waiting, [sent[2].id])
+      const promoted = await promoteWaitingTasks('spv', '2026-01-01T10:03:00.000Z', { root: join(box.state, 'subspv') })
+      assert.deepEqual(promoted.map(task => task.id), [sent[2].id], 'promotion works across deployments')
+      const promotedFile = JSON.parse(await readFile(join(box.root, 'pending', `${sent[2].id}.json`), 'utf8'))
+      assert.equal(promotedFile.state, 'queued-to-subspv')
+    })
+  } finally {
+    await p.close()
+    await pBeta.close()
+  }
+}
 
 try {
   await testWriteClaimComplete()
@@ -443,6 +500,7 @@ try {
   await testInboxBuffersInOrder()
   await testQuestionInjectionCarriesDeadline()
   await testToolDispatchAndWaitingNote()
+  await testToolSharesSlotBudgetAcrossDeployments()
   await testDispatchWritesNoFileWhenProjectResolutionFails()
   await testDispatchWritesNoFileWhenAdmissionFails()
   await testSubspvMessageBuffersThroughTool()

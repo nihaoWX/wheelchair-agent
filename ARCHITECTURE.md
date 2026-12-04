@@ -43,6 +43,7 @@
 | 一仓一部署：注册表、派单路由、安装/服务/收件箱的分阶段改造 | `ARCHITECTURE/deployments.md` |
 | 三份自建 dsh profile（`wca`/`wca-spv-tui`/`wca-spv-web`）：模板与渲染、迁移、`spv.surface`、活体判定契约 | `ARCHITECTURE/profiles.md` |
 | spv 项目（spv 根 → orchestrator 项目的绑定）、四条校验、面板「项目」段 | `ARCHITECTURE/spv-projects.md` |
+| subspv：串行队列、SPV 项目级两槽位、任务/消息文件与两个钩子 | `ARCHITECTURE/subspv.md` |
 | Rust 核心：边界、JSON 契约、为什么不是 `.node`、分发待办 | `ARCHITECTURE/core.md` |
 | 已定型的结论（每条附证据，**勿重新推导**；索引 + 主题分册） | `ARCHITECTURE/decisions.md` → `ARCHITECTURE/decisions/<主题>.md` |
 | 已踩过的坑：报告是**本项目仓库的 GitHub issue**（`[pitfall:blocker]`/`[pitfall:suggestion]`），历史在账本 `~/pitfalls-manager/`；`docs/PITFALLS/` 只剩旧 md 与 `round-data/` 证据 | 技能 `pitfalls-manager` |

@@ -140,7 +140,9 @@ export async function dispatchSubspvTask({ root, spvProject = null, task, now = 
   await withStateLock(ledgerFile, async () => {
     const state = await readState(ledgerFile)
     slot = state.running.length < MAX_RUNNING ? TASK_STATES.queued : TASK_STATES.waiting
-    const record = { ...task, state: slot }
+    // Remember the shared ledger on the task itself: a report is written from the subspv
+    // deployment's queue root, which cannot otherwise find the SPV project's `<stateDir>/subspv/`.
+    const record = { ...task, state: slot, ...(stateFile === undefined ? {} : { spvStateFile: ledgerFile }) }
     file = await writeTaskFile(root, record)
     if (state.spvProject === null) state.spvProject = spvProject ?? task.project ?? null
     if (slot === TASK_STATES.queued) state.running.push(record.id)
@@ -172,6 +174,9 @@ export async function promoteWaitingTasks(spvProjectId, now = new Date().toISOSt
   return withStateLock(ledgerFile, async () => {
     const state = await readState(ledgerFile)
     if (state.waiting.length === 0) return []
+    // A promotion is only legal when a wakeable slot is free. This guard makes the ledger's
+    // `running.length <= MAX_RUNNING` invariant hold even if a caller promotes twice.
+    if (state.running.length >= MAX_RUNNING) return []
     const oldest = state.waiting
       .map(id => ({ id, record: state.tasks[id] }))
       .filter(item => item.record !== undefined)
@@ -204,23 +209,30 @@ export async function promoteWaitingTasks(spvProjectId, now = new Date().toISOSt
  * End a task: consume a still-pending file (rename = consumed), mark it `done`, and free its slot.
  * Promotion is a separate explicit call, so the caller can decide when the next wake happens.
  */
-export async function markSubspvTaskDone(root, taskId, { now = new Date().toISOString(), promote = false, spvProject = null } = {}) {
+export async function markSubspvTaskDone(root, taskId, { now = new Date().toISOString(), promote = false, spvProject = null, stateFile } = {}) {
   const dirs = dirsOf(root)
   const pendingFile = taskFileOf(root, taskId)
   let file = join(dirs.done, `${taskId}.json`)
+  let record = null
   try {
     await access(pendingFile)
+    record = await readTask(pendingFile)
     await subspvQueueOp({ op: 'consume-task', file: pendingFile, dirs })
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error
   }
   try {
     await access(file)
+    if (record === null) record = await readTask(file)
     await subspvQueueOp({ op: 'update-task', file, patch: { state: TASK_STATES.done, doneAt: now } })
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error
   }
-  const ledgerFile = statePathOf(root)
+  // In the SPV-project-wide mode the dispatch stamped the shared ledger file onto the task; a report
+  // arrives through the subspv deployment's own queue and must free that shared slot, not a local
+  // ledger this deployment never wrote.
+  const carried = typeof record?.spvStateFile === 'string' && record.spvStateFile !== '' ? record.spvStateFile : null
+  const ledgerFile = stateFile ?? carried ?? statePathOf(root)
   let spvProjectId = spvProject
   await withStateLock(ledgerFile, async () => {
     const state = await readState(ledgerFile)
@@ -234,6 +246,6 @@ export async function markSubspvTaskDone(root, taskId, { now = new Date().toISOS
     state.updatedAt = now
     await writeState(ledgerFile, state)
   })
-  const promoted = promote ? await promoteWaitingTasks(spvProjectId, now, { root }) : []
+  const promoted = promote ? await promoteWaitingTasks(spvProjectId, now, { root: dirname(ledgerFile) }) : []
   return { id: taskId, state: TASK_STATES.done, file, promoted }
 }

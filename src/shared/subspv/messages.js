@@ -61,6 +61,31 @@ async function readNumbered(root, dirname) {
   return values
 }
 
+/**
+ * Tasks already claimed from this queue (`done/`). Only `processing` ones are still running; a
+ * report marks the file `done`. Kept local so `tasks.js` stays inside its export budget.
+ */
+async function readDoneTasks(root) {
+  const dirs = dirsOf(root)
+  let names
+  try {
+    names = await readdir(dirs.done)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return []
+    throw error
+  }
+  const tasks = []
+  for (const name of names.filter(item => item.endsWith('.json') && !item.startsWith('.')).sort()) {
+    try {
+      const task = await readTask(join(dirs.done, name))
+      if (task !== null && typeof task === 'object' && !Array.isArray(task)) tasks.push(task)
+    } catch {
+      // A corrupt done file is queue maintenance's business; one bad file must not hide the rest.
+    }
+  }
+  return tasks
+}
+
 /** Buffer an SPV message for subspv; it is delivered in write order on the next wake. */
 export async function writeSpvMessage(root, { body, thread, now } = {}) {
   const text = String(body ?? '').trim()
@@ -121,6 +146,10 @@ export async function subspvMessageSpv(root, { kind, body, taskId, thread, quest
     if (already !== undefined || (await hasReport(root, target))) {
       throw new Error(`task ${JSON.stringify(target)} has already reported; a dispatch has exactly one report`)
     }
+    const known = [...await readPendingTasks(root), ...await readDoneTasks(root)].some(task => task.id === target)
+    if (!known) {
+      throw new Error(`no task ${JSON.stringify(target)} in this subspv queue; a report must name a dispatched task`)
+    }
     message.taskId = target
     await writeNumbered(root, 'outbox', message)
     await markSubspvTaskDone(root, target, { now: at })
@@ -143,7 +172,9 @@ export async function subspvMessageSpv(root, { kind, body, taskId, thread, quest
 }
 
 async function hasReport(root, taskId) {
-  const messages = await readOutboxMessages(root)
+  // The injector moves consumed messages into outbox/read/; a report there still counts, otherwise
+  // a second report would slip through after the first one has been delivered.
+  const messages = [...await readOutboxMessages(root), ...await readNumbered(root, join('outbox', 'read'))]
   return messages.some(message => message.kind === 'report' && message.taskId === taskId)
 }
 
@@ -181,9 +212,13 @@ export async function expireQuestions(root, now = new Date().toISOString()) {
 export async function subspvStatus(root, { thread } = {}) {
   const wanted = thread === undefined ? null : checkThread(thread)
   const pending = await readPendingTasks(root)
+  const done = await readDoneTasks(root)
   const state = await readState(statePathOf(root))
   const ledgerBusy = Object.values(state.tasks).some(task => task.state === TASK_STATES.queued || task.state === TASK_STATES.processing)
   const fileBusy = pending.some(task => task.state === TASK_STATES.queued || task.state === TASK_STATES.processing || task.state === undefined)
+  // With the SPV-project-wide ledger the local `state.json` is absent; the claimed (still running)
+  // task then lives only in `done/`, so status has to look there as well.
+  const doneBusy = done.some(task => task.state === TASK_STATES.processing)
   const messages = await readOutboxMessages(root)
   const reports = messages.filter(message => message.kind === 'report')
   // A report is consumed from outbox/ by the injector; the ledger keeps its timestamp, so status still
@@ -194,7 +229,7 @@ export async function subspvStatus(root, { thread } = {}) {
   const inbox = (await readSpvMessages(root)).filter(message => wanted === null || message.thread === wanted)
   return {
     queued: pending.length,
-    busy: ledgerBusy || fileBusy,
+    busy: ledgerBusy || fileBusy || doneBusy,
     lastReportAt,
     openQuestions: questions.map(question => ({ id: question.id, deadlineAt: question.deadlineAt })),
     inbox: inbox.map(message => ({ id: message.id, at: message.at, thread: message.thread, body: message.body })),

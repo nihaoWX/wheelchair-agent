@@ -29,9 +29,10 @@ import { dirname, join } from 'node:path'
 import { deploymentSlug, listDeployments, missingDeploymentError } from '../shared/deployments.js'
 import { writeHookSpoolEvent } from '../shared/hooks.js'
 import { dirsOf } from '../shared/queue.js'
+import { findSpvProjectOfWorker } from '../shared/spv-projects.js'
 import { parseTask } from '../shared/subspv/schema.js'
 import { dispatchSubspvTask } from '../shared/subspv/tasks.js'
-import { subspvRootOf } from '../shared/subspv/state.js'
+import { statePathOf, subspvRootOf } from '../shared/subspv/state.js'
 import { writeSpvMessage } from '../shared/subspv/messages.js'
 import {
   checkPreset,
@@ -83,6 +84,25 @@ function preview(text, limit) {
 }
 
 /**
+ * The SPV project a `spv_dispatch_subspv` call belongs to.
+ *
+ * `root` is this SPV session's own queue dir (`<stateDir>/spv`), so its parent directory is the SPV
+ * project's state dir — the place the two-slot ledger has to live, because one SPV project owns
+ * several subspv deployments. The spv-projects registry, when it exists, gives the nicer project
+ * path for the hook payload; a missing or unreadable registry must not block dispatch, so the state
+ * dir is the fallback identity.
+ */
+function spvProjectOf(queueRoot, project) {
+  try {
+    const entry = findSpvProjectOfWorker(project)
+    if (entry !== undefined) return entry.root
+  } catch {
+    // The registry is optional for dispatch; the queue's own state dir still names the project.
+  }
+  return dirname(queueRoot)
+}
+
+/**
  * 三个工具的定义。派单按项目解析：`queueDir` 设置 > `$SPV_QUEUE_DIR` > 注册表中该项目 > 报错。
  * 挂载时不知道这次会话会派给哪个项目，所以 `spv_dispatch` 在调用时用 `config` 再解析一次。
  * `spv_status` 也按注册表现场解析，逐份部署分组汇报，`--project` 只报一份；注册表不存在（或本进程无法
@@ -94,8 +114,6 @@ function preview(text, limit) {
  * `getAgent()` 读它。会话没派过活之前是 undefined，注入器此时不会消费任何消息。
  */
 export function defineSpvTools(root, state, config = {}) {
-  void root
-
   return [
     {
       name: 'spv_dispatch',
@@ -252,7 +270,12 @@ export function defineSpvTools(root, state, config = {}) {
           id: `subspv:${deploymentSlug(project)}`,
           name: 'subspv',
         })
-        const root = subspvRootOf({ project, entry })
+        const queueRoot = subspvRootOf({ project, entry })
+        // The two-slot budget belongs to the SPV project, not to this deployment. `queueRoot` is
+        // this subspv project's queue; the ledger is the sibling `subspv/` directory under the SPV
+        // project's state dir, shared by every deployment the same SPV dispatches to.
+        const ledgerRoot = root === undefined ? undefined : join(dirname(root), 'subspv')
+        const spvProject = root === undefined ? project : spvProjectOf(root, project)
         const task = parseTask({
           id: randomUUID(),
           project,
@@ -265,7 +288,12 @@ export function defineSpvTools(root, state, config = {}) {
           requestedBy: 'spv',
           preset,
         })
-        const dispatched = await dispatchSubspvTask({ root, spvProject: project, task })
+        const dispatched = await dispatchSubspvTask({
+          root: queueRoot,
+          spvProject,
+          task,
+          stateFile: ledgerRoot === undefined ? undefined : statePathOf(ledgerRoot),
+        })
         const summary = goal.length <= 200 ? goal : `${goal.slice(0, 197)}...`
         writeHookSpoolEvent(
           'spv.dispatchsubspv',
@@ -275,7 +303,7 @@ export function defineSpvTools(root, state, config = {}) {
             thread,
             goal,
             goalSummary: summary,
-            spvProject: project,
+            spvProject,
             state: dispatched.slot,
             at: task.createdAt,
           },
