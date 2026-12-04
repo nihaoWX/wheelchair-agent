@@ -46,6 +46,25 @@ superagent 的 orchestrator 只做一次判断（trigger → assess → ticket �
 `project` 与 `stateDir` 从进程环境读（`WHEELCHAIR_SUBSPV_PROJECT` / `WHEELCHAIR_SUBSPV_STATE_DIR`），
 所以一份 `wca-subspv` profile 服务所有 subspv 项目，overlay 里的 `!!js` 表达式不会把项目钉死。
 
+### 4b. 插件 `subspv-consumer`（`src/spv/subspv-consumer.js`，批次 3b）
+
+宿主的"自己醒来"那半：每 `WHEELCHAIR_SUBSPV_POLL_MS`（默认 2 s）扫 `<stateDir>/subspv/pending/`，
+只接 `project` 等于本宿主项目的任务，然后
+
+```
+claim（queue-op 把文件 rename 进 done/）→ ask(renderTaskPrompt(task)) → 关闭任务 → promoteWaitingTasks()
+                                          └→ 没拿到 report 就写一条 subspv_notify
+```
+
+- **喂一次就够**：claim 是 rename，正常路径不再回 `pending/`。唯一会重复的是"claim 后宿主崩了"——
+  那时文件停在 `done/` 里的 `processing`，只有超过该任务自己的 `timeoutMs` 且没打过 `refedAt` 才重喂一次。
+- **失败不静默也不停链**：`ask` 抛错 → 仍然关闭任务（`state: done`）→ 把 `error`/`failedAt` 合并进
+  `done/<id>.json`（不覆盖原记录）→ 写"执行失败"通知 → 照样提升下一个。
+- **不假报成功**：一轮结束若 `outbox/` 里没有同 `taskId` 的 `report`，写"没回话"通知。
+- **`question` 到期**：`deadlineAt` 过了、没解决、没催过，用 `prompt()` 催一次并打 `nudgedAt`。
+- 派活前由 `subspv-ensure.js` 保证宿主在跑（形状照 `#59`/`#60`）：起不来就**不写任务文件**。
+- 三个 `subspv_*` 工具靠 `subspv-tools.js` 挂进 `wca-subspv` 的工具表——否则模型会在文件系统里找它们。
+
 ## 5. 并发与记忆
 
 - 并发上限 **2 属于 spv 项目**（"单个 subspv 项目只有一个 subspv，没有并发这个概念"）；超出标 `waiting-slot`，
@@ -61,7 +80,7 @@ superagent 的 orchestrator 建工单；subspv 宿主**不是**它——subspv �
 
 ## 7. 已知缺口
 
-- **批次 3b 未做**：队列没接到 `prompt` 上，所以现在"派了活"不会自动唤醒 subspv，只能手动 `subspv start` 再喂。
+- **批次 3c 未做**：subspv 还不能自己审查合并 PR（要先有"它自己的合并路径"）。
 - 会话长期只增不换（`INSTRUCTIONS.md` 说"定期更换方式待定"）。
 - subspv 自己合并 PR 走的是 `merge.autoMerge` 那条内建效果吗？**不是**：`builtin:autoMerge` 挂在
   `ticket.delivered`、由部署宿主触发；subspv 合并在批次 3b/3c 里单独接。

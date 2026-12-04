@@ -20,6 +20,9 @@
 
 # Completed
 
+- `#104` subspv 批次 3b：`subspv-consumer` 把队列接到宿主（扫 `pending/` → claim → `ask` → 关闭 → 提升；
+  失败留证据仍提升、无 `report` 写"没回话"、`question` 到期催一次），`subspv-ensure` 派活前按需起宿主，
+  `subspv-tools` 把三个工具挂进工具表（`10cbd76`）
 - `#102`/`#103` subspv 宿主（批次 3a）：profile `wca-subspv`（base + `dsh-web-app`，`ctx.sessionController`
   只由它挂载）+ `subspv-watch`（认领/创建会话、`prompt`/`ask`）+ `subspv start|stop|status`（tmux
   `wca-subspv-<slug>`、端口 3100–3199），账本与批次 2 同一个 `<SPV stateDir>/subspv/state.json`
@@ -55,8 +58,7 @@
 
 # In Progress
 
-- **subspv 批次 3b**：把 `<stateDir>/subspv/{pending,done}` 接到宿主的 `prompt`/`ask` 上（现在只能手动
-  `subspv start` 再喂一段话），并把回话落成 `report` 交回 spv 收件箱。
+- **subspv 批次 3c**：让 subspv 自己审查合并 PR（不走部署宿主的 `builtin:autoMerge`）。
 
 # Known Issues
 
@@ -74,14 +76,12 @@
 
 # Next Steps
 
-1. **冷安装**（`#94`–`#103` 一次装上：面板外壳/卡片、Hindsight、subspv 队列与宿主、四份 profile）：
+1. **冷安装**（`#94`–`#104` 一次装上：面板外壳/卡片、Hindsight、subspv 队列与宿主、四份 profile）：
    `wheelchair-agent service stop --all` → 退出 SPV → `bash install.sh --project tools/wheelchair-agent` →
    `service start --all` → `wheelchair-agent spv`。装后核 `install.sh --check`、`profiles check`（应出现
    `wca-subspv`）、`panel status`（`drift: none`）、`panel ui status`（3086）、`deployment list`，并在 `/tmp`
    跑一次 `wheelchair-agent --help` 与 `wheelchair-agent subspv --help`。
-2. **subspv 批次 3b**：队列 → `prompt` 接线、`report`/`question` 回流、`promoteWaitingTasks` 接上真实唤醒；
-   随后 3c 让 subspv 自己审查合并 PR（不走 `builtin:autoMerge`，那是部署宿主的）。
-3. 建 `dsh-superagent` HARNESS，拆 `007` 并 repoint `tests/docs.spec.ts:17-38`；冷安装后在 worker 工具表里
+2. 建 `dsh-superagent` HARNESS，拆 `007` 并 repoint `tests/docs.spec.ts:17-38`；冷安装后在 worker 工具表里
    验证 bili 六个工具可见。
-4. 按清单继续清 HARNESS 重述。
-5. 发布前：核心按平台预编译、`CORE_BINARY`/`CORE_ARTIFACT_REL` 按 `process.platform`/`arch` 拼名。
+3. 按清单继续清 HARNESS 重述。
+4. 发布前：核心按平台预编译、`CORE_BINARY`/`CORE_ARTIFACT_REL` 按 `process.platform`/`arch` 拼名。
