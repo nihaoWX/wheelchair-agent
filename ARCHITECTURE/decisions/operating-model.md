@@ -135,3 +135,15 @@ ticket → launch），所以"规划与思考"全压在 spv 身上——spv 的�
   搞脏（只读 + 跑测试 + 合并时用分支）。
 - **信息流**：抄 superagent 的队列与工单机制（`<stateDir>/subspv/{pending,done,outbox,inbox,questions}`），
   但**不抄 orchestrator 那一跳**——spv → subspv 是直达，否则等于又多一个中转。
+
+## 自动合并会在评审之前把 PR 合进 main（`#101`）
+
+批次 2（`#100`）的 CI 是绿的，`merge.autoMerge` 在五道闸门后先合了它，而 `promoteWaitingTasks()` 里有一处
+`taskFileOf(queueRoot, …)` 的 `queueRoot` **全文没有声明**——只在"账本记录缺 `file`"这条分支上才会抛
+`ReferenceError`，所以测试与 CI 都看不见，带病进 main 后才由 `#101` 修掉。
+
+- **绿只覆盖被走到的代码**：自动合并不是评审的替代品，跨函数边界的路径推导（"这个值从哪来"）与崩溃分支
+  要单独写测试，否则 CI 全绿也可能一运行就断。
+- **让测试能盯住崩溃分支**：修的时候要求"把修复回退 → 测试必须红"，mutation 是这类缺陷唯一可靠的证据。
+- **我不会为此关掉自动合并**：它是操作者要的模型（合完进收件箱审查）；代价是我必须在**合并后**也读一遍
+  新增的分支，而不是只看 CI。

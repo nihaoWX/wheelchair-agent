@@ -21,8 +21,13 @@
 
 # Completed
 
-- `#99` 用户可见文案里"orchestrator 项目"→"subspv 项目"（CLI/`install.sh --check`/Rust 面板中英文、
-  `describe()` 打 `subspvProjects=`），内部命名与 `--orchestrator`/`--worker` 别名不动（`dc45246`）
+- `#99` 用户可见文案"orchestrator 项目"→"subspv 项目"（CLI/`install.sh --check`/Rust 面板中英，
+  `describe()` 打 `subspvProjects=`），内部键 `workers` 与两个旗标别名不动（`dc45246`）
+- `#100` subspv 队列与协议：`<stateDir>/subspv/{pending,done,outbox,inbox,questions,state.json}`（全走 Rust
+  `queue-op`）、任务 schema、`spv_dispatch_subspv`/`subspv_message_spv`/`subspv_notify`/`subspv_status`、
+  两个新插口事件、注入器认 subspv outbox、**每 spv 项目 2 槽**其余 `waiting-slot`（`136dd60`）
+- `#101` 修 `promoteWaitingTasks()` 引用未声明 `queueRoot`（账本记录缺 `file` 时提升会在锁内抛
+  `ReferenceError`）：改为与账本同源推导 + 缺字段测试，mutation 复现过（`d068d7a`）
 - `#97` 收件箱列表/卡片对齐原版：按天分组 + 104px 日期栏、四段计数 + Refresh、类型/仓库/时间**服务端**过滤、
   `+N −M K files`、描述折叠并渲染 Markdown（零依赖、HTML 转义、只放行 http(s)）（`b8081b4`）
 - `#96` `profiles` 把手工装的第三方插件当"用户的东西"：`check` 只在模板行缺失/乱序时报 problem，多出来的报
@@ -82,8 +87,6 @@
    验证 bili 六个工具可见。
 3. 按清单继续清 HARNESS 重述（`hooks.js:4` 的旧指针与守卫 allowlist 已随 `#87` 清空）。
 4. 发布前：核心按平台预编译、`CORE_BINARY`/`CORE_ARTIFACT_REL` 按 `process.platform`/`arch` 拼名。
-5. **subspv 落地**：批次 1 已合并（`#99` 改名）；批次 2（`<stateDir>/subspv/{pending,done,outbox,inbox,
-   questions,state.json}` 队列与协议、任务 schema、`spv_dispatch_subspv`/`subspv_*` 纯函数、两个新插口事件、
-   注入器纳入 subspv outbox、`question` 1h、spv 项目级并发 2）在跑；批次 3 是 `wca-subspv` profile +
-   `subspv-host.js` + 工具挂载（等批次 2 的接口定形）。
+5. **subspv 落地**：批次 1（`#99` 改名）与批次 2（`#100`+`#101` 队列与协议）已合并；批次 3 是
+   `wca-subspv` profile + `subspv-host.js` + 工具挂载与 `question` 到期处理。
    队列写入的权威数据仍是 `items.json` + 幂等凭据 `records/review-notices/<id>-<index>-<kind>.json`。
