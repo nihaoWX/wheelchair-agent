@@ -1,0 +1,456 @@
+#!/usr/bin/env node
+/**
+ * tests/test-subspv-queue.mjs — batch 2: subspv queue and protocol (pure file/state layer).
+ *
+ * The corrected concurrency contract:
+ *   - one subspv project has one subspv and a serial queue; `subspv_status().busy` says whether a task
+ *     is being processed and there is no `running`/`≤2` in that view;
+ *   - the limit of two is an SPV-project slot budget kept in `<stateDir>/subspv/state.json`:
+ *     `spv_dispatch_subspv` marks the first two `queued-to-subspv` and the third `waiting-slot`,
+ *     `promoteWaitingTasks` moves exactly the oldest one after a report;
+ *   - a corrupt state file reads as empty state and never throws.
+ *
+ * 用法：node tests/test-subspv-queue.mjs（任一断言失败则 exit 1）
+ */
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { createServer } from 'node:http'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+
+import { formatResult } from '../src/spv/injector.js'
+import { defineSpvTools } from '../src/spv/tools.js'
+import { createSubspvMessage } from '../src/subspv/notify.js'
+import { dirsOf } from '../src/shared/queue.js'
+import { TASK_STATES, claimSubspvTask, dispatchSubspvTask, markSubspvTaskDone, readPendingTasks, writeTaskFile, promoteWaitingTasks } from '../src/shared/subspv/tasks.js'
+import { emptyState, readState, statePathOf, subspvRootOf } from '../src/shared/subspv/state.js'
+import { QUESTION_TIMEOUT_MS, expireQuestions, readQuestions, readSpvMessages, subspvMessageSpv, subspvStatus, writeSpvMessage } from '../src/shared/subspv/messages.js'
+import { parseTask } from '../src/shared/subspv/schema.js'
+
+const CLI = fileURLToPath(new URL('../bin/wheelchair-agent.mjs', import.meta.url))
+const SANDBOXES = []
+
+async function sandbox() {
+  const base = await mkdtemp(join(tmpdir(), 'wheelchair-agent-subspv-test-'))
+  SANDBOXES.push(base)
+  const box = {
+    base,
+    home: join(base, 'home'),
+    dsh: join(base, 'dsh'),
+    data: join(base, 'data'),
+    state: join(base, 'state'),
+    queue: join(base, 'state', 'spv'),
+  }
+  for (const dir of [box.home, box.dsh, box.data]) await mkdir(dir, { recursive: true })
+  box.root = join(box.state, 'subspv')
+  return box
+}
+
+function envFor(box, extra = {}) {
+  const env = { ...process.env }
+  for (const key of ['SPV_QUEUE_DIR', 'DSH_SUPERAGENT_URL', 'DSH_SUPERAGENT_PORT', 'SPV_SUPERAGENT_URL', 'DSH_SUPERAGENT_PROFILE']) delete env[key]
+  return {
+    ...env,
+    HOME: box.home,
+    DSH_HOME: box.dsh,
+    WHEELCHAIR_AGENT_HOME: box.data,
+    DSH_SUPERAGENT_STATE_DIR: box.state,
+    ...extra,
+  }
+}
+
+async function cli(box, argv) {
+  try {
+    const { stdout, stderr } = await promisify(execFile)(process.execPath, [CLI, ...argv], {
+      env: envFor(box),
+      encoding: 'utf8',
+      cwd: box.base,
+      timeout: 60_000,
+    })
+    return { status: 0, stdout, stderr }
+  } catch (error) {
+    return { status: typeof error.code === 'number' ? error.code : 1, stdout: error.stdout ?? '', stderr: error.stderr ?? '' }
+  }
+}
+
+async function withStateEnv(box, work) {
+  const saved = {}
+  const keys = ['WHEELCHAIR_AGENT_HOME', 'DSH_SUPERAGENT_STATE_DIR', 'DSH_SUPERAGENT_URL', 'SPV_QUEUE_DIR']
+  for (const key of keys) {
+    saved[key] = process.env[key]
+    delete process.env[key]
+  }
+  process.env.WHEELCHAIR_AGENT_HOME = box.data
+  process.env.DSH_SUPERAGENT_STATE_DIR = box.state
+  try {
+    return await work()
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
+/** A panel that only knows the settings/state routes `ensureDispatchAllowed` touches. */
+async function panel({ policy = { rules: [], sources: {} }, prepare = '', putStatus = 0 } = {}) {
+  const state = { policy: structuredClone(policy), prepare, revision: 5, executorRevision: 7 }
+  const server = createServer(async (request, response) => {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    const body = chunks.length === 0 ? null : JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    const json = (value, status = 200) => {
+      response.statusCode = status
+      response.setHeader('content-type', 'application/json')
+      response.end(JSON.stringify(value))
+    }
+    if (request.method === 'GET' && request.url === '/orchestrator/api/settings') {
+      json({
+        blocks: {
+          policy: { revision: state.revision, value: state.policy },
+          executor: { revision: state.executorRevision, value: { prepare: state.prepare } },
+        },
+        sources: [],
+      })
+      return
+    }
+    if (request.method === 'PUT' && request.url === '/orchestrator/api/settings/policy') {
+      if (putStatus) return json({ error: 'policy exploded' }, putStatus)
+      state.policy = body.value
+      state.revision += 1
+      return json({ saved: true, revision: state.revision })
+    }
+    if (request.method === 'PUT' && request.url === '/orchestrator/api/settings/executor') {
+      state.prepare = body.value.prepare
+      state.executorRevision += 1
+      return json({ saved: true, revision: state.executorRevision })
+    }
+    if (request.method === 'GET' && request.url === '/orchestrator/api/state') {
+      return json({ setup: { accounts: { repository: 'nihaoWX/alpha' } } })
+    }
+    response.statusCode = 404
+    response.end('{}')
+  })
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+  return {
+    port: server.address().port,
+    state,
+    close: () => new Promise(resolve => {
+      server.closeAllConnections()
+      server.close(resolve)
+    }),
+  }
+}
+
+async function pendingNames(root) {
+  try {
+    return (await readdir(dirsOf(root).pending)).filter(name => name.endsWith('.json') && !name.startsWith('.')).sort()
+  } catch (error) {
+    if (error.code === 'ENOENT') return []
+    throw error
+  }
+}
+
+function makeTask(index, project = 'tools/alpha', extra = {}) {
+  return parseTask({
+    id: `task-${String(index).padStart(4, '0')}`,
+    project,
+    thread: 'main',
+    goal: `goal ${index}`,
+    acceptance: `accept ${index}`,
+    allowMerge: false,
+    timeoutMs: 3_600_000,
+    createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString(),
+    requestedBy: 'spv',
+    ...extra,
+  })
+}
+
+// ---------------------------------------------------------------- task lifecycle
+
+async function testWriteClaimComplete() {
+  const box = await sandbox()
+  await writeTaskFile(box.root, makeTask(1))
+  assert.deepEqual(await pendingNames(box.root), ['task-0001.json'])
+  const [pending] = await readPendingTasks(box.root)
+  assert.equal(pending.goal, 'goal 1')
+  const claimed = await claimSubspvTask(box.root, 'task-0001', { now: '2026-01-01T01:00:00.000Z' })
+  assert.equal(claimed.state, TASK_STATES.processing)
+  assert.deepEqual(await pendingNames(box.root), [], 'claim renames the task out of pending/')
+  const done = await markSubspvTaskDone(box.root, 'task-0001', { now: '2026-01-01T02:00:00.000Z' })
+  assert.equal(done.state, TASK_STATES.done)
+  const record = JSON.parse(await readFile(join(box.root, 'done', 'task-0001.json'), 'utf8'))
+  assert.equal(record.state, 'done')
+  assert.equal(record.doneAt, '2026-01-01T02:00:00.000Z')
+}
+
+// ---------------------------------------------------------------- slot budget ①–③
+
+async function testSlotBudgetAndPromotion() {
+  const box = await sandbox()
+  const now = '2026-01-01T10:00:00.000Z'
+  const states = []
+  for (const index of [1, 2, 3]) {
+    const sent = await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(index), now })
+    states.push(sent.slot)
+  }
+  assert.deepEqual(states, [TASK_STATES.queued, TASK_STATES.queued, TASK_STATES.waiting], '① first two wakeable, third waits')
+  const ledger = JSON.parse(await readFile(statePathOf(box.root), 'utf8'))
+  assert.deepEqual(ledger.running, ['task-0001', 'task-0002'])
+  assert.deepEqual(ledger.waiting, ['task-0003'])
+  assert.equal(ledger.spvProject, 'tools/alpha')
+
+  // ② the report ends task-0001; exactly one promotion, the oldest waiting task (task-0003).
+  await subspvMessageSpv(box.root, { kind: 'report', body: 'done', taskId: 'task-0001', now: '2026-01-01T10:10:00.000Z' })
+  const promoted = await promoteWaitingTasks('tools/alpha', '2026-01-01T10:11:00.000Z', { root: box.root })
+  assert.deepEqual(promoted.map(task => task.id), ['task-0003'], '② promotes the third, and only one')
+  assert.equal(promoted[0].state, TASK_STATES.queued)
+  const again = await promoteWaitingTasks('tools/alpha', '2026-01-01T10:12:00.000Z', { root: box.root })
+  assert.deepEqual(again, [], 'a second promotion has nothing left to promote')
+  const after = JSON.parse(await readFile(statePathOf(box.root), 'utf8'))
+  assert.deepEqual(after.running.sort(), ['task-0002', 'task-0003'])
+  assert.deepEqual(after.waiting, [])
+  const promotedFile = JSON.parse(await readFile(join(box.root, 'pending', 'task-0003.json'), 'utf8'))
+  assert.equal(promotedFile.state, 'queued-to-subspv')
+  assert.equal(promotedFile.promotedAt, '2026-01-01T10:11:00.000Z')
+}
+
+async function testPromotionPicksOldestWaiting() {
+  const box = await sandbox()
+  // t4 is dispatched last but was created before t3: the ledger must promote by createdAt, not by arrival.
+  const older = makeTask(4, 'tools/alpha', { createdAt: '2026-01-01T09:00:00.000Z' })
+  const newer = makeTask(3, 'tools/alpha', { createdAt: '2026-01-01T09:30:00.000Z' })
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now: '2026-01-01T10:00:00.000Z' })
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(2), now: '2026-01-01T10:00:01.000Z' })
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: newer, now: '2026-01-01T10:00:02.000Z' })
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: older, now: '2026-01-01T10:00:03.000Z' })
+  await subspvMessageSpv(box.root, { kind: 'report', body: 'done', taskId: 'task-0001', now: '2026-01-01T10:10:00.000Z' })
+  const promoted = await promoteWaitingTasks('tools/alpha', '2026-01-01T10:11:00.000Z', { root: box.root })
+  assert.deepEqual(promoted.map(task => task.id), ['task-0004'], 'createdAt wins over arrival order')
+  const ledger = JSON.parse(await readFile(statePathOf(box.root), 'utf8'))
+  assert.deepEqual(ledger.waiting, ['task-0003'])
+}
+
+async function testCorruptStateReadsEmpty() {
+  const box = await sandbox()
+  await mkdir(box.root, { recursive: true })
+  await writeFile(statePathOf(box.root), '{ this is not json', 'utf8')
+  const warnings = []
+  const state = await readState(statePathOf(box.root), { logger: { warn: message => warnings.push(message) } })
+  assert.deepEqual(state, emptyState(), '③ corrupt state.json falls back to empty state')
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /not valid JSON/)
+  // Dispatch still works: an empty ledger means zero running tasks.
+  const sent = await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now: '2026-01-01T10:00:00.000Z' })
+  assert.equal(sent.slot, TASK_STATES.queued)
+}
+
+// ---------------------------------------------------------------- status and messages
+
+async function testStatusBusy() {
+  const box = await sandbox()
+  const idle = await subspvStatus(box.root)
+  assert.deepEqual(idle, { queued: 0, busy: false, lastReportAt: null, openQuestions: [], inbox: [] }, '④ idle: busy=false')
+  assert.equal('running' in idle, false, 'subspv_status never exposes running')
+
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now: '2026-01-01T10:00:00.000Z' })
+  const busy = await subspvStatus(box.root)
+  assert.equal(busy.busy, true, '④ a dispatched task makes busy=true')
+  assert.equal(busy.queued, 1)
+  assert.equal(JSON.stringify(busy).includes('≤2'), false)
+
+  await claimSubspvTask(box.root, 'task-0001', { now: '2026-01-01T10:01:00.000Z' })
+  assert.equal((await subspvStatus(box.root)).busy, true, 'claiming keeps busy=true while the task runs')
+  await subspvMessageSpv(box.root, { kind: 'report', body: 'done', taskId: 'task-0001', now: '2026-01-01T10:02:00.000Z' })
+  const finished = await subspvStatus(box.root)
+  assert.equal(finished.busy, false, 'a report ends the task')
+  assert.equal(finished.lastReportAt, '2026-01-01T10:02:00.000Z')
+}
+
+async function testReportOnlyOnce() {
+  const box = await sandbox()
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now: '2026-01-01T10:00:00.000Z' })
+  await subspvMessageSpv(box.root, { kind: 'report', body: 'first', taskId: 'task-0001', now: '2026-01-01T10:01:00.000Z' })
+  await assert.rejects(
+    () => subspvMessageSpv(box.root, { kind: 'report', body: 'second', taskId: 'task-0001', now: '2026-01-01T10:02:00.000Z' }),
+    /already reported/,
+  )
+  const reports = (await readdir(join(box.root, 'outbox'))).filter(name => name.endsWith('.json'))
+  assert.equal(reports.length, 1, 'the second report writes no file')
+  const ledger = JSON.parse(await readFile(statePathOf(box.root), 'utf8'))
+  assert.equal(ledger.tasks['task-0001'].reportAt, '2026-01-01T10:01:00.000Z')
+}
+
+async function testQuestionDeadlineAndExpiry() {
+  const box = await sandbox()
+  const asked = '2026-01-01T10:00:00.000Z'
+  const question = await subspvMessageSpv(box.root, { kind: 'question', body: 'which branch?', now: asked })
+  assert.equal(question.deadlineAt, '2026-01-01T11:00:00.000Z', 'question deadline = askedAt + 1h')
+  assert.equal(QUESTION_TIMEOUT_MS, 3_600_000)
+  const [record] = await readQuestions(box.root)
+  assert.equal(record.askedAt, asked)
+  assert.equal(record.deadlineAt, '2026-01-01T11:00:00.000Z')
+  assert.equal(record.resolvedAt, null)
+  const open = await subspvStatus(box.root)
+  assert.deepEqual(open.openQuestions, [{ id: question.id, deadlineAt: '2026-01-01T11:00:00.000Z' }])
+
+  assert.deepEqual(await expireQuestions(box.root, '2026-01-01T10:59:59.999Z'), [], 'not yet: no notice')
+  const due = await expireQuestions(box.root, '2026-01-01T11:00:00.000Z')
+  assert.equal(due.length, 1, 'exactly at the deadline expires')
+  assert.match(due[0].notice, /自行决定/)
+  assert.deepEqual(await expireQuestions(box.root, '2026-01-01T11:00:00.001Z'), [], 'already resolved: no second notice')
+  assert.equal((await readQuestions(box.root))[0].resolvedAt, '2026-01-01T11:00:00.000Z')
+  assert.deepEqual((await subspvStatus(box.root)).openQuestions, [])
+}
+
+async function testInboxBuffersInOrder() {
+  const box = await sandbox()
+  const first = await writeSpvMessage(box.root, { body: 'first', thread: 'main', now: '2026-01-01T10:00:00.000Z' })
+  const second = await writeSpvMessage(box.root, { body: 'second', thread: 'main', now: '2026-01-01T10:00:01.000Z' })
+  assert.notEqual(first.id, second.id)
+  const buffered = await readSpvMessages(box.root)
+  assert.deepEqual(buffered.map(message => message.body), ['first', 'second'], 'buffer keeps write order')
+  const status = await subspvStatus(box.root, { thread: 'main' })
+  assert.deepEqual(status.inbox.map(message => message.body), ['first', 'second'])
+  assert.deepEqual(await subspvStatus(box.root, { thread: 'other' }).then(value => value.inbox), [])
+}
+
+async function testQuestionInjectionCarriesDeadline() {
+  const box = await sandbox()
+  await withStateEnv(box, async () => {
+    const text = formatResult({ kind: 'question', body: 'which branch?', deadlineAt: '2026-01-01T11:00:00.000Z' })
+    assert.match(text, /which branch\?/)
+    assert.match(text, /question deadline: 2026-01-01T11:00:00.000Z/)
+  })
+}
+
+// ---------------------------------------------------------------- tools
+
+async function testToolDispatchAndWaitingNote() {
+  const box = await sandbox()
+  const p = await panel()
+  try {
+    const added = await cli(box, ['deployment', 'add', 'tools/alpha', '--repo', 'nihaoWX/alpha', '--state-dir', box.state, '--queue-dir', box.queue, '--port', String(p.port)])
+    assert.equal(added.status, 0, added.stderr)
+    await withStateEnv(box, async () => {
+      const tools = defineSpvTools(join(box.state, 'spv'), {}, {})
+      const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
+      assert.ok(dispatch)
+      const sent = []
+      for (let index = 1; index <= 3; index += 1) {
+        sent.push(await dispatch.execute({
+          project: 'tools/alpha',
+          goal: `goal ${index}`,
+          acceptance: `accept ${index}`,
+          allowMerge: index === 2,
+          thread: 'main',
+        }, {}))
+      }
+      assert.deepEqual(sent.map(value => value.state), ['queued-to-subspv', 'queued-to-subspv', 'waiting-slot'])
+      assert.equal(sent[2].note, '排队中：当前 2 个 subspv 在跑')
+      assert.deepEqual(sent.map(value => value.queued), [true, true, true])
+      assert.equal((await pendingNames(box.root)).length, 3)
+      const files = await readPendingTasks(box.root)
+      assert.equal(files.find(task => task.goal === 'goal 2').allowMerge, true)
+      assert.equal(files.every(task => task.requestedBy === 'spv'), true)
+      const ledger = JSON.parse(await readFile(statePathOf(box.root), 'utf8'))
+      assert.equal(ledger.running.length, 2)
+      assert.equal(ledger.waiting.length, 1)
+    })
+  } finally {
+    await p.close()
+  }
+}
+
+async function testDispatchWritesNoFileWhenProjectResolutionFails() {
+  const box = await sandbox()
+  await withStateEnv(box, async () => {
+    const tools = defineSpvTools(join(box.state, 'spv'), {}, {})
+    const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
+    await assert.rejects(
+      () => dispatch.execute({ project: 'tools/missing', goal: 'do it', acceptance: 'done' }, {}),
+      /no deployment for project "tools\/missing"/,
+    )
+    assert.deepEqual(await pendingNames(box.root), [], 'no task file when project resolution fails')
+  })
+}
+
+async function testDispatchWritesNoFileWhenAdmissionFails() {
+  const box = await sandbox()
+  const p = await panel({ putStatus: 500 })
+  try {
+    const added = await cli(box, ['deployment', 'add', 'tools/alpha', '--repo', 'nihaoWX/alpha', '--state-dir', box.state, '--queue-dir', box.queue, '--port', String(p.port)])
+    assert.equal(added.status, 0, added.stderr)
+    await withStateEnv(box, async () => {
+      const tools = defineSpvTools(join(box.state, 'spv'), {}, {})
+      const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
+      await assert.rejects(
+        () => dispatch.execute({ project: 'tools/alpha', goal: 'do it', acceptance: 'done' }, {}),
+        error => /could not let "subspv:alpha" dispatch into tools\/alpha/.test(error.message) && /Nothing was queued/.test(error.message),
+      )
+      assert.deepEqual(await pendingNames(box.root), [], 'no task file when admission fails')
+    })
+  } finally {
+    await p.close()
+  }
+}
+
+async function testSubspvMessageBuffersThroughTool() {
+  const box = await sandbox()
+  const p = await panel()
+  try {
+    const added = await cli(box, ['deployment', 'add', 'tools/alpha', '--repo', 'nihaoWX/alpha', '--state-dir', box.state, '--queue-dir', box.queue, '--port', String(p.port)])
+    assert.equal(added.status, 0, added.stderr)
+    await withStateEnv(box, async () => {
+      const tools = defineSpvTools(join(box.state, 'spv'), {}, {})
+      const send = tools.find(tool => tool.name === 'spv_subspv_message')
+      const first = await send.execute({ project: 'tools/alpha', body: 'context one' }, {})
+      const second = await send.execute({ project: 'tools/alpha', body: 'context two' }, {})
+      assert.equal(first.buffered, true)
+      assert.notEqual(first.id, second.id)
+      const buffered = await readSpvMessages(box.root)
+      assert.deepEqual(buffered.map(message => message.body), ['context one', 'context two'])
+    })
+  } finally {
+    await p.close()
+  }
+}
+
+async function testNotifyWritesUserInbox() {
+  const box = await sandbox()
+  const inbox = join(box.data, 'inbox')
+  const item = await createSubspvMessage(inbox, { body: '合并了 #12', mergedBySubspv: true })
+  assert.equal(item.kind, 'subspv_message')
+  assert.match(item.body, /由 subspv 合并/)
+  const stored = JSON.parse(await readFile(join(inbox, `${item.id}.json`), 'utf8'))
+  assert.equal(stored.kind, 'subspv_message')
+  assert.match(stored.body, /由 subspv 合并/)
+}
+
+// ---------------------------------------------------------------- main
+
+try {
+  await testWriteClaimComplete()
+  await testSlotBudgetAndPromotion()
+  await testPromotionPicksOldestWaiting()
+  await testCorruptStateReadsEmpty()
+  await testStatusBusy()
+  await testReportOnlyOnce()
+  await testQuestionDeadlineAndExpiry()
+  await testInboxBuffersInOrder()
+  await testQuestionInjectionCarriesDeadline()
+  await testToolDispatchAndWaitingNote()
+  await testDispatchWritesNoFileWhenProjectResolutionFails()
+  await testDispatchWritesNoFileWhenAdmissionFails()
+  await testSubspvMessageBuffersThroughTool()
+  await testNotifyWritesUserInbox()
+  process.stdout.write('ok\n')
+} catch (error) {
+  process.stderr.write(`not ok: ${error?.stack ?? error}\n`)
+  process.exitCode = 1
+} finally {
+  for (const base of SANDBOXES) await rm(base, { recursive: true, force: true }).catch(() => {})
+}

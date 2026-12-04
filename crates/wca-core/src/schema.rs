@@ -18,6 +18,7 @@ pub enum ValidatorSpec {
     Integer(IntegerOptions),
     Records(RecordsOptions),
     Object(ObjectOptions),
+    Boolean(BooleanOptions),
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -58,6 +59,15 @@ pub struct ObjectField {
 pub struct ObjectOptions {
     #[serde(default)]
     pub shape: Vec<ObjectField>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BooleanOptions {
+    #[serde(default)]
+    pub fallback_present: bool,
+    #[serde(default)]
+    pub fallback: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -107,6 +117,21 @@ fn evaluate(spec: &ValidatorSpec, value: &Value) -> Result<Option<Value>, String
         ValidatorSpec::Integer(options) => integer(options, value).map(Some),
         ValidatorSpec::Records(options) => records(options, value),
         ValidatorSpec::Object(options) => object(options, value).map(Some),
+        ValidatorSpec::Boolean(options) => boolean(options, value).map(Some),
+    }
+}
+
+fn boolean(options: &BooleanOptions, value: &Value) -> Result<Value, String> {
+    match value {
+        Value::Bool(flag) => Ok(Value::Bool(*flag)),
+        Value::Null => {
+            if options.fallback_present {
+                Ok(options.fallback.clone().unwrap_or(Value::Bool(false)))
+            } else {
+                Err("true or false is required".to_string())
+            }
+        }
+        _ => Err("must be true or false".to_string()),
     }
 }
 

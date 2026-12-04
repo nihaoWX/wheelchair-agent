@@ -103,3 +103,13 @@ export function object(shape) {
     },
   }
 }
+
+/**
+ * A boolean field. `fallback` fills a missing value; any non-boolean input is refused instead of
+ * being coerced, so `allowMerge: "yes"` never silently becomes `true`.
+ */
+export function boolean({ fallback } = {}) {
+  const spec = { kind: 'boolean', fallbackPresent: fallback !== undefined }
+  if (fallback !== undefined) spec.fallback = fallback
+  return validator(spec)
+}
