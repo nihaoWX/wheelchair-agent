@@ -77,3 +77,17 @@
       config:
         project: !!js process.env.WHEELCHAIR_SUBSPV_PROJECT
         stateDir: !!js process.env.WHEELCHAIR_SUBSPV_STATE_DIR
+    # The consumer is what makes the host wake by itself: it reads the shared queue every
+    # WHEELCHAIR_SUBSPV_POLL_MS (default 2s) and feeds the one task that belongs to this project.
+    - id: subspv-consumer
+      name: "wheelchair-agent/subspv-consumer"
+      config:
+        project: !!js process.env.WHEELCHAIR_SUBSPV_PROJECT
+        stateDir: !!js process.env.WHEELCHAIR_SUBSPV_STATE_DIR
+    # The session's own three tools (`subspv_message_spv`, `subspv_status`, `subspv_notify`). They are
+    # what turn a finished task into a report in the SPV inbox; without this row the model can do the
+    # work but has no way to say it did.
+    - id: subspv-tools
+      name: "wheelchair-agent/subspv-tools"
+      config:
+        stateDir: !!js process.env.WHEELCHAIR_SUBSPV_STATE_DIR

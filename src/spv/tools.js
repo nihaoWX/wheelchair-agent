@@ -50,6 +50,7 @@ import { startResultInjector } from './injector.js'
 import { ownDeployment } from './ownership.js'
 import { pendingTasks, unreadMessages } from './outbox.js'
 import { missingQueue, resolveDeploymentEntry, resolveRoot, resolveRoots } from './paths.js'
+import { ensureSubspvHostStarted } from './subspv-ensure.js'
 
 /** 读一条队列并整理成 status 的形状：pending 任务条目 + 未读消息条目。 */
 async function readQueueReport(dirs, thread) {
@@ -101,6 +102,19 @@ function spvProjectOf(queueRoot, project) {
     // The registry is optional for dispatch; the queue's own state dir still names the project.
   }
   return dirname(queueRoot)
+}
+
+/**
+ * The "make sure the subspv host is up" step, with a seam for tests.
+ *
+ * Production runs the real on-demand start (`ensureSubspvHostStarted`): a host that is not running is
+ * started with the same command the operator would type, and a start that fails throws before any task
+ * file is written. Tests inject `config.startSubspvHost` so they never spawn a dsh process.
+ */
+function startSubspvHostOf(config) {
+  const injected = config?.startSubspvHost
+  if (typeof injected === 'function') return injected
+  return project => ensureSubspvHostStarted(project)
 }
 
 /**
@@ -265,6 +279,11 @@ export function defineSpvTools(root, state, config = {}) {
         const thread = checkThread(args.thread)
         const preset = checkPreset(args.preset)
         const target = await ensureDeploymentStarted(entry.queueDir)
+        // The subspv host is a second process in the same project; it must be alive before the task
+        // file exists, otherwise nobody is there to wake up and the task would look queued but never
+        // run. An already-running host is left untouched — restarting it would drop its live session.
+        // `config.startSubspvHost` is the test seam (the suite uses a stub); production runs the CLI.
+        await startSubspvHostOf(config)(project)
         // The subspv is a different actor in the same deployment: admit it before writing anything, so a
         // policy miss cannot leave a task nobody is allowed to read.
         const admitted = await ensureDispatchAllowed(target, {
