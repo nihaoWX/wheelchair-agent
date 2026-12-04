@@ -37,7 +37,7 @@ commands:
                                pick the queue of the project's own deployment
   spv-project <list|add|remove>
                                show or edit the spv project registry (each spv root and the
-                               orchestrator projects it owns); "deployment add --spv" maintains
+                               subspv projects it owns); "deployment add --spv" maintains
                                the same binding
   inbox                        print where the review inbox lives (the dsh Web UI panel)
   inbox add --title <text> --body <markdown|@file> [--thread <name>]
