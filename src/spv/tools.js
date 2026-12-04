@@ -575,7 +575,8 @@ export function defineSpvTools(root, state, config = {}) {
  * 空转；它本身没有超时，插件挂着就一直等。
  */
 export function apply(ctx, config = {}) {
-  // 没有部署上下文不能挡住整个会话挂载：工具本身会在调用时报出指路错误，状态工具会把它显示成 problem。
+  // 没有部署上下文不能挡住整个会话挂载：spv_dispatch_subspv 会退到 CLI 的 SPV state dir；
+  // spv_dispatch/spv_status 会在调用时报出指路错误，状态工具会把它显示成 problem。
   let root
   try {
     root = resolveRoot(config)

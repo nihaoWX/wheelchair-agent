@@ -15,7 +15,7 @@
 | 位置 | 内容 | 归属 |
 |---|---|---|
 | `<deployment.stateDir>/subspv/{pending,done,outbox,outbox/read,inbox,questions}` | 该 subspv 项目的任务与消息文件 | 每个 subspv 项目一套 |
-| `<spv stateDir>/subspv/state.json` | 该 SPV 项目的槽位账本：`{spvProject, running[], waiting[], tasks{}, updatedAt}` | **每个 SPV 项目一套**（`dirname(spv queue root)` 下） |
+| `<spv stateDir>/subspv/state.json` | 该 SPV 项目的槽位账本：`{spvProject, running[], waiting[], tasks{}, updatedAt}` | **每个 SPV 项目一套**（生产会话取 CLI 的 state dir；显式挂载时也可由 queue root 推导） |
 
 任务文件里带 `spvStateFile`，所以 subspv 项目回报时能找到 SPV 项目的账本；账本用临时文件 +
 rename 原子替换，损坏时按空账本处理并告警一次，不抛出。`promoteWaitingTasks` 必须显式调用：
