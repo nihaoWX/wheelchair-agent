@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
+use wca_core::mailbox::{self, BoxRequest};
 use wca_core::hooks::{self, HooksRequest};
 use wca_core::queue::{self, QueueRequest};
 use wca_core::schema::{self, SchemaCheckRequest};
@@ -24,12 +25,13 @@ fn main() -> ExitCode {
         [command] if command == "schema-check" => schema_check(),
         [command] if command == "settings" => settings_op(),
         [command] if command == "hooks" => hooks_op(),
+        [command] if command == "wca-box" => wca_box_op(),
         [command] if command == "schema" => schema(),
         [] => usage(
-            "missing subcommand; expected \"work-plan\", \"queue-op\", \"schema-check\", \"settings\", \"hooks\" or \"schema\"",
+            "missing subcommand; expected \"work-plan\", \"queue-op\", \"schema-check\", \"settings\", \"hooks\", \"wca-box\" or \"schema\"",
         ),
         [command] => usage(&format!(
-            "unknown subcommand {:?}; expected \"work-plan\", \"queue-op\", \"schema-check\", \"settings\", \"hooks\" or \"schema\"",
+            "unknown subcommand {:?}; expected \"work-plan\", \"queue-op\", \"schema-check\", \"settings\", \"hooks\", \"wca-box\" or \"schema\"",
             command
         )),
         _ => usage("expected exactly one subcommand"),
@@ -125,6 +127,26 @@ fn hooks_op() -> ExitCode {
         }
     };
     match hooks::run(&request) {
+        Ok(data) => {
+            emit(&Envelope::success(data));
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            emit_failure(&error.code, &error.message);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn wca_box_op() -> ExitCode {
+    let request: BoxRequest = match read_request() {
+        Ok(request) => request,
+        Err(message) => {
+            emit_failure("invalid_request", &message);
+            return ExitCode::from(1);
+        }
+    };
+    match mailbox::run(&request.root, &request.op) {
         Ok(data) => {
             emit(&Envelope::success(data));
             ExitCode::SUCCESS

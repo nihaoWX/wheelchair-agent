@@ -100,6 +100,9 @@ try {
     case 'where':
       await cli.commandWhere(rest)
       break
+    case 'wca-box':
+      await cli.commandBox(rest)
+      break
     case 'check':
       await cli.commandCheck()
       break

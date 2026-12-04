@@ -30,6 +30,8 @@ import { deploymentSlug, listDeployments, missingDeploymentError } from '../shar
 import { resolveLegacyStateDir } from '../shared/home.js'
 import { writeHookSpoolEvent } from '../shared/hooks.js'
 import { dirsOf } from '../shared/queue.js'
+import { resolveBoxRoot } from '../shared/box.js'
+import { boxResolveTool, boxTool } from '../shared/box-tools.js'
 import { findSpvProjectOfWorker } from '../shared/spv-projects.js'
 import { parseTask } from '../shared/subspv/schema.js'
 import { dispatchSubspvTask } from '../shared/subspv/tasks.js'
@@ -129,6 +131,12 @@ function startSubspvHostOf(config) {
  * `getAgent()` 读它。会话没派过活之前是 undefined，注入器此时不会消费任何消息。
  */
 export function defineSpvTools(root, state, config = {}) {
+  // 信箱根与队列根不同源：它在数据根（`$WHEELCHAIR_AGENT_HOME` 或 `~/.wheelchair-agent`）下，
+  // 与收件箱、work 记录一致。解析放成闭包，挂载时拿不到数据根也不该挡住整个会话。
+  const boxTools = () => {
+    const boxRoot = () => resolveBoxRoot(config).root
+    return [boxTool({ boxRoot }), boxResolveTool({ boxRoot })]
+  }
   return [
     {
       name: 'spv_dispatch',
@@ -582,6 +590,8 @@ export function defineSpvTools(root, state, config = {}) {
         }
       },
     },
+    // 信箱工具（第 8 个工具族）：与 subspv 共用同一份定义，只是数据根在这里按本部署解析。
+    ...boxTools(),
   ]
 }
 

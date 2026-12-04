@@ -107,7 +107,7 @@ fn an_unknown_subcommand_is_a_usage_envelope() {
 
 #[test]
 fn malformed_stdin_is_clean_for_every_new_subcommand() {
-    for command in ["queue-op", "schema-check"] {
+    for command in ["queue-op", "schema-check", "wca-box"] {
         let (status, stdout, stderr) = run(&[command], "not json");
         assert_ne!(status, 0, "{} must exit non-zero", command);
         assert!(
@@ -255,4 +255,53 @@ fn hooks_rejects_malformed_requests_and_unknown_events_cleanly() {
         envelope["message"],
         "unknown hook event \"nope\"; known ids are ticket.started."
     );
+}
+
+#[test]
+fn wca_box_add_then_remind_crosses_the_envelope() {
+    let base = std::env::temp_dir().join(format!(
+        "wca-box-cli-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let root = base.to_str().unwrap().to_string();
+    let add = serde_json::json!({
+        "root": root,
+        "op": "add",
+        "kind": "anomaly",
+        "title": "worker crashed",
+        "detail": "exit 1",
+    });
+    let (status, stdout, stderr) = run(&["wca-box"], &add.to_string());
+    assert_eq!(status, 0, "stderr: {}", stderr);
+    let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON envelope");
+    assert_eq!(envelope["ok"], true);
+    assert_eq!(envelope["data"]["status"], "open");
+    let id = envelope["data"]["id"].as_str().unwrap().to_string();
+
+    let remind = serde_json::json!({ "root": root, "op": "remind" });
+    let (status, stdout, _) = run(&["wca-box"], &remind.to_string());
+    assert_eq!(status, 0);
+    let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON envelope");
+    assert_eq!(envelope["data"]["new"], 1);
+    assert_eq!(envelope["data"]["unresolvedAnomalies"], 1);
+    assert_eq!(envelope["data"]["entries"][0]["id"], serde_json::json!(id));
+
+    // The second remind reports nothing: the cursor advanced.
+    let (status, stdout, _) = run(&["wca-box"], &remind.to_string());
+    assert_eq!(status, 0);
+    let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON envelope");
+    assert_eq!(envelope["data"]["new"], 0);
+
+    // A box failure is an envelope with a code, not a panic.
+    let (status, stdout, _) = run(&["wca-box"], &serde_json::json!({ "root": root, "op": "get", "id": "box-nope" }).to_string());
+    assert_eq!(status, 1);
+    let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON envelope");
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["code"], "not_found");
+
+    let _ = std::fs::remove_dir_all(&base);
 }

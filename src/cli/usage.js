@@ -58,6 +58,8 @@ commands:
   hook <events|list|add|enable|disable|rm|rename|test|log|prompt>
                                extra scripts on the project's events (see "hook events")
   where [--json]               where this install put everything (data root, preset, wrappers, queue, logs)
+  wca-box <add|list|search|get|resolve|reopen|remind|stats>
+                               the spv/subspv mailbox of open items and anomaly records
   check                        runtime health: service, preset, panel prepare value, prepare dry run
   --help                       this text
   --version                    the installed version

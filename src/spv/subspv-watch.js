@@ -19,6 +19,8 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
+import { resolveBoxRoot } from '../shared/box.js'
+import { boxResolveTool, boxTool } from '../shared/box-tools.js'
 import { PROJECT_PATTERN, projectPathOf } from '../shared/deployments.js'
 import { readState, statePathOf, withStateLock, writeState } from '../shared/subspv/state.js'
 
@@ -293,6 +295,13 @@ export function apply(ctx, config = {}) {
         // logging is best-effort
       }
     })
+  // The shared mailbox: a subspv records and reads anomalies in the same `wca-box` as the SPV, so the
+  // two tool definitions come from `src/shared/box-tools.js`. The data root follows this host's process
+  // (the same `$WHEELCHAIR_AGENT_HOME` the CLI uses); a host that cannot resolve it just fails the call.
+  if (ctx.tools !== undefined) {
+    const boxRoot = () => resolveBoxRoot().root
+    for (const tool of [boxTool({ boxRoot }), boxResolveTool({ boxRoot })]) ctx.tools.register(tool)
+  }
   // The in-process prompt entry batch 3b calls. It is deliberately not a tool: the model must not be able
   // to talk to a subspv session, and the queue consumer already runs in this process.
   ctx.provide('subspvWatch', {
