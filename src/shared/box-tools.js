@@ -83,7 +83,7 @@ export function boxTool({ boxRoot }) {
         properties: {
           text: { type: 'string', description: 'Reminder (when there is one) followed by the query result.' },
           new: { type: 'integer', description: 'Entries reported for the first time by this call.' },
-          unresolvedAnomalies: { type: 'integer', description: 'Unresolved anomalies in that reminder.' },
+          unresolvedAnomalies: { type: 'integer', description: 'Open anomalies in the whole box, not just this call.' },
         },
       },
       render: (_args, value) => [{ type: 'text', text: value.text }],

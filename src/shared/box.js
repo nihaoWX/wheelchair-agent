@@ -155,7 +155,8 @@ export async function reopenEntry(root, fields = {}) {
  * 报告自上次游标以来新增的未解决条目并推进游标。
  *
  * 返回 `{ new, unresolvedAnomalies, byKind, entries, summary }`；`summary` 每条一行，给工具输出用。
- * `unresolvedAnomalies` 是这批里的 `anomaly` 条数，因此"有新的未解决 anomaly"就是它 > 0。
+ * `new` 是"自上次游标以来新出现的条数"；`unresolvedAnomalies` 是**整个信箱**里还没解决的 anomaly
+ * 条数（与游标无关），所以"还有未解决的 anomaly"看它 > 0，而不是看 `new`。
  */
 export async function remind(root, fields = {}) {
   const report = mailboxOp(
@@ -182,12 +183,15 @@ export async function stats(root, fields = {}) {
 /**
  * `wca_box` 工具要的那一段提醒前缀。
  *
- * 有新的未解决 anomaly 时第一行是 `<wca_box_anomalies unresolved=N>`，后面每条一行摘要；没有就是
- * 空字符串。放在这里而不是工具文件里，是为了 CLI 的 `remind` 与工具共用同一段措辞。
+ * 这次调用有新条目时返回一段提醒：`report.new > 0` 才有内容；里面有未解决的 anomaly 时第一行是
+ * `<wca_box_anomalies unresolved=N>`（N 是整个信箱的 open anomaly 数），后面每条一行摘要。
+ * 没有新条目就是空字符串——已经报过的不再重复唠叨，重开的条目由 `reopen` 重新变"新"。
+ * 放在这里而不是工具文件里，是为了 CLI 的 `remind` 与工具共用同一段措辞。
  */
 export function reminderText(report) {
-  if (!report || !report.unresolvedAnomalies) return ''
-  const header = `<wca_box_anomalies unresolved=${report.unresolvedAnomalies}>`
+  if (!report || !report.new) return ''
   const lines = report.summary.map(line => `- ${line}`)
+  if (!report.unresolvedAnomalies) return lines.join('\n')
+  const header = `<wca_box_anomalies unresolved=${report.unresolvedAnomalies}>`
   return [header, ...lines].join('\n')
 }

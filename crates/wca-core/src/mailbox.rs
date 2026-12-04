@@ -115,6 +115,9 @@ pub enum BoxOp {
         now: Option<String>,
     },
     /// Reopen a resolved entry; reopening an open one returns it unchanged.
+    ///
+    /// A reopen also drops the id from the cursor, so the entry is a new unresolved message again:
+    /// the next `remind` reports it once more.
     Reopen {
         id: String,
         #[serde(default)]
@@ -538,6 +541,9 @@ fn transition(root: &str, fields: Transition<'_>) -> Result<Value, BoxError> {
     }
     let entry = entries[index].clone();
     write_entries(root, &entries)?;
+    if !fields.resolve {
+        forget_cursor_id(root, id)?;
+    }
     Ok(json!({ "entry": entry, "changed": true }))
 }
 
@@ -648,6 +654,12 @@ fn stats(root: &str, entries: &[Value]) -> Value {
 /// Entries newer than the cursor that are still open, grouped by kind, plus the raw list.
 fn remind(root: &str) -> Result<Value, BoxError> {
     let entries = read_entries(root)?;
+    // The header count is the box's state, not this call's delta: a caller asking "anything unresolved?"
+    // must see every open anomaly, including the ones a previous call already reported.
+    let unresolved = entries
+        .iter()
+        .filter(|entry| status_is(entry, "open") && kind_is(entry, "anomaly"))
+        .count();
     let seen = read_cursor(root)?;
     let mut fresh: Vec<Value> = entries
         .into_iter()
@@ -680,10 +692,6 @@ fn remind(root: &str) -> Result<Value, BoxError> {
             format!("{}  [{}] {}", id, kind, title)
         })
         .collect();
-    let unresolved = fresh
-        .iter()
-        .filter(|entry| entry.get("kind").map(util::js_string).as_deref() == Some("anomaly"))
-        .count();
     Ok(json!({
         "new": fresh.len(),
         "unresolvedAnomalies": unresolved,
@@ -691,6 +699,15 @@ fn remind(root: &str) -> Result<Value, BoxError> {
         "entries": fresh,
         "summary": summary,
     }))
+}
+
+/// Forget one reported id so the entry can be reported again (used by `reopen`).
+fn forget_cursor_id(root: &str, id: &str) -> Result<(), BoxError> {
+    let mut seen = read_cursor(root)?;
+    if seen.remove(id).is_none() {
+        return Ok(());
+    }
+    write_cursor(root, &seen, None)
 }
 
 fn advance_cursor(root: &str, report: &Value, now: Option<&str>) -> Result<(), BoxError> {
@@ -704,10 +721,18 @@ fn advance_cursor(root: &str, report: &Value, now: Option<&str>) -> Result<(), B
             }
         }
     }
+    write_cursor(root, &seen, Some(&at))
+}
+
+fn write_cursor(root: &str, seen: &Map<String, Value>, at: Option<&str>) -> Result<(), BoxError> {
+    let at = match at {
+        Some(at) => at.to_string(),
+        None => now_iso(None)?,
+    };
     let mut payload = Map::new();
     payload.insert("version".to_string(), json!(CURSOR_VERSION));
     payload.insert("updatedAt".to_string(), Value::String(at));
-    payload.insert("ids".to_string(), Value::Object(seen));
+    payload.insert("ids".to_string(), Value::Object(seen.clone()));
     write_json_atomic(&cursor_path(root), &Value::Object(payload))
 }
 
@@ -735,6 +760,14 @@ fn read_cursor(root: &str) -> Result<Map<String, Value>, BoxError> {
         }
     }
     Ok(seen)
+}
+
+fn status_is(entry: &Value, wanted: &str) -> bool {
+    entry.get("status").map(util::js_string).as_deref() == Some(wanted)
+}
+
+fn kind_is(entry: &Value, wanted: &str) -> bool {
+    entry.get("kind").map(util::js_string).as_deref() == Some(wanted)
 }
 
 fn read_entries(root: &str) -> Result<Vec<Value>, BoxError> {

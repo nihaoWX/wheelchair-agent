@@ -158,16 +158,18 @@ async function testRemindOnce() {
   check('the summary is one line per entry', first.summary.some(line => line.includes(anomaly.id)) && first.summary.length === 2)
   check('the reminder text starts with the anomaly marker', reminderText(first).startsWith('<wca_box_anomalies unresolved=1>'), reminderText(first))
   const second = await remind(root)
-  check('the second remind is empty', second.new === 0 && second.unresolvedAnomalies === 0, JSON.stringify(second))
+  // `new` is this call's delta; `unresolvedAnomalies` is the whole open box, so the anomaly is still counted.
+  check('the second remind reports nothing new', second.new === 0, JSON.stringify(second))
+  check('the anomaly count covers the whole open box, not the delta', second.unresolvedAnomalies === 1, JSON.stringify(second))
   check('an empty reminder renders no text', reminderText(second) === '')
   await resolveEntry(root, { id: todo.id })
   await addEntry(root, { kind: KIND_ANOMALY, title: 'another crash' })
   const third = await remind(root)
-  check('only the entry added after the cursor is reported', third.new === 1 && third.unresolvedAnomalies === 1, JSON.stringify(third))
+  check('only the entry added after the cursor is reported', third.new === 1 && third.unresolvedAnomalies === 2, JSON.stringify(third))
   await reopenEntry(root, { id: todo.id })
   const fourth = await remind(root)
-  // The cursor remembers what was already reported; reopening is not a new entry, so it stays quiet.
-  check('reopening an already reported entry does not re-report it', fourth.new === 0, JSON.stringify(fourth))
+  // Reopening re-arms the reminder: the cursor forgets the id, so the entry is new once more.
+  check('reopening an already reported entry re-reports it', fourth.new === 1 && fourth.entries[0].id === todo.id, JSON.stringify(fourth))
   // ... but an entry resolved before it was ever reported is still unseen, so reopening it reports it once.
   const late = await addEntry(root, { kind: KIND_ANOMALY, title: 'resolved before the first look' })
   await resolveEntry(root, { id: late.id })
@@ -176,6 +178,9 @@ async function testRemindOnce() {
   await reopenEntry(root, { id: late.id })
   const afterReopen = await remind(root)
   check('an unseen entry that is reopened is reported', afterReopen.new === 1 && afterReopen.entries[0].id === late.id, JSON.stringify(afterReopen))
+  check('three open anomalies are still counted after the cursor advanced', afterReopen.unresolvedAnomalies === 3, JSON.stringify(afterReopen))
+  const settled = await remind(root)
+  check('a settled box reports no new entries but keeps the count', settled.new === 0 && settled.unresolvedAnomalies === 3 && reminderText(settled) === '', JSON.stringify(settled))
   const counts = await stats(root)
   check('stats counts open and resolved without moving the cursor', counts.open === 4 && counts.resolved === 0, JSON.stringify(counts))
   check('stats names both files', counts.box.endsWith('box.jsonl') && counts.cursor.endsWith('cursor.json'))
@@ -259,7 +264,7 @@ async function testTools() {
   const quiet = await tool.execute({})
   check('a second call reports the entry once and then stops', quiet.new === 1 && quiet.unresolvedAnomalies === 1, JSON.stringify(quiet))
   const again = await tool.execute({})
-  check('a third call does not repeat the reminder', again.new === 0 && again.unresolvedAnomalies === 0, JSON.stringify(again))
+  check('a third call does not repeat the reminder', again.new === 0 && again.unresolvedAnomalies === 1, JSON.stringify(again))
   check('a bare call lists the unresolved entry', again.text.includes('dispatch failed'), again.text)
 
   const described = await tool.execute({ id })
@@ -278,7 +283,7 @@ async function testTools() {
   const reopened = await resolveTool.execute({ id, reopen: true })
   check('wca_box_resolve reopens', reopened.changed === true && reopened.text.includes('open'))
   const afterReopen = await tool.execute({})
-  check('reopening an already reported entry stays quiet', afterReopen.new === 0, JSON.stringify(afterReopen))
+  check('reopening an already reported entry reports it once more', afterReopen.new === 1 && afterReopen.text.includes(id), JSON.stringify(afterReopen))
   await assert.rejects(() => resolveTool.execute({}), /needs an id/)
 }
 

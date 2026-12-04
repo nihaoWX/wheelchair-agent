@@ -25,9 +25,13 @@
 
 只要有新的未解决 `anomaly`，下一次 spv/subspv 调用 `wca_box` 就先拿到提醒——这是信箱存在的理由。
 
-- `remind` 返回游标里没有的 open 条目，随即把它们记进游标：**每条只报一次**。
-- 已报过再 `reopen`：不重复报（"报过"约等于"已处理"，别唠叨）。
-- 首次报之前就 resolve、之后 `reopen`：报一次。
+- `remind` 返回游标里没有的 open 条目（`new`），随即把它们记进游标：**每条只报一次**。
+- `unresolvedAnomalies` 是**整个信箱**里 open 的 `anomaly` 条数，与游标无关；`new` 才是本次增量。
+  所以"还有未解决的 anomaly"看前者 > 0，而"这次要不要提醒"看前者剩余中有没有新的。
+- 已报过的条目 `resolve` 再 `reopen`：`reopen` 会把 id 从游标里删掉，它重新变成"新"，下次再报一次。
+- 首次报之前就 resolve、之后 `reopen`：报一次（id 从未进游标）。
+- 提醒正文（`reminderText`）只在 `new > 0` 时出现；没有新条目不重复唠叨，但 `unresolvedAnomalies`
+  仍然如实反映信箱里还开着多少条 anomaly。
 - `cursor.json` 损坏或版本不符：重放一次，而不是丢掉提醒。
 - `detail` 截断到 1 KB 并注明 `…[truncated N bytes of M]`，一条异常不能撑爆提醒。
 
@@ -48,5 +52,6 @@
   `addEntry(root, { kind: 'anomaly', … })`，并按"谁派的注给谁"投递。
 - **不做部署隔离**：信箱在数据根下，一个数据根一个信箱。
 
-证据：`crates/wca-core/tests/mailbox.rs`（并发、截断、游标边界）与 `tests/test-box.mjs`（CLI 八子命令、
+证据：`crates/wca-core/tests/mailbox.rs`（并发、截断、游标边界、reopen 重提醒、全量计数）与
+`tests/test-box.mjs`（CLI 八子命令、
 用法错误、两个工具在 spv 表上）。

@@ -305,15 +305,57 @@ fn remind_reports_each_open_entry_once() {
 }
 
 #[test]
-fn remind_skips_resolved_entries_and_does_not_rewind_on_reopen() {
+fn remind_skips_entries_resolved_before_they_were_reported() {
     let sandbox = Sandbox::new();
     let id = add(&sandbox, "anomaly", "flaky")["id"].as_str().unwrap().to_string();
     sandbox.run(json!({ "op": "resolve", "id": id }));
     assert_eq!(sandbox.run(json!({ "op": "remind" }))["new"], json!(0));
-    // Reopening is a fresh reminder: the entry is open and unseen again.
+    // The id never reached the cursor, so reopening leaves it unseen and the next call reports it.
     sandbox.run(json!({ "op": "reopen", "id": id }));
     let report = sandbox.run(json!({ "op": "remind" }));
     assert_eq!(report["new"], json!(1));
+}
+
+#[test]
+fn remind_rearms_an_entry_that_was_reported_and_then_resolved() {
+    let sandbox = Sandbox::new();
+    let id = add(&sandbox, "anomaly", "flaky")["id"].as_str().unwrap().to_string();
+    assert_eq!(sandbox.run(json!({ "op": "remind" }))["new"], json!(1));
+    assert!(sandbox.cursor()["ids"].get(&id).is_some());
+    sandbox.run(json!({ "op": "resolve", "id": id }));
+    let quiet = sandbox.run(json!({ "op": "remind" }));
+    assert_eq!(quiet["new"], json!(0));
+    assert_eq!(quiet["unresolvedAnomalies"], json!(0));
+    // Reopening is a new unresolved message: the cursor forgets the id, so the next call reports it once.
+    sandbox.run(json!({ "op": "reopen", "id": id }));
+    assert!(sandbox.cursor()["ids"].get(&id).is_none());
+    let again = sandbox.run(json!({ "op": "remind" }));
+    assert_eq!(again["new"], json!(1));
+    assert_eq!(again["unresolvedAnomalies"], json!(1));
+    assert_eq!(again["entries"][0]["id"], json!(id));
+    // ... and only once: the cursor moved again.
+    assert_eq!(sandbox.run(json!({ "op": "remind" }))["new"], json!(0));
+}
+
+#[test]
+fn the_anomaly_count_covers_the_whole_open_box_not_just_this_call() {
+    let sandbox = Sandbox::new();
+    let mut anomaly_ids = Vec::new();
+    for title in ["one", "two", "three"] {
+        anomaly_ids.push(add(&sandbox, "anomaly", title)["id"].as_str().unwrap().to_string());
+    }
+    add(&sandbox, "todo", "not an anomaly");
+    let first = sandbox.run(json!({ "op": "remind" }));
+    assert_eq!(first["new"], json!(4));
+    assert_eq!(first["unresolvedAnomalies"], json!(3));
+    // The cursor advanced, so nothing is new — but three anomalies are still unresolved.
+    let quiet = sandbox.run(json!({ "op": "remind" }));
+    assert_eq!(quiet["new"], json!(0));
+    assert_eq!(quiet["unresolvedAnomalies"], json!(3));
+    assert_eq!(quiet["byKind"], json!({}));
+    // Resolving one drops the header count even though the cursor is untouched.
+    sandbox.run(json!({ "op": "resolve", "id": anomaly_ids[0] }));
+    assert_eq!(sandbox.run(json!({ "op": "remind" }))["unresolvedAnomalies"], json!(2));
 }
 
 #[test]
