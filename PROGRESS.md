@@ -20,21 +20,12 @@
 
 # Completed
 
-- `#104` subspv 批次 3b：`subspv-consumer` 把队列接到宿主（扫 `pending/` → claim → `ask` → 关闭 → 提升；
-  失败留证据仍提升、无 `report` 写"没回话"、`question` 到期催一次），`subspv-ensure` 派活前按需起宿主，
-  `subspv-tools` 把三个工具挂进工具表（`10cbd76`）
-- `#105` `wca-box` 第一批：Rust `wca-box` 子命令（`box.jsonl` + id 游标 `cursor.json` + 跨进程锁；`reopen`
-  会删掉游标里的 id 让它再提醒一次；`unresolvedAnomalies` 数整个信箱的 open anomaly；`detail` 截断 1 KB）
-  + `src/shared/box.js` 薄壳 + `wca_box`/`wca_box_resolve`（spv 表第 8 个工具族，subspv 宿主同注册）
-  + CLI `wheelchair-agent wca-box`。worker 失败自动入库按计划留给 `error-injection`
-- `#102`/`#103` subspv 宿主（批次 3a）：profile `wca-subspv`（base + `dsh-web-app`，`ctx.sessionController`
-  只由它挂载）+ `subspv-watch`（认领/创建会话、`prompt`/`ask`）+ `subspv start|stop|status`（tmux
-  `wca-subspv-<slug>`、端口 3100–3199），账本与批次 2 同一个 `<SPV stateDir>/subspv/state.json`
-  （`34b4692`/`d5436d8`）
-- `#100`/`#101` subspv 队列与协议：`<stateDir>/subspv/{pending,done,outbox,inbox,questions,state.json}`（全走
-  Rust `queue-op`）、任务 schema、四个 subspv 工具、两个新插口事件、**每 spv 项目 2 槽**其余 `waiting-slot`；
-  `#101` 修 `promoteWaitingTasks()` 引用未声明 `queueRoot` 的崩溃（`136dd60`/`d068d7a`）
-- `#99` 用户可见文案"orchestrator 项目"→"subspv 项目"，`describe()` 打 `subspvProjects=`（`dc45246`）
+- `#99`–`#105` subspv 四批：改名（`dc45246`）→ 队列与协议（`<stateDir>/subspv/*` 全走 Rust `queue-op`、
+  每 spv 项目 2 槽、四个工具、两个插口事件；`136dd60`/`d068d7a`）→ 宿主 profile `wca-subspv` + `subspv-watch`
+  + `subspv start|stop|status`（端口 3100–3199；`34b4692`/`d5436d8`）→ 3b 消费循环（`pending/` → claim →
+  `ask` → 关闭 → 提升，失败留证据仍提升、无 `report` 写"没回话"、`question` 到期催一次，派活前按需起宿主；
+  `10cbd76`）；`wca-box` 第一批（`box.jsonl` + id 游标：`reopen` 摘掉 id 好再提醒一次、`unresolvedAnomalies`
+  数全箱、`detail` 截 1 KB；`wca_box`/`wca_box_resolve` 双端注册 + CLI；`893e2e1`）
 - `#97` 收件箱列表/卡片对齐原版：按天分组 + 日期栏、四段计数 + Refresh、**服务端**过滤、`+N −M K files`、
   描述折叠并渲染 Markdown（零依赖、转义、只放行 http(s)）（`b8081b4`）
 - `#96` `profiles` 把手工装的插件当"用户的东西"：`check` 只在模板行缺失/乱序时报 problem、多出的报 note，
@@ -76,6 +67,8 @@
   仍写死 `linux-x64`，发布前要按平台预编译并拼名。
 - **直接敲 `spv` 没有部署身份**：只能提示 `spv --project <p>`；"薄壳"与"唯一部署兜底"二选一（待定夺）。
 - **HARNESS 仍有约 55 处规则重述**：单一出处清单与第一批清理记录在 `#55`/`#56` 的 PR 描述里。
+- **两个 2 s 死等会偶发红**：`tests/test-injector.mjs:291`（`both results after a transient consume failure`）与
+  `tests/test-hooks.mjs:435`（`the timeout bounds the run`）都是"等固定时长"而不是"等条件"，重跑即绿；待改成可注入时钟。
 - **`tests/test-inbox-refresh.mjs` 偶发 `.git/index.lock` 残留**：沙箱仓 git 没退干净，重跑即过，不是产品缺陷。
 
 # Next Steps
