@@ -1,7 +1,7 @@
 {
   "src/cli/index.js": {
-    "lines": 19,
-    "exports": 23,
+    "lines": 20,
+    "exports": 24,
     "reason": "explicit facade of the split CLI"
   },
   "src/cli/io.js": {
@@ -65,13 +65,13 @@
     "reason": "panel lifecycle: install, start, stop and the liveness probe"
   },
   "src/spv/profiles.js": {
-    "lines": 107,
-    "exports": 32,
+    "lines": 111,
+    "exports": 36,
     "reason": "explicit facade and the profiles CLI entry"
   },
   "src/spv/profiles/render.js": {
-    "lines": 290,
-    "exports": 32,
+    "lines": 295,
+    "exports": 35,
     "reason": "profile templates, rendering and the path/URL resolution they need"
   },
   "src/spv/restart-ux.js": {
@@ -95,7 +95,7 @@
     "reason": "session lease, holder detection and the resume decision"
   },
   "src/spv/spv-host.js": {
-    "lines": 172,
+    "lines": 180,
     "exports": 18,
     "reason": "host-side SPV composition: queue watching, dispatch and effect wiring"
   },

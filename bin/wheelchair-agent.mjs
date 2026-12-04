@@ -52,6 +52,9 @@ try {
     case 'spv':
       await cli.commandSpv(rest)
       break
+    case 'subspv':
+      await cli.commandSubspv(rest)
+      break
     case 'prepare':
       cli.commandPrepare(rest)
       break

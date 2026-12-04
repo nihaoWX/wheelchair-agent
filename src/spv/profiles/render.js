@@ -24,8 +24,12 @@ const WCA_PROFILE_ID = 'wca'
 const WCA_SPV_TUI_PROFILE_ID = 'wca-spv-tui'
 /** The browser-shaped SPV host, rendered only while `spv.surface` is `web`. */
 const WCA_SPV_WEB_PROFILE_ID = 'wca-spv-web'
+const WCA_SUBSPV_PROFILE_ID = 'wca-subspv'
 /** The self-built profiles, in migration/sync order. */
-const PROFILE_IDS = [WCA_PROFILE_ID, WCA_SPV_TUI_PROFILE_ID, WCA_SPV_WEB_PROFILE_ID]
+const PROFILE_IDS = [WCA_PROFILE_ID, WCA_SPV_TUI_PROFILE_ID, WCA_SPV_WEB_PROFILE_ID, WCA_SUBSPV_PROFILE_ID]
+// The subspv host profile is independent of `spv.surface`: a subspv project is served by its own host
+// process whether the operator drives the SPV from the terminal or the browser.
+const SUBSPV_PROFILE_IDS = [WCA_SUBSPV_PROFILE_ID]
 /** Settings key that picks the SPV surface: `tui` (default) or `web`. */
 const SPV_SURFACE_SETTING = 'spv.surface'
 /** Environment seam for `spv.surface`, used by install.sh and tests to avoid reading settings. */
@@ -57,6 +61,7 @@ const PROFILE_TEMPLATES = {
   [WCA_PROFILE_ID]: { package: 'wca.package.json', patch: 'wca.patch.yml' },
   [WCA_SPV_TUI_PROFILE_ID]: { package: 'wca-spv-tui.package.json', patch: 'wca-spv-tui.patch.yml' },
   [WCA_SPV_WEB_PROFILE_ID]: { package: 'wca-spv-web.package.json', patch: 'wca-spv-web.patch.yml' },
+  [WCA_SUBSPV_PROFILE_ID]: { package: 'wca-subspv.package.json', patch: 'wca-subspv.patch.yml' },
 }
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
@@ -333,7 +338,9 @@ export {
   WCA_PROFILE_ID,
   WCA_SPV_TUI_PROFILE_ID,
   WCA_SPV_WEB_PROFILE_ID,
+  WCA_SUBSPV_PROFILE_ID,
   PROFILE_IDS,
+  SUBSPV_PROFILE_IDS,
   SPV_SURFACE_SETTING,
   SPV_SURFACE_ENV,
   LEGACY_SUPERAGENT_PROFILE_ID,

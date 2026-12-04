@@ -39,7 +39,7 @@ async function syncProfilesBeforeStart(profiles) {
     return report
   }
   if (report.changed) {
-    process.stdout.write('note: synced the wca and wca-spv-tui profiles, the deployment registry and the panel overlay\n')
+    process.stdout.write('note: synced the wca, wca-spv-tui and wca-subspv profiles, the deployment registry and the panel overlay\n')
   }
   return report
 }

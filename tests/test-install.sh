@@ -747,7 +747,7 @@ check '(23) the SPV browser overlay exists' "$([ -f "$SB/home/.wheelchair-agent/
 check '(23) the terminal profile survives the switch' "$([ -d "$SB/dsh/profiles/wca-spv-tui" ] && echo yes)" yes
 ( export WHEELCHAIR_AGENT_SPV_SURFACE=web; run_install_raw --check --project tools/wheelchair-agent )
 check '(23) web-shaped --check passes after the install' "$?" 0
-check '(23) it reports the three profiles' "$(grep -c 'the wca, wca-spv-tui and wca-spv-web profiles' "$SB/stdout")" 1
+check '(23) it reports the four profiles' "$(grep -c 'the wca, wca-spv-tui, wca-spv-web and wca-subspv profiles' "$SB/stdout")" 1
 
 # ---- case 24: --check compares the installed panel's bytes with the checkout artifact, not just its
 # existence. check_core_binary computes the checkout digest from build/artifacts/wheelchair-agent-panel-linux-x64

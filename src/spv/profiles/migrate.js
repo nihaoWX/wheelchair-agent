@@ -10,6 +10,7 @@ import {
   SPV_WEB_OVERLAY_FILE,
   WCA_PROFILE_ID,
   WCA_SPV_TUI_PROFILE_ID,
+  WCA_SUBSPV_PROFILE_ID,
   jsonText,
   readJson,
   readPackageOrNull,
@@ -158,7 +159,8 @@ function migrateLegacyWcaTui({ dshHome, report }) {
 
 /**
  * Align the self-built profiles, the deployment registry and the overlays with the templates.
- * `wca-spv-web` is written only while `spv.surface` is `web`; the other two are always written.
+ * `wca-spv-web` is written only while `spv.surface` is `web`; `wca`, `wca-spv-tui` and `wca-subspv` are
+ * always written (a subspv host does not depend on how the operator drives the SPV).
  * Always writes; the CLI and install.sh are the only callers.
  */
 function syncProfiles(options = {}) {
@@ -172,7 +174,10 @@ function syncProfiles(options = {}) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`invalid service port ${JSON.stringify(port)}`)
   const surface = resolveSpvSurface({ dataRoot, env, surface: options.surface })
   const templates = readProfileTemplates({ templateDir: options.templateDir })
-  const ids = surface === 'web' ? PROFILE_IDS : [WCA_PROFILE_ID, WCA_SPV_TUI_PROFILE_ID]
+  const ids =
+    surface === 'web'
+      ? PROFILE_IDS
+      : [WCA_PROFILE_ID, WCA_SPV_TUI_PROFILE_ID, WCA_SUBSPV_PROFILE_ID]
   const report = {
     dshHome,
     dataRoot,
