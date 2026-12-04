@@ -160,7 +160,7 @@ function testAbsentAndIdempotent() {
   registry(box, [deployment('tools/alpha', 3071)])
   const added = cli(box, ['spv-project', 'add', root, '--worker', 'tools/alpha'])
   check('add exit 0', added.status, 0)
-  match('add prints registered', added.stdout, /registered spv-project .*orchestratorProjects=1/)
+  match('add prints registered', added.stdout, /registered spv-project .*subspvProjects=1/)
   const entry = readRegistry(box).spvProjects[0]
   check('file root', entry.root, root)
   check('file workers', entry.workers, ['tools/alpha'])
@@ -207,8 +207,7 @@ function testFlagAliases() {
   check('spv-project help exit 0', help.status, 0)
   match('help shows the new flag in the usage line', help.stdout, /add <root> \[--orchestrator <project>\]\.\.\./)
   check('help usage line has no --worker', /\[--worker/.test(help.stdout), false)
-  const helpLines = help.stdout.trimEnd().split('\n')
-  match('help ends by naming --worker as the old flag', helpLines.at(-1), /old flag name --worker is still accepted and is exactly equivalent to --orchestrator/)
+  match('help ends by naming --orchestrator and --worker as historical', help.stdout, /flag names --orchestrator and --worker are historical names, kept for compatibility and exactly\s+equivalent\./)
 }
 
 function testValidation() {
@@ -223,10 +222,10 @@ function testValidation() {
   writeFileSync(fileRoot, 'x')
   assert.throws(() => upsertSpvProject(fileRoot, [], { env }), /not a directory/)
 
-  // 根不能是已登记 orchestrator 项目的 checkout。
+  // 根不能是已登记 subspv 项目的 checkout。
   const checkout = worker(box, 'tools/alpha')
   registry(box, [deployment('tools/alpha', 3082)])
-  assert.throws(() => upsertSpvProject(checkout, [], { env }), /registered orchestrator project "tools\/alpha"/)
+  assert.throws(() => upsertSpvProject(checkout, [], { env }), /registered subspv project "tools\/alpha"/)
 
   // 根不能嵌套。
   const outer = rootFor(box, 'outer')
@@ -235,7 +234,7 @@ function testValidation() {
   upsertSpvProject(outer, [], { env })
   assert.throws(() => upsertSpvProject(inner, [], { env }), /nested roots/)
 
-  // orchestrator 项目形态 / 重复绑定。
+  // subspv 项目形态 / 重复绑定。
   const first = rootFor(box, 'spv-one')
   const second = rootFor(box, 'spv-two')
   upsertSpvProject(first, ['tools/alpha'], { env })
@@ -247,7 +246,7 @@ function testValidation() {
   const dup = { version: 1, spvProjects: [{ root: first, workers: ['tools/alpha'] }, { root: second, workers: ['tools/alpha'] }] }
   writeFileSync(dupFile, `${JSON.stringify(dup, null, 2)}\n`)
   const dupBytes = readFileSync(dupFile, 'utf8')
-  assert.throws(() => listSpvProjects({ env }), /binds orchestrator project "tools\/alpha" to both/)
+  assert.throws(() => listSpvProjects({ env }), /binds subspv project "tools\/alpha" to both/)
   check('duplicate read leaves bytes', readFileSync(dupFile, 'utf8'), dupBytes)
 
   // 坏 JSON 一字不改。
@@ -267,12 +266,12 @@ function testRemove() {
   upsertSpvProject(root, ['tools/alpha'], { env })
   const refuse = cli(box, ['spv-project', 'remove', root])
   check('remove with workers exit 1', refuse.status, 1)
-  match('remove lists unbinding', refuse.stderr, /still binds 1 orchestrator project/)
+  match('remove lists unbinding', refuse.stderr, /still binds 1 subspv project/)
   match('remove names worker', refuse.stderr, /tools\/alpha/)
   assert.ok(listSpvProjects({ env }).spvProjects.some(entry => entry.root === root))
   const forced = cli(box, ['spv-project', 'remove', root, '--force'])
   check('remove --force exit 0', forced.status, 0)
-  match('remove --force says unbound', forced.stdout, /unbound 1 orchestrator project/)
+  match('remove --force says unbound', forced.stdout, /unbound 1 subspv project/)
   check('remove leaves no root', listSpvProjects({ env }).spvProjects.length, 0)
 }
 
@@ -308,7 +307,7 @@ function testDeploymentBinding() {
 function testInference() {
   const box = makeBox()
   const root = rootFor(box, 'spv-infer')
-  // 让 orchestrator 项目 checkout 成为 spv 根的后代关系。
+  // 让 subspv 项目 checkout 成为 spv 根的后代关系。
   box.projects = join(root, 'projects')
   worker(box, 'tools/alpha')
   const env = envFor(box)

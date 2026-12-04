@@ -2,9 +2,9 @@
 /**
  * `wheelchair-agent spv-project`：查看、登记、删除数据根下的 spv 项目。
  *
- * spv 项目是「一个 spv 会话 + 它下面的一组 orchestrator 项目 checkout」的记录，存在
+ * spv 项目是「一个 spv 会话 + 它下面的一组 subspv 项目 checkout」的记录，存在
  * `<data root>/spv-projects.json`（见 `src/shared/spv-projects.js`）。本子命令只维护这份记录：
- * 不创建目录、不安装 profile、不启停任何服务。orchestrator 项目与 spv 项目的绑定由
+ * 不创建目录、不安装 profile、不启停任何服务。subspv 项目与 spv 项目的绑定由
  * `wheelchair-agent deployment add … --spv <root>` 维护，这里也可以直接改 `workers`。
  *
  * 退出码约定与其他子命令一致：参数错误用 `.code = 'SPV_PROJECT_USAGE'`，由
@@ -26,24 +26,25 @@ import { checkProject } from './dispatch.js'
 export const SPV_PROJECT_USAGE = `usage: wheelchair-agent spv-project <list|add|remove> [options]
 
 The spv project registry (~/.wheelchair-agent/spv-projects.json, moved by WHEELCHAIR_AGENT_HOME)
-records each spv root and the orchestrator projects under it. It is the operator's file: every
+records each spv root and the subspv projects under it. It is the operator's file: every
 inconsistency is reported and the file is never rewritten automatically.
 
 commands:
-  list [--json]                show the spv roots and their bound orchestrator projects
+  list [--json]                show the spv roots and their bound subspv projects
   add <root> [--orchestrator <project>]...
-                               record an spv root and optionally bind orchestrator projects (repeat
+                               record an spv root and optionally bind subspv projects (repeat
                                --orchestrator); identical content prints "nothing changed" and does
                                not touch the file
-  remove <root> [--force]      delete an spv root; while it still binds orchestrator projects,
+  remove <root> [--force]      delete an spv root; while it still binds subspv projects,
                                --force is required and the error lists what would be unbound
 
-An orchestrator project belongs to at most one spv root, and every --orchestrator must already be the
+A subspv project belongs to at most one spv root, and every --orchestrator must already be the
 project of a registered deployment (run "wheelchair-agent deployment add <project> --repository
 owner/name" first). "wheelchair-agent deployment add <project> --spv <root>" maintains the same binding,
-and "deployment remove" unbinds the orchestrator project again.
+and "deployment remove" unbinds the subspv project again.
 
-The old flag name --worker is still accepted and is exactly equivalent to --orchestrator.`
+The flag names --orchestrator and --worker are historical names, kept for compatibility and exactly
+equivalent.`
 
 function usageError(message) {
   const error = new Error(message)
@@ -98,11 +99,11 @@ function noPositionals(positionals, command) {
 }
 
 function describe(entry) {
-  return `spv-project ${entry.root} orchestratorProjects=${entry.workers.length}`
+  return `spv-project ${entry.root} subspvProjects=${entry.workers.length}`
 }
 
 function workerLines(entry) {
-  return entry.workers.length === 0 ? ['  (no orchestrator projects bound)'] : entry.workers.map(worker => `  ${worker}`)
+  return entry.workers.length === 0 ? ['  (no subspv projects bound)'] : entry.workers.map(worker => `  ${worker}`)
 }
 
 /** `spv-project list`：缺失/空表都只打印指路文案，不算错误。 */
@@ -116,7 +117,7 @@ function list({ env, json, out }) {
     out.write(`registry: ${registry.file}\n`)
     out.write(
       'no spv projects recorded yet: add one with "wheelchair-agent spv-project add <root>" (the directory that ' +
-        'contains orchestrator projects, e.g. ~/bioagentforge). "deployment add" can bind an orchestrator project to it with --spv.\n',
+        'contains subspv projects, e.g. ~/bioagentforge). "deployment add" can bind a subspv project to it with --spv.\n',
     )
     return 0
   }
@@ -128,7 +129,7 @@ function list({ env, json, out }) {
   if (registry.spvProjects.length === 0) {
     out.write(
       'no spv projects recorded yet: add one with "wheelchair-agent spv-project add <root>" (the directory that ' +
-        'contains orchestrator projects, e.g. ~/bioagentforge).\n',
+        'contains subspv projects, e.g. ~/bioagentforge).\n',
     )
     return 0
   }
@@ -139,7 +140,7 @@ function list({ env, json, out }) {
   return 0
 }
 
-/** `spv-project add`：根必须是绝对路径；orchestrator 项目可以多次给出，`--orchestrator` 与旧名 `--worker` 等价。 */
+/** `spv-project add`：根必须是绝对路径；subspv 项目可以多次给出，`--orchestrator` 与旧名 `--worker` 等价。 */
 function add(positionals, flags, { env, out }) {
   const root = exactlyOne(positionals, '~/bioagentforge')
   const workers = [...(flags['--orchestrator'] ?? []), ...(flags['--worker'] ?? [])]
@@ -159,7 +160,7 @@ function add(positionals, flags, { env, out }) {
     out.write(`registered ${describe(result.entry)}\n`)
     for (const line of workerLines(result.entry)) out.write(`${line}\n`)
   } else if (!result.changed) {
-    out.write(`spv project ${result.entry.root} is already registered with these orchestrator projects; nothing changed\n`)
+    out.write(`spv project ${result.entry.root} is already registered with these subspv projects; nothing changed\n`)
   } else {
     const before = new Set(result.before?.workers ?? [])
     const added = result.entry.workers.filter(worker => !before.has(worker))
@@ -174,7 +175,7 @@ function add(positionals, flags, { env, out }) {
   return 0
 }
 
-/** `spv-project remove <root>`：还有 orchestrator 项目时必须 `--force`，错误里列出会被解绑的项目。 */
+/** `spv-project remove <root>`：还有 subspv 项目时必须 `--force`，错误里列出会被解绑的项目。 */
 function remove(positionals, flags, { env, out }) {
   const root = exactlyOne(positionals, '~/bioagentforge')
   const result = removeSpvProject(root, { env, force: flags['--force'] === true })
@@ -187,7 +188,7 @@ function remove(positionals, flags, { env, out }) {
   out.write(`${describe(result.entry)}\n`)
   if (result.entry.workers.length > 0) {
     const count = result.entry.workers.length
-    out.write(`unbound ${count} orchestrator project${count === 1 ? '' : 's'}: ${result.entry.workers.join(', ')}\n`)
+    out.write(`unbound ${count} subspv project${count === 1 ? '' : 's'}: ${result.entry.workers.join(', ')}\n`)
   }
   out.write(`removed ${result.entry.root}; ${result.spvProjects.length} spv project(s) remain in ${result.file}.\n`)
   return 0
