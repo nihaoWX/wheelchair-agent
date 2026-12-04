@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path'
 
 import { resolveLegacyStateDir } from '../home.js'
 import { dirsOf, readTask, subspvQueueOp } from '../queue.js'
-import { MAX_RUNNING, readState, statePathOf, withStateLock, writeState } from './state.js'
+import { MAX_RUNNING, SUBSPV_DIR, readState, statePathOf, withStateLock, writeState } from './state.js'
 
 export { DEFAULT_TIMEOUT_MS, THREAD_PATTERN, parseTask, taskSchema } from './schema.js'
 
@@ -172,8 +172,13 @@ export async function dispatchSubspvTask({ root, spvProject = null, task, now = 
  * resolved state dir passes `{ stateDir }`.
  */
 export async function promoteWaitingTasks(spvProjectId, now = new Date().toISOString(), { root, stateDir } = {}) {
+  // One derivation for both the ledger and the task file: `root` is the ledger directory
+  // (`<stateDir>/subspv`), so a task lives at `<root>/pending/<id>.json`. Keeping `queueRoot` as a
+  // local instead of a second path computation keeps promotion correct when a recovered ledger has
+  // no `file` field.
   const spvStateDir = stateDir ?? resolveLegacyStateDir({})
-  const ledgerRoot = root ?? join(spvStateDir, 'subspv')
+  const queueRoot = root ?? join(spvStateDir, SUBSPV_DIR)
+  const ledgerRoot = queueRoot
   const ledgerFile = statePathOf(ledgerRoot)
   return withStateLock(ledgerFile, async () => {
     const state = await readState(ledgerFile)

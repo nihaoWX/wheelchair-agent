@@ -250,6 +250,29 @@ async function testDonePromotesWaiting() {
   assert.equal(promotedFile.state, 'queued-to-subspv')
 }
 
+async function testPromotionMissingFileField() {
+  const box = await sandbox()
+  for (const index of [1, 2, 3]) {
+    await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(index), now: '2026-01-01T10:00:00.000Z' })
+  }
+  await subspvMessageSpv(box.root, { kind: 'report', body: 'done', taskId: 'task-0001', now: '2026-01-01T10:10:00.000Z' })
+  // A recovered ledger (crash, hand edit, or an older writer) may have no `file` on a task. Promotion
+  // must derive it from its own ledger root instead of throwing ReferenceError after taking the lock.
+  const stateFile = statePathOf(box.root)
+  const ledger = JSON.parse(await readFile(stateFile, 'utf8'))
+  assert.equal(ledger.tasks['task-0003'].file, join(box.root, 'pending', 'task-0003.json'))
+  delete ledger.tasks['task-0003'].file
+  await writeFile(stateFile, JSON.stringify(ledger), 'utf8')
+  const promoted = await promoteWaitingTasks('tools/alpha', '2026-01-01T10:11:00.000Z', { root: box.root })
+  assert.deepEqual(promoted.map(task => task.id), ['task-0003'], 'missing file does not stop the promotion')
+  assert.equal(promoted[0].file, join(box.root, 'pending', 'task-0003.json'), 'the task file is derived from the ledger root')
+  const after = JSON.parse(await readFile(stateFile, 'utf8'))
+  assert.ok(after.running.includes('task-0003'), 'the promoted task is in running')
+  assert.deepEqual(after.waiting, [])
+  const record = JSON.parse(await readFile(join(box.root, 'pending', 'task-0003.json'), 'utf8'))
+  assert.equal(record.state, 'queued-to-subspv', 'the derived file is patched')
+}
+
 async function testPromoteDefaultsToSpvStateDir() {
   const box = await sandbox()
   await withStateEnv(box, async () => {
@@ -527,6 +550,7 @@ try {
   await testWriteClaimComplete()
   await testSlotBudgetAndPromotion()
   await testDonePromotesWaiting()
+  await testPromotionMissingFileField()
   await testPromoteDefaultsToSpvStateDir()
   await testPromotionPicksOldestWaiting()
   await testCorruptStateReadsEmpty()
