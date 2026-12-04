@@ -23,8 +23,18 @@
  * 安装树里，`@deepseek-ai/dsh-tools` 这个 bare specifier 从本包位置解析不到，preset 会整个 mount 失败。
  * 用原始 JSON Schema 直接注册就没有任何 dsh 包依赖：参数校验由各 `execute` 自己做（校验文案本来也该写在这里）。
  */
-import { listDeployments, missingDeploymentError } from '../shared/deployments.js'
+import { randomUUID } from 'node:crypto'
+import { dirname, join } from 'node:path'
+
+import { deploymentSlug, listDeployments, missingDeploymentError } from '../shared/deployments.js'
+import { resolveLegacyStateDir } from '../shared/home.js'
+import { writeHookSpoolEvent } from '../shared/hooks.js'
 import { dirsOf } from '../shared/queue.js'
+import { findSpvProjectOfWorker } from '../shared/spv-projects.js'
+import { parseTask } from '../shared/subspv/schema.js'
+import { dispatchSubspvTask } from '../shared/subspv/tasks.js'
+import { statePathOf, subspvRootOf } from '../shared/subspv/state.js'
+import { writeSpvMessage } from '../shared/subspv/messages.js'
 import {
   checkPreset,
   checkProject,
@@ -39,7 +49,7 @@ import { createSpvMessage, resolveInboxRoot } from './inbox.js'
 import { startResultInjector } from './injector.js'
 import { ownDeployment } from './ownership.js'
 import { pendingTasks, unreadMessages } from './outbox.js'
-import { missingQueue, resolveRoot, resolveRoots } from './paths.js'
+import { missingQueue, resolveDeploymentEntry, resolveRoot, resolveRoots } from './paths.js'
 
 /** 读一条队列并整理成 status 的形状：pending 任务条目 + 未读消息条目。 */
 async function readQueueReport(dirs, thread) {
@@ -75,6 +85,25 @@ function preview(text, limit) {
 }
 
 /**
+ * The SPV project a `spv_dispatch_subspv` call belongs to.
+ *
+ * `root` is this SPV session's own queue dir (`<stateDir>/spv`), so its parent directory is the SPV
+ * project's state dir — the place the two-slot ledger has to live, because one SPV project owns
+ * several subspv deployments. The spv-projects registry, when it exists, gives the nicer project
+ * path for the hook payload; a missing or unreadable registry must not block dispatch, so the state
+ * dir is the fallback identity.
+ */
+function spvProjectOf(queueRoot, project) {
+  try {
+    const entry = findSpvProjectOfWorker(project)
+    if (entry !== undefined) return entry.root
+  } catch {
+    // The registry is optional for dispatch; the queue's own state dir still names the project.
+  }
+  return dirname(queueRoot)
+}
+
+/**
  * 三个工具的定义。派单按项目解析：`queueDir` 设置 > `$SPV_QUEUE_DIR` > 注册表中该项目 > 报错。
  * 挂载时不知道这次会话会派给哪个项目，所以 `spv_dispatch` 在调用时用 `config` 再解析一次。
  * `spv_status` 也按注册表现场解析，逐份部署分组汇报，`--project` 只报一份；注册表不存在（或本进程无法
@@ -86,8 +115,6 @@ function preview(text, limit) {
  * `getAgent()` 读它。会话没派过活之前是 undefined，注入器此时不会消费任何消息。
  */
 export function defineSpvTools(root, state, config = {}) {
-  void root
-
   return [
     {
       name: 'spv_dispatch',
@@ -182,6 +209,157 @@ export function defineSpvTools(root, state, config = {}) {
           if (error.code === 'ENOENT') throw missingQueue(targetRoot)
           throw error
         }
+      },
+    },
+    {
+      name: 'spv_dispatch_subspv',
+      description:
+        'Hand one task to a deployed subspv project. `project` must be a registered deployment (the same path ' +
+        '`spv_dispatch` uses for its queue); the call first lets actor `subspv:<project slug>` dispatch into that ' +
+        'deployment, then writes the task into `<stateDir>/subspv/pending/` and returns immediately. At most two ' +
+        'subspv tasks per SPV project are wakeable; a third is recorded as waiting for a slot (排队中：当前 2 个 ' +
+        'subspv 在跑) and is promoted when one of the first two reports. Nothing is written when the project or ' +
+        'the admission check fails.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['project', 'goal', 'acceptance'],
+        properties: {
+          project: { type: 'string', description: 'Registered deployment project path, e.g. "tools/demo".' },
+          goal: { type: 'string', description: 'What subspv should achieve (intent, not implementation steps).' },
+          acceptance: { type: 'string', description: 'How subspv and the operator judge the result.' },
+          thread: { type: 'string', description: 'Thread inside the subspv queue; defaults to "main".' },
+          allowMerge: { type: 'boolean', description: 'Whether subspv may merge its own PR; defaults to false.' },
+          timeoutMs: { type: 'integer', description: 'Task budget in ms; defaults to 24h.' },
+          preset: { type: 'string', description: 'dsh agent preset id for subspv (optional).' },
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['id', 'project', 'thread', 'queued', 'state'],
+          properties: {
+            id: { type: 'string' },
+            project: { type: 'string' },
+            thread: { type: 'string' },
+            queued: { type: 'boolean' },
+            state: { type: 'string' },
+            note: { type: 'string' },
+          },
+        },
+        render: (_args, value) => [{
+          type: 'text',
+          text: value.state === 'waiting-slot'
+            ? `Subspv task ${value.id} for "${value.project}" is recorded but waiting: ` +
+              '排队中：当前 2 个 subspv 在跑. It will be promoted when one of them reports; do not wait for it.'
+            : `Dispatched subspv task ${value.id} to "${value.project}" on thread "${value.thread}". ` +
+              'The result will arrive later by itself; do not wait for it.',
+        }],
+      },
+      async execute(args) {
+        const project = checkProject(args.project)
+        const entry = resolveDeploymentEntry(project)
+        const goal = checkTask(args.goal)
+        const acceptance = checkTask(args.acceptance)
+        const thread = checkThread(args.thread)
+        const preset = checkPreset(args.preset)
+        const target = await ensureDeploymentStarted(entry.queueDir)
+        // The subspv is a different actor in the same deployment: admit it before writing anything, so a
+        // policy miss cannot leave a task nobody is allowed to read.
+        const admitted = await ensureDispatchAllowed(target, {
+          id: `subspv:${deploymentSlug(project)}`,
+          name: 'subspv',
+        })
+        const queueRoot = subspvRootOf({ project, entry })
+        // The two-slot budget belongs to the SPV project, not to this deployment. `queueRoot` is
+        // this subspv project's queue; the ledger is the sibling `subspv/` directory under the SPV
+        // project's state dir, shared by every deployment the same SPV dispatches to. A production
+        // SPV session has no deployment identity (`root === undefined`), so fall back to the SPV
+        // state dir the CLI itself uses rather than letting the ledger drift per deployment.
+        const spvStateDir = root === undefined ? resolveLegacyStateDir(config) : dirname(root)
+        const spvQueueRoot = root ?? join(spvStateDir, 'spv')
+        const spvProject = spvProjectOf(spvQueueRoot, project)
+        const task = parseTask({
+          id: randomUUID(),
+          project,
+          thread,
+          goal,
+          acceptance,
+          allowMerge: args.allowMerge === true,
+          timeoutMs: args.timeoutMs,
+          createdAt: new Date().toISOString(),
+          requestedBy: 'spv',
+          preset,
+        })
+        const dispatched = await dispatchSubspvTask({
+          root: queueRoot,
+          spvProject,
+          task,
+          stateFile: statePathOf(join(spvStateDir, 'subspv')),
+        })
+        const summary = goal.length <= 200 ? goal : `${goal.slice(0, 197)}...`
+        writeHookSpoolEvent(
+          'spv.dispatchsubspv',
+          {
+            taskId: task.id,
+            project,
+            thread,
+            goal,
+            goalSummary: summary,
+            spvProject,
+            state: dispatched.slot,
+            at: task.createdAt,
+          },
+          { eventId: `dispatchsubspv:${task.id}` },
+        )
+        const note = dispatched.slot === 'waiting-slot' ? '排队中：当前 2 个 subspv 在跑' : admitted.note
+        return {
+          id: task.id,
+          project,
+          thread,
+          queued: true,
+          state: dispatched.slot,
+          ...(note === undefined ? {} : { note }),
+        }
+      },
+    },
+    {
+      name: 'spv_subspv_message',
+      description:
+        'Buffer one message for a deployed subspv. It is written into `<stateDir>/subspv/inbox/<n>.json` and ' +
+        'delivered in write order when subspv next wakes; an idle subspv does not lose it. Use this for context ' +
+        'or answers, not for new work (that is `spv_dispatch_subspv`).',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['project', 'body'],
+        properties: {
+          project: { type: 'string', description: 'Registered deployment project path.' },
+          body: { type: 'string', description: 'Message body (Markdown).' },
+          thread: { type: 'string', description: 'Thread inside the subspv queue; defaults to "main".' },
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['id', 'project', 'thread', 'buffered'],
+          properties: {
+            id: { type: 'string' },
+            project: { type: 'string' },
+            thread: { type: 'string' },
+            buffered: { type: 'boolean' },
+          },
+        },
+        render: (_args, value) => [{ type: 'text', text: `Buffered message ${value.id} for subspv "${value.project}".` }],
+      },
+      async execute(args) {
+        const project = checkProject(args.project)
+        const entry = resolveDeploymentEntry(project)
+        const root = subspvRootOf({ project, entry })
+        const message = await writeSpvMessage(root, { body: args.body, thread: args.thread })
+        return { id: message.id, project, thread: message.thread, buffered: true }
       },
     },
     {
@@ -397,7 +575,8 @@ export function defineSpvTools(root, state, config = {}) {
  * 空转；它本身没有超时，插件挂着就一直等。
  */
 export function apply(ctx, config = {}) {
-  // 没有部署上下文不能挡住整个会话挂载：工具本身会在调用时报出指路错误，状态工具会把它显示成 problem。
+  // 没有部署上下文不能挡住整个会话挂载：spv_dispatch_subspv 会退到 CLI 的 SPV state dir；
+  // spv_dispatch/spv_status 会在调用时报出指路错误，状态工具会把它显示成 problem。
   let root
   try {
     root = resolveRoot(config)
@@ -410,7 +589,16 @@ export function apply(ctx, config = {}) {
     () =>
       startResultInjector({
         queuesOf: () =>
-          resolveRoots(config).map(entry => ({ project: entry.project, root: entry.root })),
+          resolveRoots(config).flatMap(entry => [
+            { project: entry.project, root: entry.root },
+            // Each deployment's subspv outbox is a second result stream for the SPV session: questions and
+            // reports arrive there, with the same dedup identity (root + filename + thread). The injector
+            // takes `dirs`, so `root` stays the subspv queue root rather than its outbox.
+            (() => {
+              const root = join(dirname(entry.root), 'subspv')
+              return { project: entry.project, root, dirs: dirsOf(root) }
+            })(),
+          ]),
         getAgent: () => state.agent,
         // 与 `injectBrief`（src/spv/cron-plugin.js）同样的消息形状：`followup` 排到下一轮，不打断当前回合。
         inject: (agent, text, message) => {

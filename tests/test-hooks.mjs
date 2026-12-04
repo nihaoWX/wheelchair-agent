@@ -3,7 +3,7 @@
  * tests/test-hooks.mjs：插口（hook）引擎的离线证据。
  *
  * 覆盖（对应 `ARCHITECTURE/hooks.md` 的每一条承诺）：
- *   - 事件表：9 个事件、8 个内建行、七个 `builtin:*` id 逐字存在、`builtin:prepare` 是指针、
+ *   - 事件表：11 个事件、9 个内建行、七个 `builtin:*` id 逐字存在、`builtin:prepare` 是指针、
  *     内建行全部 `cancellable: false`，且没有 `ticket.ended`；
  *   - 执行契约：stdin 是事件负载的 JSON、`WCA_*` 环境变量、`ticket.*` 的 cwd 用 workspace / 其它事件用
  *     opts.cwd；顺序执行；exit 1 / 超时 / 输出洪水都只记录、不抛、不影响下一个 hook；
@@ -209,7 +209,7 @@ async function testTableView() {
   assert.equal(model.timeoutCap, 300000)
   assert.deepEqual(model.items, [])
   assert.deepEqual(model.labels, {})
-  assert.equal(model.events.length, 9, 'the table has the nine contract events')
+  assert.equal(model.events.length, 11, 'the table has the eleven contract events')
   assert.deepEqual(
     model.events.map(entry => entry.id),
     [
@@ -221,6 +221,8 @@ async function testTableView() {
       'inbox.issue',
       'inbox.merged',
       'spv.dispatch',
+      'spv.dispatchsubspv',
+      'subspv.dispatch',
       'cron.spv_cron',
     ],
   )
@@ -239,6 +241,8 @@ async function testTableView() {
     'inbox.issue': { cancellable: false, rows: ['builtin:prIssue', 'builtin:spvObjection'] },
     'inbox.merged': { cancellable: false, rows: ['builtin:mergePull', 'builtin:coldInstallNotice'] },
     'spv.dispatch': { cancellable: true, rows: [] },
+    'spv.dispatchsubspv': { cancellable: true, rows: [] },
+    'subspv.dispatch': { cancellable: true, rows: [] },
     'cron.spv_cron': { cancellable: true, rows: [] },
   }
   for (const [eventId, expected] of Object.entries(contract)) {

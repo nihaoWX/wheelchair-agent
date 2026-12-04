@@ -4,6 +4,7 @@
  * 两种信件（`item.kind`）：
  *   pr           一个 GitHub PR；watcher 轮询 `gh pr list` 写入
  *   spv_message  一次 SPV 在无人看管时自己做出的决定；CLI 的 `inbox add` 或 `spv_notify` 工具写入
+ *   subspv_message  一条来自 subspv 的消息（提问超时自决、由 subspv 合并的分支/PR 等）
  *
  * 这是收件箱的**唯一**实现。CLI（`wheelchair-agent inbox ...`）与 dsh 的 webui 插件都 import 它：
  * webui 的 host 半身 import 的是 `install.sh` 从本文件复制进 profile 的副本（`lib/core/inbox.js`），
@@ -73,7 +74,7 @@ function queryOf(req) {
 function filterItems(items, { kind, repo, since, until }) {
   const wantedKind = String(kind ?? '').trim()
   if (wantedKind !== '' && wantedKind !== 'all' && !KINDS.has(wantedKind)) {
-    throw invalid(`kind must be "pr", "spv_message" or "all", got ${JSON.stringify(kind)}.`)
+    throw invalid(`kind must be "pr", "spv_message", "subspv_message" or "all", got ${JSON.stringify(kind)}.`)
   }
   const wantedRepo = String(repo ?? '').trim()
   const from = String(since ?? '').trim()

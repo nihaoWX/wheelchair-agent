@@ -18,7 +18,7 @@ const REVIEW_LIMIT = 5000
 const TITLE_LIMIT = 500
 const MESSAGE_BODY_LIMIT = 20000
 /** 两种 item 的 `kind`；旧磁盘记录没有这个字段，读取时按 `pr` 处理。 */
-const KINDS = new Set(['pr', 'spv_message'])
+const KINDS = new Set(['pr', 'spv_message', 'subspv_message'])
 /** item 文件名：轮询器生成的 `<owner>-<name>-<number>`、`spv-…` 与 POST 传来的 id 共用同一套约束。 */
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/
 
@@ -58,7 +58,7 @@ function checkItemId(id) {
 
 /** item 的种类；旧记录没有 `kind`，一律按 `pr` 处理，升级磁盘记录不是读取的前提。 */
 function kindOf(item) {
-  return item?.kind === 'spv_message' ? 'spv_message' : 'pr'
+  return item?.kind === 'spv_message' || item?.kind === 'subspv_message' ? item.kind : 'pr'
 }
 
 /**

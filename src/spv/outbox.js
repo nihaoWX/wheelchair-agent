@@ -12,7 +12,7 @@ import { mkdir, readFile, readdir, rename, stat } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 
 /** 算作"结果"的消息种类。 */
-export const RESULT_KINDS = new Set(['reply', 'notice', 'review'])
+export const RESULT_KINDS = new Set(['reply', 'notice', 'review', 'question', 'report'])
 
 /** outbox 里尚未消费的消息文件，最旧的在前；临时文件与子目录跳过。 */
 async function messageFiles(dirs) {

@@ -291,6 +291,66 @@ export const EVENTS = [
     },
   },
   {
+    id: 'spv.dispatchsubspv',
+    title: 'SPV 派给 subspv',
+    explanation:
+      'SPV 调用 `spv_dispatch_subspv` 把一个任务派给某个部署的 subspv 项目。它和 `spv.dispatch` 是两条链：' +
+      '`spv.dispatch` 把活交给 SPV 自己的会话，这个事件把活交给 subspv。此时任务文件已写进该部署的 ' +
+      '`<stateDir>/subspv/pending/`，subspv 还没收到任何东西。这个事件没有内建行，全部是操作者自己的脚本。',
+    when: '`spv_dispatch_subspv` 写入 subspv 任务文件之后、返回之前。',
+    repeatable: true,
+    repeatNote: '每次派给 subspv 一次；任务 id 不同即新 occurrence。',
+    cancellable: true,
+    payload: fields({
+      taskId: 'subspv 任务 id；也是 `WCA_EVENT_ID` 的来源。',
+      project: '部署的 subspv 项目路径，例如 tools/demo。',
+      thread: '任务所在 thread。',
+      goal: '任务目标（完整正文）；超过 200 个字符时截断成摘要。',
+      goalSummary: '任务目标的摘要（≤200 字符）。',
+      spvProject: '派活的 SPV 项目根目录（2 个槽位从这个 SPV 项目的状态目录计）。',
+      state: '排队状态：queued-to-subspv 或 waiting-slot。',
+      at: '任务写入时间（ISO 8601）。',
+    }),
+    builtin: [],
+    sample: {
+      taskId: 'subspv-task-0123abcd',
+      project: 'tools/demo',
+      thread: 'demo-0123abcd',
+      goal: '把安装步骤补全，验收标准是 README 里的命令能直接跑通。',
+      goalSummary: '把安装步骤补全，验收标准是 README 里的命令能直接跑通。',
+      spvProject: '/home/you/bioagentforge',
+      state: 'queued-to-subspv',
+      at: SAMPLE_AT,
+    },
+  },
+  {
+    id: 'subspv.dispatch',
+    title: 'subspv 派活',
+    explanation:
+      'subspv 调用 `subspv_dispatch` 把活交给它下面的 orchestrator。此时任务已经写进 subspv 自己的队列，' +
+      'orchestrator 还没收到。这个事件没有内建行，全部是操作者自己的脚本。',
+    when: 'subspv 调用 `subspv_dispatch` 之后、orchestrator 收到之前。',
+    repeatable: true,
+    repeatNote: '每次派活一次。',
+    cancellable: true,
+    payload: fields({
+      taskId: '任务 id。',
+      thread: '任务所在 thread。',
+      project: '项目路径，例如 tools/demo。',
+      text: '任务正文。',
+      preset: 'dsh agent preset id（可选）。',
+      at: '任务写入时间（ISO 8601）。',
+    }),
+    builtin: [],
+    sample: {
+      taskId: 'subspv-task-0123abcd',
+      thread: 'demo-0123abcd',
+      project: 'tools/demo',
+      text: '按验收标准补全 README。',
+      at: SAMPLE_AT,
+    },
+  },
+  {
     id: 'cron.spv_cron',
     title: 'SPV 轮询到点',
     explanation:

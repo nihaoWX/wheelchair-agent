@@ -75,19 +75,24 @@ export function formatResult(message, { read, settings } = {}) {
   const limit = bodyLimitOf(snapshot)
   const thread = threadOf(message)
   const ticket = message.ticketId ? ` (ticket ${message.ticketId})` : ''
-  let body = String(message.text ?? '').trim()
+  let body = String(message.text ?? message.body ?? '').trim()
   // 按 Unicode 码点计数再截断：`slice` 按 UTF-16 码元切，正好落在 emoji 的代理对中间会留下孤立代理项。
   const chars = Array.from(body)
   if (chars.length > limit) {
     const where = read === undefined ? '' : `; full message: ${read}`
     body = `${chars.slice(0, limit).join('')}\n[truncated after ${limit} characters${where}]`
   }
+  let shown = body === '' ? '(empty message)' : body
+  // A subspv question is not just text: it carries the 1h deadline after which subspv decides by itself.
+  if (message.kind === 'question' && message.deadlineAt !== undefined) {
+    shown += `\n[question deadline: ${String(message.deadlineAt)}]`
+  }
   const template = snapshot?.templates?.injection?.text ?? defaultSettings().templates.injection.text
   return renderTemplate('injection', template, {
     kind: String(message.kind),
     thread,
     ticket,
-    body: body === '' ? '(empty message)' : body,
+    body: shown,
   })
 }
 

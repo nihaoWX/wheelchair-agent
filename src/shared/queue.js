@@ -91,6 +91,18 @@ function queueOp(request) {
   return runCore(['queue-op'], JSON.stringify(request))
 }
 
+/**
+ * One raw `queue-op` request, for the `subspv` primitives that live outside this module.
+ *
+ * The Rust binary owns every move, allocation and JSON rewrite; keeping the single `runCore` call
+ * site here means a new queue operation still crosses the same boundary (and the guard in
+ * `tests/test-guards.mjs` keeps it that way). Callers pass the kebab-case `op` documented in
+ * `crates/wca-core/src/queue.rs`.
+ */
+export function subspvQueueOp(request) {
+  return queueOp(request)
+}
+
 /** The four directories of one queue root. */
 export function dirsOf(root) {
   return queueOp({ op: 'layout', root })
