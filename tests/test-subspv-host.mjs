@@ -267,7 +267,10 @@ async function testWatchCreatesOnce() {
     check('a second prompt reuses the session', calls.create === 1 && calls.prompt.length === 2, JSON.stringify(calls))
     const ledger = JSON.parse(await readFile(join(stateDir, 'state.json'), 'utf8'))
     check('the ledger records the session id', ledger.session?.id === id, JSON.stringify(ledger))
-    check('mounting registers one effect', effects.length === 1 && /subspv-watch/.test(effects[0]), JSON.stringify(effects))
+    // The session warm-up is a plain promise, not an effect: `ctx.effect` on a fiber that is still
+    // loading fails with "cannot create effect on inactive context". `apply` therefore registers no
+    // effect at all, and every later action reuses the resolved session.
+    check('mounting registers no effect', effects.length === 0, JSON.stringify(effects))
   } finally {
     await rm(box.base, { recursive: true, force: true })
   }

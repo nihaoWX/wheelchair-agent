@@ -389,7 +389,7 @@ async function testToolDispatchAndWaitingNote() {
     await withStateEnv(box, async () => {
       // Production SPV sessions have no deployment identity: `apply()` leaves root undefined. The
       // dispatch must still put the shared ledger under the SPV state dir, not under a deployment.
-      const tools = defineSpvTools(undefined, {}, { stateDir: box.state })
+      const tools = defineSpvTools(undefined, {}, { stateDir: box.state, startSubspvHost: async () => ({ started: false }) })
       const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
       assert.ok(dispatch)
       const sent = []
@@ -440,13 +440,63 @@ async function testDispatchWritesNoFileWhenAdmissionFails() {
     await withStateEnv(box, async () => {
       // Production SPV sessions have no deployment identity: `apply()` leaves root undefined. The
       // dispatch must still put the shared ledger under the SPV state dir, not under a deployment.
-      const tools = defineSpvTools(undefined, {}, { stateDir: box.state })
+      const tools = defineSpvTools(undefined, {}, { stateDir: box.state, startSubspvHost: async () => ({ started: false }) })
       const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
       await assert.rejects(
         () => dispatch.execute({ project: 'tools/alpha', goal: 'do it', acceptance: 'done' }, {}),
         error => /could not let "subspv:alpha" dispatch into tools\/alpha/.test(error.message) && /Nothing was queued/.test(error.message),
       )
       assert.deepEqual(await pendingNames(box.root), [], 'no task file when admission fails')
+    })
+  } finally {
+    await p.close()
+  }
+}
+
+async function testDispatchStartsHostBeforeWritingTask() {
+  const box = await sandbox()
+  const p = await panel()
+  try {
+    const added = await cli(box, ['deployment', 'add', 'tools/alpha', '--repo', 'nihaoWX/alpha', '--state-dir', box.state, '--queue-dir', box.queue, '--port', String(p.port)])
+    assert.equal(added.status, 0, added.stderr)
+    await withStateEnv(box, async () => {
+      const calls = []
+      const tools = defineSpvTools(undefined, {}, {
+        stateDir: box.state,
+        startSubspvHost: async project => {
+          calls.push({ project, pending: (await pendingNames(box.root)).length })
+          return { project, started: true }
+        },
+      })
+      const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
+      await dispatch.execute({ project: 'tools/alpha', goal: 'do it', acceptance: 'done' }, {})
+      assert.deepEqual(calls, [{ project: 'tools/alpha', pending: 0 }], 'the host starts before any task file exists')
+      assert.equal((await pendingNames(box.root)).length, 1, 'the task is written after the start')
+    })
+  } finally {
+    await p.close()
+  }
+}
+
+async function testDispatchWritesNoFileWhenHostStartFails() {
+  const box = await sandbox()
+  const p = await panel()
+  try {
+    const added = await cli(box, ['deployment', 'add', 'tools/alpha', '--repo', 'nihaoWX/alpha', '--state-dir', box.state, '--queue-dir', box.queue, '--port', String(p.port)])
+    assert.equal(added.status, 0, added.stderr)
+    await withStateEnv(box, async () => {
+      const tools = defineSpvTools(undefined, {}, {
+        stateDir: box.state,
+        startSubspvHost: async () => {
+          throw new Error('could not start the subspv host for "tools/alpha": nope. Nothing was queued.')
+        },
+      })
+      const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
+      await assert.rejects(
+        () => dispatch.execute({ project: 'tools/alpha', goal: 'do it', acceptance: 'done' }, {}),
+        /could not start the subspv host/,
+      )
+      assert.deepEqual(await pendingNames(box.root), [], 'no task file when the host cannot start')
     })
   } finally {
     await p.close()
@@ -508,7 +558,7 @@ async function testToolSharesSlotBudgetAcrossDeployments() {
     await withStateEnv(box, async () => {
       // Production SPV sessions have no deployment identity: `apply()` leaves root undefined. The
       // dispatch must still put the shared ledger under the SPV state dir, not under a deployment.
-      const tools = defineSpvTools(undefined, {}, { stateDir: box.state })
+      const tools = defineSpvTools(undefined, {}, { stateDir: box.state, startSubspvHost: async () => ({ started: false }) })
       const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
       const sent = []
       for (const project of ['tools/alpha', 'tools/beta', 'tools/alpha']) {
@@ -563,6 +613,8 @@ try {
   await testToolSharesSlotBudgetAcrossDeployments()
   await testDispatchWritesNoFileWhenProjectResolutionFails()
   await testDispatchWritesNoFileWhenAdmissionFails()
+  await testDispatchStartsHostBeforeWritingTask()
+  await testDispatchWritesNoFileWhenHostStartFails()
   await testSubspvMessageBuffersThroughTool()
   await testNotifyWritesUserInbox()
   process.stdout.write('ok\n')

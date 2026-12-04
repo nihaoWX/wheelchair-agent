@@ -19,6 +19,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
+import { PROJECT_PATTERN, projectPathOf } from '../shared/deployments.js'
 import { readState, statePathOf, withStateLock, writeState } from '../shared/subspv/state.js'
 
 /** Plugin name used by the profile's plugin row. */
@@ -122,7 +123,11 @@ function createBindings({ controller, project, stateFile, logger }) {
   let sessionId = null
 
   const listItems = async () => {
-    const value = await controller.list({}, undefined)
+    // `list`/`prompt` are Remote methods: their last argument is a required `AbortSignal`, not an
+    // optional one. Passing `undefined` fails inside the controller with
+    // "Cannot read properties of undefined (reading 'throwIfAborted')" — which is exactly what the first
+    // real end-to-end run reported, so every call below owns a signal with a session-lifetime abort.
+    const value = await controller.list({}, controller.signal ?? new AbortController().signal)
     return Array.isArray(value?.items) ? value.items : []
   }
 
@@ -180,27 +185,35 @@ function createBindings({ controller, project, stateFile, logger }) {
     return ready
   }
 
-  const prompt = async text => {
+  const prompt = async (text, signal) => {
     const id = await resolve()
-    await controller.prompt(promptRequest({ sessionId: id, text }), undefined)
+    // A prompt that fails must not leave the caller thinking the turn started: the signal is required by
+    // the controller and is also the only way the host can cancel a probe.
+    await controller.prompt(promptRequest({ sessionId: id, text }), signal ?? new AbortController().signal)
     return id
   }
 
   /** Collect the assistant text of one turn: prompt, then read `follow` until the turn ends or times out. */
   const ask = async (text, { timeoutMs = 120_000 } = {}) => {
-    const id = await prompt(text)
+    // One controller for the whole turn: both the submission and the follow stream must be cancellable
+    // together, otherwise a timed-out ask still leaves a prompt queued in the session.
     const abort = new AbortController()
+    const id = await prompt(text, abort.signal)
     const timer = setTimeout(() => abort.abort(), timeoutMs)
     timer.unref?.()
     const frames = []
+    // `follow` starts with a snapshot that REPLAYS history, so a naive "break on any assistant message"
+    // ends on the previous turn and reports an empty answer. Only a turn that started after this prompt
+    // counts: the snapshot is skipped entirely, and the wait ends on `turn/end`.
     try {
       for await (const frame of controller.follow(
         { address: { kind: 'session', sessionId: id }, assistantStream: true },
         abort.signal,
       )) {
+        if (frame?.type === 'snapshot') continue
+        if (frame?.type !== 'event') continue
         frames.push(frame)
-        // A durable assistant message for this turn closes the wait; `follow` never ends by itself.
-        if (frame?.type === 'event' && frame.event?.type === 'assistant/message') break
+        if (frame.event?.type === 'turn/end') break
       }
     } catch (error) {
       if (!abort.signal.aborted) throw error
@@ -225,6 +238,26 @@ function createBindings({ controller, project, stateFile, logger }) {
 }
 
 /**
+ * The absolute checkout a subspv project name points at.
+ *
+ * A name (`tools/alpha`) resolves through the deployment registry, which is what `spv_dispatch_subspv`
+ * writes into the task. An absolute path is used as-is, so a hand-started host can point at a checkout the
+ * registry does not know (tests, a temporary clone). A relative path is a mistake worth reporting.
+ */
+export function projectCheckout(project, { env = process.env } = {}) {
+  const wanted = String(project ?? '').trim()
+  if (wanted === '') throw new Error('a subspv host needs a project')
+  if (wanted.startsWith('/')) return wanted
+  if (!PROJECT_PATTERN.test(wanted)) {
+    throw new Error(
+      `subspv project ${JSON.stringify(wanted)} is neither an absolute checkout nor a "tools/<name>" / ` +
+        '"research/<name>" project name; the host cannot bind a session to it',
+    )
+  }
+  return projectPathOf(wanted, { env })
+}
+
+/**
  * Mount the plugin. The config comes from the profile row, which the per-project overlay fills from
  * `WHEELCHAIR_SUBSPV_PROJECT` / `WHEELCHAIR_SUBSPV_STATE_DIR`; nothing here guesses a path.
  */
@@ -238,27 +271,33 @@ export function apply(ctx, config = {}) {
         '`project` config in the wca-subspv overlay',
     )
   }
+  // `WHEELCHAIR_SUBSPV_PROJECT` carries the project NAME (`tools/alpha`) because that is the identity the
+  // queue, the overlay and `spv_dispatch_subspv` all use. The session controller needs an absolute checkout
+  // path instead (`create({cwd})` refuses a name), so resolve the registered deployment's checkout here.
+  const checkout = projectCheckout(project)
   // The ledger is batch 2's `<stateDir>/subspv/state.json`: the host passes that directory (its
   // `paths.subspvRoot`). The last-resort fallback keeps a hand-started profile usable by putting the
   // same file beside the project, never inside it.
-  const root = stateDir === '' ? join(dirname(project), 'subspv') : stateDir
+  const root = stateDir === '' ? join(dirname(checkout), 'subspv') : stateDir
   const stateFile = statePathOf(root)
-  const bindings = createBindings({ controller: ctx.sessionController, project, stateFile, logger: ctx.logger })
-  // Start resolving at mount time, not at the first prompt: a host that cannot create its session must
-  // say so in its log while it boots, not on the first task 3b delivers.
-  ctx.effect(() => {
-    bindings.resolve().catch(error => {
+  const bindings = createBindings({ controller: ctx.sessionController, project: checkout, stateFile, logger: ctx.logger })
+  // Warm the session up at mount time, but WITHOUT an effect: `ctx.effect` on the plugin's own fiber while
+  // it is still loading fails with "cannot create effect on inactive context". Resolution is idempotent and
+  // cached in `ready`, so a failed warm-up simply retries on the first real prompt.
+  void Promise.resolve()
+    .then(() => bindings.resolve())
+    .catch(error => {
       try {
         ctx.logger?.warn?.(`[subspv-watch] could not bind the session for ${project}: ${error?.message ?? error}`)
       } catch {
         // logging is best-effort
       }
     })
-  }, 'subspv-watch session')
   // The in-process prompt entry batch 3b calls. It is deliberately not a tool: the model must not be able
   // to talk to a subspv session, and the queue consumer already runs in this process.
   ctx.provide('subspvWatch', {
     project,
+    checkout,
     prompt: text => bindings.prompt(String(text)),
     ask: (text, options) => bindings.ask(String(text), options),
     sessionId: () => bindings.sessionId,
