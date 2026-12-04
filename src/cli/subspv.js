@@ -209,7 +209,7 @@ async function commandSubspv(argv) {
   const env = {
     ...process.env,
     [subspvHost.SUBSPV_ENV.project]: project,
-    [subspvHost.SUBSPV_ENV.stateDir]: paths.projectDataRoot,
+    [subspvHost.SUBSPV_ENV.stateDir]: paths.subspvRoot,
   }
   if (parsed.foreground === true) {
     const spvHost = await load('src', 'spv', 'spv-host.js')

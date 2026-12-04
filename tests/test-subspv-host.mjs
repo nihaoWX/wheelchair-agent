@@ -252,7 +252,7 @@ async function testAssistantTexts() {
 async function testWatchCreatesOnce() {
   const box = await sandbox()
   try {
-    const stateDir = join(box.data, 'state', 'subspv', 'alpha')
+    const stateDir = join(box.dsh, 'state', 'superagent', 'subspv')
     const { controller, calls } = fakeController({ items: [], created: 'session-1' })
     const { ctx, provided, effects } = fakeCtx(controller)
     // `apply` also kicks off resolution through `ctx.effect`; the fake runs it synchronously, so the
@@ -276,7 +276,7 @@ async function testWatchCreatesOnce() {
 async function testWatchAdoptsRecorded() {
   const box = await sandbox()
   try {
-    const stateDir = join(box.data, 'state', 'subspv', 'alpha')
+    const stateDir = join(box.dsh, 'state', 'superagent', 'subspv')
     await mkdir(stateDir, { recursive: true })
     await writeFile(join(stateDir, 'state.json'), `${JSON.stringify({ spvProject: 'tools/alpha', running: ['old'], session: { id: 'adopted' } }, null, 2)}\n`)
     const { controller, calls } = fakeController({
@@ -297,7 +297,7 @@ async function testWatchAdoptsRecorded() {
 async function testWatchAdoptsNewest() {
   const box = await sandbox()
   try {
-    const stateDir = join(box.data, 'state', 'subspv', 'alpha')
+    const stateDir = join(box.dsh, 'state', 'superagent', 'subspv')
     await mkdir(stateDir, { recursive: true })
     await writeFile(join(stateDir, 'state.json'), `${JSON.stringify({ session: { id: 'deleted' } })}\n`)
     const { controller, calls } = fakeController({
@@ -331,7 +331,7 @@ async function testWatchNeedsProject() {
 async function testWatchAsk() {
   const box = await sandbox()
   try {
-    const stateDir = join(box.data, 'state', 'subspv', 'alpha')
+    const stateDir = join(box.dsh, 'state', 'superagent', 'subspv')
     const { controller, calls } = fakeController({ items: [], created: 'session-ask' })
     const { ctx, provided } = fakeCtx(controller)
     writch.apply(ctx, { project: box.project, stateDir })
@@ -350,7 +350,11 @@ async function testPaths() {
   try {
     const env = envFor(box)
     const paths = host.subspvPaths('tools/alpha', { env, dshHome: box.dsh })
-    check('the ledger lives under the data root by slug', paths.statePath === join(box.data, 'state', 'subspv', 'alpha', 'state.json'), paths.statePath)
+    check(
+      'the ledger is batch 2\'s SPV-wide subspv dir',
+      paths.statePath === join(box.dsh, 'state', 'superagent', 'subspv', 'state.json'),
+      paths.statePath,
+    )
     check('the overlay lives beside the other deployment overlays', paths.overlay === join(box.data, 'deployments', 'subspv-alpha.yml'), paths.overlay)
     check('the tmux session carries the slug', paths.session === 'wca-subspv-alpha', paths.session)
     check('the log lives in the dsh artifacts dir', paths.log === join(box.dsh, '.artifacts', 'wca-subspv-alpha.log'), paths.log)

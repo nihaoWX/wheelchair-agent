@@ -22,7 +22,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-import { dataPaths } from '../shared/home.js'
+import { dataPaths, resolveLegacyStateDir } from '../shared/home.js'
 import { deploymentSlug, listDeployments } from '../shared/deployments.js'
 
 /** The profile that bundles `dsh-web-app` (session controller) plus `wheelchair-agent/subspv-watch`. */
@@ -52,19 +52,23 @@ export function subspvSessionName(project) {
  * Every path one subspv host owns. They all live under the data root, never under a deployment:
  * a subspv belongs to the SPV project, so its state survives a deployment being re-registered.
  *
- * `state.json` is the same ledger batch 2 writes (`<stateDir>/subspv/state.json`); the session id is an
- * extra field the host records so a restart resumes the same conversation.
+ * `statePath` is the ledger batch 2 already writes (`<stateDir>/subspv/state.json`, the sibling of the
+ * SPV queue's `spv/`); the host adds the `session` field to it so a restart resumes the same
+ * conversation, and `spv_dispatch_subspv` keeps writing its slots into the same file.
  */
 export function subspvPaths(project, { env = process.env, home, stateDir, dshHome } = {}) {
   const slug = deploymentSlug(project)
   if (slug === '') throw new Error(`cannot derive subspv paths from project ${JSON.stringify(project)}`)
   const root = dataPaths({ env, home, stateDir }).root
-  const projectDataRoot = join(root, 'state', 'subspv', slug)
+  // The ledger directory is batch 2's: `<stateDir>/subspv`, one per SPV project, next to `spv/`. Its
+  // parent is also where the deployment registry lives, which is how `resolveSubspvProject` finds the
+  // project's deployment entry.
+  const subspvRoot = join(resolveLegacyStateDir({ env, stateDir }), 'subspv')
   const dsh = String(dshHome ?? '').trim() || String(env.DSH_HOME ?? '').trim() || join(env.HOME || homedir(), '.dsh')
   return {
     root,
-    projectDataRoot,
-    statePath: join(projectDataRoot, 'state.json'),
+    subspvRoot,
+    statePath: join(subspvRoot, 'state.json'),
     overlay: join(root, 'deployments', `subspv-${slug}.yml`),
     log: join(dsh, '.artifacts', `${subspvSessionName(project)}.log`),
     session: `${SUBSPV_SESSION_PREFIX}-${slug}`,
@@ -114,7 +118,7 @@ export function renderSubspvOverlay(project) {
   config:
     project: !!js process.env.${SUBSPV_ENV.project}
     stateDir: !!js process.env.${SUBSPV_ENV.stateDir}
-# ${project} (slug ${slug}) keeps its ledger and session under <data root>/state/subspv/${slug}/.
+# ${project} (slug ${slug}) keeps its ledger and session in the SPV project's subspv dir (state.json).
 `
 }
 
@@ -199,7 +203,7 @@ export function subspvHostState({
   const pid = listenerPid(port)
   const log = tokenUrlOf(paths?.log)
   const status = probe(port)
-  const base = { project, port, path: paths?.projectDataRoot ?? null, sessionId, log }
+  const base = { project, port, path: paths?.statePath ?? null, sessionId, log }
   if (log === null && pid === null && status === null) return { ...base, state: 'free' }
   if (log === null) return { ...base, state: 'occupied', pid }
   if (pid !== null) {

@@ -238,8 +238,9 @@ export function apply(ctx, config = {}) {
         '`project` config in the wca-subspv overlay',
     )
   }
-  // The ledger is `<data dir>/state.json`; a caller that hands over a path ending in `subspv` (the batch-2
-  // root) gets the same file, so both shapes name one ledger.
+  // The ledger is batch 2's `<stateDir>/subspv/state.json`: the host passes that directory (its
+  // `paths.subspvRoot`). The last-resort fallback keeps a hand-started profile usable by putting the
+  // same file beside the project, never inside it.
   const root = stateDir === '' ? join(dirname(project), 'subspv') : stateDir
   const stateFile = statePathOf(root)
   const bindings = createBindings({ controller: ctx.sessionController, project, stateFile, logger: ctx.logger })
