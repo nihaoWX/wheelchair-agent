@@ -15,20 +15,22 @@
   `tests/test-guards.mjs` 把模块体量、单一真源、生成物、安装拷贝表与文档体量变成 CI 守卫。
 - **记忆**：自托管 Hindsight（docker `127.0.0.1:8888`）只给 spv 与 worker 挂——靠 `optInPaths` 划界，
   orchestrator 与面板天然在外（`docs/setup/hindsight.md`，`#95`）。
+- **4 种 agent**：spv / **subspv**（自建、一项目一个会话、完全权限、只能被 `spv_dispatch_subspv` 唤醒，
+  `question`(1h 超时)/`report` 两级消息，自己审查合并 PR）/ orchestrator（superagent 原生，薄）/ worker。
+  仓库改称 **subspv 项目**（`#99`）；内部键 `workers` 与 `--orchestrator` 别名保留。
 
 # Completed
 
-- `#97` 收件箱列表/卡片对齐原版：按天分组 + 104px 日期栏、四个状态段带计数 + Refresh、类型/仓库/时间
-  三类**服务端**过滤（含自定义区间）、`+N −M K files`、描述折叠并渲染 Markdown（零依赖、原始 HTML 转义、
-  只允许 http(s) 链接）（`b8081b4`）
-- `#96` `profiles` 把手工装的第三方插件当"用户的东西"而不是漂移：`check` 只在**模板行缺失/乱序**时报 problem，
-  多出来的报 `note: … keeps N extra bundle(s) added by hand`（退出码不变）；`sync` 写回模板行 + extras，
-  并保留用户加的 `package.json` 字段（`7aa92ad`）
+- `#99` 用户可见文案里"orchestrator 项目"→"subspv 项目"（CLI/`install.sh --check`/Rust 面板中英文、
+  `describe()` 打 `subspvProjects=`），内部命名与 `--orchestrator`/`--worker` 别名不动（`dc45246`）
+- `#97` 收件箱列表/卡片对齐原版：按天分组 + 104px 日期栏、四段计数 + Refresh、类型/仓库/时间**服务端**过滤、
+  `+N −M K files`、描述折叠并渲染 Markdown（零依赖、HTML 转义、只放行 http(s)）（`b8081b4`）
+- `#96` `profiles` 把手工装的第三方插件当"用户的东西"：`check` 只在模板行缺失/乱序时报 problem，多出来的报
+  `note: … keeps N extra bundle(s) added by hand`；`sync` 写回模板行 + extras 并保留用户加的字段（`7aa92ad`）
 - `#95` 自托管 Hindsight：`install-hindsight.sh` + `docs/setup/hindsight.md`——镜像钉 `1.3.0`+digest、
   `.env` 600、插件只进 `wca`/`wca-spv-tui`、`coding-agent.json` 由部署注册表推导并带反向闸（`b271534`）
-- `#94` 面板外壳回落原版：`head → nav` 顺序（tab 不再贴顶）、`data-wca-style` 从 `webui.style` 读、iframe 补
-  `allow-popups`（外链能开）、项目页三端点并发（`/state` + `/overview` + `/tickets?state=working`）并列出在跑工单、
-  文案进 `copy.rs` 的 zh/en 字典 + `?lang=`（`51c7670`）
+- `#94` 面板外壳回落原版：`head → nav` 顺序、`data-wca-style` 从 `webui.style` 读、iframe 补
+  `allow-popups`、项目页三端点并发并在跑工单、文案进 `copy.rs` + `?lang=`（`51c7670`）
 - `#93` Rust 面板入装 + 旧前端退休：panel 与 core 同目录、一份 `core-stamp.json` 管两个二进制、`install-stamp`
   五项、`--check` 按内容比对；`webui/src/`、生成链、`css_drift`、G3/G4 全删，只剩 103 行 `client.js` +
   265 行 `index.js`（+322/−15,392）（`44d1cf3`）
@@ -49,17 +51,9 @@
 - `#75` `wca-tui` 更名 `wca-spv-tui`（`fd195dd`）
 - `#74` profile 拆成 `wca` / `wca-tui` 两种交互形状（`c6c71b4`）
 - `#73` worker 项目统一称 orchestrator 项目（`4abd36b`）
-- `#66`/`#65`/`#64`/`#63`/`#62` 项目路径归属、面板 profile 改名、派单前 admission、面板镜像、`--all` 含面板
-  （`5430d0f`/`cd5012b`/`be60fcd`/`10d28c3`/`ddb97d0`）
-- `#61`/`#60`/`#59` 暂停部署拒绝派单、拒绝通知、按需起后端（`80b480b`/`00df1a0`/`7c45916`）
-- `#58` 面板改为独立 dsh 实例（`aabe316`）
-- `#57` 核心产物戳 + `--check` 拦截过期二进制（`09c187f`）
-- `#55`/`#56` 文档去重、注释指针改到 `hooks/`（`30820cd`/`7387131`）
-- `#53`/`#52`/`#51`/`#50`/`#49`/`#48` 项目段、独立面板、每部署一仓、去假语义、schema 修复、去单部署
-  （`16d0a97`/`25b8e29`/`315b17f`/`31c105e`/`6dde246`/`1ba0587`）
-- `#42`–`#47` 一仓一部署 stage 1–3 + Rust 第二、三步（`4a24e4f`…`e32b0e6`）
-- `#31`–`#41` Rust 核心、去 persona、压缩策略、自动合并、重启恢复（`54013f0`…`82b0d3d`）
-- `#21`–`#30` 数据根、冷安装、重启链、hooks 三阶段、面板（多 sha，见 git）
+- `#42`–`#66` 一仓一部署、项目路径唯一归属、派单前 admission、面板 profile 改名与 `--all` 含面板、
+  核心产物戳、暂停部署拒绝派单、面板改独立 dsh 实例（多 sha，见 git）
+- `#21`–`#41` Rust 核心三步、压缩策略、自动合并、重启恢复、数据根、冷安装、hooks 三阶段、面板（多 sha）
 - 更早：技能安装、pitfalls v13 首轮、HARNESS 第一/二批（见 git）
 
 # In Progress
@@ -88,8 +82,8 @@
    验证 bili 六个工具可见。
 3. 按清单继续清 HARNESS 重述（`hooks.js:4` 的旧指针与守卫 allowlist 已随 `#87` 清空）。
 4. 发布前：核心按平台预编译、`CORE_BINARY`/`CORE_ARTIFACT_REL` 按 `process.platform`/`arch` 拼名。
-5. **Rust 面板对齐原版**：外壳层已合并（`#94`）。第二单做列表与卡片（日期分组、Filters 行、chip、
-   `+N −M K files`、可折叠描述、行内两个决定按钮），第三单再谈页面内部细节。
-   **写侧接线契约**（`#92`）：Rust 面板只写权威数据 + 幂等凭据 `records/review-notices/<id>-<index>-<kind>.json`，
-   dsh 侧 `drainReviewNotices()` 投递后 rename 进 `consumed/`；`issue` 与 `approve` **都必须落凭据**，只落 `issue`
-   会让「通过」静默丢掉插口与跨部署转发。
+5. **subspv 落地**：批次 1 已合并（`#99` 改名）；批次 2（`<stateDir>/subspv/{pending,done,outbox,inbox,
+   questions,state.json}` 队列与协议、任务 schema、`spv_dispatch_subspv`/`subspv_*` 纯函数、两个新插口事件、
+   注入器纳入 subspv outbox、`question` 1h、spv 项目级并发 2）在跑；批次 3 是 `wca-subspv` profile +
+   `subspv-host.js` + 工具挂载（等批次 2 的接口定形）。
+   队列写入的权威数据仍是 `items.json` + 幂等凭据 `records/review-notices/<id>-<index>-<kind>.json`。

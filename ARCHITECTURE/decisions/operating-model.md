@@ -116,3 +116,22 @@ workspace 是部署的 `stateDir` **本身**（`dsh-superagent/src/app/runtime.t
 **代价与已知缺口**：LLM 走 commandcode `deepseek/deepseek-v4.1-flash`（`retain`/`reflect` 都调 LLM，
 retain 异步），`recall` 不调 LLM；`profiles sync` 会把 bundles 行按模板重写掉，见 Known Issues 里的
 `profiles-extras` 单。
+
+## subspv 是我们自建的一层，superagent 的 orchestrator 保持原样（`#99`）
+
+**问题**：`spv → orchestrator → worker` 这条链上，orchestrator 的系统提示词只做一次判断（trigger → assess →
+ticket → launch），所以"规划与思考"全压在 spv 身上——spv 的上下文被项目细节淹没，用户会感觉话题断续。
+
+**决定**：不动 superagent 的 orchestrator（`INSTRUCTIONS.md`「dsh-superagent能不改就不改」），另加一层
+**subspv**：一项目一个会话、与 spv 权限基本一致（读写 + 完全权限）、只差我们自建的 `subspv_*` 工具；它只能被
+`spv_dispatch_subspv` 唤醒，工作完不得自唤醒；消息两级 `question`（1 小时 timeout，超时自行决策并写
+`subspv_notify` 留痕）与 `report`（一次 dispatch 对应一次）；worker 交付的 PR 由 subspv 自己审查合并，合并结果
+照常进用户收件箱并注明"由 subspv 合并"。
+
+- **并发**：一个 subspv 项目只有一个 subspv，所以项目内部串行；上限 **2** 属于**spv 项目**（同时最多两个
+  subspv 在跑，其余排队）——早期草稿把它写成 subspv 项目级，已由操作者纠正。
+- **记忆**：hindsight 全线挂；**spv 与 subspv 读写，worker 与 orchestrator 只读**。
+- **工作区**：subspv 就地读源仓（不 clone、不 worktree），所以 prepare 那套对它不适用；它要保证的是别把源仓
+  搞脏（只读 + 跑测试 + 合并时用分支）。
+- **信息流**：抄 superagent 的队列与工单机制（`<stateDir>/subspv/{pending,done,outbox,inbox,questions}`），
+  但**不抄 orchestrator 那一跳**——spv → subspv 是直达，否则等于又多一个中转。

@@ -1,12 +1,15 @@
-# spv 项目（spv 项目 → orchestrator 项目的绑定）
+# spv 项目（spv 项目 → subspv 项目的绑定）
 
-`INSTRUCTIONS.md` 的「spv项目和orchestrator项目」段：`~/bioagentforge` 这样的目录**是**一个 spv 项目（spv 的工作
-目录），它下面的小仓（`tools/<a tool>`、`research/<a task>`）是 **orchestrator 项目**，**不能**再当 spv 项目。
+`INSTRUCTIONS.md` 的「目录/仓库/git管理」段：`~/bioagentforge` 这样的目录**是**一个 spv 项目（spv 的工作
+目录），它下面的小仓（`tools/<a tool>`、`research/<a task>`）是 **subspv 项目**，**不能**再当 spv 项目。
 这份文档记的是这条规则怎么落成数据、命令与面板。
 
-> 术语（`#73`）：`INSTRUCTIONS.md` 现在把三种 agent 分成 **spv / orchestrator / worker**，所以本文里
-> 早先叫"worker 项目 / 小仓"的东西一律叫 **orchestrator 项目**。命令旗标是 `--orchestrator`（`#73` 之前的
-> `--worker` 仍然等价可用）；`spv-projects.json` 里的键名保持 `workers`（改键名会破坏操作者手改的文件）。
+> 术语：`INSTRUCTIONS.md` 现在把四种 agent 分成 **spv / subspv / orchestrator / worker**。仓库那一层
+> **早期叫"worker 项目"，`#73` 改成"orchestrator 项目"，`#99` 定名 "subspv 项目"**——后者是长期生效的名字，
+> 前两个只是历史。命名理由：`subspv` 是我们自建的一层（一项目一个会话、完全权限、只能被 spv 唤醒），
+> superagent 原生的 orchestrator 不承担规划，所以不能拿它的名字当项目层。
+> 命令旗标 `--orchestrator`（`#73`）与更早的 `--worker` 都仍然等价可用；`spv-projects.json` 的键名保持
+> `workers`（改键名会破坏操作者手改的文件）。
 
 ## 数据形状（`<data root>/spv-projects.json`）
 
