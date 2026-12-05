@@ -34,6 +34,7 @@ import { fileURLToPath } from 'node:url'
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const PREPARE = join(REPO, 'commands', 'prepare.sh')
 const TEMPLATES = join(REPO, 'docs', 'agentsmd-examples')
+const MANAGED_AGENTS_COMMENT = '# wheelchair-agent managed prepare: hides the ticket AGENTS.md'
 
 const base = await mkdtemp(join(tmpdir(), 'wheelchair-agent-prepare-worktree-'))
 const HOME = join(base, 'home')
@@ -225,6 +226,78 @@ assert.equal(branchOf(retryTarget), 'agent/wt-a')
 assert.equal(git(retryTarget, 'rev-parse', 'HEAD'), headA, 'a reused branch keeps its old commits')
 const retryCleanup = await prepare({ target: retryTarget, mode: 'cleanup' })
 assert.equal(retryCleanup.status, 0, `retry cleanup failed:\n${retryCleanup.stderr}`)
+
+// ------------------------------------------------- untracked AGENTS.md exclude
+// A linked worktree shares the source's info/exclude. Preparing must add exactly one marked pair, never
+// duplicate it, and cleanup must restore the file byte for byte once no worktree needs the hiding.
+const UNTRACKED = join(PROJECTS, 'research', 'untracked-demo')
+await mkdir(UNTRACKED, { recursive: true })
+git(UNTRACKED, 'init', '-q', '-b', 'main')
+git(UNTRACKED, 'config', 'user.name', 'test')
+git(UNTRACKED, 'config', 'user.email', 'test@example.com')
+await writeFile(join(UNTRACKED, 'README.md'), 'project with no tracked AGENTS.md\n')
+git(UNTRACKED, 'add', 'README.md')
+git(UNTRACKED, 'commit', '-q', '-m', 'untracked AGENTS source')
+const excludePath = join(UNTRACKED, '.git', 'info', 'exclude')
+const excludeBefore = await readFile(excludePath, 'utf8')
+const expectedExclude = `${excludeBefore}${MANAGED_AGENTS_COMMENT}\n/AGENTS.md\n`
+const untrackedTargets = [
+  join(WORK, 'untracked-a'),
+  join(WORK, 'untracked-b'),
+  join(WORK, 'untracked-c'),
+]
+for (const [index, target] of untrackedTargets.entries()) {
+  const result = await prepare({
+    target,
+    project: 'research/untracked-demo',
+    mode: 'worktree',
+    name: `untracked-${index}`,
+  })
+  assert.equal(result.status, 0, `untracked prepare ${index} failed:\n${result.stderr}`)
+}
+assert.equal(await readFile(excludePath, 'utf8'), expectedExclude,
+  'prepare must add exactly one marked pair, not one per ticket')
+
+const keepFirst = await prepare({ target: untrackedTargets[0], project: 'research/untracked-demo', mode: 'cleanup' })
+assert.equal(keepFirst.status, 0, `untracked cleanup 0 failed:\n${keepFirst.stderr}`)
+assert.equal(await readFile(excludePath, 'utf8'), expectedExclude,
+  'the pair must stay while another worktree still exists')
+assert.match(keepFirst.stderr, /still has other worktrees/)
+
+const keepSecond = await prepare({ target: untrackedTargets[1], project: 'research/untracked-demo', mode: 'cleanup' })
+assert.equal(keepSecond.status, 0, `untracked cleanup 1 failed:\n${keepSecond.stderr}`)
+assert.equal(await readFile(excludePath, 'utf8'), expectedExclude,
+  'the pair must stay while the last other worktree still exists')
+
+const restore = await prepare({ target: untrackedTargets[2], project: 'research/untracked-demo', mode: 'cleanup' })
+assert.equal(restore.status, 0, `untracked cleanup 2 failed:\n${restore.stderr}`)
+assert.equal(await readFile(excludePath, 'utf8'), excludeBefore,
+  'cleanup must restore the source exclude byte for byte')
+assert.match(restore.stderr, /removed the managed AGENTS.md exclude entry/)
+
+// With the exclude entry gone, the user's own new AGENTS.md is visible to git again.
+await writeFile(join(UNTRACKED, 'AGENTS.md'), 'the user\'s own file\n')
+assert.match(statusOf(UNTRACKED), /AGENTS\.md/, 'the user\'s own AGENTS.md must reappear in git status')
+
+// If the source has its own AGENTS.md, cleanup must keep the pair: removing it would expose that file
+// to the source's git status, which is the user's decision, not cleanup's.
+const userAgentsTarget = join(WORK, 'untracked-user-agents')
+const userAgentsPrepare = await prepare({
+  target: userAgentsTarget,
+  project: 'research/untracked-demo',
+  mode: 'worktree',
+  name: 'untracked-user',
+})
+assert.equal(userAgentsPrepare.status, 0, `user-agents prepare failed:\n${userAgentsPrepare.stderr}`)
+const userAgentsCleanup = await prepare({
+  target: userAgentsTarget,
+  project: 'research/untracked-demo',
+  mode: 'cleanup',
+})
+assert.equal(userAgentsCleanup.status, 0, `user-agents cleanup failed:\n${userAgentsCleanup.stderr}`)
+assert.match(userAgentsCleanup.stderr, /has its own AGENTS\.md/)
+assert.equal(await readFile(excludePath, 'utf8'), expectedExclude,
+  'cleanup must not remove the pair while the source has its own AGENTS.md')
 
 // ---------------------------------------------------------------- default clone
 

@@ -54,6 +54,10 @@ Modes (environment variable WHEELCHAIR_PREPARE_MODE):
                     pushed. Existing target directories and already-registered paths are errors.
                     An existing agent/<name> branch (cleanup keeps branches) is reused. A target left
                     by an interrupted prepare is an error; remove that empty directory by hand.
+                    If the source's AGENTS.md is untracked, prepare adds one marked pair of lines to
+                    the source repository's .git/info/exclude; this is the only source-side change.
+                    Cleanup removes that pair only once no other worktree remains and the source has
+                    no AGENTS.md of its own; otherwise it keeps the pair and says why. Branches stay.
   cleanup           one-off: remove the linked worktree at DSH_SUPERAGENT_DIR from its source
                     repository. The branch is kept, but uncommitted and untracked files are removed
                     with the worktree. A missing directory is a no-op. Do not configure cleanup as a
@@ -187,6 +191,61 @@ exclude_file() {
   if [ -n "$path" ]; then printf '%s\n' "$path"; else printf '%s\n' "$1/.git/info/exclude"; fi
 }
 
+# The exclude entry hiding an untracked managed AGENTS.md is written as this exact marked pair. A linked
+# worktree cannot have its own info/exclude (git only reads the common file), so the pair lives in the
+# source repository's exclude; the marker lets cleanup remove only what prepare added.
+MANAGED_AGENTS_COMMENT='# wheelchair-agent managed prepare: hides the ticket AGENTS.md'
+MANAGED_AGENTS_LINE='/AGENTS.md'
+
+# True when $1 contains the marked pair as adjacent lines. A bare /AGENTS.md written by an older prepare
+# is left alone; this only claims the marked pair.
+managed_agents_pair() {
+  [ -f "$1" ] || return 1
+  awk -v comment="$MANAGED_AGENTS_COMMENT" -v line="$MANAGED_AGENTS_LINE" '
+    $0 == comment { expect = 1; next }
+    expect { if ($0 == line) found = 1; expect = 0 }
+    END { exit(found ? 0 : 1) }
+  ' "$1"
+}
+
+# Remove every marked pair from $1, preserving all other bytes. The file is rewritten in place so its
+# permissions do not change.
+remove_managed_agents_pair() {
+  file=$1
+  tmp=$file.wheelchair-agent.$$
+  awk -v comment="$MANAGED_AGENTS_COMMENT" -v line="$MANAGED_AGENTS_LINE" '
+    skip { if ($0 == line) { skip = 0; next } skip = 0 }
+    $0 == comment { skip = 1; next }
+    { print }
+  ' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
+  cat "$tmp" > "$file" || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+}
+
+# After removing a worktree, remove the marked exclude pair only when it cannot be hiding something the
+# user owns: no other worktree of this source remains, the source does not track AGENTS.md, and the
+# source has no AGENTS.md of its own. Otherwise keep it and say why.
+cleanup_managed_agents_pair() {
+  src=$1
+  exclude=$(exclude_file "$src") || return 0
+  managed_agents_pair "$exclude" || return 0
+  remaining=$(git -C "$src" worktree list --porcelain 2>/dev/null | grep -c '^worktree ' || true)
+  if [ "${remaining:-0}" -gt 1 ]; then
+    step "kept the managed AGENTS.md exclude entry in $exclude: the source still has other worktrees"
+    return 0
+  fi
+  if git -C "$src" ls-files --error-unmatch AGENTS.md >/dev/null 2>&1; then
+    step "kept the managed AGENTS.md exclude entry in $exclude: the source tracks AGENTS.md"
+    return 0
+  fi
+  if [ -e "$src/AGENTS.md" ] || [ -L "$src/AGENTS.md" ]; then
+    step "kept the managed AGENTS.md exclude entry in $exclude: the source has its own AGENTS.md"
+    return 0
+  fi
+  remove_managed_agents_pair "$exclude" || die "cannot update $exclude"
+  step "removed the managed AGENTS.md exclude entry from $exclude"
+}
+
 # True when $2 is registered, by exact path, as a worktree of the git repository at $1.
 #
 # `git worktree list --porcelain` is the only stable interface here: the admin directories under
@@ -256,6 +315,7 @@ if [ "$MODE" = cleanup ]; then
     git -C "$SOURCE" worktree remove --force "$DIR" || die "git -C $SOURCE worktree remove --force $DIR failed"
     step "removed the worktree $DIR from $SOURCE"
     log "removed worktree $DIR from $SOURCE"
+    cleanup_managed_agents_pair "$SOURCE"
   fi
   exit 0
 fi
@@ -492,8 +552,10 @@ else
     else
       EXCLUDE=$(exclude_file "$DIR")
       mkdir -p "$(dirname "$EXCLUDE")" 2>/dev/null || true
-      if ! grep -qxF '/AGENTS.md' "$EXCLUDE" 2>/dev/null; then
-        printf '/AGENTS.md\n' >> "$EXCLUDE" || die "cannot write $EXCLUDE"
+      if ! managed_agents_pair "$EXCLUDE"; then
+        printf '%s\n%s\n' "$MANAGED_AGENTS_COMMENT" "$MANAGED_AGENTS_LINE" >> "$EXCLUDE" \
+          || die "cannot write $EXCLUDE"
+        step "hid the untracked AGENTS.md with a marked entry in $EXCLUDE"
       fi
     fi
   fi
