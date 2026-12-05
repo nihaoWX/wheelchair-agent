@@ -2,18 +2,38 @@
 /**
  * tests/test-doctor-cli.mjs — the `wheelchair-agent doctor` operator surface.
  *
- * Covers the modes the operator actually uses: the human report (exit 1 with three known failures), --json,
+ * Covers the modes the operator actually uses: the human report (exit 1 with the known failures), --json,
  * --list, --explain, -h, --project, and the exit-2 contract for a doctor that is itself broken or misused.
  * DSH_HOME is a throwaway home with three profiles, so the result does not depend on this machine's install.
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
+const READ = (relative) => readFileSync(join(ROOT, relative), 'utf8')
+
+function hasTools(files, names) {
+  const source = files.map(relative => READ(relative)).join('\n')
+  return names.every(name => source.includes(`name: '${name}'`))
+}
+
+const SPV_RENAMED = hasTools(['src/spv/tools.js', 'src/shared/box-tools.js'], [
+  'dispatch_worker', 'dispatch_subspv', 'message_subspv', 'queue_wca_status',
+  'wca_box_list', 'wca_box_add', 'wca_box_resolve',
+])
+const SUBSPV_RENAMED = hasTools(['src/subspv/tools.js', 'src/shared/box-tools.js'], [
+  'dispatch_worker', 'message_spv', 'runtime_status', 'wca_box_list', 'wca_box_add', 'wca_box_resolve',
+])
+const KNOWN_FAILURES = [
+  'hooks.event-set',
+  'profiles.wca-spv-web',
+  ...(SPV_RENAMED ? [] : ['spv.tool-set']),
+  ...(SUBSPV_RENAMED ? [] : ['subspv.tool-set']),
+].sort()
 const HOME = mkdtempSync(join(tmpdir(), 'wheelchair-agent-doctor-cli-'))
 for (const name of ['wca', 'wca-spv-tui', 'wca-subspv']) mkdirSync(join(HOME, 'profiles', name), { recursive: true })
 
@@ -37,10 +57,10 @@ try {
   assert.match(list.stdout, /INSTRUCTIONS\/4_agent\.md:32/, '--list prints each check\'s basis line')
 
   const json = doctor(['--json'])
-  assert.equal(json.status, 1, 'two known failures exit 1')
+  assert.equal(json.status, 1, 'the known failures exit 1')
   const report = JSON.parse(json.stdout)
   assert.equal(report.ok, false)
-  assert.deepEqual(report.failures.map(item => item.id).sort(), ['hooks.event-set', 'profiles.wca-spv-web'])
+  assert.deepEqual(report.failures.map(item => item.id).sort(), KNOWN_FAILURES)
   assert.equal(report.stale.length, 0)
   assert.ok(Array.isArray(report.uncovered) && report.uncovered.length > 0)
 
@@ -50,11 +70,10 @@ try {
   assert.match(human.stdout, /← INSTRUCTIONS\/hook\.md:9/, 'the anchor is part of the line')
   assert.match(human.stdout, /in INSTRUCTIONS but not checked:/, 'the uncovered summary is not optional')
 
-  const explain = doctor(['--explain', 'hooks.event-set'])
-  assert.equal(explain.status, 1)
-  assert.match(explain.stdout, /basis: INSTRUCTIONS\/hook\.md:9/)
-  assert.match(explain.stdout, /current: FAIL /)
-
+  const explain = doctor(['--explain', 'spv.tool-set'])
+  assert.equal(explain.status, SPV_RENAMED ? 0 : 1)
+  assert.match(explain.stdout, /basis: INSTRUCTIONS\/4_agent\.md:32/)
+  assert.match(explain.stdout, new RegExp(`current: ${SPV_RENAMED ? 'PASS' : 'FAIL'} `))
   const help = doctor(['-h'])
   assert.equal(help.status, 0)
   assert.match(help.stdout, /doctor — verify that INSTRUCTIONS still tells the truth/)

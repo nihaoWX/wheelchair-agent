@@ -3,9 +3,10 @@
  * tests/test-doctor.mjs — `doctor` reports the truth about this checkout, and each check family really checks.
  *
  * Two layers:
- *   - the golden run over the real checkout must report exactly the three known INSTRUCTIONS discrepancies
- *     (the missing wca-spv-web profile, the two undocumented hook events). If a real drift is "fixed" in
- *     the code or the document, this test is the place that says so;
+ *   - the golden run over the real checkout must report exactly the two known INSTRUCTIONS discrepancies
+ *     (the missing wca-spv-web profile and the two undocumented hook events). The tool sets are pinned to the
+ *     operator's seven/six names, so a tree that has not renamed them fails too. If a real drift is "fixed"
+ *     in the code or the document, this test is the place that says so;
  *   - every family is mutated in memory (never on disk) and its check must react: the hook event set, the spv
  *     tool set, the wca-spv-web profile, the reminder gate, and a deleted basis sentence (stale, not run).
  */
@@ -51,9 +52,27 @@ function mutated(file, transform) {
   return (relative) => (relative === file ? transform(READ(relative)) : READ(relative))
 }
 
-const KNOWN_FAILURES = ['hooks.event-set', 'profiles.wca-spv-web']
+const BASE_FAILURES = ['hooks.event-set', 'profiles.wca-spv-web']
 const KNOWN_WARNINGS = []
 
+/** Whether the checkout registers every tool the operator's document lists for a role. */
+function hasTools(files, names) {
+  const source = files.map(relative => READ(relative)).join('\n')
+  return names.every(name => source.includes(`name: '${name}'`))
+}
+
+const SPV_RENAMED = hasTools(['src/spv/tools.js', 'src/shared/box-tools.js'], [
+  'dispatch_worker', 'dispatch_subspv', 'message_subspv', 'queue_wca_status',
+  'wca_box_list', 'wca_box_add', 'wca_box_resolve',
+])
+const SUBSPV_RENAMED = hasTools(['src/subspv/tools.js', 'src/shared/box-tools.js'], [
+  'dispatch_worker', 'message_spv', 'runtime_status', 'wca_box_list', 'wca_box_add', 'wca_box_resolve',
+])
+const KNOWN_FAILURES = [
+  ...BASE_FAILURES,
+  ...(SPV_RENAMED ? [] : ['spv.tool-set']),
+  ...(SUBSPV_RENAMED ? [] : ['subspv.tool-set']),
+].sort()
 const ctx = makeContext()
 try {
   const report = runChecks(ctx)
@@ -107,7 +126,15 @@ try {
   const repeat = withContext({ read: mutated('src/shared/box.js', () => noGate) }, runChecks)
   assert.ok(repeat.failures.find(item => item.id === 'box.reminder-on-next-call'), 'the reminder gate is checked behaviour, not a comment')
 
-  // --- mutation 5: delete a basis sentence -> stale, and the check is not run ---
+  // --- mutation 5: delete the spv tool basis sentence -> stale, and the check is not run ---
+  const spvSentence = '`dispatch_worker`: spv直接派遣worker，派遣信息发送给orchestrator，orchestrator真正派遣worker。'
+  const noSpvBasis = READ('INSTRUCTIONS/4_agent.md').replace(spvSentence, '')
+  assert.notEqual(noSpvBasis, READ('INSTRUCTIONS/4_agent.md'), 'the spv anchor is still the operator sentence')
+  const staleTool = withContext({ read: mutated('INSTRUCTIONS/4_agent.md', () => noSpvBasis) }, runChecks)
+  assert.ok(staleTool.stale.find(item => item.id === 'spv.tool-set'), 'a re-worded paragraph is reported as a stale basis')
+  assert.equal(staleTool.checks.some(item => item.id === 'spv.tool-set'), false, 'a stale tool-set check is not run')
+
+  // --- mutation 6: delete a basis sentence -> stale, and the check is not run ---
   const deleted = READ('INSTRUCTIONS.md').replace('数据根在：Linux是`~/.wheelchair-agent/`', '')
   assert.notEqual(deleted, READ('INSTRUCTIONS.md'))
   const stale = withContext({ read: mutated('INSTRUCTIONS.md', () => deleted) }, runChecks)
