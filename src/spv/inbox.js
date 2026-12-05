@@ -3,7 +3,7 @@
  *
  * 信件（`item.kind`）：
  *   pr           一个 GitHub PR；watcher 轮询 `gh pr list` 写入
- *   spv_message  一次 SPV 在无人看管时自己做出的决定；CLI 的 `inbox add` 或 `spv_notify` 工具写入
+ *   spv_message  一次 SPV 在无人看管时自己做出的决定；CLI 的 `inbox add` 写入
  *   subspv_message  一条来自 subspv 的消息（提问超时自决、由 subspv 合并的分支/PR 等）
  *   failure      worker/工单失败的通知；watcher 在同一轮里先记 `wca-box`，再注入派单方（failures.js）
  *

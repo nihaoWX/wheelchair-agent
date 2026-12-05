@@ -172,7 +172,7 @@ async function testWriteSpvMessage() {
 }
 
 /** CLI 与工具共用 `createSpvMessage()`：两条入口写出的字段一致。 */
-async function testTwoWriterEntryPoints() {
+async function testCliInboxEntryPoint() {
   const box = await sandbox()
   const bodyFile = join(box.base, 'body.md')
   await writeFile(bodyFile, '## Decision\n\n- retried\n- kept the old config\n', 'utf8')
@@ -200,24 +200,8 @@ async function testTwoWriterEntryPoints() {
   const defaultWritten = await readItem(inboxRoot, defaultStdout.trim())
   assert.equal(defaultWritten.thread, 'main', 'inbox add defaults to the main thread')
 
-  process.env.SPV_INBOX_DIR = join(box.base, 'tool-inbox')
-  try {
-    const tools = defineSpvTools(box.queue, { agent: undefined })
-    const notify = tools.find(tool => tool.name === 'spv_notify')
-    assert.ok(notify !== undefined, 'the spv-tools plugin exposes spv_notify')
-    assert.match(notify.description, /autonomous decision/i, 'the tool says it records an autonomous decision')
-    assert.match(notify.description, /human review inbox/i, 'the tool says where the decision goes')
-    const value = await notify.execute({ title: 'Tool decision', body: 'A tool wrote this.', thread: 'ops' })
-    assert.equal(value.thread, 'ops')
-    const fromTool = await readItem(process.env.SPV_INBOX_DIR, value.id)
-    assert.equal(fromTool.kind, 'spv_message')
-    assert.equal(fromTool.title, 'Tool decision')
-    assert.equal(fromTool.thread, 'ops')
-    const defaulted = await notify.execute({ title: 'Default thread', body: 'No thread was passed.' })
-    assert.equal(defaulted.thread, 'main', 'spv_notify defaults to the main thread')
-  } finally {
-    delete process.env.SPV_INBOX_DIR
-  }
+  const names = defineSpvTools(box.queue, { agent: undefined }).map(tool => tool.name)
+  assert.ok(!names.includes('spv_notify'), 'the retired notify tool is not registered')
 }
 
 /** `approve` 带评论：评论记录，不派任务，不发 outbox。 */
@@ -791,7 +775,7 @@ async function testApproveCredentialDrain() {
 
 try {
   await testWriteSpvMessage()
-  await testTwoWriterEntryPoints()
+  await testCliInboxEntryPoint()
   await testHookAfterApprove()
   await testApproveWithComment()
   await testApproveOnSpvMessage()

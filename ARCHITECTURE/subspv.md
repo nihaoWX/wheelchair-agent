@@ -7,7 +7,7 @@
 
 superagent 的 orchestrator 只做一次判断（trigger → assess → ticket → launch），规划与思考全压在 spv 身上，
 所以 spv 的上下文会被项目细节淹没。subspv 就是为了把这层思考接过来：**一项目一个会话**、与 spv 权限基本一致
-（完全权限），**只差**我们自己注册的 `subspv_*` 工具；它只能被 `spv_dispatch_subspv` 唤醒，工作完不得唤醒
+（完全权限），**只差**我们自己注册的一套工具（`message_spv` / `runtime_status` / `dispatch_worker` / `wca_box_*`）；它只能被 `dispatch_subspv` 唤醒，工作完不得唤醒
 自己；worker 交付的 PR 由它自己审查合并，合并结果照常进用户收件箱并注明"由 subspv 合并"。
 
 不改 superagent 的 orchestrator 是硬约束（`INSTRUCTIONS.md`「dsh-superagent能不改就不改」），所以这一层
@@ -30,7 +30,7 @@ superagent 的 orchestrator 只做一次判断（trigger → assess → ticket �
 ## 3. 账本与会话（一个文件，两个写者）
 
 - 位置：**`<SPV stateDir>/subspv/state.json`**（即 `<DSH_HOME>/state/superagent/subspv/state.json`），
-  与批次 2 的 `spv_dispatch_subspv` / `spv_message_spv` 写的是**同一个文件**——不是每 slug 一份。
+  与批次 2 的 `dispatch_subspv` / `message_subspv` 写的是**同一个文件**——不是每 slug 一份。
 - 字段分工：批次 2 写 `running` / `waiting` / `tasks`（两个槽位的账本）；宿主只加 `session: {id, createdAt}`。
   两边都用 `withStateLock` + 临时文件 rename，宿主是**读改写原始文本**，所以不会抹掉对方的字段。
 - 会话：宿主起手 `controller.list({})`，按 `<stateFile>` 里记的 id、否则按 `cwd` 认领，都没有才
@@ -53,7 +53,7 @@ superagent 的 orchestrator 只做一次判断（trigger → assess → ticket �
 
 ```
 claim（queue-op 把文件 rename 进 done/）→ ask(renderTaskPrompt(task)) → 关闭任务 → promoteWaitingTasks()
-                                          └→ 没拿到 report 就写一条 subspv_notify
+                                          └→ 没拿到 report 就写一条 wca_box_add
 ```
 
 - **喂一次就够**：claim 是 rename，正常路径不再回 `pending/`。唯一会重复的是"claim 后宿主崩了"——
@@ -65,8 +65,8 @@ claim（queue-op 把文件 rename 进 done/）→ ask(renderTaskPrompt(task)) �
 - 派活前由 `subspv-ensure.js` 保证宿主在跑（形状照 `#59`/`#60`）：起不来就**不写任务文件**。
 - **`inbox/` 有消费者了**（`#116`）：每轮最后 `deliverSpvInbox()` 读 `<stateDir>/subspv/inbox/`，跳过空 `body` 与
   已盖 `deliveredAt` 的，`prompt(body)` 成功后用 `queue-op update-task` 写 `deliveredAt`；失败只警告、下轮重试。
-  `spv_subspv_message` 的"下次醒来投递"由此兑现，结束通知也从这里进（见 `ARCHITECTURE/wca-box.md`）。
-- 三个 `subspv_*` 工具靠 `subspv-tools.js` 挂进 `wca-subspv` 的工具表——否则模型会在文件系统里找它们。
+  `message_subspv` 的"下次醒来投递"由此兑现，结束通知也从这里进（见 `ARCHITECTURE/wca-box.md`）。
+- 这套工具靠 `subspv-tools.js` 挂进 `wca-subspv` 的工具表——否则模型会在文件系统里找它们。
 
 ## 5. 并发与记忆
 

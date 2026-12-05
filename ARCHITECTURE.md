@@ -81,7 +81,7 @@ wheelchair-agent/
 用户
   ↓ 打字（cwd = bioagentforge，读根版 AGENTS.md）
 入口会话（cmd，长期存活）
-  ↓ 派任务（spv_dispatch 写文件队列）
+  ↓ 派任务（dispatch_worker 写文件队列）
 superagent 主会话（后台，读不到代码，只做准入/路由/对人说话）
   ↓ Assignment
 worker（cwd = 项目目录，读项目版 AGENTS.md）

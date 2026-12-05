@@ -10,11 +10,11 @@
 「本文件刻意不挂 subagent / todo / web / plugin-manager / goal / plan-mode」作废。现在照 dsh-tui 的
 liangshen preset 原样挂全套标准工具行（`tool-fs-search`、`bootstrap-filesystem`、`tool-jobs`、
 `tool-goal`、`planning`、`delegation`（含 `subagent`）、`tool-ask-user`、`tool-todo`、`tool-web`），
-`tool-fs` 不再只读。`subagent` 用于不需要 PR 的调研，要交付 PR 的代码活仍走 `spv_dispatch`。
+`tool-fs` 不再只读。`subagent` 用于不需要 PR 的调研，要交付 PR 的代码活仍走 `dispatch_worker`。
 
 **修订（2026-11-18，操作者）**：这条分工原本写在 preset 的 `persona` 里，现在**整段 persona 已删除**——
 SPV 的系统提示词与普通 dsh 会话完全一致，不再注入任何关于 wheelchair-agent / spv 的说明（`AGENTS.md`
-与工具元数据已经交代过）。派单契约全部搬进 `spv_dispatch` 的工具描述；`tests/test-preset.mjs` 断言
+与工具元数据已经交代过）。派单契约全部搬进 `dispatch_worker` 的工具描述；`tests/test-preset.mjs` 断言
 渲染出的 preset 里没有 persona、且该描述含"交付走派单"和"不等不轮询"两条。
 
 **不照抄 liangshen 的 preset 本地插件**：`tool-bootstrap.mjs` / `instruction-hint.mjs` /
@@ -22,7 +22,7 @@ SPV 的系统提示词与普通 dsh 会话完全一致，不再注入任何关�
 `.mjs` vendor 进本仓库——那 4 个加 `compaction-epoch.mjs` 与 `session-events.mjs`
 （`tool-bootstrap.mjs` 引 `compaction-epoch.mjs`；`instruction-hint.mjs` 引两者；`compaction-epoch.mjs`
 又引 `session-events.mjs`）；而且 `tool-bootstrap` 把首轮工具面砍到
-`[bash, str_replace_editor]`（首轮没有 `spv_dispatch`）并抑制 `agent-instructions` 与 skill
+`[bash, str_replace_editor]`（首轮没有 `dispatch_worker`）并抑制 `agent-instructions` 与 skill
 catalog，`instruction-hint` 则是**替换** `dsh-agent-instructions`，而 SPV 要保留真注入。
 skill 改用 dsh 包 `skill-filesystem` + `tool-skill`（内容来自 PR #3 的 commit `6f38eef`；那条 PR 的
 base 是 `agent/cli-restructure`，从未进过 `main`）。

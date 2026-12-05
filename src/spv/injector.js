@@ -9,7 +9,7 @@
  * 会话可能同时要收多份部署的回信，所以 `queuesOf()` 每轮返回**所有**要监听的队列（注册表里每份部署的
  * `queueDir`，外加旧规则那个 `<stateDir>/spv`；见 `src/spv/paths.js` 的 `resolveRoots`）。本文件只做五件事：
  *   1. 挂载时取基线：每个根里此刻已在 outbox 的消息属于更早的会话，永远跳过、也永远不消费（它们仍能在
- *      `spv_status` 里看到），否则新会话一开就会重放一堆积压结果；基线按根分开记，一个根读失败只影响它自己；
+ *      `queue_wca_status` 里看到），否则新会话一开就会重放一堆积压结果；基线按根分开记，一个根读失败只影响它自己；
  *   2. 每个 tick 读每个根的 outbox，只认 `reply` / `notice`；`acknowledgement` 只是「接单了」，不是结果；
  *   3. 先用 `consumeMessage` 把消息 rename 进那个根的 `outbox/read/`，**再**注入。消费标记就是那次原子
  *      rename：只有真正搬走文件的那次调用拿到 id，被别的读者抢先的调用拿到 undefined 并跳过；同一个 id 被

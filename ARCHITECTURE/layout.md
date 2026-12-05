@@ -35,7 +35,7 @@ wheelchair-agent/
 │       ├── health.js             # 探健康端点，服务没跑就拒绝派活
 │       ├── inbox.js              # 收件箱：item 存储、gh 轮询、approve/issue→队列、面板 JSON 路由
 │       ├── cron.js               # `/spv-cron` 逻辑（纯逻辑，注入依赖）
-│       ├── tools.js              # 插件入口：spv_dispatch / spv_status + 持有注入器
+│       ├── tools.js              # 插件入口：dispatch_worker / queue_wca_status + 持有注入器
 │       └── cron-plugin.js        # 插件入口：`/spv-cron` 薄壳
 ├── webui/                        # 独立 dsh web client 包 wheelchair-agent-webui
 │   ├── package.json              # dsh.client + exports ".", "./client", "./package.json"

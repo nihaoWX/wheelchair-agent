@@ -120,7 +120,7 @@ function startInjector({ injected, warnings, agent = { followup() {} } }) {
 
 function statusTool() {
   const tools = defineSpvTools(box.state, {}, {})
-  const tool = tools.find(item => item.name === 'spv_status')
+  const tool = tools.find(item => item.name === 'queue_wca_status')
   assert.ok(tool, 'spv_status is registered')
   return tool
 }

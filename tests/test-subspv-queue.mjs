@@ -3,10 +3,10 @@
  * tests/test-subspv-queue.mjs — batch 2: subspv queue and protocol (pure file/state layer).
  *
  * The corrected concurrency contract:
- *   - one subspv project has one subspv and a serial queue; `subspv_status().busy` says whether a task
+ *   - one subspv project has one subspv and a serial queue; `runtime_status().busy` says whether a task
  *     is being processed and there is no `running`/`≤2` in that view;
  *   - the limit of two is an SPV-project slot budget kept in `<stateDir>/subspv/state.json`:
- *     `spv_dispatch_subspv` marks the first two `queued-to-subspv` and the third `waiting-slot`,
+ *     `dispatch_subspv` marks the first two `queued-to-subspv` and the third `waiting-slot`,
  *     `promoteWaitingTasks` moves exactly the oldest one after a report;
  *   - a corrupt state file reads as empty state and never throws.
  *
@@ -389,7 +389,7 @@ async function testToolDispatchAndWaitingNote() {
       // Production SPV sessions have no deployment identity: `apply()` leaves root undefined. The
       // dispatch must still put the shared ledger under the SPV state dir, not under a deployment.
       const tools = defineSpvTools(undefined, {}, { stateDir: box.state, startSubspvHost: async () => ({ started: false }) })
-      const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
+      const dispatch = tools.find(tool => tool.name === 'dispatch_subspv')
       assert.ok(dispatch)
       const sent = []
       for (let index = 1; index <= 3; index += 1) {
@@ -421,7 +421,7 @@ async function testDispatchWritesNoFileWhenProjectResolutionFails() {
   const box = await sandbox()
   await withStateEnv(box, async () => {
     const tools = defineSpvTools(join(box.state, 'spv'), {}, {})
-    const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
+    const dispatch = tools.find(tool => tool.name === 'dispatch_subspv')
     await assert.rejects(
       () => dispatch.execute({ project: 'tools/missing', goal: 'do it', acceptance: 'done' }, {}),
       /no deployment for project "tools\/missing"/,
@@ -440,7 +440,7 @@ async function testDispatchWritesNoFileWhenAdmissionFails() {
       // Production SPV sessions have no deployment identity: `apply()` leaves root undefined. The
       // dispatch must still put the shared ledger under the SPV state dir, not under a deployment.
       const tools = defineSpvTools(undefined, {}, { stateDir: box.state, startSubspvHost: async () => ({ started: false }) })
-      const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
+      const dispatch = tools.find(tool => tool.name === 'dispatch_subspv')
       await assert.rejects(
         () => dispatch.execute({ project: 'tools/alpha', goal: 'do it', acceptance: 'done' }, {}),
         error => /could not let "subspv:alpha" dispatch into tools\/alpha/.test(error.message) && /Nothing was queued/.test(error.message),
@@ -467,7 +467,7 @@ async function testDispatchStartsHostBeforeWritingTask() {
           return { project, started: true }
         },
       })
-      const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
+      const dispatch = tools.find(tool => tool.name === 'dispatch_subspv')
       await dispatch.execute({ project: 'tools/alpha', goal: 'do it', acceptance: 'done' }, {})
       assert.deepEqual(calls, [{ project: 'tools/alpha', pending: 0 }], 'the host starts before any task file exists')
       assert.equal((await pendingNames(box.root)).length, 1, 'the task is written after the start')
@@ -490,7 +490,7 @@ async function testDispatchWritesNoFileWhenHostStartFails() {
           throw new Error('could not start the subspv host for "tools/alpha": nope. Nothing was queued.')
         },
       })
-      const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
+      const dispatch = tools.find(tool => tool.name === 'dispatch_subspv')
       await assert.rejects(
         () => dispatch.execute({ project: 'tools/alpha', goal: 'do it', acceptance: 'done' }, {}),
         /could not start the subspv host/,
@@ -510,7 +510,7 @@ async function testSubspvMessageBuffersThroughTool() {
     assert.equal(added.status, 0, added.stderr)
     await withStateEnv(box, async () => {
       const tools = defineSpvTools(join(box.state, 'spv'), {}, {})
-      const send = tools.find(tool => tool.name === 'spv_subspv_message')
+      const send = tools.find(tool => tool.name === 'message_subspv')
       const first = await send.execute({ project: 'tools/alpha', body: 'context one' }, {})
       const second = await send.execute({ project: 'tools/alpha', body: 'context two' }, {})
       assert.equal(first.buffered, true)
@@ -558,7 +558,7 @@ async function testToolSharesSlotBudgetAcrossDeployments() {
       // Production SPV sessions have no deployment identity: `apply()` leaves root undefined. The
       // dispatch must still put the shared ledger under the SPV state dir, not under a deployment.
       const tools = defineSpvTools(undefined, {}, { stateDir: box.state, startSubspvHost: async () => ({ started: false }) })
-      const dispatch = tools.find(tool => tool.name === 'spv_dispatch_subspv')
+      const dispatch = tools.find(tool => tool.name === 'dispatch_subspv')
       const sent = []
       for (const project of ['tools/alpha', 'tools/beta', 'tools/alpha']) {
         sent.push(await dispatch.execute({ project, goal: `goal ${project}`, acceptance: 'done' }, {}))

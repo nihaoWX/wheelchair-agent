@@ -6,7 +6,7 @@
 
 ## orchestrator 保留在派单路径上（2026-11-16）
 
-`spv_dispatch` 的 trigger 会先进主 Session（评估→`orchestrator_route`）再建票。对 explicit 请求它没有判断要做，
+`dispatch_worker` 的 trigger 会先进主 Session（评估→`orchestrator_route`）再建票。对 explicit 请求它没有判断要做，
 只有命名（title / worktree_name）和一句 acknowledgement，但**决定不删这条快路**：它在推断型触发（GitHub/飞书）
 上是真正的产品能力，且作为质量门成本很低。若将来要加速，只做"explicit 且 source=spv 时直接 accept"的最小快路，
 保持 `leftToWorkers` 语义；**不要**把整个评估层去掉。

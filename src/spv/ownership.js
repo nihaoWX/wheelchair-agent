@@ -52,7 +52,7 @@ export function projectForRepo(repo, { projectsRoot, deployments } = {}) {
  * The launcher (`service start` from the project checkout) exports `SPV_QUEUE_DIR=<entry.queueDir>` for the instance, so
  * this is a plain reverse lookup. `queue` may be passed explicitly (tests, or a caller that resolved it
  * another way). `{entry: null, reason}` is not a fallback: the watcher polls nothing and logs the reason,
- * `spv_status` reports it as a problem, and `/restart-wheelchair-agent` refuses to guess.
+ * `queue_wca_status` reports it as a problem, and `/restart-wheelchair-agent` refuses to guess.
  */
 export function ownDeployment({ env = process.env, queue } = {}) {
   let registry

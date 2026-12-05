@@ -3,7 +3,7 @@
  *
  * A subspv project's own queue is serial: one task at a time, later tasks wait. The limit that can
  * be *two* is at the SPV-project level (one SPV project may hold two wakeable subspv slots), so it
- * lives in the slot ledger (`state.json`), not in this queue. `spv_dispatch_subspv` writes the task
+ * lives in the slot ledger (`state.json`), not in this queue. `dispatch_subspv` writes the task
  * and records which side of the limit it landed on; `promoteWaitingTasks` moves the oldest waiting
  * task forward when a task ends. Nothing here wakes a session or starts a timer.
  */
@@ -167,7 +167,7 @@ export async function dispatchSubspvTask({ root, spvProject = null, task, now = 
  * slot, and the serial subspv queue has one next task.
  *
  * `promoteWaitingTasks(spvProjectId, now)` defaults to the SPV project's ledger at
- * `<stateDir>/subspv/state.json`, which is where `spv_dispatch_subspv` writes when the session has
+ * `<stateDir>/subspv/state.json`, which is where `dispatch_subspv` writes when the session has
  * no deployment identity. A caller holding the ledger directory passes `{ root }`; a caller with a
  * resolved state dir passes `{ stateDir }`.
  */

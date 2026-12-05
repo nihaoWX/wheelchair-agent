@@ -146,14 +146,14 @@ async function testPromptText() {
   assert.match(text, /thread `main`/, 'names the thread')
   assert.match(text, /把第 1 件事做完/, 'carries the goal')
   assert.match(text, /第 1 件事的验收标准/, 'carries the acceptance')
-  assert.match(text, /subspv_message_spv/, 'tells subspv the report tool')
+  assert.match(text, /message_spv/, 'tells subspv the report tool')
   assert.match(text, /一次任务只发一条 report/, 'says report is once per task')
   assert.doesNotMatch(renderTaskPrompt(task), /重新交给你/, 'a fresh task is not described as a re-feed')
   assert.match(renderTaskPrompt(task, { reopen: true }), /重新交给你/, 'a re-fed task says so')
   const question = { id: 'q1', askedAt: '2026-01-01T00:00:00.000Z', deadlineAt: '2026-01-01T01:00:00.000Z' }
   const nudge = renderQuestionPrompt(question, { now: '2026-01-01T01:00:01.000Z' })
   assert.match(nudge, /q1/, 'names the question')
-  assert.match(nudge, /subspv_notify/, 'asks for a durable decision')
+  assert.match(nudge, /wca_box_add/, 'asks for a durable decision')
   assert.throws(() => renderTaskPrompt({ id: '', project: 'tools/x', goal: 'g' }), /task id/)
 }
 
@@ -497,7 +497,7 @@ try {
   await testQuestionNudgedOnce()
   await testApplyWiring()
   await testRunTaskClaimsBeforeAsking()
-  await testSubspvToolsMountsThreeTools()
+  await testSubspvToolsMountsSixTools()
   await testEnsureStartsHostWhenAbsent()
   await testEnsureFailsWithoutTaskFile()
   process.stdout.write('ok\n')
@@ -511,7 +511,7 @@ try {
 
 // ---------------------------------------------------------------- subspv tools plugin
 
-async function testSubspvToolsMountsThreeTools() {
+async function testSubspvToolsMountsSixTools() {
   const { queueRootOf, apply } = await import('../src/spv/subspv-tools.js')
   const box = await sandbox()
   try {
@@ -520,13 +520,32 @@ async function testSubspvToolsMountsThreeTools() {
     assert.throws(() => queueRootOf({}), /subspv-tools needs the subspv state dir/)
     const registered = []
     apply({ tools: { register: tool => registered.push(tool) } }, { stateDir: box.state })
-    assert.deepEqual(registered.map(tool => tool.name).sort(), ['subspv_message_spv', 'subspv_notify', 'subspv_status'])
+    assert.deepEqual(registered.map(tool => tool.name).sort(), ['dispatch_worker', 'message_spv', 'runtime_status', 'wca_box_add', 'wca_box_list', 'wca_box_resolve'])
     // dsh's registry rejects a tool without an output descriptor; the plugin must supply one.
     for (const tool of registered) {
       assert.equal(typeof tool.output?.render, 'function', `${tool.name} declares output.render`)
       assert.equal(tool.output.schema.type, 'object')
     }
     assert.throws(() => apply({ tools: { register() {} } }, {}), /needs stateDir/)
+
+    // Every new tool must also run, not just appear in the table. `dispatch_worker` uses the same
+    // task/file path as the SPV side, so the seam returns the record without spawning anything.
+    const { defineSubspvTools } = await import('../src/subspv/tools.js')
+    const tools = defineSubspvTools({
+      root,
+      project: 'tools/demo',
+      config: { dispatchTask: async args => ({ id: 'worker-1', thread: args.thread ?? 'main', project: args.project, task: args.task }) },
+    })
+    const byName = name => tools.find(tool => tool.name === name)
+    const question = await byName('message_spv').execute({ kind: 'question', body: 'Which branch?', questionTimeoutMs: 60000 })
+    assert.equal(question.kind, 'question')
+    const status = await byName('runtime_status').execute({})
+    assert.equal(status.host.project, 'tools/demo')
+    assert.equal(typeof status.busy, 'boolean')
+    const dispatched = await byName('dispatch_worker').execute({ task: 'change the title' })
+    assert.equal(dispatched.project, 'tools/demo')
+    assert.equal(dispatched.thread, 'main')
+    assert.equal(dispatched.task, 'change the title')
   } finally {
     await rm(box.base, { recursive: true, force: true })
   }

@@ -267,7 +267,7 @@ export const EVENTS = [
     id: 'spv.dispatch',
     title: 'SPV 派活',
     explanation:
-      'SPV 提交一个任务进队列（`spv_dispatch` 工具或 `wheelchair-agent dispatch`）。这是链条的起点：此刻还没有' +
+      'SPV 提交一个任务进队列（`dispatch_worker` 工具或 `wheelchair-agent dispatch`）。这是链条的起点：此刻还没有' +
       '工单号，负载里只有任务记录本身。这个事件没有内建行，全部是操作者自己的脚本。',
     when: '任务写入 `pending/` 之后。',
     repeatable: true,
@@ -294,10 +294,10 @@ export const EVENTS = [
     id: 'spv.dispatchsubspv',
     title: 'SPV 派给 subspv',
     explanation:
-      'SPV 调用 `spv_dispatch_subspv` 把一个任务派给某个部署的 subspv 项目。它和 `spv.dispatch` 是两条链：' +
+      'SPV 调用 `dispatch_subspv` 把一个任务派给某个部署的 subspv 项目。它和 `spv.dispatch` 是两条链：' +
       '`spv.dispatch` 把活交给 SPV 自己的会话，这个事件把活交给 subspv。此时任务文件已写进该部署的 ' +
       '`<stateDir>/subspv/pending/`，subspv 还没收到任何东西。这个事件没有内建行，全部是操作者自己的脚本。',
-    when: '`spv_dispatch_subspv` 写入 subspv 任务文件之后、返回之前。',
+    when: '`dispatch_subspv` 写入 subspv 任务文件之后、返回之前。',
     repeatable: true,
     repeatNote: '每次派给 subspv 一次；任务 id 不同即新 occurrence。',
     cancellable: true,
@@ -327,9 +327,9 @@ export const EVENTS = [
     id: 'subspv.dispatch',
     title: 'subspv 派活',
     explanation:
-      'subspv 调用 `subspv_dispatch` 把活交给它下面的 orchestrator。此时任务已经写进 subspv 自己的队列，' +
+      'subspv 调用 `subdispatch_worker` 把活交给它下面的 orchestrator。此时任务已经写进 subspv 自己的队列，' +
       'orchestrator 还没收到。这个事件没有内建行，全部是操作者自己的脚本。',
-    when: 'subspv 调用 `subspv_dispatch` 之后、orchestrator 收到之前。',
+    when: 'subspv 调用 `subdispatch_worker` 之后、orchestrator 收到之前。',
     repeatable: true,
     repeatNote: '每次派活一次。',
     cancellable: true,

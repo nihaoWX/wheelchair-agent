@@ -2,7 +2,7 @@
  * The cross-process slot ledger of one SPV project: `<stateDir>/subspv/state.json`.
  *
  * Batch 2 deliberately keeps this small and boring. There is no timer, no session and no network
- * here: `spv_dispatch_subspv` reads it to decide between `queued-to-subspv` (a wakeable slot is
+ * here: `dispatch_subspv` reads it to decide between `queued-to-subspv` (a wakeable slot is
  * free) and `waiting-slot` (two slots are already taken), and `promoteWaitingTasks` advances the
  * oldest waiting task when a task ends. The future host is the only thing that will act on the
  * result; this module just records the decision (atomic temp file + rename) so a crashed write can

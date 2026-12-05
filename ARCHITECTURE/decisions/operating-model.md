@@ -52,7 +52,7 @@ agent 调用，而它投递的任务默认以 `operator` 身份进入 superagent
 **沙箱暂时不做**，`wheelchair-agent` 形态干净更重要。
 
 **仍然成立的部分**：`actor` 由代码写死为 `operator`、不接受参数。CLI 的 `dispatch` 子命令与
-`spv_dispatch` 工具 import 同一个 `src/spv/dispatch.js`，`ACTOR` 常量只有一处定义。
+`dispatch_worker` 工具 import 同一个 `src/spv/dispatch.js`，`ACTOR` 常量只有一处定义。
 
 ## 长任务不留在 worker 会话里
 
@@ -123,9 +123,9 @@ retain 异步），`recall` 不调 LLM；`profiles sync` 会把 bundles 行按�
 ticket → launch），所以"规划与思考"全压在 spv 身上——spv 的上下文被项目细节淹没，用户会感觉话题断续。
 
 **决定**：不动 superagent 的 orchestrator（`INSTRUCTIONS.md`「dsh-superagent能不改就不改」），另加一层
-**subspv**：一项目一个会话、与 spv 权限基本一致（读写 + 完全权限）、只差我们自建的 `subspv_*` 工具；它只能被
-`spv_dispatch_subspv` 唤醒，工作完不得自唤醒；消息两级 `question`（1 小时 timeout，超时自行决策并写
-`subspv_notify` 留痕）与 `report`（一次 dispatch 对应一次）；worker 交付的 PR 由 subspv 自己审查合并，合并结果
+**subspv**：一项目一个会话、与 spv 权限基本一致（读写 + 完全权限）、只差我们自建的 subspv 工具（message_spv / runtime_status / dispatch_worker / wca_box_list / wca_box_add / wca_box_resolve）；它只能被
+`dispatch_subspv` 唤醒，工作完不得自唤醒；消息两级 `question`（1 小时 timeout，超时自行决策并写
+`wca_box_add` 留痕）与 `report`（一次 dispatch 对应一次）；worker 交付的 PR 由 subspv 自己审查合并，合并结果
 照常进用户收件箱并注明"由 subspv 合并"。
 
 - **并发**：一个 subspv 项目只有一个 subspv，所以项目内部串行；上限 **2** 属于**spv 项目**（同时最多两个

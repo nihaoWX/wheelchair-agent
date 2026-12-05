@@ -109,14 +109,14 @@ export function checkTask(value) {
  * 原子写入一个任务文件并返回 Source 将读到的记录。
  * 临时文件名以点开头，Source 扫描 `pending/` 时会跳过，因此半写的文件不可能被取走。
  */
-export async function submitTask(dirs, { project, task, thread, preset }) {
+export async function submitTask(dirs, { project, task, thread, preset, source = 'spv_tools' }) {
   const id = randomUUID().replaceAll('-', '')
   const record = {
     id,
     thread,
     text: task,
     at: new Date().toISOString(),
-    source: 'spv_tools',
+    source,
     project,
     actor: ACTOR,
   }

@@ -13,7 +13,7 @@
  *     留下的 marker 退出时，由本进程叙述日志并在**同一终端**重新拉起；普通退出原样返回子进程的退出码。
  *     实现在 `src/spv/restart-ux.js`，所以 CLI 不再用 `exec` 换掉自己。
  *   - `dispatch` / `status`：直接 import `src/spv/*.js`，**不 spawn 子进程**——队列格式只有
- *     一份实现，`spv_dispatch` 工具与这里走同一个 `submitTask`。
+ *     一份实现，`dispatch_worker` 工具与这里走同一个 `submitTask`。
  *   - `check`：`src/spv/check.js` 的四项运行时检查。
  *
  * 路径解析与共享 helper 在 `src/cli/io.js`（`configureCli`）：安装后本文件是 `<preset>/cli.js`，`prepare.sh`、`spv-launcher.sh`、`commands/`、`src/` 都在

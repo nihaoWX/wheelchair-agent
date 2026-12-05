@@ -9,9 +9,9 @@
 # bootstrap-filesystem（fs）、planning（planMode）、compaction（compaction / toolResultPruner）与
 # delegation（workflowEngine）。
 #
-# **标准工具是纯增量**：普通 dsh 会话有的工具，SPV 都有；SPV 只多出 `spv_*` 三个。本文件曾刻意不挂
+# **标准工具是纯增量**：普通 dsh 会话有的工具，SPV 都有；SPV 只多出三个自定义工具。本文件曾刻意不挂
 # subagent / todo / web / plugin-manager / goal / plan-mode，用"少给工具就少跑偏"约束职责——那个取舍已作废。
-# 分工只由 `spv_dispatch` 的工具描述约定：改代码并交付 PR 走它；研究/查资料沿用普通 dsh 的 `subagent`
+# 分工只由 `dispatch_worker` 的工具描述约定：改代码并交付 PR 走它；研究/查资料沿用普通 dsh 的 `subagent`
 # （不落盘、不出 PR），不再另写一段提示。
 #
 # 下面的标准行照抄 dsh-tui 的 liangshen preset（同一个 dsh 版本的参考组合），包括 `disabled: !!js` 条件
@@ -24,7 +24,7 @@
 # （`tool-bootstrap.mjs` 引 `compaction-epoch.mjs`；`instruction-hint.mjs` 引两者；`compaction-epoch.mjs`
 # 又引 `session-events.mjs`）。它们是 dsh-tui 的 preset 本地实现，不属于 dsh 包。而且其中两个
 # 与 SPV 的既定行为直接冲突：
-#   - `tool-bootstrap` 把首轮工具表压成 [bash, str_replace_editor]，首轮就没有 `spv_dispatch`，并且会
+#   - `tool-bootstrap` 把首轮工具表压成 [bash, str_replace_editor]，首轮就没有 `dispatch_worker`，并且会
 #     压掉 `agent-instructions` / `skill-catalog` 的注入；
 #   - `instruction-hint` 是**替换** `dsh-agent-instructions` 的本地实现（只注入一句"去读 AGENTS.md"的
 #     提示），而 SPV 刻意保留完整的 AGENTS.md 注入。
@@ -61,7 +61,7 @@
 
 # ── spv 工具 ─────────────────────────────────────────────────────────────────
 
-# 我们自己实现的 `spv_*` 工具（派活 / 查看队列），外加把 worker 回信推进本会话的后台注入器。不提供 service，
+# 我们自己实现的自定义工具（派活 / 查看队列 / 信箱），外加把 worker 回信推进本会话的后台注入器。不提供 service，
 # 只往 tools 注册表注册，因此不需要 realm。它不 import superagent 的任何代码，只按文件队列约定通信。
 - id: spv-tools
   name: '@SPV_PLUGIN@'
@@ -95,7 +95,7 @@
 # ── 文件系统 ─────────────────────────────────────────────────────────────────
 
 # 与普通 dsh 会话一致：能读、能写、能改。写权限不再关掉——研究和排查常常要落一份临时文件或脚本，而
-# "改动属于 worker" 由 `spv_dispatch` 的工具描述约定（交付走 spv_dispatch），不是靠把工具关成只读。
+# "改动属于 worker" 由 `dispatch_worker` 的工具描述约定（交付走 dispatch_worker），不是靠把工具关成只读。
 #
 # `fs` 服务与策略留在 host composition 里（与 liangshen 一致），这里只注册模型可见的工具，两行都不提供
 # service，所以不需要 realm。
@@ -345,4 +345,4 @@
           * To inspect a particular line range of a file, e.g. lines 10-25, try 'sed -n 10,25p /path/to/the/file'.
           * Please avoid commands that may produce a very large amount of output.
           * Please run long lived commands in the background, e.g. 'sleep 10 &' or start a server in the background.
-          * Work is dispatched with spv_dispatch, not executed here: use this shell to look, not to change the repository.
+          * Work is dispatched with dispatch_worker, not executed here: use this shell to look, not to change the repository.

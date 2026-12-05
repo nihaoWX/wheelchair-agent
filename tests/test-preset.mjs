@@ -3,7 +3,7 @@
  * tests/test-preset.mjs — offline evidence that the SPV preset is composed the way the operator decided.
  *
  * The operator's decision (INSTRUCTIONS.md): the SPV system prompt is a plain dsh system prompt; nothing about
- * wheelchair-agent or spv is injected through a persona. The dispatch contract lives in the `spv_dispatch`
+ * wheelchair-agent or spv is injected through a persona. The dispatch contract lives in the `dispatch_worker`
  * tool description instead.
  *
  * This test:
@@ -14,7 +14,7 @@
  *   - asserts the rendered `compaction` group keeps its isolate realm and mounts the fallback rows
  *     `compaction-basic` (`auto: false`) and `command-compact`, plus `tool-result-pruner`: a deployment without
  *     billion-context uses them, while billion-context's runtime gate disables the first two;
- *   - imports the registered `spv_dispatch` description and asserts it carries the delivery rule and the
+ *   - imports the registered `dispatch_worker` description and asserts it carries the delivery rule and the
  *     "no waiting / no polling" rule, so a future edit cannot silently drop them.
  *
  * Everything runs in `mkdtemp`; no network, no `install.sh`, no dsh service.
@@ -154,8 +154,8 @@ try {
   assert.ok(compactEntries.has('tool-result-pruner'), 'tool-result-pruner is missing from the compaction group')
 
   // The dispatch contract moved to the tool description and must keep both rules.
-  const dispatch = defineSpvTools(join(out, 'queue'), {}).find(tool => tool.name === 'spv_dispatch')
-  assert.ok(dispatch, 'spv_dispatch is not registered')
+  const dispatch = defineSpvTools(join(out, 'queue'), {}).find(tool => tool.name === 'dispatch_worker')
+  assert.ok(dispatch, 'dispatch_worker is not registered')
   assert.match(dispatch.description, /do implementation work yourself/i, 'delivery rule (who does the work) is missing')
   assert.match(dispatch.description, /PR delivery/i, 'delivery rule (a PR is the deliverable) is missing')
   assert.match(dispatch.description, /worker owns that path/i, 'delivery rule (the worker owns delivery) is missing')
@@ -199,7 +199,7 @@ try {
 
   process.stdout.write('PASS  the compaction group keeps the fallback rows and the pruner, with auto compaction off\n')
   process.stdout.write('PASS  every tool schema stays inside the dsh JSON Schema subset\n')
-  process.stdout.write('ok: preset has no persona; spv_dispatch carries the dispatch rules\n')
+  process.stdout.write('ok: preset has no persona; dispatch_worker carries the dispatch rules\n')
 } finally {
   await rm(out, { recursive: true, force: true }).catch(() => {})
 }

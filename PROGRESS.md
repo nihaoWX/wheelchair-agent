@@ -8,9 +8,9 @@
   `profiles sync|check` 渲染与校验，数据根按 `--home` 隔离（默认 `~/.wheelchair-agent`）。
 - **面板**是 Rust 进程 `wheelchair-agent-panel`（axum + maud + vendored htmx，SSR，默认 3086，只绑本机，
   token/cookie + CSRF + gzip）；dsh 侧只剩 103 行 `webui/lib/client.js` 用 iframe 嵌它。
-- **流程**：SPV preset 纯增量（普通 dsh 会话 + `spv_*`）；hooks 三事件 + 一个 `ticket.delivered` 内建效果
+- **流程**：SPV preset 纯增量（普通 dsh 会话 + 7 个自定义工具）；hooks 三事件 + 一个 `ticket.delivered` 内建效果
   （归档）；合并由 spv/subspv 审核后手动执行（不存在自动合并）；inbox 轮询部署上的 PR；重启链固定五步。
-- **4 种 agent**：spv / **subspv**（自建、一项目一个会话、完全权限、只能被 `spv_dispatch_subspv` 唤醒，
+- **4 种 agent**：spv / **subspv**（自建、一项目一个会话、完全权限、只能被 `dispatch_subspv` 唤醒，
   `question`(1h)/`report` 两级消息，自己审查合并 PR）/ orchestrator（superagent 原生，薄）/ worker。
   仓库那一层叫 **subspv 项目**（`#99`）；内部键 `workers` 与 `--orchestrator` 别名保留。
 - **记忆**：自托管 Hindsight（docker `127.0.0.1:8888`）只给 spv 与 worker 挂——靠 `optInPaths` 划界，

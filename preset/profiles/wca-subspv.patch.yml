@@ -2,7 +2,7 @@
 #
 # It bundles the same surface as `wca-spv-web` (`dsh-base` over `dsh-web-app`) and none of
 # `dsh-superagent`, `wheelchair-agent-webui` or the wheelchair-spv Source row: a subspv session is
-# woken only by `spv_dispatch_subspv` through the queue, never by a user opening a browser tab.
+# woken only by `dispatch_subspv` through the queue, never by a user opening a browser tab.
 #
 # Why `dsh-web-app` and not `dsh-headless`: `ctx.sessionController` is mounted by the `dsh-web-app`
 # bundle (`@deepseek-ai/dsh-api-session-controller`); `dsh-headless` is a one-shot runner with no
@@ -84,7 +84,7 @@
       config:
         project: !!js process.env.WHEELCHAIR_SUBSPV_PROJECT
         stateDir: !!js process.env.WHEELCHAIR_SUBSPV_STATE_DIR
-    # The session's own three tools (`subspv_message_spv`, `subspv_status`, `subspv_notify`). They are
+    # The session's own tools (`message_spv`, `runtime_status`, `dispatch_worker`, and the `wca_box_*` set). They are
     # what turn a finished task into a report in the SPV inbox; without this row the model can do the
     # work but has no way to say it did.
     - id: subspv-tools

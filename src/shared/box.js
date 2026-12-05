@@ -11,7 +11,7 @@
  *   - `detail` 超过 1 KB 由 Rust 截断并在正文末尾注明原始长度；
  *   - `remind` 返回"自上次游标以来新增的未解决条目"，并推进游标；没有新的就是 `{ new: 0 }`。
  *
- * 这个模块同时被 CLI（`wheelchair-agent wca-box …`）、`wca_box` / `wca_box_resolve` 工具和以后接
+ * 这个模块同时被 CLI（`wheelchair-agent wca-box …`）、`wca_box_list` / `wca_box_add` / `wca_box_resolve` 工具和以后接
  * worker 失败的自动入库复用，所以里面的函数不带任何 `process.exit`，错误一律抛出（带 `code`）。
  */
 import { join } from 'node:path'
@@ -181,7 +181,7 @@ export async function stats(root, fields = {}) {
 }
 
 /**
- * `wca_box` 工具要的那一段提醒前缀。
+ * `wca_box_list` 工具要的那一段提醒前缀。
  *
  * 这次调用有新条目时返回一段提醒：`report.new > 0` 才有内容；里面有未解决的 anomaly 时第一行是
  * `<wca_box_anomalies unresolved=N>`（N 是整个信箱的 open anomaly 数），后面每条一行摘要。

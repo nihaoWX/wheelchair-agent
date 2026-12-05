@@ -103,7 +103,8 @@ export function buildBrief({ ledgerPath, readFileSync, isActive, now }) {
     verdict: VERDICT.quiet,
     text:
       '[spv-cron] routine check: no failed or stalled long jobs. ' +
-      'If the operator has work in flight, ask whether the next stage should be dispatched; otherwise stay quiet.',
+      'Check `wca_box_list` for unresolved anomalies and `queue_wca_status` for work still queued; if the operator ' +
+      'has work in flight, ask whether the next stage should be dispatched; otherwise stay quiet.',
   }
 }
 

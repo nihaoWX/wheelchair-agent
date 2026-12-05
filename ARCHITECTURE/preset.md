@@ -8,7 +8,7 @@
 |---|---|---|
 | 是什么 | dsh agent preset（`dsh-tui` profile 里的一个会话组合） | 另一个 profile 里常驻的后台服务 |
 | 谁对话 | 用户 | 无人 |
-| 工具集 | 普通 dsh 会话的全套工具 + `spv_*` | `orchestrator_*` |
+| 工具集 | 普通 dsh 会话的全套工具 + 7 个自定义 spv 工具 | `orchestrator_*` |
 | 通道 | 只有文件队列 `~/.dsh/state/superagent/spv/` | |
 
 SPV 侧不 import superagent 的任何代码。两侧唯一的接口是队列里的 JSON 文件：SPV 写 `pending/`，superagent 的
@@ -103,26 +103,30 @@ DSH_TUI_PRESET=spv dsh-tui --patch ~/.dsh/.agent-presets/spv/preset-default.patc
 
 ## 用
 
-SPV 挂的是**普通 dsh 会话的全套工具**再加三个自己的：文件（`read` / `write` / `edit` / `glob` / `grep` /
-`str_replace_editor`）、`bash`、`subagent` / `subagent_fork`、`todo_write`、`web_search`、`goal`、
-`ask_user_question`、后台作业、skills、plan mode、`/compact`。写文件与跑命令都能用，但**交付**仍然只有一条路：
-改代码并需要 PR 的活走 `spv_dispatch`，派给 worker；`subagent` 用于不落盘、不出 PR 的研究与查询。
-这个分工**只写在 `spv_dispatch` 的工具描述里**，不靠少给工具来约束，也**不写 persona**：SPV 的系统提示词
-与普通 dsh 会话完全一致（操作者 2026-11-18 定案，`tests/test-preset.mjs` 守着这条）。
+SPV 挂的是**普通 dsh 会话的全套工具**，另加自己的 7 个 spv 工具：`dispatch_worker`、`dispatch_subspv`、
+`message_subspv`、`queue_wca_status`、`wca_box_list`、`wca_box_add`、`wca_box_resolve`。文件（`read` / `write` /
+`edit` / `glob` / `grep` / `str_replace_editor`）、`bash`、`subagent` / `subagent_fork`、`todo_write`、
+`web_search`、`goal`、`ask_user_question`、后台作业、skills、plan mode、`/compact` 都是标准工具。写文件与跑命令
+都能用，但**交付**仍然只有一条路：改代码并需要 PR 的活走 `dispatch_worker`，派给 worker；`subagent` 用于不落盘、
+不出 PR 的研究与查询。这个分工**只写在 `dispatch_worker` 的工具描述里**，不靠少给工具来约束，也**不写 persona**：
+SPV 的系统提示词与普通 dsh 会话完全一致（操作者 2026-11-18 定案，`tests/test-preset.mjs` 守着这条）。
 
-会话里让 agent 干活即它自己会调两个 spv 工具：
+会话里让 agent 干活即它自己会调这些 spv 工具：
 
 | 工具 | 参数 | 行为 |
 |---|---|---|
-| `spv_dispatch` | `project`（`tools/<name>` 或 `research/<name>`）、`task`、`thread?`（默认 `main`） | 写 `pending/`，立刻返回 `{id, thread, project}`；worker 的答复稍后自己回到该 thread |
-| `spv_notify` | `title`、Markdown `body`、`thread?`（默认 `main`） | 往操作者的审查收件箱写一封 `spv_message` 决策信并返回 `{id, thread}`；不派 worker、不等待答复 |
-| `spv_status` | `thread?` | 非阻塞：`pending/` 里没被取走的任务 + 已到未读的消息 |
+| `dispatch_worker` | `project`（`tools/<name>` 或 `research/<name>`）、`task`、`thread?`（默认 `main`）、`preset?` | 写 `pending/`，立刻返回 `{id, thread, project}`；worker 的答复稍后自己回到该 thread |
+| `dispatch_subspv` | `project`、`goal`、`acceptance`、`thread?`、`allowMerge?`、`timeoutMs?`、`preset?` | 写 subspv 的 `pending/`；每个 SPV 项目最多两个可唤醒任务，第三个排队等槽位 |
+| `message_subspv` | `project`、Markdown `body`、`thread?` | 往 subspv 的 `inbox/` 缓冲一条消息，下次唤醒时按写入顺序投递；不派新活 |
+| `queue_wca_status` | `project?`、`thread?` | 非阻塞：按部署分组的 `pending/` 未取任务与未读回信；不注入、不移动文件 |
+| `wca_box_list` | `kind?`、`status?`、`id?`、`query?`、`limit?` | 先 `remind` 再查询共享信箱；只读 |
+| `wca_box_add` | `kind`、`title`、`detail?`、`project?`、`thread?`、`ticket?` | 往共享信箱写一条待办/异常；不派 worker、不等待答复 |
+| `wca_box_resolve` | `id`、`resolution?`、`resolvedBy?` | 关闭一条信箱条目；`reopen` 用另一个字段/命令 |
 
-`spv_notify` 不派活：它把 SPV 在无人看管时自己做出的决定写成一封 `spv_message` 信，放进操作者的审查收件箱
-（`wheelchair-agent` 面板）。操作者之后在面板里**通过**或**质疑**；质疑会作为一条 `notice` 回到这封信的
-thread，让 SPV 回顾当时的判断。
+`wca_box_add` 不派活：它往 spv 与 subspv 共用的信箱写一条待办或异常，`wca_box_list` 下次调用时先提醒未被提醒过
+的 open 条目；`wca_box_resolve` 负责关闭。`spv_message` 审查信只由 `wheelchair-agent inbox add` 写，不在信箱里。
 
-任务文件里的 `actor` 固定是 `operator`，**不是** `spv_dispatch` 的参数 —— 见 `src/spv/dispatch.js` 里
+任务文件里的 `actor` 固定是 `operator`，**不是** `dispatch_worker` 的参数 —— 见 `src/spv/dispatch.js` 里
 `ACTOR` 的注释。
 
 ### 结果怎么回来
@@ -138,7 +142,7 @@ thread，让 SPV 回顾当时的判断。
 - **没有超时**：插件挂着就一直等，只有会话关闭（插件卸载）才停，模型不需要、也无法轮询；
 - 正文超过 12000 字符会截断，注入文本末尾给出 `outbox/read/` 里那条消息的完整文件路径；
 - 挂载前就在 `outbox/` 里的旧结果**不会**被注入（否则新会话会重放一堆积压），它们仍留在磁盘上，
-  `spv_status` 能看到。
+  `queue_wca_status` 能看到。
 
 同样的两个子命令在命令行上也有，供手动调试与脚本使用（`dispatch` / `status` 直接 import
 `src/spv/*.js`，不 spawn 子进程，所以队列格式只有一份实现）：
@@ -191,7 +195,7 @@ preset mount 失败，而失败只表现为 "never started"。
 这 4 个加 `compaction-epoch.mjs` 与 `session-events.mjs`（`tool-bootstrap.mjs` 引 `compaction-epoch.mjs`，
 `instruction-hint.mjs` 引两者，`compaction-epoch.mjs` 又引 `session-events.mjs`）。
 而且前两个与 SPV 的既定行为冲突：`tool-bootstrap` 把首轮工具表压成 `bash` + `str_replace_editor`（首轮就没有
-`spv_dispatch`），`instruction-hint` 替换掉完整的 AGENTS.md 注入。skill 用 dsh 包
+`dispatch_worker`），`instruction-hint` 替换掉完整的 AGENTS.md 注入。skill 用 dsh 包
 （`skill-filesystem` + `tool-skill`），不用 `skill-search`。
 
 ## 模块解析（改这个 preset 前必读）
@@ -227,6 +231,6 @@ preset 声明里的 include 行不挂载子行，也不报错。
 | executor.prepare | `wheelchair-agent prepare`（**命令名，不是绝对路径**；见 `ARCHITECTURE/cli.md`） |
 | 面板 | `http://127.0.0.1:3082/?token=<日志里的 token>` |
 
-`prepare` 项目选择：项目名随任务走（`spv_dispatch` 的 `project` 参数 → Trigger 的 `project` →
+`prepare` 项目选择：项目名随任务走（`dispatch_worker` 的 `project` 参数 → Trigger 的 `project` →
 `DSH_SUPERAGENT_SPV_PROJECT`）。`/home/nihao/bioagentforge/.superagent-project` 只作非 spv 任务的兜底；
 两者都没有时 Ticket 会在 prepare 阶段失败（设计如此）。

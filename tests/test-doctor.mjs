@@ -4,8 +4,8 @@
  *
  * Two layers:
  *   - the golden run over the real checkout must report exactly the three known INSTRUCTIONS discrepancies
- *     (the missing wca-spv-web profile, the four spv tools vs seven registered, the two undocumented hook
- *     events). If a real drift is "fixed" in the code or the document, this test is the place that says so;
+ *     (the missing wca-spv-web profile, the two undocumented hook events). If a real drift is "fixed" in
+ *     the code or the document, this test is the place that says so;
  *   - every family is mutated in memory (never on disk) and its check must react: the hook event set, the spv
  *     tool set, the wca-spv-web profile, the reminder gate, and a deleted basis sentence (stale, not run).
  */
@@ -51,15 +51,15 @@ function mutated(file, transform) {
   return (relative) => (relative === file ? transform(READ(relative)) : READ(relative))
 }
 
-const KNOWN_FAILURES = ['hooks.event-set', 'profiles.wca-spv-web', 'spv.tool-set']
-const KNOWN_WARNINGS = ['hooks.id-spelling', 'spv-cron-prompt', 'subspv.tool-set']
+const KNOWN_FAILURES = ['hooks.event-set', 'profiles.wca-spv-web']
+const KNOWN_WARNINGS = []
 
 const ctx = makeContext()
 try {
   const report = runChecks(ctx)
 
-  assert.deepEqual(report.failures.map(item => item.id).sort(), KNOWN_FAILURES, 'the golden run reports exactly the three known discrepancies')
-  assert.deepEqual(report.warnings.map(item => item.id).sort(), KNOWN_WARNINGS, 'the drift that is not one of the operator\'s three is a warning')
+  assert.deepEqual(report.failures.map(item => item.id).sort(), KNOWN_FAILURES, 'the golden run reports exactly the two known discrepancies')
+  assert.deepEqual(report.warnings.map(item => item.id).sort(), KNOWN_WARNINGS, 'no check warns about tool names any more')
   assert.equal(report.stale.length, 0, 'every basis sentence still exists in INSTRUCTIONS')
   assert.equal(report.ok, false)
   assert.equal(report.checks.length, 40, 'the check inventory changed; update the golden test deliberately')
@@ -85,12 +85,12 @@ try {
   assert.ok(mergedRow, 'deleting a documented event must turn hooks.event-set red')
   assert.match(mergedRow.finding, /inbox\.merged/, 'the finding names the drifted id')
 
-  // --- mutation 2: stop registering spv_status -> the tool set check names it, by id ---
-  const tools = READ('src/spv/tools.js').split('\n').filter(line => !line.includes("name: 'spv_status'")).join('\n')
+  // --- mutation 2: stop registering queue_wca_status -> the tool set check names it, by id ---
+  const tools = READ('src/spv/tools.js').split('\n').filter(line => !line.includes("name: 'queue_wca_status'")).join('\n')
   const noStatus = withContext({ read: mutated('src/spv/tools.js', () => tools) }, runChecks)
   const statusRow = noStatus.failures.find(item => item.id === 'spv.tool-set')
   assert.ok(statusRow, 'a tool removed from the code must turn spv.tool-set red')
-  assert.match(statusRow.finding, /spv_status/, 'the finding names the missing tool')
+  assert.match(statusRow.finding, /queue_wca_status/, 'the finding names the missing tool')
 
   // --- mutation 3: the profile appears -> the known profile failure flips to pass ---
   const installed = makeContext({ exists: path => path.endsWith('/profiles/wca-spv-web') })
@@ -102,7 +102,7 @@ try {
     installed.cleanup()
   }
 
-  // --- mutation 4: drop the reminder gate -> wca_box would always (or never) repeat ---
+  // --- mutation 4: drop the reminder gate -> wca_box_list would always (or never) repeat ---
   const noGate = READ('src/shared/box.js').replace('if (!report || !report.new) return', 'if (false) return')
   const repeat = withContext({ read: mutated('src/shared/box.js', () => noGate) }, runChecks)
   assert.ok(repeat.failures.find(item => item.id === 'box.reminder-on-next-call'), 'the reminder gate is checked behaviour, not a comment')

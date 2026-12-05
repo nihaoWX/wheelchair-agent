@@ -206,7 +206,7 @@ export async function expireQuestions(root, now = new Date().toISOString()) {
 }
 
 /**
- * `subspv_status()`: the queue's own view. It reports `busy` (never `running`, never a "≤2" limit)
+ * `subqueue_wca_status()`: the queue's own view. It reports `busy` (never `running`, never a "≤2" limit)
  * because the two-slot budget belongs to the SPV project, not to this subspv.
  */
 export async function subspvStatus(root, { thread } = {}) {
