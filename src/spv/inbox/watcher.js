@@ -12,6 +12,7 @@ import { resolveData } from '../../shared/home.js'
 import { KEY_SPECS, resolveSettings } from '../../shared/settings.js'
 import { mergeDecision } from './gates.js'
 import { handleMergedPull } from './merge.js'
+import { scanFailures } from './failures.js'
 import { deliverReviewEntry, fireHook, readPanelSettings } from './notices.js'
 import {
   ITEM_FIELDS,
@@ -299,7 +300,7 @@ function startInboxWatcher({
   const done = new Promise(resolve => { wake = resolve })
   const poll = async () => {
     try {
-      await pollOnce({ root: currentRoot(), projectsRoot, gh, log: warn })
+      await pollOnce({ root: currentRoot(), projectsRoot, gh, log: warn, dataRoot: deliveryRoot() })
     } catch (error) {
       warn(`warning: poll failed: ${messageOf(error)}`)
     }
@@ -351,11 +352,11 @@ function startInboxWatcher({
  * 单仓库失败只记 `warning:` 并继续——一个仓库的 PR 拉不到，不该让其他仓库的收件箱也空着。
  * `log` 同时用于告警与「created/updated <id>」，CLI 的 watch 靠它打印一行一个变化。
  */
-async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProjectsRoot(), gh, log = () => {} } = {}) {
+async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProjectsRoot(), gh, log = () => {}, dataRoot } = {}) {
   const binary = String(gh ?? '').trim() || String(process.env.SPV_GH ?? '').trim() || 'gh'
   // 每轮读一次：面板把 `merge.installRepo` 改掉后，下一次轮询就用新值，不需要重启服务。
   const settings = readPanelSettings()
-  const counts = { created: 0, updated: 0, failed: 0, merged: 0 }
+  const counts = { created: 0, updated: 0, failed: 0, merged: 0, failures: 0 }
   const own = ownDeployment()
   // The registry is the only project list. Without an identified deployment this process polls nothing: guessing
   // would let two deployments pull the same PR (or review someone else's). One line says why, once per poll.
@@ -477,6 +478,17 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
       }
     }
   }
+  // 失败不静默：同一轮里读本部署自己的工单 API，先把失败入库，再注入派单方。数据根没传（老调用点）时
+  // 不扫，保持 `pollOnce` 原来的纯 PR 行为。
+  const failures = await scanFailures({
+    entry: own.entry,
+    dataRoot,
+    inboxRoot: root,
+    spvQueueDir: own.entry.queueDir,
+    subspvQueueDir: join(own.entry.stateDir, 'subspv'),
+    log,
+  })
+  counts.failures = failures.injected
   return counts
 }
 

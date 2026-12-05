@@ -60,6 +60,9 @@ jobs:
       - name: Inbox letter types and review semantics
         run: node tests/test-inbox.mjs
 
+      - name: Worker failures enter wca-box and reach the dispatcher
+        run: node tests/test-inbox-failures.mjs
+
       - name: Hand-authored dsh client entry
         run: node tests/test-webui-client.mjs
 
