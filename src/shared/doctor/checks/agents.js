@@ -1,6 +1,6 @@
 /**
- * Checks for `INSTRUCTIONS/4_agent.md`: the four roles' tool sets, the prohibitions, and how auto-merge is
- * attached.
+ * Checks for `INSTRUCTIONS/4_agent.md`: the four roles' tool sets, the prohibitions, and where merge
+ * authority lives (spv/subspv, manually; auto-merge is retired).
  *
  * The doc and the code are compared by NAME, never by count. A documented tool with a different name is a
  * finding, and the finding names both sides.
@@ -167,33 +167,45 @@ export const CHECKS = [
   {
     id: 'worker.no-merge',
     basis: { file: 'INSTRUCTIONS/4_agent.md', line: 87, anchor: 'worker只能提交PR不能通过PR' },
-    describe: 'no worker-facing tool merges or approves a PR; merging lives in the delivered hook effect',
+    describe: 'no source path merges a PR; only spv/subspv merge manually after review',
     run(ctx) {
-      const allowed = new Set(['src/spv/auto-merge-effect.js', 'src/shared/hook-events.js'])
       const offenders = []
       for (const [name, source] of Object.entries(ctx.files || {})) {
-        if (!/^src\//.test(name) || !/\.js$/.test(name) || allowed.has(name)) continue
+        if (!/^src\//.test(name) || !/\.js$/.test(name)) continue
         // The doctor's own merge detector quotes the command it looks for; it is not a merge path.
         if (name.startsWith('src/shared/doctor/')) continue
         if (/gh pr merge|--auto --merge/.test(source)) offenders.push(name)
       }
-      if (offenders.length) return fail(`PR merge command found outside the delivered hook effect: ${offenders.join(', ')}`)
-      return pass('merging is confined to the ticket.delivered auto-merge effect; workers have no merge tool')
+      if (offenders.length) return fail(`PR merge command found in source: ${offenders.join(', ')}`)
+      return pass('no source path merges a PR; spv/subspv merge manually after review')
     },
   },
   {
-    id: 'merge.via-delivered-hook',
-    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 87, anchor: '自动合并是通过在wheelchair-agent的这个插口上挂一个脚本`ticket.delivered`' },
-    describe: 'builtin:autoMerge is attached to ticket.delivered',
+    id: 'merge.no-auto-merge',
+    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 87, anchor: 'spv和subspv可以审核/通过PR' },
+    describe: 'auto-merge is retired: no effect file, builtin row, setting key or installer copy',
     run(ctx) {
-      const events = read(ctx, 'src/shared/hook-events.js')
-      const at = events.indexOf("id: 'builtin:autoMerge'")
-      if (at < 0) return fail('the builtin:autoMerge row is gone from src/shared/hook-events.js')
-      const row = events.slice(at, at + 400)
-      if (!row.includes("events: ['ticket.delivered']")) {
-        return fail('builtin:autoMerge is no longer attached to ticket.delivered')
+      if (Object.hasOwn(ctx.files || {}, 'src/spv/auto-merge-effect.js')) {
+        return fail('src/spv/auto-merge-effect.js is back; auto-merge was retired')
       }
-      return pass('auto-merge is the ticket.delivered builtin row (merge.autoMerge still gates it)')
+      const events = read(ctx, 'src/shared/hook-events.js')
+      if (/builtin:autoMerge|createAutoMergeEffect|AUTO_MERGE_TIMEOUT_MS/.test(events)) {
+        return fail('src/shared/hook-events.js still carries the auto-merge builtin row or effect')
+      }
+      const offenders = []
+      for (const [name, source] of Object.entries(ctx.files || {})) {
+        if (!/^src\//.test(name) || !/\.js$/.test(name)) continue
+        if (name.startsWith('src/shared/doctor/')) continue
+        if (/builtin:autoMerge|createAutoMergeEffect|AUTO_MERGE_TIMEOUT_MS/.test(source)) offenders.push(name)
+      }
+      if (offenders.length) return fail(`auto-merge effect code still exists in: ${offenders.join(', ')}`)
+      if (/auto-merge-effect/.test(read(ctx, 'install.sh'))) {
+        return fail('install.sh still copies auto-merge-effect.js into the preset')
+      }
+      if (/key: "merge\.autoMerge"/.test(read(ctx, 'crates/wca-core/src/settings.rs'))) {
+        return fail('merge.autoMerge is back in the wca-core settings SPECS')
+      }
+      return pass('auto-merge is retired; merging stays a manual spv/subspv action')
     },
   },
 ]

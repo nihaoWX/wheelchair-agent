@@ -146,7 +146,7 @@ Knowledge base — stores API docs, official tutorials, literature, etc. for its
    Use `spv_dispatch` only for a task small enough that it does not deserve a subspv's judgement.
 4. When a subspv reports, judge the report — not the effort behind it. If the work is not verifiable from what it
    returned, ask for the evidence before accepting it.
-5. Merge policy is the user's setting, not your taste. Where a human decision is required, it is the user's.
+5. Merge after review, yourself: a worker's PR is never merged automatically. There is no auto-merge policy to defer to. Where a human decision is required, it is the user's.
 6. Keep the root repository and the cross-project HARNESS current.
 # Memory and context
 

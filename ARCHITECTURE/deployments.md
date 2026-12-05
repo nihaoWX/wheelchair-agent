@@ -95,7 +95,7 @@ superagent 的原设计就是「一份部署 = 一个仓库」——`deployment.
 
 - `wheelchair-agent spv` **不启动任何后端**（`#59`）：任务进的是各部署自己的队列文件，读它的是那份部署自己的实例，
   所以派单路径（`spv_dispatch` / `dispatch`）先确保目标部署在跑、**成功之后**才写队列文件。没被用到的部署就一直不跑，
-  它的收件箱轮询/自动合并也随之不发生——这是有意的（"没用到就不启动"）。
+  它的收件箱轮询也随之不发生——这是有意的（"没用到就不启动"）；PR 合并由 spv/subspv 审核后手动执行。
 - `wheelchair-agent spv` 仍只有一个（spv 不是部署），它的目标由 cwd 落在
   `<projectsRoot>/<project>` 推断，推不出就报错列清单，**不再有 `--project`**（`#50` 删掉：项目没有自己的 spv）。
 - 面板（`service open` / `wheelchair-agent panel`）从 `#58` 起也是**一份自己的 dsh 实例**，但它**不是部署**：

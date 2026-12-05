@@ -173,7 +173,7 @@ wheelchair-agent/
 ├── src/spv/                      # 只被 SPV preset 与 CLI 加载（paths, dispatch, outbox, injector, health,
 │                                 #   inbox, cron, tools, cron-plugin, check, hook, restart, restart-ux,
 │                                 #   restart-command, session, panel-instance, profiles, spv-host,
-│                                 #   deployment-policy, service-instance, archive-effect, auto-merge-effect）
+│                                 #   deployment-policy, service-instance, archive-effect）
 │                                 #   `#79` 起 inbox/ 与 profiles/ 是子册（inbox/{watcher,items,gates,merge,notices}、
 │                                 #   profiles/{render,migrate,check,links}），主文件只剩显式 facade；
 │                                 #   `#82` 起 restart/ 也是子册（restart/{plan,spawn,lease,execute,all,narrate,command}），

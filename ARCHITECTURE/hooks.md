@@ -11,7 +11,7 @@
 
 | 想知道 | 读 |
 |---|---|
-| 三条硬边界、九个事件的含义与负载、内建行（`archiveSession`/`autoMerge`）、PR 身份 | `ARCHITECTURE/hooks/contract.md` |
+| 三条硬边界、九个事件的含义与负载、内建行（`archiveSession`）、合并权限（手动） | `ARCHITECTURE/hooks/contract.md` |
 | `hooks` 设置块的形状、cwd/stdin/env/超时/输出与记录契约、总开关 | `ARCHITECTURE/hooks/execution.md` |
 | cursor、队列读取原语、服务侧 runner、spool、八个事件的接线表 | `ARCHITECTURE/hooks/runtime.md` |
 | `hook` 子命令、`hook prompt`、「新增」为什么是提示词、边界与实现位置 | `ARCHITECTURE/hooks/surfaces.md` |

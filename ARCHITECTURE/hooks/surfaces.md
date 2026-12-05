@@ -65,8 +65,7 @@ shell 的路径；stage 3 的面板也只显示这段提示词。
 | `src/spv/hook.js` | `wheelchair-agent hook ...` 的命令逻辑 |
 | `src/spv/hook-runner.js` | service 侧唯一 runner：drain spool + 队列，按 `hooks.intervalSeconds` 调度；执行注入进来的内建效果（含重试与超时） |
 | `src/spv/archive-effect.js` | 内建效果 `builtin:archiveSession`：交付后归档 `worker-<ticketId>`（纯 Node，服务由 host 注入） |
-| `src/spv/auto-merge-effect.js` | 内建效果 `builtin:autoMerge`：交付后按五道闸门 squash 合并工单 PR（纯 Node；`planOf`/`execFile`/开关由 host 注入，测试用假实现） |
-| `webui/lib/index.js` | 在 host 里挂 runner（与 `startInboxWatcher` 同一层，`ctx.effect` 停止）；注入 `effects`（`builtin:archiveSession` 用懒取的 `workspaceRegistry` / `jobs`；`builtin:autoMerge` 用 `resolveSettings().values['merge.autoMerge']` 与 `planWork()`，超时 120s）；给 settings 快照挂只读的 `hookView` |
+| `webui/lib/index.js` | 在 host 里挂 runner（与 `startInboxWatcher` 同一层，`ctx.effect` 停止）；注入 `effects`（`builtin:archiveSession` 用懒取的 `workspaceRegistry` / `jobs`）；给 settings 快照挂只读的 `hookView` |
 | `webui/lib/client.js` | 第三个功能段「插口」：事件/行/最近 5 次执行的只读视图；内建行改名走同一个 revision PUT |
 | `src/spv/inbox.js` | review / notice / merge 的 core path，之后 fire `inbox.*` |
 | `src/spv/dispatch.js` | 任务落进 `pending/` 后写 `spv.dispatch` spool |

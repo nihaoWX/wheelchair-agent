@@ -13,8 +13,8 @@
   config:
     host: 127.0.0.1
     port: !!js Number(process.env.WHEELCHAIR_PANEL_PORT ?? 3080)
-# The four sections read the shared data root and each deployment's HTTP API. Pollers, auto-merge,
-# cold-install notices and the hook runner belong to the deployments; a second reader here would
+# The four sections read the shared data root and each deployment's HTTP API. Pollers, session
+# archiving, cold-install notices and the hook runner belong to the deployments; a second reader here would
 # duplicate that work and fire every hook twice.
 - id: wheelchair-webui
   config:

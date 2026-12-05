@@ -85,5 +85,6 @@ superagent 的 orchestrator 建工单；subspv 宿主**不是**它——subspv �
 
 - **批次 3c 未做**：subspv 还不能自己审查合并 PR（要先有"它自己的合并路径"）。
 - 会话长期只增不换（`INSTRUCTIONS.md` 说"定期更换方式待定"）。
-- subspv 自己合并 PR 走的是 `merge.autoMerge` 那条内建效果吗？**不是**：`builtin:autoMerge` 挂在
-  `ticket.delivered`、由部署宿主触发；subspv 合并在批次 3b/3c 里单独接。
+- subspv 自己合并 PR 走的是 `merge.autoMerge` 那条内建效果吗？**不是，而且自动合并已整体下线**：
+  `builtin:autoMerge`、`merge.autoMerge` 与 `src/spv/auto-merge-effect.js` 都已删除；subspv 在批次 3b/3c 里
+  自己审查、手动合并 PR。

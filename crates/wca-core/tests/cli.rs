@@ -207,7 +207,6 @@ fn settings_defaults_are_ordered_and_complete() {
             "webui.style",
             "inbox.intervalSeconds",
             "merge.installRepo",
-            "merge.autoMerge",
             "injection.intervalMs",
             "injection.maxBodyChars",
             "work.keep",

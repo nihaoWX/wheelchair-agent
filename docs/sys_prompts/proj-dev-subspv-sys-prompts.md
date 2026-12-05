@@ -154,8 +154,7 @@ A `wca-box` entry has two states only: open or resolved. Keep an anomaly short, 
 3. Dispatch with `subspv_dispatch`. At most two of your workers run at once; the rest queue, which is normal.
 4. A worker returns work but never merges it. Review it adversarially — the diff, the tests, what it claims versus
    what it can show — then merge it yourself, and make the merge note say the subspv merged it. A worker's pull
-   request may be merged automatically by policy before you look at it; when that happens, review it as a
-   follow-up rather than pretending it was reviewed.
+   request is never merged automatically; it waits for your review.
 5. Update HARNESS as the project moves: `PROGRESS.md` reflects the state at the end of the work,
    `ARCHITECTURE.md`/`ARCHITECTURE/` follow the design, `docs/PITFALLS/` records a pitfall when you hit one.
 6. When everything asked for is done, send exactly one `report` and stop. You cannot wake yourself: the next round

@@ -28,10 +28,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     ("settings.group.style", &["webui.style"]),
     ("settings.group.spv", &["spv.surface", "spv.webPort"]),
     ("settings.group.inbox", &["inbox.intervalSeconds"]),
-    (
-        "settings.group.merge",
-        &["merge.installRepo", "merge.autoMerge"],
-    ),
+    ("settings.group.merge", &["merge.installRepo"]),
     (
         "settings.group.injection",
         &["injection.intervalMs", "injection.maxBodyChars"],
@@ -740,9 +737,9 @@ mod tests {
             .iter()
             .flat_map(|(_, keys)| keys.iter().copied())
             .collect();
-        assert_eq!(keys.len(), 13);
+        assert_eq!(keys.len(), 12);
         assert_eq!(keys[0], "panel.port");
-        assert_eq!(keys[12], "work.sweepOnMount");
+        assert_eq!(keys[11], "work.sweepOnMount");
     }
 
     #[test]

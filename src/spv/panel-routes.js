@@ -7,9 +7,9 @@
  * The host owns the security fence and the background effects:
  *   - the dsh host asks `ctx.connection.requestRejection` before every request;
  *   - the standalone host refuses non-loopback sockets and checks Host/Origin itself;
- *   - inbox polling, the hook runner, auto-merge and cold-install notices stay in the dsh plugin's
- *     host (see `ARCHITECTURE/webui/index.md`): without a deployment instance nothing merges or
- *     reminds, whether or not the panel is open.
+ *   - inbox polling, the hook runner, session archiving and cold-install notices stay in the dsh
+ *     plugin's host (see `ARCHITECTURE/webui/index.md`): without a deployment instance nothing
+ *     archives or reminds, whether or not the panel is open. PR merging is manual (spv/subspv).
  */
 import { buildHookPanel } from '../shared/hooks.js'
 import {

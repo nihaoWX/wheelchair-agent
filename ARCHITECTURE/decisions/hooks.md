@@ -1,6 +1,6 @@
 # 插口与交付效果
 
-本册收集 hook 的三条边界，以及两个挂在 `ticket.delivered` 上的服务侧内建效果。
+本册收集 hook 的三条边界，以及挂在 `ticket.delivered` 上的服务侧内建效果的决策与退役记录。
 
 本册由 `ARCHITECTURE/decisions.md` 按主题拆出（2026-11-29）；每条结论与证据保持原文，只修正失效路径。
 
@@ -64,3 +64,22 @@ HARNESS 文件（`ARCHITECTURE*`、`PROGRESS.md`、`INSTRUCTIONS.md`）在 PR �
 **守住它的测试**：`tests/test-hooks.mjs` 的 `builtin:autoMerge` 用例组——没有 PR、两个 open PR、draft、
 `CONFLICTING`、检查为空、检查失败、命中 HARNESS、全绿合并一次、第二次 delivered 不动、开关关闭不动、
 gh 失败只 warning。
+
+## 自动合并整体下线：合并改为 spv/subspv 审核后手动执行（2026-12-05）
+
+**决定**：按用户新规则（worker 只能提 PR，spv/subspv 审核后手动合并），删除 `src/spv/auto-merge-effect.js`、
+`builtin:autoMerge` 内建行与 `merge.autoMerge` 设置键；`install.sh`、preset 拷贝表与面板分组同步删除。
+`merge.autoMerge` 进入 `wca-core` 的 `RETIRED_KEYS`：旧 `settings.json` 仍能加载，读取时静默丢弃、不报
+unknown key，下一次 fill/save 不再写回，其他值不变。
+
+**理由**：2026-11-24 的实现把"合并"放进服务侧效果，等于在人工审查之前自动合入 main（`#106`/`#109`/`#111`
+三次）。新规则把合并权收回到 spv/subspv，代码里不应保留第二套合并路径。`gh pr merge` 仍可手动执行，但不是
+内建效果。
+
+**取舍**：`ticket.delivered` 的内建行从三行降为两行（`injection`、`archiveSession`），设置键从 13 个降为
+12 个；doctor 的 `worker.no-merge` 改为"源码里不得出现合并命令"，`merge.no-auto-merge` 改为"effect 文件/
+内建行/设置键/安装拷贝都不得回来"。
+
+**守住它的测试**：`crates/wca-core/src/settings.rs` 的 `legacy_auto_merge_key_is_retired`；
+`tests/test-settings.mjs` 的 `testRetiredAutoMergeKey`；`tests/test-hooks.mjs` 的内建行契约（8 行，delivered
+只有 `injection`/`archiveSession`）。

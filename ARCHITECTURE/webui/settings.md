@@ -108,13 +108,16 @@ files); `lib/client.js` hot-reloads through dsh's client-bundle watcher.
 | `webui.style` | `fluid` | Panel variant: `fluid` (tonal card wash, layered shadows and motion) or `minimal` (flat cards, no tint, shadow or motion). Read when the panel loads; a save applies without a reload. |
 | `inbox.intervalSeconds` | `60` | Seconds between inbox polls. Every tick runs one `gh pr list` per repository. `0` pauses automatic refresh (the CLI still works). Env `SPV_INBOX_INTERVAL_SECONDS`; plugin config `intervalSeconds`. |
 | `panel.port` | `3080` | 独立面板监听端口（整数，1–65535）。改完要重启面板才生效；`panel --port <n>` 只覆盖本次运行。schema 的唯一定义在 Rust core 的 `settings` 子命令里（`#52` 加键） |
-| `merge.autoMerge` | `false` | When on, `ticket.delivered` tries to squash-merge the ticket PR after five gates (one open PR matching the clone's branch and repository, not a draft, `MERGEABLE`, non-empty all-SUCCESS `statusCheckRollup`, no HARNESS files). Any failing gate logs one line and does not merge. |
 | `merge.installRepo` | `wheelchair-agent` | Merges of this repository queue the cold-install notice instead of a plain pull. `owner/name` or `name`. Env `SPV_INSTALL_REPO`. |
 | `injection.intervalMs` | `1000` | How often the SPV-session result injector checks the outbox. |
 | `injection.maxBodyChars` | `12000` | Maximum characters of a message body injected into the SPV session; longer bodies are truncated. |
 | `work.keep` | `0` | Default `work gc --keep`: how many of the newest ticket clone directories to keep. |
 | `work.keepDays` | `0` | Default `work gc --keep-days`: how many days of directories to keep. |
 | `work.sweepOnMount` | `true` | Whether the mount-time reclaim runs at all. |
+
+`merge.autoMerge` has been retired together with auto-merge: merging is a manual spv/subspv action after
+review. An old `settings.json` carrying the key still loads; the value is dropped silently on read and the
+next save leaves it out, while every other value is preserved.
 
 Explicit `work gc --keep` / `--keep-days` flags still win over the file. A numeric value may be
 written as a number or as a numeric string (`"5"` is coerced to `5`); a non-numeric string is refused
