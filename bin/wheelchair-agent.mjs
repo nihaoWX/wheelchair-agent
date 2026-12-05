@@ -31,6 +31,8 @@ const SELF_DIR = dirname(SELF_FILE)
 const INSTALLED = existsSync(join(SELF_DIR, 'preset.yml'))
 const ROOT = INSTALLED ? SELF_DIR : join(SELF_DIR, '..')
 const cli = await import(pathToFileURL(join(ROOT, 'src', 'cli', 'index.js')).href)
+// `doctor` is loaded on its own so the CLI facade (src/cli/index.js) keeps its reviewed export budget.
+const doctor = await import(pathToFileURL(join(ROOT, 'src', 'cli', 'doctor.js')).href)
 
 cli.configureCli(SELF_FILE)
 
@@ -106,10 +108,19 @@ try {
     case 'check':
       await cli.commandCheck()
       break
+    case 'doctor':
+      await doctor.commandDoctor(rest)
+      break
     default:
       cli.usage(`unknown command ${JSON.stringify(command)}`)
   }
 } catch (error) {
+  // `doctor` uses exit 2 for "the doctor itself is broken": a bad anchor, a crashed check, or a usage
+  // mistake. Every other command keeps the ordinary usage/error paths.
+  if (command === 'doctor' && (error instanceof cli.UsageError || error instanceof doctor.DoctorError)) {
+    process.stderr.write(`doctor: ${error instanceof Error ? error.message : String(error)}\n`)
+    process.exit(2)
+  }
   if (error instanceof cli.UsageError) cli.usage(error.message)
   process.stderr.write(`wheelchair-agent: ${error instanceof Error ? error.message : String(error)}\n`)
   process.exit(1)
