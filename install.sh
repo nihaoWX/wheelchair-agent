@@ -456,8 +456,8 @@ enforce_fresh_core() {
 # JS (src/superagent/) is deliberately absent: that profile loads it through its own node_modules link
 # and it never enters the preset directory (ARCHITECTURE/layout.md).
 #
-# prepare.sh and the two AGENTS.md templates are installed here because the panel's prepare command runs
-# from a user-level path, not from this development tree (ARCHITECTURE/preset.md, constraint 6).
+# prepare.sh is installed here because the panel's prepare command runs from a user-level path, not from
+# this development tree (ARCHITECTURE/preset.md).
 render_into() {
   local dest=$1 file
   if ! mkdir -p "$dest/src/shared" "$dest/src/shared/settings" "$dest/src/shared/hooks" "$dest/src/shared/subspv" "$dest/src/shared/doctor/checks" "$dest/src/spv/profiles" "$dest/src/spv/inbox" "$dest/src/spv/restart" "$dest/src/spv" "$dest/src/cli" "$dest/commands" "$dest/profiles"; then
