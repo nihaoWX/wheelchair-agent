@@ -46,7 +46,11 @@ export const PRESET_FILES = [
   'src/spv/injector.js',
   'src/spv/outbox.js',
   'src/spv/paths.js',
+  'src/spv/sys-prompt.js',
   'src/spv/tools.js',
+  'sys-prompts/spv-sys-prompts.md',
+  'sys-prompts/proj-dev-subspv-sys-prompts.md',
+  'sys-prompts/research-task-subspv-sys-prompts.md',
 ]
 
 /** 一条检查结果；`fix` 只在失败时有意义。 */

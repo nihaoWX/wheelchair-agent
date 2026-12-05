@@ -115,6 +115,17 @@ try {
   assert.equal(stale.checks.some(item => item.id === 'state.data-root'), false, 'a stale check is not run')
   assert.equal(stale.ok, false, 'stale bases make the run unhappy')
 
+  // --- mutation 6: the tmux manager drops the prompt env -> the wiring check, not just the row, is red ---
+  const noEnv = READ('commands/superagent-service.py')
+    .split('\n')
+    .filter(line => !line.includes("'WHEELCHAIR_SUBSPV_SYS_PROMPT', 'WHEELCHAIR_SPV_SYS_PROMPT'"))
+    .join('\n')
+  assert.notEqual(noEnv, READ('commands/superagent-service.py'))
+  const noForward = withContext({ read: mutated('commands/superagent-service.py', () => noEnv) }, runChecks)
+  const envRow = noForward.failures.find(item => item.id === 'spv.sys-prompt')
+  assert.ok(envRow, 'dropping the prompt env from the service manager must turn spv.sys-prompt red')
+  assert.match(envRow.finding, /service manager does not forward/, 'the finding names the manager, not a count')
+
   // --- project scope: the named checkout's layout, not the repo-wide claims ---
   const projectHome = makeContext()
   try {

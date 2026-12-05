@@ -163,6 +163,30 @@ export const CHECKS = [
       if (!/prompt:\s*'WHEELCHAIR_SUBSPV_SYS_PROMPT'/.test(subspvHost)) {
         return fail('SUBSPV_ENV does not export WHEELCHAIR_SUBSPV_SYS_PROMPT')
       }
+      // The tmux-based service manager only forwards names it re-exports, and `service start --all`
+      // builds its own environment. Grep those call sites: a row can be perfect while the path never
+      // reaches the dsh process, which is exactly the silent native-prompt-only failure we must catch.
+      const manager = read(ctx, 'commands/superagent-service.py')
+      for (const name of ['WHEELCHAIR_SPV_SYS_PROMPT', 'WHEELCHAIR_SUBSPV_SYS_PROMPT']) {
+        if (!manager.includes(`'${name}'`)) {
+          return fail(`the service manager does not forward ${name} into tmux`)
+        }
+      }
+      if (!read(ctx, 'src/cli/spv.js').includes('WHEELCHAIR_SPV_SYS_PROMPT')) {
+        return fail('the spv CLI does not export WHEELCHAIR_SPV_SYS_PROMPT to its web/TUI sessions')
+      }
+      if (!read(ctx, 'src/cli/service.js').includes('WHEELCHAIR_SPV_SYS_PROMPT')) {
+        return fail('service start --all does not export WHEELCHAIR_SPV_SYS_PROMPT')
+      }
+      if (!read(ctx, 'src/cli/subspv.js').includes('[subspvHost.SUBSPV_ENV.prompt]: promptFile')) {
+        return fail('the subspv CLI does not pass the chosen prompt file to the host')
+      }
+      const installCheck = read(ctx, 'src/spv/check.js')
+      for (const file of ['src/spv/sys-prompt.js', 'sys-prompts/spv-sys-prompts.md']) {
+        if (!installCheck.includes(`'${file}'`)) {
+          return fail(`wheelchair-agent check does not require ${file}`)
+        }
+      }
       // The installed preset is what a session actually boots. When it is absent (unit tests, a checkout only)
       // there is nothing to compare; when it exists, a stale install must be visible instead of silently
       // starting without the appended prompt.

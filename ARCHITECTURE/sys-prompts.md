@@ -41,7 +41,11 @@
   把 `@SPV_SYS_PROMPT_PLUGIN@` 换成 `file://<安装目录>/src/spv/sys-prompt.js`；浏览器 SPV 的
   `preset/profiles/wca-spv-web.patch.yml` 有一行同样的镜像（模板测试按 name 逐字比对）。
 - spv 的文件路径：安装器渲染进 `preset/spv-launcher.sh`（`WHEELCHAIR_SPV_SYS_PROMPT`），
-  `src/cli/spv.js` 对 web / TUI 两个入口也导出同一个变量，因此绕过 launcher 的自定义启动器仍能加载。
+  `src/cli/spv.js` 对 web / TUI 两个入口也导出同一个变量，`service start --all` 启动浏览器 SPV 时由
+  `src/cli/service.js` 补同一个变量，所以绕过 launcher 的自定义启动器仍能加载。
+- tmux 服务管理器只把自己环境里**已有**的变量重新导出给 dsh：`WHEELCHAIR_SPV_SYS_PROMPT` 与
+  `WHEELCHAIR_SUBSPV_SYS_PROMPT` 都在 `commands/superagent-service.py` 的转发白名单里。少了这一步，
+  `!!js process.env.*` 在 dsh 里是 `undefined`，行会在 audit 里只留 warning，表现为“启动成功但只有原生提示词”。
 - subspv 是**整进程 profile** `wca-subspv`，一个 profile 服务所有项目，所以提示词按项目选：CLI 在
   `subspv start` 时用 `src/spv/subspv-host.js` 的 `subspvSysPromptFile()` 选文件，写进
   `WHEELCHAIR_SUBSPV_SYS_PROMPT`。插件行本身在 `preset/profiles/wca-subspv.patch.yml` 的 `insert:` 块里：
@@ -65,4 +69,6 @@
   文件、未知类型失败；`render-preset.mjs` 渲染后占位符消失且 `file://` 指向安装目录。
 - `tests/test-preset.mjs` / `tests/test-profiles.mjs` / `tests/test-subspv-host.mjs`：preset 无 persona、
   镜像行逐字一致、subspv overlay 的每个 `process.env.*` 都在 manager 环境里有值。
-- `install.sh --check` 的 preset 白名单同时校验新增的 `src/spv/sys-prompt.js` 与三个 `sys-prompts/*.md`。
+- `install.sh --check` 的 preset 白名单同时校验新增的 `src/spv/sys-prompt.js` 与三个 `sys-prompts/*.md`；
+  `tests/test-sys-prompt.mjs` 还断言 service manager 白名单和三个 CLI 的导出字符串，doctor 的 mutation 测试
+  会删掉白名单里的名字并确认 `spv.sys-prompt` 变红。

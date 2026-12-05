@@ -207,4 +207,19 @@ function fakeSystemPrompt() {
   rmSync(home, { recursive: true, force: true })
 }
 
+/* --------------------------------- tmux/service wiring is part of the contract */
+{
+  const manager = readFileSync(join(REPO, 'commands/superagent-service.py'), 'utf8')
+  for (const name of ['WHEELCHAIR_SPV_SYS_PROMPT', 'WHEELCHAIR_SUBSPV_SYS_PROMPT']) {
+    assert.ok(manager.includes(`'${name}'`), `the service manager does not forward ${name} into tmux`)
+  }
+  assert.match(readFileSync(join(REPO, 'src/cli/spv.js'), 'utf8'), /WHEELCHAIR_SPV_SYS_PROMPT/)
+  assert.match(readFileSync(join(REPO, 'src/cli/service.js'), 'utf8'), /WHEELCHAIR_SPV_SYS_PROMPT/)
+  assert.match(readFileSync(join(REPO, 'src/cli/subspv.js'), 'utf8'), /SUBSPV_ENV\.prompt\]: promptFile/)
+  const installCheck = readFileSync(join(REPO, 'src/spv/check.js'), 'utf8')
+  for (const file of ['src/spv/sys-prompt.js', 'sys-prompts/spv-sys-prompts.md']) {
+    assert.ok(installCheck.includes(`'${file}'`), `wheelchair-agent check does not require ${file}`)
+  }
+}
+
 process.stdout.write('sys-prompt: all assertions passed\n')
