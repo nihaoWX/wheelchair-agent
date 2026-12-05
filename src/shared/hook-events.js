@@ -327,9 +327,9 @@ export const EVENTS = [
     id: 'subspv.dispatch',
     title: 'subspv 派活',
     explanation:
-      'subspv 调用 `subdispatch_worker` 把活交给它下面的 orchestrator。此时任务已经写进 subspv 自己的队列，' +
+      'subspv 调用 `dispatch_worker` 把活交给它下面的 orchestrator。此时任务已经写进 subspv 自己的队列，' +
       'orchestrator 还没收到。这个事件没有内建行，全部是操作者自己的脚本。',
-    when: 'subspv 调用 `subdispatch_worker` 之后、orchestrator 收到之前。',
+    when: 'subspv 调用 `dispatch_worker` 之后、orchestrator 收到之前。',
     repeatable: true,
     repeatNote: '每次派活一次。',
     cancellable: true,
