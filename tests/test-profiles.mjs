@@ -696,8 +696,9 @@ function testLauncherProfile() {
   try {
     sync(box)
     const preset = join(box.base, 'preset')
-    mkdirSync(preset, { recursive: true })
+    mkdirSync(join(preset, 'sys-prompts'), { recursive: true })
     writeFileSync(join(preset, 'preset-default.patch.yml'), '[]\n')
+    writeFileSync(join(preset, 'sys-prompts', 'spv-sys-prompts.md'), '# spv fixture\n')
     const launcher = join(box.base, 'spv-launcher.sh')
     cpSync(join(ROOT, 'preset', 'spv-launcher.sh'), launcher)
     writeFileSync(launcher, readFileSync(launcher, 'utf8').replaceAll('@SPV_HOME@', preset))
