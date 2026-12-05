@@ -28,18 +28,16 @@
 - `#107`/`#108` 失败不许静默 + prepare worktree：收件箱轮询读本部署 loopback API，`failed report` 或「ended
   无 report 且 reason 是中断」→ **先**写 `wca-box` anomaly（写不进就下轮重试）→ 再投递 `kind: failure`
   （`source: spv|subspv:<queueId>`），`ticketId+assignmentId` 双道幂等、投递失败留 `open` 等 `remind`、
-  `seen` 游标按 `updatedAt` 跳过未变工单（实测首轮 5 条真失败全落库、第二轮 0 次详情）（`38a140f`）；
+  `seen` 游标按 `updatedAt` 跳过未变工单（实测 5 条真失败全落库、第二轮 0 次详情）（`38a140f`）；
   worktree 模式（`WHEELCHAIR_PREPARE_MODE=worktree`，只对 `research/*`）拒绝一切歧义、`mkdir` 原子占位、
   从不 `git worktree prune`、分支留证据（`cbcb358`/`393d7a2`）
 - `#117` prepare 不再管 `AGENTS.md`：模板选择、`skip-worktree`、写 `.git/info/exclude`、
-  `SPV_PREPARE_TEMPLATES` 全部删除，只留「清理旧标记对」的兼容路径且永不新增；`AGENTS.md` 从此是各项目
-  自己的环境文件（实测 clone 与 worktree 两种模式都不写、源仓 exclude 逐字节不变、旧标记对由 cleanup 摘掉）（`e3a4577`）
+  `SPV_PREPARE_TEMPLATES` 全删，只留「清理旧标记对」且永不新增（实测两种模式都不写、exclude 逐字节不变）（`e3a4577`）
 - `#99`–`#105` subspv 四批：改名（`dc45246`）→ 队列与协议（`<stateDir>/subspv/*` 走 Rust `queue-op`、
   每 spv 项目 2 槽、四个工具；`136dd60`/`d068d7a`）→ 宿主 profile `wca-subspv` + `subspv-watch` +
   `subspv start|stop|status`（端口 3100–3199；`34b4692`/`d5436d8`）→ 3b 消费循环（`pending/` → claim →
-  `ask` → 关闭 → 提升，失败留证据仍提升、无 `report` 写"没回话"、`question` 到期催一次；`10cbd76`）；
-  `wca-box` 第一批（`box.jsonl` + id 游标：`reopen` 再提醒一次、`unresolvedAnomalies` 数全箱、`detail`
-  截 1 KB；双端注册 + CLI；`893e2e1`）
+  `ask` → 关闭 → 提升，失败留证据仍提升、无 `report` 写"没回话"；`10cbd76`）；`wca-box` 第一批（`box.jsonl`
+  + id 游标：`reopen` 再提醒、`unresolvedAnomalies` 数全箱；双端注册 + CLI；`893e2e1`）
 - `#97` 收件箱列表/卡片对齐原版：按天分组 + 日期栏、四段计数、**服务端**过滤、`+N −M K files`、
   描述折叠并渲染 Markdown（零依赖、转义、只放行 http(s)）（`b8081b4`）
 - `#96` `profiles` 把手工装的插件当"用户的东西"：`check` 只在模板行缺失/乱序时报 problem、多出的报 note，
@@ -49,10 +47,9 @@
 - `#93`/`#94` Rust 面板入装并回落原版：panel 与 core 同目录、`core-stamp.json` 管两个二进制；`webui/src/`
   与生成链全删（+322/−15,392）；外壳 `head → nav`、iframe 补 `allow-popups`、文案进 `copy.rs` + `?lang=`
   （`44d1cf3`/`51c7670`）
-- `#90`–`#92` Rust 面板三步：`crates/wca-panel` 骨架（token/cookie + CSRF + gzip）→ 四页与两件写操作
-  （设置走 `wca-core` specs/revision、409、只写差值）→ 接进 dsh（section 换 iframe、`appendReview` 拆写入/投递、
-  审阅决定经 `records/review-notices/<id>-<index>-<kind>.json` 幂等交回、`panel.uiPort` 与 `panel ui`）
-  （`87efdcd`/`61e1077`/`b644b19`）
+- `#90`–`#92` Rust 面板三步：骨架（token/cookie + CSRF + gzip）→ 四页与两件写操作（`wca-core` specs/revision、
+  409、只写差值）→ 接进 dsh（iframe、审阅决定经 `records/review-notices/<id>-<index>-<kind>.json` 幂等交回、
+  `panel.uiPort` 与 `panel ui`）（`87efdcd`/`61e1077`/`b644b19`）
 - `#83`–`#89` 可维护性批次：`webui/src/` 18 模块 + 生成器、P4 四条守卫 + 21 条预算
   （`66c078f`）、决策册拆六册 + `PROGRESS.md` 压快照 + G5（`a5074d9`）、restart 五步 golden（`08dc4fd`）、
   产物 233,863 → 184,179 B（`660b667`）、`service detach` 与重启链末步 `service open`（`444e98f`）
