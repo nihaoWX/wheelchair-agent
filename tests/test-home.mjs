@@ -107,7 +107,7 @@ function prepareOnce(box, extra = {}) {
   })
 }
 
-/** A minimal research project: it has its own git repo, so prepare only clones and installs AGENTS.md. */
+/** A minimal research project: it has its own git repo, so prepare only clones it. */
 async function makeResearchProject(box) {
   const project = join(box.base, 'projects', 'research', 'demo')
   await mkdir(project, { recursive: true })
@@ -130,7 +130,6 @@ function prepareOk(box, extra = {}) {
       WHEELCHAIR_AGENT_HOME: box.root,
       DSH_SUPERAGENT_STATE_DIR: box.state,
       SPV_PROJECTS_ROOT: join(box.base, 'projects'),
-      SPV_PREPARE_TEMPLATES: join(REPO, 'docs', 'agentsmd-examples'),
       DSH_SUPERAGENT_SPV_PROJECT: 'research/demo',
       DSH_SUPERAGENT_DIR: join(box.base, 'ticket'),
       ...extra,
@@ -190,11 +189,14 @@ async function testFreshInstallWritesUnderRoot() {
   appendLog(resolveRestartLog({ env }), 'fresh restart line')
   assert.match(await readFile(join(box.root, 'logs', 'restart-all.log'), 'utf8'), /fresh restart line/)
 
-  // prepare log: a real prepare writes its traceability line under the root.
+  // prepare log: a real worktree prepare writes its traceability line under the root.
   await makeResearchProject(box)
-  const prepared = prepareOk(box)
+  const prepared = prepareOk(box, {
+    WHEELCHAIR_PREPARE_MODE: 'worktree',
+    DSH_SUPERAGENT_NAME: 'home-test',
+  })
   assert.equal(prepared.status, 0, prepared.stderr)
-  assert.match(await readFile(join(box.root, 'logs', 'prepare.log'), 'utf8'), /installed .*AGENTS\.md/)
+  assert.match(await readFile(join(box.root, 'logs', 'prepare.log'), 'utf8'), /created worktree .*ticket/)
 
   // The reclaim record lands under records/ (a clean, fully pushed clone is the easy passing case).
   const remote = join(box.remotes, 'ticket.git')
@@ -301,9 +303,13 @@ async function testOverridesWin() {
 
   // The explicit prepare log wins and the shell writer appends there, not to the root log.
   await makeResearchProject(box)
-  const prepared = prepareOk(box, { [PREPARE_LOG_ENV]: explicitPrepare })
+  const prepared = prepareOk(box, {
+    [PREPARE_LOG_ENV]: explicitPrepare,
+    WHEELCHAIR_PREPARE_MODE: 'worktree',
+    DSH_SUPERAGENT_NAME: 'home-test',
+  })
   assert.equal(prepared.status, 0, prepared.stderr)
-  assert.match(await readFile(explicitPrepare, 'utf8'), /installed .*AGENTS\.md/)
+  assert.match(await readFile(explicitPrepare, 'utf8'), /created worktree .*ticket/)
   assert.equal(await exists(join(box.root, 'logs', 'prepare.log')), false, 'the override suppresses the root log')
 
   // DSH_SUPERAGENT_STATE_DIR still decides the queue and the work root (the superagent contract). HOME is

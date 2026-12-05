@@ -39,7 +39,7 @@ export const EVENTS = [
     id: 'ticket.started',
     title: 'worker 启动',
     explanation:
-      'superagent 为一张工单启动 worker 之前的那一刻：工作区已经准备好（clone、受管 AGENTS.md、tools/ 的私有远端），' +
+      'superagent 为一张工单启动 worker 之前的那一刻：工作区已经准备好（clone、tools/ 的私有远端），' +
       '但 worker 还什么都没做。它唯一的内建行是 superagent 自己的 `executor.prepare` 命令——那一行住在 ' +
       '**superagent 的设置**里，这里只显示一个指针行，绝不复制、不遮蔽，也不在这里执行它。事件由 prepare 命令' +
       '成功结束时写进 hook spool（`<数据根>/records/hook-events/`），服务侧的 runner 在下一轮 drain 里执行脚本；' +
