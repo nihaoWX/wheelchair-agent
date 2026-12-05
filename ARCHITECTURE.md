@@ -50,7 +50,7 @@
 | DSH 安装与 GOAT 接入 | `docs/setup/dsh-commandcode.md` |
 | Command Code 账号绑定：凭据库 / profile 差异 / 排查与换号 | `docs/setup/dsh-commandcode-accounts.md` |
 | 自托管 Hindsight：只给 spv 与 worker 挂记忆、`optInPaths` 反向闸、profile 漂移风险 | `docs/setup/hindsight.md` |
-| AGENTS.md 模板（项目开发 / 研究任务） | `docs/agentsmd-examples/` |
+| AGENTS.md 示例（`example1.md`，只是示例，不强制加载） | `docs/agentsmd-examples/` |
 | 会话归档：dsh 原生归档是什么、为什么移动目录不行、`ticket.delivered`→`ticket.ended` 的缺口 | `docs/dsh/session-archive.md` |
 | subspv 这一层：profile、宿主进程、账本与会话、与 spv Source 的区别、已知缺口 | `ARCHITECTURE/subspv.md` |
 | `wca-box`：信箱落盘、两条状态、提醒游标、四个表面 | `ARCHITECTURE/wca-box.md` |

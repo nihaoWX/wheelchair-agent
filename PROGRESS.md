@@ -30,8 +30,10 @@
   （`source: spv|subspv:<queueId>`），`ticketId+assignmentId` 双道幂等、投递失败留 `open` 等 `remind`、
   `seen` 游标按 `updatedAt` 跳过未变工单（实测首轮 5 条真失败全落库、第二轮 0 次详情）（`38a140f`）；
   worktree 模式（`WHEELCHAIR_PREPARE_MODE=worktree`，只对 `research/*`）拒绝一切歧义、`mkdir` 原子占位、
-  从不 `git worktree prune`、分支留证据，未跟踪 `AGENTS.md` 用带变体的 exclude 行对隐藏并在 cleanup
-  逐字节还原（`cbcb358`/`393d7a2`）
+  从不 `git worktree prune`、分支留证据（`cbcb358`/`393d7a2`）
+- `#117` prepare 不再管 `AGENTS.md`：模板选择、`skip-worktree`、写 `.git/info/exclude`、
+  `SPV_PREPARE_TEMPLATES` 全部删除，只留「清理旧标记对」的兼容路径且永不新增；`AGENTS.md` 从此是各项目
+  自己的环境文件（实测 clone 与 worktree 两种模式都不写、源仓 exclude 逐字节不变、旧标记对由 cleanup 摘掉）（`e3a4577`）
 - `#99`–`#105` subspv 四批：改名（`dc45246`）→ 队列与协议（`<stateDir>/subspv/*` 走 Rust `queue-op`、
   每 spv 项目 2 槽、四个工具；`136dd60`/`d068d7a`）→ 宿主 profile `wca-subspv` + `subspv-watch` +
   `subspv start|stop|status`（端口 3100–3199；`34b4692`/`d5436d8`）→ 3b 消费循环（`pending/` → claim →
