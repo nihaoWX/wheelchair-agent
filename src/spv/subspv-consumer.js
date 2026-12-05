@@ -22,14 +22,14 @@
 import { readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
-import { readQuestions } from '../shared/subspv/messages.js'
+import { readQuestions, readSpvMessages } from '../shared/subspv/messages.js'
 import {
   renderMissingReportNotice,
   renderQuestionPrompt,
   renderTaskFailureNotice,
   renderTaskPrompt,
 } from '../shared/subspv/prompt.js'
-import { readTask } from '../shared/queue.js'
+import { readTask, subspvQueueOp } from '../shared/queue.js'
 import { readState, statePathOf } from '../shared/subspv/state.js'
 import {
   TASK_STATES,
@@ -51,6 +51,8 @@ export const DEFAULT_POLL_MS = 2000
 export const DEFAULT_ASK_TIMEOUT_MS = 24 * 60 * 60 * 1000
 /** question 到期后只催一次，标记字段写在 `questions/<id>.json` 里。 */
 export const NUDGED_FIELD = 'nudgedAt'
+/** 交给会话之后写回的标记字段：同一个消息文件不会再被喂一次（宿主重启/多开都成立）。 */
+export const DELIVERED_FIELD = 'deliveredAt'
 
 function info(logger, message) {
   try {
@@ -237,7 +239,50 @@ export async function pollOnce({ root, project, watch, logger = console, now = D
     results.push(await runTask({ task: orphan, root: queueRoot, watch, logger, now: stamp, refeed: true }))
   }
   const nudged = await nudgeOverdueQuestions({ root: queueRoot, watch, logger, now: stamp })
-  return { tasks: results, nudged }
+  // 最后才递 `inbox/`：结束通知不该排在正在跑的任务前面抢走会话的注意力。
+  const inbox = await deliverSpvInbox({ root: queueRoot, watch, logger, now: stamp })
+  return { tasks: results, nudged, inbox }
+}
+
+/**
+ * `<root>/inbox/*.json` 是 `spv_subspv_message` 与结束通知（`src/spv/inbox/ends.js`）共用的通道：写进来的
+ * 是一句普通的话，由宿主交给 subspv 会话。以前没有消费者，消息只能躺在那里等 `subspvStatus()` 显示；
+ * 这里补上投递，并按消息文件里的 `deliveredAt` 保证「每条只说一次」——投递失败不打标记，下一轮重试。
+ */
+async function deliverSpvInbox({ root, watch, logger, now }) {
+  const messages = await readSpvMessages(root).catch(error => {
+    warn(logger, `cannot read the subspv inbox: ${error.message}`)
+    return []
+  })
+  const delivered = []
+  for (const message of messages) {
+    if (typeof message?.body !== 'string' || message.body.trim() === '') continue
+    if (message[DELIVERED_FIELD] !== undefined) continue
+    try {
+      await watch.prompt(message.body)
+    } catch (error) {
+      warn(logger, `cannot deliver subspv inbox message ${message.id}: ${error.message}`)
+      continue
+    }
+    try {
+      await markDelivered(root, message, now)
+    } catch (error) {
+      // 标记写不进去只意味着下一轮可能再说一次；投递本身已经发生。
+      warn(logger, `cannot mark subspv inbox message ${message.id} delivered: ${error.message}`)
+    }
+    delivered.push(message.id)
+  }
+  return delivered
+}
+
+/**
+ * 投递标记写回消息文件（队列 op 的 update-task：同一个原子写路径，文件名仍是数字，`readSpvMessages()`
+ * 照常读得到，`subspvStatus().inbox` 也会显示它已经递过）。
+ */
+async function markDelivered(root, message, now) {
+  const file = message.file
+  if (typeof file !== 'string' || file === '') throw new Error('the message has no file')
+  await subspvQueueOp({ op: 'update-task', file, patch: { [DELIVERED_FIELD]: now } })
 }
 
 /** `done/` 里所有停在 `processing` 的任务：只可能是崩溃遗留，正常路径结束时会写 `doneAt`。 */

@@ -36,6 +36,7 @@ import { basename, join } from 'node:path'
 import { dirsOf } from '../shared/queue.js'
 import { KEY_SPECS, defaultSettings, renderTemplate, resolveSettings } from '../shared/settings.js'
 import { RESULT_KINDS, consumeMessage, threadOf, unreadMessages } from './outbox.js'
+import { recordReply, seedReplies } from './replies.js'
 
 /**
  * 轮询间隔（毫秒）。outbox 是本地目录，1s 足够；结果不是实时数据，再快也没有收益。
@@ -143,6 +144,7 @@ export function startResultInjector({
   settingsOf,
   home,
   stateDir,
+  dataRoot,
   timers = { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: id => clearTimeout(id) },
   unread = unreadMessages,
   consume = consumeMessage,
@@ -214,6 +216,36 @@ export function startResultInjector({
 
   // 挂载即取基线。失败由第一个 tick 报告并重试，这里只避免留下一个未处理的 rejection。
   for (const queue of known) baselineNames(queue).catch(() => {})
+
+  // 回信记录（`<数据根>/records/spv-replies.json`）：结束扫描靠它判断「这次 assignment 有没有拿到回信」，
+  // 见 `src/spv/replies.js`。`dataRoot` 可以是字符串或一个惰性解析函数（数据根在部署上下文没准备好时解析
+  // 会抛错，那不是注入器该失败的理由，注入照常进行）；不给 `dataRoot` 就不记账，旧测试因此不受影响。
+  let resolvedRoot
+  function recordRootOf() {
+    if (resolvedRoot !== undefined) return resolvedRoot
+    try {
+      const value = typeof dataRoot === 'function' ? dataRoot() : dataRoot
+      if (typeof value !== 'string' || value === '') return undefined
+      resolvedRoot = value
+      return resolvedRoot
+    } catch {
+      return undefined
+    }
+  }
+  const recordRoot = recordRootOf()
+  let seedStarted = false
+  let seedPromise
+  function seed() {
+    if (seedStarted || recordRoot === undefined) return
+    seedStarted = true
+    // 只播种一次（记录里没有 `seededAt` 时）：历史 `outbox/read/` 里已经投递过的回信带着真实时间进来，
+    // 升级后的第一轮结束扫描因此不会把「以前回过信」当成「从未回过」。播种失败只影响这一轮判定，下一轮重试。
+    seedPromise = seedReplies(recordRoot, refreshQueues(), { log: message => logger?.warn?.(`[spv] ${message}`) })
+    seedPromise = seedPromise.catch(error => {
+      logger?.warn?.(`[spv] the reply record could not be seeded: ${error?.message ?? error}`)
+    })
+  }
+  seed()
 
   let busy = false
   let stopped = false
@@ -307,8 +339,15 @@ export function startResultInjector({
           if (deliveredBefore) continue
           try {
             inject(agent, formatResult(message, { read: target, settings }), message)
+            // 只有真的交给了会话才算「回信到过」；注入抛错不记，否则一次结束会被误判成已通知。
           } catch (error) {
             logger?.warn?.(`[spv] the result injector could not hand over ${nameOf(message)}: ${error?.message ?? error}`)
+            continue
+          }
+          const recordRootNow = recordRootOf()
+          if (recordRootNow !== undefined) {
+            // 记录本身不阻塞后续消息：写不进去只意味着下一轮可能多发一条结束通知，注入已经发生了。
+            await recordReply(recordRootNow, message, { log: message => logger?.warn?.(`[spv] ${message}`) })
           }
         }
       }

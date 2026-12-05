@@ -13,6 +13,8 @@ import { KEY_SPECS, resolveSettings } from '../../shared/settings.js'
 import { mergeDecision } from './gates.js'
 import { handleMergedPull } from './merge.js'
 import { scanFailures } from './failures.js'
+import { recordEndNotices } from './ends.js'
+import { readReplies } from '../replies.js'
 import { deliverReviewEntry, fireHook, readPanelSettings } from './notices.js'
 import {
   ITEM_FIELDS,
@@ -356,7 +358,7 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
   const binary = String(gh ?? '').trim() || String(process.env.SPV_GH ?? '').trim() || 'gh'
   // 每轮读一次：面板把 `merge.installRepo` 改掉后，下一次轮询就用新值，不需要重启服务。
   const settings = readPanelSettings()
-  const counts = { created: 0, updated: 0, failed: 0, merged: 0, failures: 0 }
+  const counts = { created: 0, updated: 0, failed: 0, merged: 0, failures: 0, ends: 0 }
   const own = ownDeployment()
   // The registry is the only project list. Without an identified deployment this process polls nothing: guessing
   // would let two deployments pull the same PR (or review someone else's). One line says why, once per poll.
@@ -489,6 +491,19 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
     log,
   })
   counts.failures = failures.injected
+  // 结束不许静默：失败之外的干净结束（`ready` / `dropped` / `blocked`）也要让派单方收到一封信，除非
+  // worker 自己回过。与失败扫描共用同一份工单详情，不额外打请求；`subspv` 派出的结束写进 subspv 队列的
+  // inbox（`spv_subspv_message` 的同一通道），SPV 派出的结束写进 SPV 队列 outbox（注入器照常注入）。
+  const replies = await readReplies(dataRoot, log)
+  const ends = await recordEndNotices({
+    tickets: failures.tickets,
+    dataRoot,
+    spvQueueDir: own.entry.queueDir,
+    subspvQueueDir: join(own.entry.stateDir, 'subspv'),
+    replies,
+    log,
+  })
+  counts.ends = ends.notified
   return counts
 }
 
