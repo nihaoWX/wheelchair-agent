@@ -84,6 +84,7 @@ fn kind_glyph(item: &Item) -> Markup {
 fn kind_label(value: &str, lang: Lang) -> String {
     match value {
         "spv_message" => lang.text("kind.spv_message").to_string(),
+        "failure" => lang.text("kind.failure").to_string(),
         "pr" => lang.text("kind.pr").to_string(),
         other => other.to_ascii_uppercase().replace('_', " "),
     }
@@ -691,6 +692,12 @@ pub fn not_found_page(lang: Lang, style: &str) -> Markup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_kind_is_translated_in_both_languages() {
+        assert_eq!(kind_label("failure", Lang::chinese()), "失败");
+        assert_eq!(kind_label("failure", Lang::english()), "Failure");
+    }
 
     #[test]
     fn card_body_is_collapsed_markdown_and_escapes_raw_html() {

@@ -157,16 +157,18 @@ impl Status {
 }
 
 impl Item {
-    /// Legacy records have no `kind`; `items.js` treats them as PR items.
+    /// Legacy records have no `kind`; `items.js` treats them as PR items. A `failure` notice is a
+    /// letter, not a PR: it has no repo/number and there is nothing to approve or merge.
     pub fn kind(&self) -> &str {
         match self.kind.as_deref() {
             Some("spv_message") => "spv_message",
+            Some("failure") => "failure",
             _ => "pr",
         }
     }
 
     pub fn is_message(&self) -> bool {
-        self.kind() == "spv_message"
+        matches!(self.kind(), "spv_message" | "failure")
     }
 
     pub fn status(&self) -> Status {
@@ -506,5 +508,12 @@ mod tests {
         let item = Item::default();
         assert_eq!(item.kind(), "pr");
         assert!(!item.is_message());
+    }
+
+    #[test]
+    fn failure_notices_are_letters() {
+        let item: Item = serde_json::from_str(r#"{"kind":"failure","title":"worker 失败"}"#).unwrap();
+        assert_eq!(item.kind(), "failure");
+        assert!(item.is_message(), "a failure notice has no PR to approve or merge");
     }
 }
