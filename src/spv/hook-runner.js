@@ -13,8 +13,8 @@
  * 再按间隔调度，所以服务停着期间累积的事件在启动时被补跑（cursor 保证每个 occurrence 只跑一次）。
  *
  * **内建效果（`effects`）**：`{ 'builtin:archiveSession': async context => … }`，或需要单独超时的
- * `{ 'builtin:autoMerge': { run: async context => …, timeoutMs: 120_000 } }`。它们不是用户脚本，而是
- * core path 的服务侧实现（交付后归档 worker 会话、按开关自动合并工单 PR）。为什么在这里执行而不是
+ * `{ 'builtin:archiveSession': { run: async context => …, timeoutMs: 30_000 } }`。它们不是用户脚本，而是
+ * core path 的服务侧实现（交付后归档 worker 会话）。为什么在这里执行而不是
  * `runHooksFor` 的 items 循环里：delivered 通常没有自定义行，`runHooksFor` 在 `items.length === 0` 时
  * 认领 occurrence 后提前返回，效果会被跳掉。本文件在每次 `runHooksFor` 之后按 `builtinRowsFor(event)`
  * 调用效果，且只在 occurrence 真的被认领时调用（`skipped` 为 `paused` / `cursor` 时跳过；`empty` 照跑）。
@@ -56,7 +56,7 @@ export const EFFECT_MAX_RETRIES = 3
  * `stop()` 也结束不了；用户脚本在 `src/shared/settings.js` 里本来就有超时，内建效果同样必须有。
  *
  * 15s 大于 webui 里 registry 最多 5s 的等待，正常归档（一次文件写）远在那之前完成。个别效果可以传
- * `{ run, timeoutMs }` 覆盖它（例如 `builtin:autoMerge` 的 gh 调用上限是 120s）。
+ * `{ run, timeoutMs }` 覆盖它（例如需要等待外部命令的宿主）。
  */
 export const EFFECT_TIMEOUT_MS = 15_000
 

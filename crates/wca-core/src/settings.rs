@@ -133,17 +133,6 @@ const SPECS: &[Spec] = &[
         label_en: "Install-target repository",
     },
     Spec {
-        key: "merge.autoMerge",
-        kind: Kind::Boolean,
-        default: Default::Boolean(false),
-        env: None,
-        min: None,
-        max: None,
-        options: None,
-        label_zh: "交付后自动合并工单 PR",
-        label_en: "Auto-merge a ticket PR after delivery",
-    },
-    Spec {
         key: "injection.intervalMs",
         kind: Kind::Integer,
         default: Default::Integer(1000),
@@ -219,7 +208,7 @@ fn spec_for(key: &str) -> Option<&'static Spec> {
 /// carry them, so reads drop them silently (no "unknown settings key" warning) and a fill/save
 /// write leaves them out. A retired key must never appear in [`SPECS`] as well: the warning is
 /// reserved for genuine typos.
-const RETIRED_KEYS: &[&str] = &["panel.profileFrom"];
+const RETIRED_KEYS: &[&str] = &["panel.profileFrom", "merge.autoMerge"];
 
 fn is_retired(key: &str) -> bool {
     RETIRED_KEYS.contains(&key)
@@ -999,7 +988,6 @@ mod tests {
                 "webui.style",
                 "inbox.intervalSeconds",
                 "merge.installRepo",
-                "merge.autoMerge",
                 "injection.intervalMs",
                 "injection.maxBodyChars",
                 "work.keep",
@@ -1013,9 +1001,9 @@ mod tests {
         assert_eq!(default_value(&SPECS[2]), json("3081"));
         assert_eq!(default_value(&SPECS[3]), json("\"fluid\""));
         assert_eq!(default_value(&SPECS[4]), json("60"));
-        assert_eq!(default_value(&SPECS[9]), json("0"));
-        assert_eq!(default_value(&SPECS[11]), json("true"));
-        assert_eq!(default_value(&SPECS[12]), json("3086"));
+        assert_eq!(default_value(&SPECS[8]), json("0"));
+        assert_eq!(default_value(&SPECS[10]), json("true"));
+        assert_eq!(default_value(&SPECS[11]), json("3086"));
     }
 
     #[test]
@@ -1044,13 +1032,13 @@ mod tests {
         assert_eq!(
             data["values"],
             json(
-                "{\"panel.port\":3080,\"spv.surface\":\"tui\",\"spv.webPort\":3081,\"webui.style\":\"fluid\",\"inbox.intervalSeconds\":60,\"merge.installRepo\":\"wheelchair-agent\",\"merge.autoMerge\":false,\"injection.intervalMs\":1000,\"injection.maxBodyChars\":12000,\"work.keep\":0,\"work.keepDays\":0,\"work.sweepOnMount\":true,\"panel.uiPort\":3086}"
+                "{\"panel.port\":3080,\"spv.surface\":\"tui\",\"spv.webPort\":3081,\"webui.style\":\"fluid\",\"inbox.intervalSeconds\":60,\"merge.installRepo\":\"wheelchair-agent\",\"injection.intervalMs\":1000,\"injection.maxBodyChars\":12000,\"work.keep\":0,\"work.keepDays\":0,\"work.sweepOnMount\":true,\"panel.uiPort\":3086}"
             )
         );
         assert_eq!(
             data["filled"],
             json(
-                "[\"panel.port\",\"spv.surface\",\"spv.webPort\",\"webui.style\",\"inbox.intervalSeconds\",\"merge.installRepo\",\"merge.autoMerge\",\"injection.intervalMs\",\"injection.maxBodyChars\",\"work.keep\",\"work.keepDays\",\"work.sweepOnMount\",\"panel.uiPort\"]"
+                "[\"panel.port\",\"spv.surface\",\"spv.webPort\",\"webui.style\",\"inbox.intervalSeconds\",\"merge.installRepo\",\"injection.intervalMs\",\"injection.maxBodyChars\",\"work.keep\",\"work.keepDays\",\"work.sweepOnMount\",\"panel.uiPort\"]"
             )
         );
     }
@@ -1094,12 +1082,12 @@ mod tests {
     #[test]
     fn string_boolean_and_unknown_rules_match() {
         assert_eq!(
-            normalize("merge.autoMerge", &json("\"true\""), false).expect("non-strict bool"),
+            normalize("work.sweepOnMount", &json("\"true\""), false).expect("non-strict bool"),
             json("true")
         );
         assert_eq!(
-            error_message(normalize("merge.autoMerge", &json("\"true\""), true)),
-            "merge.autoMerge must be true or false, got \"true\"."
+            error_message(normalize("work.sweepOnMount", &json("\"true\""), true)),
+            "work.sweepOnMount must be true or false, got \"true\"."
         );
         assert_eq!(
             error_message(normalize("webui.style", &json("\"fancy\""), true)),
@@ -1179,7 +1167,7 @@ mod tests {
         assert_eq!(
             data["fill"]["filled"],
             json(
-                "[\"panel.port\",\"spv.surface\",\"spv.webPort\",\"webui.style\",\"inbox.intervalSeconds\",\"merge.installRepo\",\"merge.autoMerge\",\"injection.intervalMs\",\"injection.maxBodyChars\",\"work.keepDays\",\"work.sweepOnMount\",\"panel.uiPort\"]"
+                "[\"panel.port\",\"spv.surface\",\"spv.webPort\",\"webui.style\",\"inbox.intervalSeconds\",\"merge.installRepo\",\"injection.intervalMs\",\"injection.maxBodyChars\",\"work.keepDays\",\"work.sweepOnMount\",\"panel.uiPort\"]"
             )
         );
         assert_eq!(data["values"], json("{\"work.keep\":3}"));
@@ -1190,7 +1178,7 @@ mod tests {
         let env =
             json("{\"SPV_INBOX_INTERVAL_SECONDS\":\"90\",\"SPV_INSTALL_REPO\":\"acme/inst\"}");
         let config =
-            json("{\"intervalSeconds\":0.02,\"work.keep\":5,\"merge.autoMerge\":\"true\"}");
+            json("{\"intervalSeconds\":0.02,\"work.keep\":5}");
         let data = run(&SettingsRequest::Resolve {
             values: Some(json("{\"work.keep\":7}")),
             filled: Some(json("[]")),
@@ -1201,7 +1189,6 @@ mod tests {
         .expect("resolve");
         assert_eq!(data["effective"]["work.keep"], json("7"));
         assert_eq!(data["effective"]["inbox.intervalSeconds"], json("0.02"));
-        assert_eq!(data["effective"]["merge.autoMerge"], json("true"));
         assert_eq!(
             data["effective"]["merge.installRepo"],
             json("\"acme/inst\"")
@@ -1259,9 +1246,51 @@ mod tests {
         assert_eq!(
             data["filled"],
             json(
-                "[\"panel.port\",\"spv.surface\",\"spv.webPort\",\"inbox.intervalSeconds\",\"merge.installRepo\",\"merge.autoMerge\",\"injection.intervalMs\",\"injection.maxBodyChars\",\"work.sweepOnMount\",\"panel.uiPort\"]"
+                "[\"panel.port\",\"spv.surface\",\"spv.webPort\",\"inbox.intervalSeconds\",\"merge.installRepo\",\"injection.intervalMs\",\"injection.maxBodyChars\",\"work.sweepOnMount\",\"panel.uiPort\"]"
             )
         );
+    }
+
+    #[test]
+    fn legacy_auto_merge_key_is_retired() {
+        // A settings.json written before auto-merge was retired keeps loading. The stale switch is
+        // dropped without an "unknown settings key" warning, while every other value survives; the
+        // next save leaves it out too.
+        let legacy = json(
+            "{\"merge.autoMerge\":true,\"work.keep\":5,\"merge.installRepo\":\"acme/inst\"}",
+        );
+        let data = run(&SettingsRequest::Read {
+            values: Some(legacy.clone()),
+            filled: Some(json("[\"merge.autoMerge\",\"work.keep\"]")),
+            fill_missing: true,
+        })
+        .expect("read");
+        assert!(data["values"].get("merge.autoMerge").is_none());
+        assert_eq!(data["values"]["work.keep"], json("5"));
+        assert_eq!(data["values"]["merge.installRepo"], json("\"acme/inst\""));
+        assert_eq!(data["valuesWarnings"], json("[]"));
+        assert!(data["fill"]["values"].get("merge.autoMerge").is_none());
+        assert!(!data["fill"]["filled"]
+            .as_array()
+            .expect("filled")
+            .iter()
+            .any(|key| key == "merge.autoMerge"));
+
+        let saved = run(&SettingsRequest::Save {
+            current: 2,
+            values: legacy,
+            patch: None,
+        })
+        .expect("save");
+        assert_eq!(saved["revision"], json("3"));
+        assert!(saved["values"].get("merge.autoMerge").is_none());
+        assert_eq!(saved["values"]["work.keep"], json("5"));
+        assert_eq!(saved["values"]["merge.installRepo"], json("\"acme/inst\""));
+        assert!(!saved["filled"]
+            .as_array()
+            .expect("filled")
+            .iter()
+            .any(|key| key == "merge.autoMerge"));
     }
 
     #[test]

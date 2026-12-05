@@ -8,8 +8,8 @@
   `profiles sync|check` 渲染与校验，数据根按 `--home` 隔离（默认 `~/.wheelchair-agent`）。
 - **面板**是 Rust 进程 `wheelchair-agent-panel`（axum + maud + vendored htmx，SSR，默认 3086，只绑本机，
   token/cookie + CSRF + gzip）；dsh 侧只剩 103 行 `webui/lib/client.js` 用 iframe 嵌它。
-- **流程**：SPV preset 纯增量（普通 dsh 会话 + `spv_*`）；hooks 三事件 + 两个 `ticket.delivered` 内建效果
-  （归档、自动合并）；inbox 轮询部署上的 PR；重启链固定五步。
+- **流程**：SPV preset 纯增量（普通 dsh 会话 + `spv_*`）；hooks 三事件 + 一个 `ticket.delivered` 内建效果
+  （归档）；合并由 spv/subspv 审核后手动执行（不存在自动合并）；inbox 轮询部署上的 PR；重启链固定五步。
 - **4 种 agent**：spv / **subspv**（自建、一项目一个会话、完全权限、只能被 `spv_dispatch_subspv` 唤醒，
   `question`(1h)/`report` 两级消息，自己审查合并 PR）/ orchestrator（superagent 原生，薄）/ worker。
   仓库那一层叫 **subspv 项目**（`#99`）；内部键 `workers` 与 `--orchestrator` 别名保留。
@@ -31,6 +31,7 @@
   `seen` 游标按 `updatedAt` 跳过未变工单（实测 5 条真失败全落库、第二轮 0 次详情）（`38a140f`）；
   worktree 模式（`WHEELCHAIR_PREPARE_MODE=worktree`，只对 `research/*`）拒绝一切歧义、`mkdir` 原子占位、
   从不 `git worktree prune`、分支留证据（`cbcb358`/`393d7a2`）
+- 自动合并下线：删 effect、`builtin:autoMerge`、`merge.autoMerge`；旧文件兼容，合并由 spv/subspv 审核后手动。
 - `#117` prepare 不再管 `AGENTS.md`：模板选择、`skip-worktree`、写 `.git/info/exclude`、
   `SPV_PREPARE_TEMPLATES` 全删，只留「清理旧标记对」且永不新增（实测两种模式都不写、exclude 逐字节不变）（`e3a4577`）
 - `#99`–`#105` subspv 四批：改名（`dc45246`）→ 队列与协议（`<stateDir>/subspv/*` 走 Rust `queue-op`、
@@ -63,12 +64,11 @@
 
 # In Progress
 
-- **subspv 批次 3c**：让 subspv 自己审查合并 PR（不走部署宿主的 `builtin:autoMerge`）。
+- **subspv 批次 3c**：让 subspv 自己审查合并 PR（审核后手动合并）。
 
 # Known Issues
 
-- **部署没在跑时自动合并、inbox 轮询、冷安装提醒都不触发**：钩子在部署宿主里，不是 bug。
-- **自动合并会赶在评审之前进 main**（`#106`/`#109`/`#111` 已三次）：绿只覆盖走到的分支，必须合并后也读。
+- **部署没跑时 inbox 轮询、冷安装提醒不触发**：钩子在部署宿主里，不是 bug。
 - **宿主 systemd 在 WSL2 时钟跳变时 SIGABRT**（logind 一崩就销毁 session scope）；`wsl --update` 仍是待试项。
 - **`dsh-superagent` 没有 HARNESS**：`docs/007-architecture.md`（71KB）在充当 ARCHITECTURE；拆分前先改
   `tests/docs.spec.ts` 里硬编码的路径。

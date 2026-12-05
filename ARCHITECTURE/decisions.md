@@ -35,7 +35,7 @@
 - [面板前端改成生成物](decisions/webui.md) — `webui/src` 拆 18 模块，`build-webui` 拼回单文件；等价判据进 CI，生成后扫描残留 `import`/`export`。
 - [插口（hooks）：可配置的是副作用，不可配置的是核心](decisions/hooks.md) — core path 不可配置；内建行只描述；新增等于一段可复制提示词。
 - [交付后归档 worker 会话](decisions/hooks.md) — `builtin:archiveSession` 挂在 `ticket.delivered`；有 job 跳过，turn 未结束重试，超时不重试。
-- [交付后自动合并](decisions/hooks.md) — `builtin:autoMerge` 从工单 clone 反推 PR；五道闸门，HARNESS 文件出现即不合并。
+- [交付后自动合并（已下线）](decisions/hooks.md) — `builtin:autoMerge` 已删；合并由 spv/subspv 审核后手动执行，历史见册。
 - [orchestrator 保留在派单路径上](decisions/orchestration.md) — 评估层是 GitHub/飞书推断型触发的产品能力，最多加 explicit 快路，不删层。
 - [主 Session 也要按水位线压缩](decisions/orchestration.md) — `eval.compactRatio=0.2` 前置通用 80% 策略，目前只有 API，无面板输入。
 - [服务必须离开调用者的 cgroup scope](decisions/orchestration.md) — 否则 scope 一拆服务静默死；用用户级瞬时 unit 并验证 `/proc/<pid>/cgroup`。

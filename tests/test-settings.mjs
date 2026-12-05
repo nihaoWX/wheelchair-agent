@@ -260,7 +260,6 @@ async function loadHostApply(box) {
     ['src/spv/hook-runner.js', 'lib/core/hook-runner.js'],
     ['src/spv/paths.js', 'lib/core/paths.js'],
     ['src/spv/archive-effect.js', 'lib/core/archive-effect.js'],
-    ['src/spv/auto-merge-effect.js', 'lib/core/auto-merge-effect.js'],
     ['src/shared/core-stamp.js', 'lib/shared/core-stamp.js'],
     ['src/shared/deployments.js', 'lib/shared/deployments.js'],
     ['src/shared/home.js', 'lib/shared/home.js'],
@@ -431,7 +430,6 @@ const EXPECTED_DEFAULTS = {
   'webui.style': 'fluid',
   'inbox.intervalSeconds': 60,
   'merge.installRepo': 'wheelchair-agent',
-  'merge.autoMerge': false,
   'injection.intervalMs': 1000,
   'injection.maxBodyChars': 12000,
   'work.keep': 0,
@@ -740,6 +738,59 @@ async function testRetiredProfileFromKey() {
   assert.equal(stored.revision, 3)
   assert.equal(Object.hasOwn(stored.values, 'panel.profileFrom'), false)
   assert.equal(stored.filled.includes('panel.profileFrom'), false)
+  assert.equal(Object.keys(stored.values).length, Object.keys(EXPECTED_DEFAULTS).length)
+}
+
+/**
+ * `merge.autoMerge` 随自动合并一起退役：旧 settings.json 仍要能加载、不报 unknown key，下一次
+ * fill/save 不再写回它，其他值原样保留。
+ */
+async function testRetiredAutoMergeKey() {
+  const specs = runCore(['settings'], JSON.stringify({ op: 'specs' })).specs
+  assert.equal(Object.hasOwn(specs, 'merge.autoMerge'), false, 'the specs table no longer advertises the retired key')
+  assert.deepEqual(Object.keys(specs), Object.keys(EXPECTED_DEFAULTS), 'the table is exactly the current defaults')
+
+  const box = await sandbox()
+  const file = settingsPath(box)
+  await writeJson(file, {
+    version: SETTINGS_VERSION,
+    revision: 5,
+    values: { ...EXPECTED_DEFAULTS, 'merge.autoMerge': true, 'work.keep': 5 },
+    filled: [...Object.keys(EXPECTED_DEFAULTS), 'merge.autoMerge'],
+    templates: {},
+  })
+  const snapshot = resolveSettings({ home: box.root, stateDir: box.state, env: {} })
+  assert.equal(snapshot.fileState, 'ok')
+  assert.equal(snapshot.revision, 5)
+  assert.equal(Object.hasOwn(snapshot.values, 'merge.autoMerge'), false, 'the stored value is gone')
+  assert.equal(Object.hasOwn(snapshot.effective, 'merge.autoMerge'), false, 'no effective value appears')
+  assert.equal(snapshot.effective['work.keep'], 5, 'other stored values are unchanged')
+  assert.equal(snapshot.effective['inbox.intervalSeconds'], 60)
+  assert.doesNotMatch(snapshot.warning ?? '', /merge\.autoMerge/, 'the retired key is not reported as unknown')
+
+  // The fill rewrite that normally happens on load must not re-introduce the key.
+  const rewritten = await readJson(file)
+  assert.equal(Object.hasOwn(rewritten.values, 'merge.autoMerge'), false)
+  assert.equal(rewritten.filled.includes('merge.autoMerge'), false)
+  assert.equal(rewritten.values['work.keep'], 5)
+
+  // A save started from the same kind of legacy file also leaves the key out.
+  const box2 = await sandbox()
+  const file2 = settingsPath(box2)
+  await writeJson(file2, {
+    version: SETTINGS_VERSION,
+    revision: 2,
+    values: { ...EXPECTED_DEFAULTS, 'merge.autoMerge': true, 'work.keep': 5 },
+    filled: [...Object.keys(EXPECTED_DEFAULTS), 'merge.autoMerge'],
+    templates: {},
+  })
+  const saved = saveSettings({ home: box2.root, stateDir: box2.state, env: {}, revision: 2, values: {} })
+  assert.equal(saved.effective['work.keep'], 5, 'the save keeps unrelated values')
+  const stored = await readJson(file2)
+  assert.equal(stored.revision, 3)
+  assert.equal(Object.hasOwn(stored.values, 'merge.autoMerge'), false)
+  assert.equal(stored.filled.includes('merge.autoMerge'), false)
+  assert.equal(stored.values['work.keep'], 5)
   assert.equal(Object.keys(stored.values).length, Object.keys(EXPECTED_DEFAULTS).length)
 }
 
@@ -2089,10 +2140,10 @@ async function testPanelPortAndPartialPut() {
 
   const first = await call(handler, {
     method: 'PUT',
-    body: { revision: get.body.revision, values: { 'merge.autoMerge': true, 'inbox.intervalSeconds': 30 } },
+    body: { revision: get.body.revision, values: { 'work.sweepOnMount': false, 'inbox.intervalSeconds': 30 } },
   })
   assert.equal(first.status, 200)
-  assert.equal(first.body.values['merge.autoMerge'], true)
+  assert.equal(first.body.values['work.sweepOnMount'], false)
   assert.equal(first.body.values['inbox.intervalSeconds'], 30)
 
   const second = await call(handler, {
@@ -2102,19 +2153,19 @@ async function testPanelPortAndPartialPut() {
   assert.equal(second.status, 200)
   assert.deepEqual(
     second.body.values,
-    { 'merge.autoMerge': true, 'inbox.intervalSeconds': 30, 'work.keep': 3 },
+    { 'work.sweepOnMount': false, 'inbox.intervalSeconds': 30, 'work.keep': 3 },
     'a partial PUT only adds the keys it names',
   )
   const stored = await readJson(settingsPath(box))
-  assert.equal(stored.values['merge.autoMerge'], true, 'a partial PUT keeps the earlier user value')
+  assert.equal(stored.values['work.sweepOnMount'], false, 'a partial PUT keeps the earlier user value')
   assert.equal(stored.values['inbox.intervalSeconds'], 30, 'a partial PUT keeps the earlier user value')
   assert.equal(stored.values['work.keep'], 3)
   assert.equal(stored.values['panel.port'], 3080)
-  for (const key of ['merge.autoMerge', 'inbox.intervalSeconds', 'work.keep']) {
+  for (const key of ['work.sweepOnMount', 'inbox.intervalSeconds', 'work.keep']) {
     assert.equal(stored.filled.includes(key), false, `${key} stays a user override, not a filled default`)
   }
   const roundTrip = resolveSettings({ home: box.root, stateDir: box.state, env: {} })
-  assert.equal(roundTrip.effective['merge.autoMerge'], true)
+  assert.equal(roundTrip.effective['work.sweepOnMount'], false)
   assert.equal(roundTrip.effective['inbox.intervalSeconds'], 30)
   assert.equal(roundTrip.effective['work.keep'], 3)
 }
@@ -2130,6 +2181,7 @@ try {
   await testPanelPortAndPartialPut()
   await testCorruptAndHandEditedFiles()
   await testRetiredProfileFromKey()
+  await testRetiredAutoMergeKey()
   testTemplateValidation()
   await testPresetCrudAndReset()
   await testPrecedence()

@@ -37,7 +37,6 @@ const EVENTS: &[EventDef] = &[
         builtins: &[
             ("builtin:injection", "hooks.builtin.injection.delivered"),
             ("builtin:archiveSession", "hooks.builtin.archiveSession"),
-            ("builtin:autoMerge", "hooks.builtin.autoMerge"),
         ],
     },
     EventDef {

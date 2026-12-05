@@ -9,7 +9,7 @@
 # service or an SPV session, and the real-machine refusal is demonstrated by hand in the PR.
 #
 # The job id is deliberately `ci`: it is the required status check context configured on `main`, so
-# renaming it silently un-gates auto-merge.
+# renaming it silently drops the required merge gate on `main`.
 name: ci
 
 on:

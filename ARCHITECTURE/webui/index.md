@@ -55,8 +55,9 @@ same JSON routes; they differ in what surrounds the page.
 - **Host A — the dsh plugin** (`lib/index.js`). `inject = ['webServer', 'connection']`; it registers
   the routes on the composition's `webServer` behind `ctx.connection.requestRejection` (dsh's
   Host/Origin and login fence), and it is where **every background behaviour lives**: the inbox
-  poller, the hook runner, `builtin:autoMerge`, `builtin:archiveSession` and the cold-install notice.
-  This is deliberate — a deployment keeps merging and reporting while no panel is open.
+  poller, the hook runner, `builtin:archiveSession` and the cold-install notice. This is deliberate — a
+  deployment keeps polling, archiving and reporting while no panel is open; PR merging is a manual
+  spv/subspv action, not a host effect.
 - **Host B — `wheelchair-agent panel`**: its own **dsh instance**, not a hand-written server. The
   installed profile `wheelchair-agent` (`$DSH_HOME/profiles/wheelchair-agent/`; renamed from `panel` in `#65`) carries `dsh-base`, `dsh-web-app` and the
   `wheelchair-agent-webui` package, and **never** `dsh-superagent` — so it has no orchestrator, no
