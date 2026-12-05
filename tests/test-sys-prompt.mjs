@@ -256,6 +256,9 @@ function fakeSystemPrompt() {
       ...process.env,
       PATH: `${bin}:${process.env.PATH}`,
       CAPTURE: capture,
+      // This test intentionally runs the real manager so it can inspect the tmux command; the fake
+      // tmux/dsh above keep that safe.
+      WCA_TEST_ALLOW_REAL_SERVICE: '1',
       WHEELCHAIR_SPV_SYS_PROMPT: '/preset/sys-prompts/spv-sys-prompts.md',
       WHEELCHAIR_SUBSPV_SYS_PROMPT: '/preset/sys-prompts/proj-dev-subspv-sys-prompts.md',
     },
