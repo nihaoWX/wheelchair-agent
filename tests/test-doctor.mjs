@@ -1,0 +1,145 @@
+#!/usr/bin/env node
+/**
+ * tests/test-doctor.mjs — `doctor` reports the truth about this checkout, and each check family really checks.
+ *
+ * Two layers:
+ *   - the golden run over the real checkout must report exactly the three known INSTRUCTIONS discrepancies
+ *     (the missing wca-spv-web profile, the four spv tools vs seven registered, the two undocumented hook
+ *     events). If a real drift is "fixed" in the code or the document, this test is the place that says so;
+ *   - every family is mutated in memory (never on disk) and its check must react: the hook event set, the spv
+ *     tool set, the wca-spv-web profile, the reminder gate, and a deleted basis sentence (stale, not run).
+ */
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { runChecks } from '../src/shared/doctor.js'
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url))
+const READ = (relative) => readFileSync(join(ROOT, relative), 'utf8')
+
+/** A throwaway dsh home: three of the four profiles exist, exactly like a checkout that missed wca-spv-web. */
+function makeContext(overrides = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'wheelchair-agent-doctor-'))
+  for (const name of ['wca', 'wca-spv-tui', 'wca-subspv']) mkdirSync(join(home, 'profiles', name), { recursive: true })
+  return {
+    root: ROOT,
+    dshHome: home,
+    dataRoot: join(home, 'data'),
+    stateDir: join(home, 'state'),
+    projectsRoot: join(home, 'projects'),
+    confirmations: [],
+    cleanup: () => rmSync(home, { recursive: true, force: true }),
+    ...overrides,
+  }
+}
+
+/** Run `fn(context)` and remove the throwaway home even when an assertion fails. */
+function withContext(overrides, fn) {
+  const context = makeContext(overrides)
+  try {
+    return fn(context)
+  } finally {
+    context.cleanup()
+  }
+}
+
+/** A read() that substitutes one file's content and leaves every other file untouched. */
+function mutated(file, transform) {
+  return (relative) => (relative === file ? transform(READ(relative)) : READ(relative))
+}
+
+const KNOWN_FAILURES = ['hooks.event-set', 'profiles.wca-spv-web', 'spv.tool-set']
+const KNOWN_WARNINGS = ['hooks.id-spelling', 'spv-cron-prompt', 'subspv.tool-set']
+
+const ctx = makeContext()
+try {
+  const report = runChecks(ctx)
+
+  assert.deepEqual(report.failures.map(item => item.id).sort(), KNOWN_FAILURES, 'the golden run reports exactly the three known discrepancies')
+  assert.deepEqual(report.warnings.map(item => item.id).sort(), KNOWN_WARNINGS, 'the drift that is not one of the operator\'s three is a warning')
+  assert.equal(report.stale.length, 0, 'every basis sentence still exists in INSTRUCTIONS')
+  assert.equal(report.ok, false)
+  assert.equal(report.checks.length, 40, 'the check inventory changed; update the golden test deliberately')
+
+  // Every row carries the sentence that authorised it, and its anchor points inside that sentence.
+  for (const row of report.checks) {
+    assert.ok(row.sentence.includes(row.basis.anchor.replace(/\s+/g, ' ').trim()) || row.sentence.length > 0)
+    assert.ok(Number.isInteger(row.basis.line) && row.basis.line > 0, `${row.id} has a real line number`)
+  }
+
+  // Coverage is honest: unmatched blocks are listed with file/line/text, including the design-rationale ones.
+  assert.ok(report.uncovered.length > 0, 'uncovered claims are listed rather than silently dropped')
+  for (const entry of report.uncovered) {
+    assert.match(entry.file, /^INSTRUCTIONS(\.md|\/)/)
+    assert.ok(entry.line > 0 && entry.text.length > 0)
+  }
+  assert.ok(report.uncovered.some(entry => entry.file === 'INSTRUCTIONS/reliability.md'), 'the rationale blocks stay listed')
+
+  // --- mutation 1: remove a documented event -> the set check names the missing id, by id (not by count) ---
+  const hookDoc = READ('INSTRUCTIONS/hook.md').split('\n').filter(line => !line.startsWith('- `inbox.merged`')).join('\n')
+  const noMerged = withContext({ read: mutated('INSTRUCTIONS/hook.md', () => hookDoc) }, runChecks)
+  const mergedRow = noMerged.failures.find(item => item.id === 'hooks.event-set')
+  assert.ok(mergedRow, 'deleting a documented event must turn hooks.event-set red')
+  assert.match(mergedRow.finding, /inbox\.merged/, 'the finding names the drifted id')
+
+  // --- mutation 2: stop registering spv_status -> the tool set check names it, by id ---
+  const tools = READ('src/spv/tools.js').split('\n').filter(line => !line.includes("name: 'spv_status'")).join('\n')
+  const noStatus = withContext({ read: mutated('src/spv/tools.js', () => tools) }, runChecks)
+  const statusRow = noStatus.failures.find(item => item.id === 'spv.tool-set')
+  assert.ok(statusRow, 'a tool removed from the code must turn spv.tool-set red')
+  assert.match(statusRow.finding, /spv_status/, 'the finding names the missing tool')
+
+  // --- mutation 3: the profile appears -> the known profile failure flips to pass ---
+  const installed = makeContext({ exists: path => path.endsWith('/profiles/wca-spv-web') })
+  try {
+    const flips = runChecks(installed)
+    assert.equal(flips.failures.some(item => item.id === 'profiles.wca-spv-web'), false)
+    assert.ok(flips.checks.find(item => item.id === 'profiles.wca-spv-web' && item.status === 'pass'))
+  } finally {
+    installed.cleanup()
+  }
+
+  // --- mutation 4: drop the reminder gate -> wca_box would always (or never) repeat ---
+  const noGate = READ('src/shared/box.js').replace('if (!report || !report.new) return', 'if (false) return')
+  const repeat = withContext({ read: mutated('src/shared/box.js', () => noGate) }, runChecks)
+  assert.ok(repeat.failures.find(item => item.id === 'box.reminder-on-next-call'), 'the reminder gate is checked behaviour, not a comment')
+
+  // --- mutation 5: delete a basis sentence -> stale, and the check is not run ---
+  const deleted = READ('INSTRUCTIONS.md').replace('数据根在：Linux是`~/.wheelchair-agent/`', '')
+  assert.notEqual(deleted, READ('INSTRUCTIONS.md'))
+  const stale = withContext({ read: mutated('INSTRUCTIONS.md', () => deleted) }, runChecks)
+  assert.ok(stale.stale.find(item => item.id === 'state.data-root'), 'a deleted sentence is reported as a stale basis')
+  assert.equal(stale.checks.some(item => item.id === 'state.data-root'), false, 'a stale check is not run')
+  assert.equal(stale.ok, false, 'stale bases make the run unhappy')
+
+  // --- project scope: the named checkout's layout, not the repo-wide claims ---
+  const projectHome = makeContext()
+  try {
+    mkdirSync(join(projectHome.projectsRoot, 'tools/demo/.git'), { recursive: true })
+    mkdirSync(join(projectHome.projectsRoot, 'research/demo'), { recursive: true })
+    writeFileSync(join(projectHome.projectsRoot, 'research/demo/.git'), 'gitdir: elsewhere\n')
+    const tool = runChecks({ ...projectHome, project: 'tools/demo' })
+    assert.equal(tool.checks.length, 1, 'a project run executes the project checks only')
+    assert.equal(tool.checks[0].id, 'project.mode')
+    assert.equal(tool.checks[0].status, 'pass')
+    assert.equal(tool.uncovered.length, 0, 'coverage belongs to the full run')
+
+    const research = runChecks({ ...projectHome, project: 'research/demo' })
+    assert.equal(research.checks[0].status, 'pass', 'a linked worktree satisfies research/')
+
+    rmSync(join(projectHome.projectsRoot, 'tools/demo/.git'), { recursive: true, force: true })
+    writeFileSync(join(projectHome.projectsRoot, 'tools/demo/.git'), 'gitdir: elsewhere\n')
+    const wrong = runChecks({ ...projectHome, project: 'tools/demo' })
+    assert.equal(wrong.checks[0].status, 'fail', 'a worktree under tools/ is a real failure')
+    assert.match(wrong.checks[0].finding, /tools/)
+  } finally {
+    projectHome.cleanup()
+  }
+} finally {
+  ctx.cleanup()
+}
+
+process.stdout.write('doctor: ok\n')

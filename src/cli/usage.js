@@ -61,6 +61,11 @@ commands:
   wca-box <add|list|search|get|resolve|reopen|remind|stats>
                                the spv/subspv mailbox of open items and anomaly records
   check                        runtime health: service, preset, panel prepare value, prepare dry run
+  doctor [--json] [--project <p>]
+  doctor --list | --explain <id>
+                               verify every machine-decidable INSTRUCTIONS claim against this checkout:
+                               one PASS/FAIL/WARN line per check, each anchored to an INSTRUCTIONS
+                               sentence; exit 1 on a failed check or stale basis, 2 when the doctor is broken
   --help                       this text
   --version                    the installed version
 
