@@ -23,6 +23,7 @@ cli + 插件，插件是为了与dsh/dsh-superagent接入，通常是薄入口�
 
 ### 普通开发项目(`tools/<a tool>`)用clone，研究项目（`research/<a task>`）用worktree
 
+注意worker才是clone或者worktree，spv和subspv都是直接位于源目录的。
 clone和worktree实际上可能差不多，superagent官方似乎推荐worktree，开发项目我们用clone实际上历史遗留，不过我感觉不什么大问题，因此研究项目可以用worktree试试，这样更符合superagent官方的意思。
 - 在一个开发项目里，真实工单开始时是将仓库clone到`<stateDir>/work/<ticket>/`，然后worker在clone里工作。
 - 在一个研究项目里，clone和worktree实际上差不多，因为研究项目和开发项目最大的不同就是研究项目的数据量很庞大，在我目前的设计里，这些数据全部都不进`.git`，所以无论是clone还是worktree，worker都需要回源目录拿数据，既然superagent官方推荐worktree，那就worktree好了。

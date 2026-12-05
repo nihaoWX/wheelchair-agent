@@ -86,6 +86,33 @@ subspv的工作流程：
 
 worker只能提交PR不能通过PR，spv和subspv可以审核/通过PR。但是本wheelchair-agent我建议可以直接自动合并，自动合并是通过在wheelchair-agent的这个插口上挂一个脚本`ticket.delivered`，这个事件的意思相当于一次worker的成功工作完成结束（它有可能被再次拉起，所以名字不叫工单结束）。
 
+## 4种agent的系统提示词和AGENTS.md
+
+我在`docs/sys_prompts`定义了追加的系统提示词，追加的意思是最终系统提示词是由dsh的原生系统提示词（或superagent的原生系统提示词）后面再追加我们自己定义的系统提示词；在`docs/agentsmd-examples`定义了`AGENTS.md`的示例.
+agent在开发wheelchair-agent的时候用户会叫agent帮忙修改一下系统提示词，注意这些系统提示词都是通用的，面向大众的，不要留本地特色的东西在里面。
+系统提示词是不建议用户修改的（假设wheelchair-agent未来发布），而`AGENTS.md`就是随意，因此`sys_prompts`是必须加载的，而`agentsmd-examples`只是一个示例，不是强制加载的，主要取决于当前项目的`AGENTS.md`是什么。
+以下是4种agent真实加载的系统提示词：
+- spv由前到后加载：dsh原生系统提示词 + `spv-sys-prompts.md`
+- subspv根据不同任务类型由前到后加载：dsh原生系统提示词 + `proj-dev-subspv-sys-prompts.md`或`research-task-subspv-sys-prompts.md`
+- orchestrator根据不同任务类型由前到后加载：superagent原生定义的系统提示词 + `proj-dev-orchestrator-sys-prompts.md`或`research-task-orchestrator-sys-prompts.md`。
+- worker根据不同任务类型由前到后加载：superagent原生定义的worker系统提示词 + `proj-dev-worker-sys-prompts.md`或`research-task-worker-sys-prompts.md`
+
+### 系统提示词里的4种agent和Arranger/Executor的重点区分
+
+这里很容易混淆，可能有歧义。
+- Arranger和Executor只是代指一种积极派子agent的工作风格。但是需要区分子agent不等于worker/subspv，比如说对于spv，subspv不是子agent，子agent指的是dsh原生插件的那个子agent，subspv同理，worker不是子agent。所以落到真实的执行流程可以怎么理解，即spv/subspv可以在没必要派worker/subspv的时候（因为它们会绑定某个项目），只是想自己查一些资料/扫仓库的时候，可以直接派子agent而不是派一个subspv/工单。
+- 3种agent（除了orchestrator）的系统提示词都有Arranger/Executor这个工作风格，orchestrator我感觉它每没必要写进去，免得干扰它。
+所以我建议在系统提示词里强调我上面说的
+
+### prepare的历史遗留
+
+之前的规划是commands/prepare.sh 每张工单准备 clone 时，会按项目类型把docs/agentsmd-examples/{proj-dev,research-task}-agentsmd.md 拷进 clone当AGENTS.md。
+这个规划现在应废弃了（现在是2026-12-05）。因为和我上面的新规划打架了，我最新规划不再要求AGENTS.md强制刷新了。
+
+### AGENTS.md的遗留
+
+以前会有类似`WHEN AGENT READ THIS, YOU ARE XXX`，现在这个没必要了，因为我们换成了系统提示词，开头会说身份的。
+
 ## 4种agent的记忆和上下文管理
 
 目前正在用的记忆就是hindsight，上下文管理用的是billion-context
