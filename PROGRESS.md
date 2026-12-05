@@ -20,14 +20,13 @@
 
 # Completed
 
-- `#107` 失败不许静默：收件箱轮询读本部署 loopback API 的工单（open 200 + ended 100/近 7 天），`failed report`
-  或「ended 无 report 且 `endedReason` 命中中断」→ **先**写 `wca-box` anomaly（写不进就整条跳过、下轮重试）→
-  再投递收件箱 `kind: failure`（`source: spv:<queueId>` / `subspv:<queueId>`，标题统一"worker 失败"）；
-  `ticketId+assignmentId` 双道幂等（`records/failure-notices.json` 的 `handled` + 按 assignment 查信箱），
-  投递失败不 resolve、留 `open` 等 `remind`；`seen` 游标按 `updatedAt` 跳过未变工单（实测稳态 2 次列表 0 次详情，
-  首轮把 5 条真失败全部落库并注入）（`38a140f`）
-- `#106` prepare 的 worktree 模式（`WHEELCHAIR_PREPARE_MODE=worktree`，只对 `research/*`）：拒绝一切歧义、
-  `mkdir` 原子占位、失败只回滚自己那一条、从不 `git worktree prune`、`agent/<name>` 分支留作证据（`cbcb358`）
+- `#107`/`#108` 失败不许静默 + prepare worktree：收件箱轮询读本部署 loopback API，`failed report` 或「ended
+  无 report 且 reason 是中断」→ **先**写 `wca-box` anomaly（写不进就下轮重试）→ 再投递 `kind: failure`
+  （`source: spv|subspv:<queueId>`），`ticketId+assignmentId` 双道幂等、投递失败留 `open` 等 `remind`、
+  `seen` 游标按 `updatedAt` 跳过未变工单（实测首轮 5 条真失败全落库、第二轮 0 次详情）（`38a140f`）；
+  worktree 模式（`WHEELCHAIR_PREPARE_MODE=worktree`，只对 `research/*`）拒绝一切歧义、`mkdir` 原子占位、
+  从不 `git worktree prune`、分支留证据，未跟踪 `AGENTS.md` 用带变体标记的一对 exclude 行隐藏并在 cleanup
+  逐字节还原（文件原本不存在则删回不存在）（`cbcb358`/`393d7a2`）
 - `#99`–`#105` subspv 四批：改名（`dc45246`）→ 队列与协议（`<stateDir>/subspv/*` 全走 Rust `queue-op`、
   每 spv 项目 2 槽、四个工具、两个插口事件；`136dd60`/`d068d7a`）→ 宿主 profile `wca-subspv` + `subspv-watch`
   + `subspv start|stop|status`（端口 3100–3199；`34b4692`/`d5436d8`）→ 3b 消费循环（`pending/` → claim →
@@ -75,6 +74,9 @@
   仍写死 `linux-x64`，发布前要按平台预编译并拼名。
 - **直接敲 `spv` 没有部署身份**：只能提示 `spv --project <p>`；"薄壳"与"唯一部署兜底"二选一（待定夺）。
 - **HARNESS 仍有约 55 处规则重述**：单一出处清单与第一批清理记录在 `#55`/`#56` 的 PR 描述里。
+- **prepare 的 padded 变体按字节数还原**：exclude 原本无结尾换行时，我们补一个换行并用 `(padded a trailing
+  newline)` 标注；若用户在我们写完**之后**又往 exclude 追加内容，cleanup 会多吃掉一个末尾换行（内容不变、
+  git 仍能解析，低危；`(created this file)` 那条不受影响）。
 - **两个 2 s 死等会偶发红**：`tests/test-injector.mjs:291`（`both results after a transient consume failure`）与
   `tests/test-hooks.mjs:435`（`the timeout bounds the run`）都是"等固定时长"而不是"等条件"，重跑即绿；待改成可注入时钟。
 - **`tests/test-inbox-refresh.mjs` 偶发 `.git/index.lock` 残留**：沙箱仓 git 没退干净，重跑即过，不是产品缺陷。
