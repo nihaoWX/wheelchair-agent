@@ -1,0 +1,369 @@
+#!/usr/bin/env node
+/**
+ * tests/test-prepare-worktree.mjs — offline evidence for the optional worktree prepare mode.
+ *
+ * A research project is local-only (its repository never pushes), so cloning it once per ticket copies
+ * its whole object store N times. `WHEELCHAIR_PREPARE_MODE=worktree` makes prepare create a linked git
+ * worktree instead: one object store, one branch per ticket, and the source repository's working tree
+ * and current branch stay untouched.
+ *
+ * This file drives the real `commands/prepare.sh` against throwaway repositories under `mkdtemp`:
+ *   - two tickets prepared concurrently get independent worktrees, branches and commits;
+ *   - the source repository's HEAD, branch and status are unchanged after preparing and committing;
+ *   - the managed AGENTS.md still matches the template and stays hidden from `git status`;
+ *   - cleanup removes exactly one registered path, keeps the branch, and leaves the other ticket alone;
+ *   - the default (unset) mode still clones, with the same HEAD and tracked file list as before;
+ *   - every documented failure (not a repository, existing target, already-registered path, source is
+ *     already a linked worktree, tools project, invalid mode) fails loudly and leaves no half worktree;
+ *   - a failure after `git worktree add` rolls that worktree back without a repository-wide prune.
+ *
+ * Everything is offline: no network, no dsh, no write outside the sandbox, and no touch of the real
+ * `~/.wheelchair-agent` or superagent state directory.
+ *
+ * Usage: node tests/test-prepare-worktree.mjs
+ * Exit status: 0 when every assertion passes, 1 otherwise.
+ */
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { existsSync, statSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const REPO = fileURLToPath(new URL('..', import.meta.url))
+const PREPARE = join(REPO, 'commands', 'prepare.sh')
+const TEMPLATES = join(REPO, 'docs', 'agentsmd-examples')
+
+const base = await mkdtemp(join(tmpdir(), 'wheelchair-agent-prepare-worktree-'))
+const HOME = join(base, 'home')
+const DATA = join(base, 'data')
+const PROJECTS = join(base, 'projects')
+const WORK = join(base, 'work')
+const SOURCE = join(PROJECTS, 'research', 'demo')
+const STATE = join(base, 'state')
+const GIT_ENV = {
+  PATH: process.env.PATH,
+  HOME,
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: join(base, 'gitconfig'),
+}
+
+await mkdir(HOME, { recursive: true })
+await mkdir(DATA, { recursive: true })
+await mkdir(STATE, { recursive: true })
+await mkdir(join(PROJECTS, 'research'), { recursive: true })
+await mkdir(WORK, { recursive: true })
+
+/** Run prepare with a clean sandbox environment; mode unset means the default clone. */
+function prepare(options = {}) {
+  const env = {
+    PATH: process.env.PATH,
+    HOME,
+    WHEELCHAIR_AGENT_HOME: DATA,
+    SPV_PROJECTS_ROOT: options.root ?? PROJECTS,
+    SPV_PREPARE_TEMPLATES: options.templates ?? TEMPLATES,
+    SPV_PREPARE_LOG: join(DATA, 'logs', 'prepare.log'),
+    DSH_SUPERAGENT_STATE_DIR: STATE,
+    DSH_SUPERAGENT_DIR: options.target,
+    DSH_SUPERAGENT_SPV_PROJECT: options.project ?? 'research/demo',
+  }
+  if (options.mode !== undefined) env.WHEELCHAIR_PREPARE_MODE = options.mode
+  if (options.name !== undefined) env.DSH_SUPERAGENT_NAME = options.name
+  return new Promise((resolve) => {
+    const child = spawn('sh', [PREPARE, ...(options.args ?? [])], { env })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', (chunk) => { stdout += chunk })
+    child.stderr.on('data', (chunk) => { stderr += chunk })
+    child.on('close', (status) => resolve({ status, stdout, stderr }))
+  })
+}
+
+/** git in a sandbox repository, asserting success and returning trimmed stdout. */
+function git(cwd, ...args) {
+  const result = spawnSync('git', args, { cwd, encoding: 'utf8', env: GIT_ENV })
+  assert.equal(result.status, 0, `git ${args.join(' ')} in ${cwd} failed:\n${result.stderr}`)
+  return result.stdout.trim()
+}
+
+function branchOf(cwd) {
+  return git(cwd, 'symbolic-ref', '--short', 'HEAD')
+}
+
+function statusOf(cwd) {
+  return git(cwd, 'status', '--porcelain')
+}
+
+function worktreesOf(cwd) {
+  return git(cwd, 'worktree', 'list', '--porcelain')
+    .split('\n')
+    .filter((line) => line.startsWith('worktree '))
+    .map((line) => line.slice('worktree '.length))
+}
+
+async function commit(cwd, message) {
+  git(cwd, '-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-q', '-m', message)
+}
+
+async function seedSource() {
+  await mkdir(SOURCE, { recursive: true })
+  git(SOURCE, 'init', '-q', '-b', 'main')
+  git(SOURCE, 'config', 'user.name', 'test')
+  git(SOURCE, 'config', 'user.email', 'test@example.com')
+  await writeFile(join(SOURCE, 'README.md'), 'demo research project\n')
+  // Tracked, so prepare must use skip-worktree rather than the exclude file.
+  await writeFile(join(SOURCE, 'AGENTS.md'), 'old managed file\n')
+  git(SOURCE, 'add', 'README.md', 'AGENTS.md')
+  git(SOURCE, 'commit', '-q', '-m', 'initial research project')
+  return {
+    head: git(SOURCE, 'rev-parse', 'HEAD'),
+    branch: branchOf(SOURCE),
+    status: statusOf(SOURCE),
+    files: git(SOURCE, 'ls-files'),
+  }
+}
+
+/** Fail with a message that names the problem, leaving no worktree and no target directory. */
+async function expectFailure(options, ...needles) {
+  const result = await prepare(options)
+  assert.notEqual(result.status, 0, `prepare should fail for ${options.target}:\n${result.stdout}\n${result.stderr}`)
+  for (const needle of needles) {
+    assert.ok(
+      result.stderr.includes(needle),
+      `stderr should mention ${JSON.stringify(needle)}:\n${result.stderr}`,
+    )
+  }
+  assert.equal(existsSync(options.target), false, `failed prepare must not leave ${options.target}`)
+  return result
+}
+
+// ---------------------------------------------------------------- worktree mode
+
+const original = await seedSource()
+const targetA = join(WORK, 'ticket-a')
+const targetB = join(WORK, 'ticket-b')
+
+const [preparedA, preparedB] = await Promise.all([
+  prepare({ target: targetA, mode: 'worktree', name: 'wt-a' }),
+  prepare({ target: targetB, mode: 'worktree', name: 'wt-b' }),
+])
+assert.equal(preparedA.status, 0, `ticket A prepare failed:\n${preparedA.stderr}`)
+assert.equal(preparedB.status, 0, `ticket B prepare failed:\n${preparedB.stderr}`)
+
+// Each target is a real worktree with its own checked-out branch, not a clone with its own objects.
+for (const target of [targetA, targetB]) {
+  assert.ok(existsSync(join(target, '.git')), `${target} should have a .git entry`)
+  const dotGit = await readFile(join(target, '.git'), 'utf8')
+  assert.match(dotGit, /^gitdir: /, `${target}/.git should be a gitfile, not a directory`)
+  assert.equal(git(target, 'rev-parse', '--show-toplevel'), target)
+  assert.equal(git(target, 'rev-parse', 'HEAD'), original.head, `${target} should start at the source HEAD`)
+  assert.equal(statusOf(target), '', `${target} should have a clean status after prepare`)
+  assert.equal(await readFile(join(target, 'AGENTS.md'), 'utf8'), await readFile(join(TEMPLATES, 'research-task-agentsmd.md'), 'utf8'))
+  assert.match(git(target, 'ls-files', '-v', 'AGENTS.md'), /^S/, 'the tracked managed AGENTS.md should be skip-worktree')
+}
+
+assert.equal(branchOf(targetA), 'agent/wt-a')
+assert.equal(branchOf(targetB), 'agent/wt-b')
+
+// The source is not moved to another branch and no ticket work leaked into it.
+assert.equal(branchOf(SOURCE), original.branch)
+assert.equal(git(SOURCE, 'rev-parse', 'HEAD'), original.head)
+assert.equal(statusOf(SOURCE), original.status)
+assert.equal(git(SOURCE, 'ls-files'), original.files)
+
+const registered = worktreesOf(SOURCE)
+for (const path of [SOURCE, targetA, targetB]) {
+  assert.ok(registered.includes(path), `git worktree list should contain ${path}:\n${registered.join('\n')}`)
+}
+
+// Commit in A only: B and the source must not move, and the files stay isolated.
+await writeFile(join(targetA, 'only-a.txt'), 'only in ticket A\n')
+git(targetA, 'add', 'only-a.txt')
+git(targetA, '-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'ticket A work')
+const headA = git(targetA, 'rev-parse', 'HEAD')
+assert.notEqual(headA, original.head)
+assert.equal(git(targetB, 'rev-parse', 'HEAD'), original.head)
+assert.equal(git(SOURCE, 'rev-parse', 'HEAD'), original.head)
+assert.equal(existsSync(join(targetB, 'only-a.txt')), false)
+assert.equal(existsSync(join(SOURCE, 'only-a.txt')), false)
+await commit(targetB, 'ticket B work')
+const headB = git(targetB, 'rev-parse', 'HEAD')
+assert.notEqual(headB, headA)
+
+// ---------------------------------------------------------------- cleanup
+
+const cleaned = await prepare({ target: targetA, mode: 'cleanup' })
+assert.equal(cleaned.status, 0, `cleanup failed:\n${cleaned.stderr}`)
+assert.equal(existsSync(targetA), false, 'cleanup should remove the worktree directory')
+assert.equal(git(SOURCE, 'rev-parse', '--verify', 'agent/wt-a'), headA, 'cleanup should keep the ticket branch')
+const afterCleanup = worktreesOf(SOURCE)
+assert.equal(afterCleanup.includes(targetA), false, 'cleanup should unregister the removed worktree')
+assert.ok(afterCleanup.includes(targetB), 'cleanup must leave the other ticket registered')
+assert.equal(git(SOURCE, 'rev-parse', 'HEAD'), original.head)
+assert.equal(statusOf(SOURCE), '')
+
+// Cleanup is idempotent and does not need the project variables.
+const cleanedAgain = await prepare({ target: targetA, mode: 'cleanup' })
+assert.equal(cleanedAgain.status, 0)
+assert.match(cleanedAgain.stderr, /nothing to clean up/)
+
+// Cleaning the second ticket leaves only the source registered, with both branches retained.
+const cleanedB = await prepare({ target: targetB, mode: 'cleanup' })
+assert.equal(cleanedB.status, 0, `cleanup of B failed:\n${cleanedB.stderr}`)
+assert.deepEqual(worktreesOf(SOURCE), [SOURCE])
+assert.equal(git(SOURCE, 'rev-parse', '--verify', 'agent/wt-b'), headB)
+assert.equal(git(SOURCE, 'rev-parse', '--verify', 'agent/wt-a'), headA)
+assert.equal(git(SOURCE, 'rev-parse', 'HEAD'), original.head)
+assert.equal(statusOf(SOURCE), '')
+
+// A retained branch is reused by a new worktree with the same ticket name (cleanup keeps branches).
+const retryTarget = join(WORK, 'ticket-a-retry')
+const retried = await prepare({ target: retryTarget, mode: 'worktree', name: 'wt-a' })
+assert.equal(retried.status, 0, `retry prepare failed:\n${retried.stderr}`)
+assert.equal(branchOf(retryTarget), 'agent/wt-a')
+assert.equal(git(retryTarget, 'rev-parse', 'HEAD'), headA, 'a reused branch keeps its old commits')
+const retryCleanup = await prepare({ target: retryTarget, mode: 'cleanup' })
+assert.equal(retryCleanup.status, 0, `retry cleanup failed:\n${retryCleanup.stderr}`)
+
+// ---------------------------------------------------------------- default clone
+
+const cloneTarget = join(WORK, 'ticket-clone')
+const cloned = await prepare({ target: cloneTarget })
+assert.equal(cloned.status, 0, `default clone failed:\n${cloned.stderr}`)
+assert.ok(
+  existsSync(join(cloneTarget, '.git')) && statSync(join(cloneTarget, '.git')).isDirectory(),
+  'the default mode should still produce a clone with a .git directory',
+)
+assert.equal(git(cloneTarget, 'rev-parse', 'HEAD'), original.head)
+assert.equal(branchOf(cloneTarget), original.branch)
+assert.equal(git(cloneTarget, 'ls-files'), original.files)
+assert.equal(statusOf(cloneTarget), '')
+assert.equal(git(cloneTarget, 'ls-files', '-v', 'AGENTS.md').slice(0, 1), 'S')
+
+// The clone owns its history: a commit there must not appear in the source.
+await commit(cloneTarget, 'clone-only work')
+assert.notEqual(git(cloneTarget, 'rev-parse', 'HEAD'), original.head)
+assert.equal(git(SOURCE, 'rev-parse', 'HEAD'), original.head)
+
+// Two prepares for the same target: the atomic directory reservation gives exactly one winner, and
+// the loser must not remove the winner's worktree.
+const raceTarget = join(WORK, 'ticket-race')
+const raceRuns = await Promise.all([
+  prepare({ target: raceTarget, mode: 'worktree', name: 'race-a' }),
+  prepare({ target: raceTarget, mode: 'worktree', name: 'race-b' }),
+])
+assert.equal(
+  raceRuns.filter((run) => run.status === 0).length,
+  1,
+  `exactly one concurrent prepare must win:\n${raceRuns.map((run) => run.stderr).join('\n---\n')}`,
+)
+assert.ok(existsSync(raceTarget), 'the winner must leave a worktree')
+assert.match(branchOf(raceTarget), /^agent\/race-[ab]$/)
+const raceCleanup = await prepare({ target: raceTarget, mode: 'cleanup' })
+assert.equal(raceCleanup.status, 0, `race cleanup failed:\n${raceCleanup.stderr}`)
+assert.equal(existsSync(raceTarget), false)
+
+// ---------------------------------------------------------------- failures
+
+// A research project without git cannot host a worktree; there is no silent fallback to copying.
+await mkdir(join(PROJECTS, 'research', 'plain'), { recursive: true })
+await writeFile(join(PROJECTS, 'research', 'plain', 'README.md'), 'no repository here\n')
+await expectFailure(
+  { target: join(WORK, 'fail-not-git'), project: 'research/plain', mode: 'worktree' },
+  'worktree mode needs a git repository',
+)
+
+// A project directory inside an enclosing repository (the production layout: the SPV root is a repo)
+// is not a repository of its own; worktree mode must not borrow the enclosing repository.
+git(PROJECTS, 'init', '-q', '-b', 'main')
+git(PROJECTS, 'config', 'user.name', 'test')
+git(PROJECTS, 'config', 'user.email', 'test@example.com')
+await writeFile(join(PROJECTS, 'ROOT.md'), 'the SPV workspace\n')
+git(PROJECTS, 'add', 'ROOT.md', 'research/plain/README.md')
+git(PROJECTS, 'commit', '-q', '-m', 'the enclosing workspace')
+await expectFailure(
+  { target: join(WORK, 'fail-enclosing'), project: 'research/plain', mode: 'worktree' },
+  'must be its own repository',
+)
+
+// An existing target is never reused, replaced or cloned over.
+const existing = join(WORK, 'fail-existing')
+await mkdir(existing)
+await writeFile(join(existing, 'keep.txt'), 'do not touch\n')
+const existingRun = await prepare({ target: existing, mode: 'worktree' })
+assert.notEqual(existingRun.status, 0)
+assert.match(existingRun.stderr, /already exists/)
+assert.equal(await readFile(join(existing, 'keep.txt'), 'utf8'), 'do not touch\n')
+
+// A `..` target is rejected before creating anything or deleting a partial path.
+const dotdotParent = join(WORK, 'fail-dotdot')
+await mkdir(dotdotParent)
+const dotdotRun = await prepare({ target: `${dotdotParent}/missing/..`, mode: 'worktree' })
+assert.notEqual(dotdotRun.status, 0)
+assert.match(dotdotRun.stderr, /must name a directory, not '\.\.'/)
+assert.equal(existsSync(join(dotdotParent, 'missing')), false)
+
+// A path git still registers (its directory was deleted by hand) is an error, not a reason to prune.
+const stale = join(WORK, 'fail-registered')
+git(SOURCE, 'worktree', 'add', '-q', '--detach', stale, 'HEAD')
+await rm(stale, { recursive: true, force: true })
+await expectFailure({ target: stale, mode: 'worktree' }, 'already registered as a worktree')
+git(SOURCE, 'worktree', 'prune')
+
+// A source repository can only be the main worktree; preparing from a linked one is ambiguous.
+const linkedSource = join(base, 'linked-source')
+git(SOURCE, 'worktree', 'add', '-q', '--detach', linkedSource, 'HEAD')
+await symlink(linkedSource, join(PROJECTS, 'research', 'linked'))
+await expectFailure(
+  { target: join(WORK, 'fail-source-worktree'), project: 'research/linked', mode: 'worktree' },
+  'already a linked worktree',
+)
+git(SOURCE, 'worktree', 'remove', '--force', linkedSource)
+
+// tools/* needs an independent clone and a GitHub remote, so worktree mode refuses it.
+await expectFailure(
+  { target: join(WORK, 'fail-tools'), project: 'tools/demo', mode: 'worktree' },
+  'worktree mode is for research/* projects only',
+)
+
+// An unknown mode is a usage error, not a silent clone.
+const badMode = await prepare({ target: join(WORK, 'fail-mode'), mode: 'copy' })
+assert.notEqual(badMode.status, 0)
+assert.match(badMode.stderr, /WHEELCHAIR_PREPARE_MODE must be 'clone', 'worktree' or 'cleanup'/)
+
+// A failure after the worktree exists rolls it back and unregisters it, without a repository-wide prune.
+const emptyTemplates = join(base, 'empty-templates')
+await mkdir(emptyTemplates, { recursive: true })
+const rollbackTarget = join(WORK, 'fail-rollback')
+const rollbackRun = await prepare({ target: rollbackTarget, mode: 'worktree', templates: emptyTemplates })
+assert.notEqual(rollbackRun.status, 0)
+assert.match(rollbackRun.stderr, /template is not installed/)
+assert.equal(existsSync(rollbackTarget), false)
+assert.equal(worktreesOf(SOURCE).includes(rollbackTarget), false)
+assert.equal(
+  git(SOURCE, 'for-each-ref', '--format=%(refname)', 'refs/heads/agent/fail-rollback'),
+  '',
+  'a branch created by the failed run must be rolled back with it',
+)
+
+// Cleanup refuses a normal clone and a non-worktree directory: it removes only registered worktrees.
+const cloneCleanup = await prepare({ target: cloneTarget, mode: 'cleanup' })
+assert.notEqual(cloneCleanup.status, 0)
+assert.match(cloneCleanup.stderr, /not a linked git worktree/)
+assert.ok(existsSync(join(cloneTarget, '.git')), 'cleanup must not delete a clone')
+await mkdir(join(base, 'plain-dir'), { recursive: true })
+const plainCleanup = await prepare({ target: join(base, 'plain-dir'), mode: 'cleanup' })
+assert.notEqual(plainCleanup.status, 0)
+assert.ok(existsSync(join(base, 'plain-dir')))
+
+// ---------------------------------------------------------------- help
+
+const help = await prepare({ target: join(WORK, 'unused'), args: ['--help'] })
+assert.equal(help.status, 0, `--help failed:\n${help.stderr}`)
+assert.match(help.stdout, /WHEELCHAIR_PREPARE_MODE/)
+assert.match(help.stdout, /worktree/)
+assert.match(help.stdout, /cleanup/)
+
+process.stdout.write('ok\n')
+await rm(base, { recursive: true, force: true })
