@@ -22,7 +22,7 @@
 - [长任务不留在 worker 会话里](decisions/operating-model.md) — worker 回合结束后 shell job 最多 30 分钟，长任务交给 systemd/`jobctl`。
 - [SPV 遇上游 API error 停下：`wontfix`](decisions/operating-model.md) — provider 自己的 transport 预算先抛普通 Error；不改代码，绕行是 proxy 或调高 `transportMaxRetries`。
 - [交付目标随项目走：不与环境变量对抗](decisions/operating-model.md) — 环境变量永远指面板仓库，改为在 worker 的 `AGENTS.md` 里说明该不该推送。
-- [SPV preset：普通会话 + 自定义工具](decisions/profiles.md) — 挂全套标准工具，persona 已删，派单契约在 `dispatch_worker` 工具描述里。
+- [SPV preset：普通会话 + 自定义工具](decisions/profiles.md) — 挂全套标准工具，persona 已删，派单契约在 `dispatch_worker` 描述里。
 - [面板 profile 镜像来源 profile（`#63`）](decisions/profiles.md) — 已被 `#74` 取代；保留三条排除规则与逐行镜像的理由。
 - [面板的 dsh profile 叫 `wheelchair-agent`](decisions/profiles.md) — 只改 id，overlay/端口/tmux/stateDir 不变；迁移放在 `install.sh`，`--check` 只读。
 - [两个 profile 对应两种交互形状](decisions/profiles.md) — 终端 `wca-spv-tui` 或纯浏览器 `wca`；纯浏览器形态因 preset 自包含整表而暂缓。
