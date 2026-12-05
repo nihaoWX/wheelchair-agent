@@ -257,7 +257,13 @@ function ancestorsOf(pid) {
 
 function pidsMarkedWith(runId) {
   const marked = []
-  for (const name of readdirSync('/proc')) {
+  let entries
+  try {
+    entries = readdirSync('/proc')
+  } catch {
+    return marked
+  }
+  for (const name of entries) {
     if (!/^\d+$/.test(name)) continue
     const pid = Number(name)
     let environ

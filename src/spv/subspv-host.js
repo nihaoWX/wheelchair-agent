@@ -190,6 +190,8 @@ function tokenUrlOf(log) {
  * "ours" needs positive evidence, exactly like `spvHostState`: the startup token in this project's log,
  * and either no listener pid (the log is proof enough) or a listener whose command line names this
  * profile and this project's overlay. A foreign process on the port is `occupied`, never `running`.
+ * No configured port is `unconfigured`: the caller must not probe port 0, which an HTTP client treats
+ * as port 80 and would report as somebody else's listener.
  */
 export function subspvHostState({
   project,

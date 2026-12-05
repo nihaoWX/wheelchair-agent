@@ -24,8 +24,9 @@ import { randomUUID } from 'node:crypto'
 import { readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const ROOT = new URL('..', import.meta.url).pathname
+const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const TMP = tmpdir()
 const PREFIX = /^(?:wheelchair-|wca-)/
 const LOCK_PREFIX = 'wheelchair-agent-test-suite-'

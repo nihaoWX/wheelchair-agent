@@ -169,8 +169,15 @@ function testProcessScan() {
   }
   const skip = ancestorsOf(process.pid)
   if (SUITE_PID > 0) skip.add(SUITE_PID)
+  let entries
+  try {
+    entries = readdirSync('/proc')
+  } catch {
+    process.stdout.write('ok process scan skipped: /proc is unavailable\n')
+    return
+  }
   const survivors = []
-  for (const name of readdirSync('/proc')) {
+  for (const name of entries) {
     if (!/^\d+$/.test(name)) continue
     const pid = Number(name)
     if (skip.has(pid)) continue
