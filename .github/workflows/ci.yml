@@ -84,6 +84,12 @@ jobs:
       - name: prepare.sh worktree sandbox test
         run: node tests/test-prepare-worktree.mjs
 
+      - name: subspv host, ensure and status sandbox test
+        run: node tests/test-subspv-host.mjs
+
+      - name: subspv consumer sandbox test
+        run: node tests/test-subspv-consumer.mjs
+
       - name: Install stamp fingerprint
         run: node tests/test-install-stamp.mjs
 
