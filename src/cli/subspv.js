@@ -268,7 +268,8 @@ async function commandSubspv(argv) {
   }
 
   // start: refuse an unregistered project before rendering anything, then render the overlay and run.
-  subspvHost.resolveSubspvProject(project, { env: process.env })
+  // Its registry entry also carries the SPV stateDir the overlay needs (see `env` below).
+  const deployment = subspvHost.resolveSubspvProject(project, { env: process.env })
   const panel = await load('src', 'spv', 'panel-instance.js')
   // The overlay is the record of the choice: an explicit --port wins, then the port it already recorded,
   // then the first free one in the reserved block. Once chosen, the port is written down literally so it
@@ -286,10 +287,14 @@ async function commandSubspv(argv) {
     process.stdout.write(`picked port ${chosen} (3100-3199)\n`)
   }
   const overlay = subspvHost.writeSubspvOverlay(project, { dshHome: DSH_HOME, port: chosen })
+  // The overlay's `stateDir` is the deployment's SPV stateDir, not the ledger root: `subspv-consumer` and
+  // `subspv-tools` join `subspv` onto it, `subspv-watch` appends `subspv` for its ledger, and dispatch
+  // writes the queue from the same entry's stateDir. Passing `paths.subspvRoot` here would make every
+  // reader append a second `subspv` and poll a queue nobody writes.
   const env = {
     ...process.env,
     [subspvHost.SUBSPV_ENV.project]: project,
-    [subspvHost.SUBSPV_ENV.stateDir]: paths.subspvRoot,
+    [subspvHost.SUBSPV_ENV.stateDir]: deployment.stateDir,
   }
   if (parsed.foreground === true) {
     const spvHost = await load('src', 'spv', 'spv-host.js')
@@ -316,6 +321,10 @@ async function commandSubspv(argv) {
       log: paths.log,
       project,
     }),
+    // The manager spawns python3, which builds the tmux command; only variables already in its own
+    // environment reach the host. Without `{ env }` the overlay's `!!js process.env.*` rows are undefined
+    // inside the host, so `subspv-watch` mounts with no project and the queue is never consumed.
+    { env },
   )
 }
 

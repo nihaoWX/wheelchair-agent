@@ -277,10 +277,11 @@ export function apply(ctx, config = {}) {
   // queue, the overlay and `spv_dispatch_subspv` all use. The session controller needs an absolute checkout
   // path instead (`create({cwd})` refuses a name), so resolve the registered deployment's checkout here.
   const checkout = projectCheckout(project)
-  // The ledger is batch 2's `<stateDir>/subspv/state.json`: the host passes that directory (its
-  // `paths.subspvRoot`). The last-resort fallback keeps a hand-started profile usable by putting the
-  // same file beside the project, never inside it.
-  const root = stateDir === '' ? join(dirname(checkout), 'subspv') : stateDir
+  // The ledger is `<stateDir>/subspv/state.json`: the host passes the deployment's SPV stateDir (the
+  // same value the overlay's consumer/tools join `subspv` onto, and dispatch writes the queue from).
+  // The last-resort fallback keeps a hand-started profile usable by putting the same file beside the
+  // project, never inside it.
+  const root = stateDir === '' ? join(dirname(checkout), 'subspv') : join(stateDir, 'subspv')
   const stateFile = statePathOf(root)
   const bindings = createBindings({ controller: ctx.sessionController, project: checkout, stateFile, logger: ctx.logger })
   // Warm the session up at mount time, but WITHOUT an effect: `ctx.effect` on the plugin's own fiber while

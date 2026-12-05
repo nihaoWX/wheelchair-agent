@@ -25,6 +25,8 @@ import { fileURLToPath } from 'node:url'
 import * as render from '../src/spv/profiles/render.js'
 import * as writch from '../src/spv/subspv-watch.js'
 import * as host from '../src/spv/subspv-host.js'
+import { queueRootOf as consumerQueueRoot } from '../src/spv/subspv-consumer.js'
+import { subspvRootOf } from '../src/shared/subspv/state.js'
 import { overlayPort, parseSubspvArgv } from '../src/cli/subspv.js'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
@@ -251,10 +253,24 @@ async function testAssistantTexts() {
   check('nothing collected reads as an empty list', JSON.stringify(writch.assistantTexts(undefined)) === '[]')
 }
 
+/**
+ * Read a ledger the host should have written. A missing file is a test failure, not a crashed run:
+ * returning `{}` lets the next check say which ledger expectation broke.
+ */
+async function readLedger(file) {
+  try {
+    return JSON.parse(await readFile(file, 'utf8'))
+  } catch {
+    return {}
+  }
+}
+
 async function testWatchCreatesOnce() {
   const box = await sandbox()
   try {
-    const stateDir = join(box.dsh, 'state', 'superagent', 'subspv')
+    // The host passes the deployment's SPV stateDir; the ledger lives under `<stateDir>/subspv`.
+    const stateDir = join(box.dsh, 'state', 'superagent')
+    const ledgerFile = join(stateDir, 'subspv', 'state.json')
     const { controller, calls } = fakeController({ items: [], created: 'session-1' })
     const { ctx, provided, effects } = fakeCtx(controller)
     // `apply` also kicks off resolution through `ctx.effect`; the fake runs it synchronously, so the
@@ -267,7 +283,7 @@ async function testWatchCreatesOnce() {
     check('the session id is exposed to the host', provided.subspvWatch.sessionId() === id)
     await provided.subspvWatch.prompt('second')
     check('a second prompt reuses the session', calls.create === 1 && calls.prompt.length === 2, JSON.stringify(calls))
-    const ledger = JSON.parse(await readFile(join(stateDir, 'state.json'), 'utf8'))
+    const ledger = await readLedger(ledgerFile)
     check('the ledger records the session id', ledger.session?.id === id, JSON.stringify(ledger))
     // The session warm-up is a plain promise, not an effect: `ctx.effect` on a fiber that is still
     // loading fails with "cannot create effect on inactive context". `apply` therefore registers no
@@ -281,9 +297,10 @@ async function testWatchCreatesOnce() {
 async function testWatchAdoptsRecorded() {
   const box = await sandbox()
   try {
-    const stateDir = join(box.dsh, 'state', 'superagent', 'subspv')
-    await mkdir(stateDir, { recursive: true })
-    await writeFile(join(stateDir, 'state.json'), `${JSON.stringify({ spvProject: 'tools/alpha', running: ['old'], session: { id: 'adopted' } }, null, 2)}\n`)
+    const stateDir = join(box.dsh, 'state', 'superagent')
+    const ledgerFile = join(stateDir, 'subspv', 'state.json')
+    await mkdir(dirname(ledgerFile), { recursive: true })
+    await writeFile(ledgerFile, `${JSON.stringify({ spvProject: 'tools/alpha', running: ['old'], session: { id: 'adopted' } }, null, 2)}\n`)
     const { controller, calls } = fakeController({
       items: [{ sessionId: 'adopted', cwd: box.project, updatedAt: 5 }],
     })
@@ -292,7 +309,7 @@ async function testWatchAdoptsRecorded() {
     const id = await provided.subspvWatch.prompt('ping')
     check('the recorded session is adopted, not recreated', calls.create === 0 && id === 'adopted', JSON.stringify(calls))
     check('the adopted session keeps its prompt', calls.prompt[0]?.sessionId === 'adopted')
-    const ledger = JSON.parse(await readFile(join(stateDir, 'state.json'), 'utf8'))
+    const ledger = await readLedger(ledgerFile)
     check('the rest of the ledger survives adoption', ledger.running?.join() === 'old' && ledger.session?.id === 'adopted', JSON.stringify(ledger))
   } finally {
     await rm(box.base, { recursive: true, force: true })
@@ -302,9 +319,10 @@ async function testWatchAdoptsRecorded() {
 async function testWatchAdoptsNewest() {
   const box = await sandbox()
   try {
-    const stateDir = join(box.dsh, 'state', 'superagent', 'subspv')
-    await mkdir(stateDir, { recursive: true })
-    await writeFile(join(stateDir, 'state.json'), `${JSON.stringify({ session: { id: 'deleted' } })}\n`)
+    const stateDir = join(box.dsh, 'state', 'superagent')
+    const ledgerFile = join(stateDir, 'subspv', 'state.json')
+    await mkdir(dirname(ledgerFile), { recursive: true })
+    await writeFile(ledgerFile, `${JSON.stringify({ session: { id: 'deleted' } })}\n`)
     const { controller, calls } = fakeController({
       items: [
         { sessionId: 'deleted', cwd: '/nowhere/other', updatedAt: 1 },
@@ -315,7 +333,7 @@ async function testWatchAdoptsNewest() {
     writch.apply(ctx, { project: box.project, stateDir })
     const id = await provided.subspvWatch.prompt('hello')
     check('a recorded id of another workspace is replaced by the workspace session', id === 'newest' && calls.create === 0, `${id} ${JSON.stringify(calls)}`)
-    const ledger = JSON.parse(await readFile(join(stateDir, 'state.json'), 'utf8'))
+    const ledger = await readLedger(ledgerFile)
     check('the replacement is persisted', ledger.session?.id === 'newest', JSON.stringify(ledger))
   } finally {
     await rm(box.base, { recursive: true, force: true })
@@ -336,7 +354,7 @@ async function testWatchNeedsProject() {
 async function testWatchAsk() {
   const box = await sandbox()
   try {
-    const stateDir = join(box.dsh, 'state', 'superagent', 'subspv')
+    const stateDir = join(box.dsh, 'state', 'superagent')
     const { controller, calls } = fakeController({ items: [], created: 'session-ask' })
     const { ctx, provided } = fakeCtx(controller)
     writch.apply(ctx, { project: box.project, stateDir })
@@ -641,17 +659,54 @@ async function testStatusWithoutPort() {
  * port instead of "auto". The manager is replaced with a fake `python3` on PATH: production renders the
  * overlay and then runs `commands/superagent-service.py`, so the fake both proves the overlay was written
  * and keeps this test from booting dsh or binding a real port.
+ *
+ * The fake also records the SUBSPV host environment into a separate file. The argv log stays exactly
+ * `"$*"` per call (byte-compatible with the assertions above); env is a second, independent file, because
+ * a host started without it gets `!!js process.env.*` = undefined in its overlay.
  */
 async function fakeManager(box) {
   const bin = join(box.base, 'fake-bin')
   await mkdir(bin, { recursive: true })
   const log = join(box.base, 'manager.log')
-  await writeFile(
-    join(bin, 'python3'),
-    `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\nexit 0\n`,
-    { mode: 0o755 },
-  )
-  return { bin, log }
+  const envLog = join(box.base, 'manager.env')
+  const script = [
+    '#!/bin/sh',
+    `printf '%s\\n' "$*" >> ${JSON.stringify(log)}`,
+    // `>` per call: testStartRecordsItsPort starts the manager three times and only the last call's
+    // environment matters. The three names are `host.SUBSPV_ENV`'s contract.
+    `printf '%s\\n' "WHEELCHAIR_SUBSPV_PROJECT=\${WHEELCHAIR_SUBSPV_PROJECT-}" > ${JSON.stringify(envLog)}`,
+    `printf '%s\\n' "WHEELCHAIR_SUBSPV_STATE_DIR=\${WHEELCHAIR_SUBSPV_STATE_DIR-}" >> ${JSON.stringify(envLog)}`,
+    `printf '%s\\n' "WHEELCHAIR_SUBSPV_PORT=\${WHEELCHAIR_SUBSPV_PORT-}" >> ${JSON.stringify(envLog)}`,
+    'exit 0',
+  ].join('\n')
+  await writeFile(join(bin, 'python3'), `${script}\n`, { mode: 0o755 })
+  return { bin, log, envLog }
+}
+
+/** Parse the `KEY=value` dump a fake child writes; absent names stay absent instead of becoming `undefined`. */
+function envValuesOf(text) {
+  const values = {}
+  for (const line of String(text).split('\n')) {
+    const index = line.indexOf('=')
+    if (index <= 0) continue
+    values[line.slice(0, index)] = line.slice(index + 1)
+  }
+  return values
+}
+
+/** A fake `dsh` for the `--foreground` path: record the two host env values, then exit 0 (never boot dsh). */
+async function fakeDsh(box) {
+  const file = join(box.base, 'fake-dsh', 'dsh')
+  await mkdir(dirname(file), { recursive: true })
+  const envLog = join(box.base, 'foreground.env')
+  const script = [
+    '#!/bin/sh',
+    `printf '%s\\n' "WHEELCHAIR_SUBSPV_PROJECT=\${WHEELCHAIR_SUBSPV_PROJECT-}" > ${JSON.stringify(envLog)}`,
+    `printf '%s\\n' "WHEELCHAIR_SUBSPV_STATE_DIR=\${WHEELCHAIR_SUBSPV_STATE_DIR-}" >> ${JSON.stringify(envLog)}`,
+    'exit 0',
+  ].join('\n')
+  await writeFile(file, `${script}\n`, { mode: 0o755 })
+  return { file, envLog }
 }
 
 function startCli(box, extra = {}, words = []) {
@@ -684,6 +739,107 @@ async function testStartRecordsItsPort() {
     check('a second start reuses the recorded port', /reusing the recorded port (3[1-9]\d\d)/.test(second.stdout) && overlayPort(paths.overlay) === picked, second.stdout)
     const again = startCli(box, env, ['--port', '3188'])
     check('an explicit --port overrides and is recorded', /using the port from --port: 3188/.test(again.stdout) && overlayPort(paths.overlay) === 3188, again.stdout)
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/* ---------------------------------------------------------------- start passes the host env */
+
+/**
+ * The per-project overlay's plugin rows are `!!js process.env.<NAME>`, so the host only has a project when
+ * the CLI hands its env to the service manager. This is the regression for the bug where the *normal*
+ * start path spawned the manager without `env`: `subspv-watch` mounted with an empty project, both plugins
+ * logged errors and the queue was never consumed. The stateDir assertion is also an oracle: the queue the
+ * consumer derives from the recorded env must be the queue dispatch writes. No real host runs here; the
+ * fake manager only records.
+ */
+async function testStartPassesHostEnv() {
+  const box = await sandbox()
+  try {
+    await registryOf(box)
+    const fake = await fakeManager(box)
+    const env = { PATH: `${fake.bin}:${process.env.PATH ?? ''}` }
+    const result = startCli(box, env)
+    check('start exits 0 through the fake manager', result.status === 0, `${result.status}: ${result.stderr}`)
+
+    const recorded = envValuesOf(await readFile(fake.envLog, 'utf8'))
+    const paths = host.subspvPaths('tools/alpha', { env: envFor(box), dshHome: box.dsh })
+    // The env carries the project NAME the registry resolved (`tools/alpha`); the plugin itself turns that
+    // name into the checkout with `projectCheckout` (it refuses a bare name only when it is unregistered).
+    const resolved = host.resolveSubspvProject('tools/alpha', { env: envFor(box) })
+    check(
+      'the manager receives the resolved subspv project',
+      resolved.project !== '' &&
+        recorded.WHEELCHAIR_SUBSPV_PROJECT === resolved.project &&
+        writch.projectCheckout(recorded.WHEELCHAIR_SUBSPV_PROJECT, { env: envFor(box) }) ===
+          writch.projectCheckout('tools/alpha', { env: envFor(box) }),
+      JSON.stringify(recorded),
+    )
+    // The value is the deployment's SPV stateDir — the parent of the queue, not the queue root itself:
+    // `subspv-consumer`/`subspv-tools` join `subspv` onto it and `subspv-watch` appends `subspv` for its
+    // ledger, while dispatch writes the queue from the same entry's stateDir.
+    const stateDir = recorded.WHEELCHAIR_SUBSPV_STATE_DIR
+    check(
+      'the manager receives the deployment state dir',
+      stateDir === resolved.stateDir && resolved.stateDir !== '',
+      JSON.stringify({ recorded, entry: resolved.stateDir }),
+    )
+    // Oracle: the queue the consumer derives from the recorded env must be exactly the queue dispatch
+    // writes for this entry. Passing `paths.subspvRoot` here makes both sides disagree by one `subspv`.
+    const dispatchQueue = subspvRootOf({ project: 'tools/alpha', entry: resolved })
+    check(
+      'the recorded state dir parents the dispatch queue',
+      stateDir !== '' && join(stateDir, 'subspv') === dispatchQueue,
+      `${JSON.stringify(stateDir)} + subspv vs ${dispatchQueue}`,
+    )
+    check(
+      'the consumer would poll the dispatch queue',
+      stateDir !== '' && consumerQueueRoot({ stateDir }) === dispatchQueue,
+      `${consumerQueueRoot({ stateDir })} vs ${dispatchQueue}`,
+    )
+
+    const overlay = await readFile(paths.overlay, 'utf8')
+    check(
+      'the overlay still reads the project and state dir from the host environment',
+      /project:\s*!!js process\.env\.WHEELCHAIR_SUBSPV_PROJECT/.test(overlay) &&
+        /stateDir:\s*!!js process\.env\.WHEELCHAIR_SUBSPV_STATE_DIR/.test(overlay),
+      overlay,
+    )
+    // (c) Every `!!js process.env.<NAME>` the overlay reads must have a non-empty value in the manager
+    // environment. An empty one is exactly the state that produced "both plugins log errors".
+    const names = [...overlay.matchAll(/process\.env\.([A-Za-z_][A-Za-z0-9_]*)/g)].map(match => match[1])
+    const missing = [...new Set(names)].filter(name => String(recorded[name] ?? '').trim() === '')
+    check(
+      'every env name the overlay reads has a value in the manager environment',
+      names.length > 0 && missing.length === 0,
+      `missing: ${missing.join(', ') || '(none)'} in ${JSON.stringify(recorded)}`,
+    )
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/**
+ * `--foreground` already passed `env` before the fix; keep it pinned so a later edit cannot drop it.
+ * `DSH_BIN` is a fake executable: it records the two values and exits 0, so no real dsh session boots.
+ */
+async function testForegroundPassesHostEnv() {
+  const box = await sandbox()
+  try {
+    await registryOf(box)
+    const fake = await fakeDsh(box)
+    const result = startCli(box, { DSH_BIN: fake.file }, ['--foreground'])
+    check('foreground start exits 0 through the fake dsh', result.status === 0, `${result.status}: ${result.stderr}`)
+
+    const recorded = envValuesOf(await readFile(fake.envLog, 'utf8'))
+    const resolved = host.resolveSubspvProject('tools/alpha', { env: envFor(box) })
+    check(
+      'the foreground host receives the same project and state dir',
+      recorded.WHEELCHAIR_SUBSPV_PROJECT === resolved.project &&
+        recorded.WHEELCHAIR_SUBSPV_STATE_DIR === resolved.stateDir,
+      JSON.stringify(recorded),
+    )
   } finally {
     await rm(box.base, { recursive: true, force: true })
   }
@@ -744,6 +900,8 @@ async function main() {
   await testStatusWithoutPort()
   await testStatusFreeWithoutHolder()
   await testStartRecordsItsPort()
+  await testStartPassesHostEnv()
+  await testForegroundPassesHostEnv()
   process.stdout.write(`\n${PASS} passed, ${FAIL} failed\n`)
   process.exitCode = FAIL === 0 ? 0 : 1
 }
