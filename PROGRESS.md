@@ -74,9 +74,8 @@
   仍写死 `linux-x64`，发布前要按平台预编译并拼名。
 - **直接敲 `spv` 没有部署身份**：只能提示 `spv --project <p>`；"薄壳"与"唯一部署兜底"二选一（待定夺）。
 - **HARNESS 仍有约 55 处规则重述**：单一出处清单与第一批清理记录在 `#55`/`#56` 的 PR 描述里。
-- **prepare 的 padded 变体按字节数还原**：exclude 原本无结尾换行时，我们补一个换行并用 `(padded a trailing
-  newline)` 标注；若用户在我们写完**之后**又往 exclude 追加内容，cleanup 会多吃掉一个末尾换行（内容不变、
-  git 仍能解析，低危；`(created this file)` 那条不受影响）。
+- **prepare 的 padded 变体按字节数还原**：exclude 原本无结尾换行时我们用 `(padded)` 标注；若用户之后又往
+  exclude 追加内容，cleanup 会多吃一个末尾换行（内容不变、git 仍能解析，低危）。
 - **两个 2 s 死等会偶发红**：`tests/test-injector.mjs:291`（`both results after a transient consume failure`）与
   `tests/test-hooks.mjs:435`（`the timeout bounds the run`）都是"等固定时长"而不是"等条件"，重跑即绿；待改成可注入时钟。
 - **`tests/test-inbox-refresh.mjs` 偶发 `.git/index.lock` 残留**：沙箱仓 git 没退干净，重跑即过，不是产品缺陷。
