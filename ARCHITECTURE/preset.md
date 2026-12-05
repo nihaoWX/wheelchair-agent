@@ -28,8 +28,7 @@ bash tools/wheelchair-agent/install.sh --check  # 只读自检，任一不满足
 装这些东西：
 
 1. `~/.dsh/.agent-presets/spv/` —— 渲染出的 `preset.yml`、`agent.cordis.yml`、`preset-default.patch.yml`、
-   `cli.js`、`src/{shared,spv}/`、`commands/`、`prepare.sh`、`spv-launcher.sh` 与 `agentsmd-examples/`
-   （最后一项只作参考，`prepare` 不再读取）。
+   `cli.js`、`src/{shared,spv}/`、`commands/`、`prepare.sh` 与 `spv-launcher.sh`。
    这个目录就是「SPV 侧的已安装包」；superagent 侧的 `src/superagent/` **不在**里面（那个 profile 用
    自己的 `node_modules` 软链加载它）。
 2. `~/.local/bin/wheelchair-agent` —— 唯一入口（薄壳，把 preset 目录烧进去后 `exec node <preset>/cli.js`）

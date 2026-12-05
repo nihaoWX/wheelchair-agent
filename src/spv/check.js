@@ -30,8 +30,6 @@ export const PRESET_FILES = [
   'cli.js',
   'prepare.sh',
   'spv-launcher.sh',
-  'agentsmd-examples/proj-dev-agentsmd.md',
-  'agentsmd-examples/research-task-agentsmd.md',
   'commands/jobctl.py',
   'commands/superagent-service.py',
   'src/shared/deployments.js',

@@ -36,8 +36,7 @@
 #
 # Installs (this project is not an agent tool, so there is no SKILL.md to copy):
 #   1. the dsh agent preset  -> $DSH_HOME/.agent-presets/spv/
-#      (the preset ymls, the profile templates, the SPV-side JS, cli.js, prepare.sh, commands/ and
-#       agentsmd-examples/)
+#      (the preset ymls, the profile templates, the SPV-side JS, cli.js, prepare.sh and commands/)
 #   2. the webui package     -> $DSH_HOME/profiles/wca/node_modules/wheelchair-agent-webui/
 #      (an independent dsh web client plugin whose inbox core is copied in, so a preset replacement
 #       by another worktree cannot break it; its loader row is appended to the profile patch)
@@ -453,7 +452,7 @@ enforce_fresh_core() {
 # Render the preset into $1.
 #
 # The preset directory is the installed SPV-side package: the rendered ymls, the SPV-side JS
-# (src/spv/, src/shared/), cli.js, prepare.sh, commands/ and agentsmd-examples/. The superagent-side
+# (src/spv/, src/shared/), cli.js, prepare.sh and commands/. The superagent-side
 # JS (src/superagent/) is deliberately absent: that profile loads it through its own node_modules link
 # and it never enters the preset directory (ARCHITECTURE/layout.md).
 #
@@ -461,7 +460,7 @@ enforce_fresh_core() {
 # from a user-level path, not from this development tree (ARCHITECTURE/preset.md, constraint 6).
 render_into() {
   local dest=$1 file
-  if ! mkdir -p "$dest/src/shared" "$dest/src/shared/settings" "$dest/src/shared/hooks" "$dest/src/shared/subspv" "$dest/src/shared/doctor/checks" "$dest/src/spv/profiles" "$dest/src/spv/inbox" "$dest/src/spv/restart" "$dest/src/spv" "$dest/src/cli" "$dest/commands" "$dest/agentsmd-examples" "$dest/profiles"; then
+  if ! mkdir -p "$dest/src/shared" "$dest/src/shared/settings" "$dest/src/shared/hooks" "$dest/src/shared/subspv" "$dest/src/shared/doctor/checks" "$dest/src/spv/profiles" "$dest/src/spv/inbox" "$dest/src/spv/restart" "$dest/src/spv" "$dest/src/cli" "$dest/commands" "$dest/profiles"; then
     fail "cannot create the staging directories under $dest"
     fix 'check that the temporary directory is writable, then rerun this script'
     return 1
@@ -516,13 +515,6 @@ render_into() {
     return 1
   fi
   chmod 0755 "$dest/prepare.sh" || { fail "cannot make $dest/prepare.sh executable"; return 1; }
-  for file in proj-dev-agentsmd.md research-task-agentsmd.md; do
-    if ! cp "$SELF_DIR/docs/agentsmd-examples/$file" "$dest/agentsmd-examples/$file"; then
-      fail "cannot copy docs/agentsmd-examples/$file from this checkout"
-      fix "check that $SELF_DIR/docs/agentsmd-examples/$file exists and is readable, then rerun this script"
-      return 1
-    fi
-  done
   if ! render_launcher "$dest/spv-launcher.sh"; then
     fail 'cannot render preset/spv-launcher.sh'
     fix "check that $SELF_DIR/preset/spv-launcher.sh exists and is readable, then rerun this script"
@@ -668,7 +660,7 @@ check_preset() {
     fix 'run: bash tools/wheelchair-agent/install.sh'
   fi
   actual=$(find "$PRESET_DIR" -type f | sed "s|^$PRESET_DIR/||" | sort | tr '\n' ' ')
-  local expected="agent.cordis.yml agentsmd-examples/proj-dev-agentsmd.md panel.patch.yml agentsmd-examples/research-task-agentsmd.md cli.js commands/jobctl.py commands/superagent-service.py package.json prepare.sh preset-default.patch.yml preset.yml spv-launcher.sh profiles/wca.package.json profiles/wca.patch.yml profiles/wca-spv-tui.package.json profiles/wca-spv-tui.patch.yml profiles/wca-spv-web.package.json profiles/wca-spv-web.patch.yml profiles/wca-subspv.package.json profiles/wca-subspv.patch.yml spv-web.patch.yml src/shared/box.js src/shared/box-tools.js src/shared/core-stamp.js src/shared/deployments.js src/shared/home.js src/shared/hook-events.js src/shared/hooks.js src/shared/hooks/payload.js src/shared/hooks/records.js src/shared/hooks/cursor.js src/shared/hooks/spool.js src/shared/hooks/exec.js src/shared/hooks/prompt.js src/shared/hooks/panel.js src/shared/install-stamp.js src/shared/queue.js src/shared/schema.js src/shared/settings.js src/shared/settings/specs.js src/shared/settings/templates.js src/shared/settings/hooks-schema.js src/shared/settings/values.js src/shared/settings/http.js src/shared/doctor.js src/shared/doctor/anchor.js src/shared/doctor/run.js src/shared/doctor/checks/instructions.js src/shared/doctor/checks/agents.js src/shared/doctor/checks/hooks.js src/shared/doctor/checks/reliability.js src/shared/doctor/checks/webui.js src/shared/doctor/checks/project.js src/shared/spv-projects.js src/shared/subspv.js src/shared/subspv/messages.js src/shared/subspv/prompt.js src/shared/subspv/schema.js src/shared/subspv/state.js src/shared/subspv/tasks.js src/shared/work.js src/spv/auto-merge-effect.js src/spv/check.js src/spv/cron-plugin.js src/spv/cron.js src/spv/deployment-detach.js src/spv/deployment-policy.js src/spv/deployment-restart.js src/spv/deployment-setup.js src/spv/deployment.js src/spv/dispatch.js src/spv/health.js src/spv/hook.js src/spv/inbox.js src/spv/inbox/items.js src/spv/inbox/gates.js src/spv/inbox/notices.js src/spv/inbox/merge.js src/spv/inbox/watcher.js src/spv/inbox/failures.js src/spv/inbox/ends.js src/spv/inbox/messages.js src/spv/injector.js src/spv/outbox.js src/spv/replies.js src/spv/ownership.js src/spv/projects-view.js src/spv/spv-host.js src/spv/subspv-consumer.js src/spv/subspv-ensure.js src/spv/subspv-tools.js src/spv/subspv-host.js src/spv/subspv-watch.js src/spv/panel-routes.js src/spv/panel-instance.js src/spv/profiles.js src/spv/profiles/bundles.js src/spv/profiles/render.js src/spv/profiles/links.js src/spv/profiles/migrate.js src/spv/profiles/check.js src/spv/spv-project.js src/spv/paths.js src/spv/restart-command.js src/spv/restart-ux.js src/spv/restart.js src/spv/restart/plan.js src/spv/restart/narrate.js src/spv/restart/lease.js src/spv/restart/spawn.js src/spv/restart/execute.js src/spv/restart/all.js src/spv/restart/command.js src/spv/service-instance.js src/spv/session.js src/spv/tools.js src/cli/box.js src/cli/check.js src/cli/deployment.js src/cli/dispatch.js src/cli/doctor.js src/cli/hook.js src/cli/inbox.js src/cli/index.js src/cli/io.js src/cli/job.js src/cli/panel.js src/cli/prepare.js src/cli/profiles.js src/cli/restart.js src/cli/service.js src/cli/session.js src/cli/spv-project.js src/cli/spv.js src/cli/subspv.js src/cli/status.js src/cli/usage.js src/cli/where.js src/cli/work.js"
+  local expected="agent.cordis.yml panel.patch.yml cli.js commands/jobctl.py commands/superagent-service.py package.json prepare.sh preset-default.patch.yml preset.yml spv-launcher.sh profiles/wca.package.json profiles/wca.patch.yml profiles/wca-spv-tui.package.json profiles/wca-spv-tui.patch.yml profiles/wca-spv-web.package.json profiles/wca-spv-web.patch.yml profiles/wca-subspv.package.json profiles/wca-subspv.patch.yml spv-web.patch.yml src/shared/box.js src/shared/box-tools.js src/shared/core-stamp.js src/shared/deployments.js src/shared/home.js src/shared/hook-events.js src/shared/hooks.js src/shared/hooks/payload.js src/shared/hooks/records.js src/shared/hooks/cursor.js src/shared/hooks/spool.js src/shared/hooks/exec.js src/shared/hooks/prompt.js src/shared/hooks/panel.js src/shared/install-stamp.js src/shared/queue.js src/shared/schema.js src/shared/settings.js src/shared/settings/specs.js src/shared/settings/templates.js src/shared/settings/hooks-schema.js src/shared/settings/values.js src/shared/settings/http.js src/shared/doctor.js src/shared/doctor/anchor.js src/shared/doctor/run.js src/shared/doctor/checks/instructions.js src/shared/doctor/checks/agents.js src/shared/doctor/checks/hooks.js src/shared/doctor/checks/reliability.js src/shared/doctor/checks/webui.js src/shared/doctor/checks/project.js src/shared/spv-projects.js src/shared/subspv.js src/shared/subspv/messages.js src/shared/subspv/prompt.js src/shared/subspv/schema.js src/shared/subspv/state.js src/shared/subspv/tasks.js src/shared/work.js src/spv/auto-merge-effect.js src/spv/check.js src/spv/cron-plugin.js src/spv/cron.js src/spv/deployment-detach.js src/spv/deployment-policy.js src/spv/deployment-restart.js src/spv/deployment-setup.js src/spv/deployment.js src/spv/dispatch.js src/spv/health.js src/spv/hook.js src/spv/inbox.js src/spv/inbox/items.js src/spv/inbox/gates.js src/spv/inbox/notices.js src/spv/inbox/merge.js src/spv/inbox/watcher.js src/spv/inbox/failures.js src/spv/inbox/ends.js src/spv/inbox/messages.js src/spv/injector.js src/spv/outbox.js src/spv/replies.js src/spv/ownership.js src/spv/projects-view.js src/spv/spv-host.js src/spv/subspv-consumer.js src/spv/subspv-ensure.js src/spv/subspv-tools.js src/spv/subspv-host.js src/spv/subspv-watch.js src/spv/panel-routes.js src/spv/panel-instance.js src/spv/profiles.js src/spv/profiles/bundles.js src/spv/profiles/render.js src/spv/profiles/links.js src/spv/profiles/migrate.js src/spv/profiles/check.js src/spv/spv-project.js src/spv/paths.js src/spv/restart-command.js src/spv/restart-ux.js src/spv/restart.js src/spv/restart/plan.js src/spv/restart/narrate.js src/spv/restart/lease.js src/spv/restart/spawn.js src/spv/restart/execute.js src/spv/restart/all.js src/spv/restart/command.js src/spv/service-instance.js src/spv/session.js src/spv/tools.js src/cli/box.js src/cli/check.js src/cli/deployment.js src/cli/dispatch.js src/cli/doctor.js src/cli/hook.js src/cli/inbox.js src/cli/index.js src/cli/io.js src/cli/job.js src/cli/panel.js src/cli/prepare.js src/cli/profiles.js src/cli/restart.js src/cli/service.js src/cli/session.js src/cli/spv-project.js src/cli/spv.js src/cli/subspv.js src/cli/status.js src/cli/usage.js src/cli/where.js src/cli/work.js"
   local missing extras
   missing=$(comm -23 <(printf '%s' "$expected" | tr ' ' '\n' | sort) <(printf '%s' "$actual" | tr ' ' '\n' | sort) | tr '\n' ' ')
   extras=$(comm -13 <(printf '%s' "$expected" | tr ' ' '\n' | sort) <(printf '%s' "$actual" | tr ' ' '\n' | sort) | tr '\n' ' ')
