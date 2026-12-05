@@ -27,7 +27,7 @@ import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 
 import { deploymentSlug, listDeployments, missingDeploymentError } from '../shared/deployments.js'
-import { resolveLegacyStateDir } from '../shared/home.js'
+import { resolveData, resolveLegacyStateDir } from '../shared/home.js'
 import { writeHookSpoolEvent } from '../shared/hooks.js'
 import { dirsOf } from '../shared/queue.js'
 import { resolveBoxRoot } from '../shared/box.js'
@@ -637,6 +637,15 @@ export function apply(ctx, config = {}) {
             content: [{ type: 'text', text }],
             source: { kind: 'user' },
           })
+        },
+        // 回信记录：结束扫描（`src/spv/inbox/ends.js`）据此把「这次 assignment 有过回信」与「从来没有人回」
+        // 分开；同一份记录还用于升级时的种子。解析不了数据根时返回 undefined，注入器就只做注入、不记。
+        dataRoot: () => {
+          try {
+            return resolveData({ migrate: false }).root
+          } catch {
+            return undefined
+          }
         },
         logger: ctx.logger,
       }),

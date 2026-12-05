@@ -357,7 +357,7 @@ export async function scanFailures({
   log = () => {},
   now = new Date().toISOString(),
 } = {}) {
-  const counts = { recorded: 0, injected: 0, injectionFailed: 0, duplicates: 0 }
+  const counts = { recorded: 0, injected: 0, injectionFailed: 0, duplicates: 0, tickets: [] }
   if (typeof dataRoot !== 'string' || dataRoot === '' || typeof inboxRoot !== 'string' || inboxRoot === '') return counts
   if (entry === null || entry === undefined) return counts
   const port = Number(entry.port)
@@ -383,5 +383,6 @@ export async function scanFailures({
     log(`warning: failure scan: ${messageOf(error)}; retried next poll`)
     return counts
   }
-  return { ...counts, ...recorded }
+  // 失败与结束共用这一份详情：结束扫描（`ends.js`）不再自己请求一次工单 API。
+  return { ...counts, ...recorded, tickets }
 }
