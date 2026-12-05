@@ -15,8 +15,8 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 
-import { execFileTracked, spawnTracked } from './lib/hygiene.mjs'
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { execFileTracked, mkdtempTracked, spawnTracked } from './lib/hygiene.mjs'
+import { chmod, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -45,6 +45,8 @@ import { resolveRoots } from '../src/spv/paths.js'
 const CLI = fileURLToPath(new URL('../bin/wheelchair-agent.mjs', import.meta.url))
 const PYTHON = spawnSync('sh', ['-c', 'command -v python3'], { encoding: 'utf8' }).stdout.trim()
 const SANDBOXES = []
+const RACE_PREFIX = /^wheelchair-agent-race-/
+const STARTED_AT = Date.now()
 
 let passed = 0
 function pass(message) {
@@ -52,9 +54,37 @@ function pass(message) {
   process.stdout.write(`PASS ${message}\n`)
 }
 
+async function removeRaceSandboxes() {
+  const roots = [tmpdir()]
+  const systemTmp = String(process.env.WCA_TEST_SYSTEM_TMP ?? '').trim()
+  if (systemTmp !== '' && !roots.includes(systemTmp)) roots.push(systemTmp)
+  for (const root of roots) {
+    let names
+    try {
+      names = await readdir(root)
+    } catch {
+      continue
+    }
+    for (const name of names) {
+      if (!RACE_PREFIX.test(name)) continue
+      const full = join(root, name)
+      try {
+        const info = await stat(full)
+        const born = info.birthtimeMs > 0 ? info.birthtimeMs : info.ctimeMs
+        // Only sweep directories this run could have created; an operator's older race sandbox is not ours.
+        if (born >= STARTED_AT - 1000) await rm(full, { recursive: true, force: true })
+      } catch {}
+    }
+  }
+}
+
 async function sandbox() {
-  const base = await mkdtemp(join(tmpdir(), 'wheelchair-agent-instance-test-'))
+  const base = await mkdtempTracked(join(tmpdir(), 'wheelchair-agent-instance-test-'))
   SANDBOXES.push(base)
+  // Child processes inherit this through TMPDIR, so a sandbox a child creates with os.tmpdir()
+  // lands inside the tracked base and is removed with it even when the child ignores cleanup.
+  const tmp = join(base, 'tmp')
+  await mkdir(tmp, { recursive: true })
   const dsh = join(base, 'dsh')
   // A fake /proc keeps the restart preflight entirely inside the sandbox: one dsh session carries the
   // sandbox preset patch, so the guard can name a chain instead of scanning the operator's real processes.
@@ -78,6 +108,7 @@ async function sandbox() {
     data: join(base, 'data'),
     state: join(dsh, 'state', 'superagent'),
     proc,
+    tmp,
   }
 }
 
@@ -97,6 +128,9 @@ function envFor(box, extra = {}) {
     WHEELCHAIR_AGENT_HOME: box.data,
     DSH_SUPERAGENT_STATE_DIR: box.state,
     WHEELCHAIR_PROC_ROOT: box.proc,
+    TMPDIR: box.tmp,
+    TMP: box.tmp,
+    TEMP: box.tmp,
     // Never probe the operator's real service: an unreachable loopback URL makes the
     // read-only preflight see "nothing known" instead of live load.
     DSH_SUPERAGENT_URL: 'http://127.0.0.1:9',
@@ -885,4 +919,5 @@ try {
   process.exitCode = 1
 } finally {
   for (const dir of SANDBOXES) await rm(dir, { recursive: true, force: true })
+  await removeRaceSandboxes()
 }

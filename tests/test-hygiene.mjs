@@ -11,24 +11,31 @@
  * This guard is the last command of `npm test`. It
  *
  *   1. exercises the SIGTERM→SIGKILL reaper with an injected process table (no real process needed);
- *   2. scans `os.tmpdir()` for repo-prefixed entries born during this run (skipped when another live
- *      suite holds a lock, so a concurrent run is never blamed);
- *   3. scans `/proc/*\/environ` for survivors carrying this run's `WCA_TEST_RUN_ID`, and prints the
- *      pid, command line, cwd and `WCA_TEST_FILE` of each one, which names the leaking test.
+ *   2. scans the run's temp root (`TMPDIR`, a private root under `os.tmpdir()` created by
+ *      `run-suite.mjs`) for repo-prefixed entries born during this run;
+ *   3. reaps processes carrying this run's `WCA_TEST_RUN_ID`, then reports what it reaped and what
+ *      survived, with the pid, command line, cwd and `WCA_TEST_FILE` that names the leaking test;
+ *   4. refuses bare `spawn()` / `execFile()` imports or calls under `tests/` (the tracked wrappers in
+ *      `tests/lib/hygiene.mjs` are the only place allowed to call them directly);
+ *   5. checks that every `tests/test-*.mjs` / `*.sh` file is listed in `run-suite.mjs` COMMANDS.
  *
- * Run with `node tests/test-hygiene.mjs`; exit 1 when the reaper or either scan fails.
+ * Run with `node tests/test-hygiene.mjs`; exit 1 when the reaper, either scan or either inventory
+ * check fails. On platforms without `/proc` the process scan is reported as skipped, never as passed.
  */
-import { readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-import { createReaper } from './lib/hygiene.mjs'
+import { COMMANDS } from './run-suite.mjs'
+import { createReaper, reapRunMarked, reapVerdict, scanRunMarked } from './lib/hygiene.mjs'
 
 const RUN_ID = String(process.env.WCA_TEST_RUN_ID ?? '').trim()
 const STARTED_AT = Number(process.env.WCA_TEST_RUN_STARTED_AT ?? '')
-const SUITE_PID = Number(process.env.WCA_TEST_SUITE_PID ?? '') || 0
 const PREFIX = /^(?:wheelchair-|wca-)/
 const LOCK_PATTERN = /^wheelchair-agent-test-suite-.*\.json$/
+const TESTS_DIR = fileURLToPath(new URL('.', import.meta.url))
+const HYGIENE_MODULE = join(TESTS_DIR, 'lib', 'hygiene.mjs')
 
 let pass = 0
 let fail = 0
@@ -83,6 +90,38 @@ function testReaper() {
   )
 }
 
+function testReapVerdict() {
+  const clean = reapVerdict({ reaped: [], survivors: [] })
+  check(
+    'a clean run reports zero reaped children',
+    clean.failed === false && clean.lines[0] === 'ok reaped 0 untracked child(ren)',
+    JSON.stringify(clean),
+  )
+
+  const reaped = reapVerdict({
+    reaped: [{ pid: 4201, test: 'node tests/zzleak.mjs', cmdline: 'sleep 45', cwd: '/tmp' }],
+    survivors: [],
+  })
+  check(
+    'a reaped untracked child still fails the run',
+    reaped.failed === true &&
+      reaped.lines.some(line => line.startsWith('warning: reaped 1 untracked child(ren):')) &&
+      reaped.lines.some(line => line.startsWith('not ok this run leaked 1 untracked child(ren)')),
+    JSON.stringify(reaped),
+  )
+
+  const survivors = reapVerdict({
+    reaped: [],
+    survivors: [{ pid: 4202, test: 'node tests/zzleak.mjs', cmdline: 'sleep 45', cwd: '/tmp' }],
+  })
+  check(
+    'a process that ignores the reaper fails the run',
+    survivors.failed === true &&
+      survivors.lines.some(line => line.startsWith('not ok this run left 1 process(es) still alive')),
+    JSON.stringify(survivors),
+  )
+}
+
 /* ---------------------------------------------------------------- temp dirs */
 
 function liveRuns() {
@@ -132,84 +171,121 @@ function testTempDirs() {
   check('this run left no repo-prefixed temp dir behind', leaked.length === 0, leaked.join(', '))
 }
 
+/* ---------------------------------------------------------------- inventory */
+
+function testTrackedSpawnOnly() {
+  const offenders = []
+  // TESTS_DIR comes from new URL('.', ...) and ends in a separator; slice its length, not length+1.
+  const sample = join(TESTS_DIR, 'test-hygiene.mjs')
+  check(
+    'the test inventory keeps the leading letter of a relative path',
+    sample.slice(TESTS_DIR.length) === 'test-hygiene.mjs',
+    sample.slice(TESTS_DIR.length),
+  )
+  const walk = dir => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(full)
+        continue
+      }
+      if (!entry.name.endsWith('.mjs') || full === HYGIENE_MODULE) continue
+      const relative = full.slice(TESTS_DIR.length)
+      const source = readFileSync(full, 'utf8')
+      for (const match of source.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"]node:child_process['"]/g)) {
+        for (const raw of match[1].split(',')) {
+          const name = raw.trim().split(/\s+as\s+/)[0].trim()
+          if (name === 'spawn' || name === 'execFile') {
+            offenders.push(`${relative}: imports ${name} directly; use ${name}Tracked from tests/lib/hygiene.mjs`)
+          }
+        }
+      }
+      source.split('\n').forEach((line, index) => {
+        const code = line.replace(/\/\/.*$/, '').trim()
+        if (code.startsWith('*') || code.startsWith('/*')) return
+        const bare = code.match(/\b(spawn|execFile)\s*\(/)
+        if (bare !== null) {
+          offenders.push(
+            `${relative}:${index + 1}: bare ${bare[1]}(); use ${bare[1]}Tracked from tests/lib/hygiene.mjs`,
+          )
+        }
+      })
+    }
+  }
+  walk(TESTS_DIR)
+  check(
+    'tests only call the tracked spawn/execFile wrappers',
+    offenders.length === 0,
+    offenders.join(' | '),
+  )
+}
+
+function testSuiteCoverage() {
+  const files = readdirSync(TESTS_DIR)
+    .filter(name => /^test-.+\.(?:mjs|sh)$/.test(name))
+    .map(name => `tests/${name}`)
+  const listed = new Set()
+  for (const [, args] of COMMANDS) {
+    for (const arg of args) {
+      if (/^tests\/test-.+\.(?:mjs|sh)$/.test(arg)) listed.add(arg)
+    }
+  }
+  const missing = files.filter(file => !listed.has(file)).sort()
+  const literal = missing.map(file =>
+    file.endsWith('.mjs') ? `['node', ['${file}']]` : `['sh', ['${file}']]`,
+  )
+  check(
+    'every tests/test-*.mjs|sh file is in run-suite COMMANDS',
+    missing.length === 0,
+    missing.length === 0
+      ? ''
+      : `missing ${missing.join(', ')}; add ${literal.join(' or ')} to tests/run-suite.mjs COMMANDS`,
+  )
+}
+
 /* ---------------------------------------------------------------- leaky processes */
 
-function readProc(pid, file) {
+function hasProc() {
   try {
-    return readFileSync(`/proc/${pid}/${file}`)
+    readdirSync('/proc')
+    return true
   } catch {
-    return null
+    return false
   }
 }
 
-function ancestorsOf(pid) {
-  const seen = new Set()
-  let cursor = pid
-  while (Number.isInteger(cursor) && cursor > 1 && !seen.has(cursor)) {
-    seen.add(cursor)
-    const stat = readProc(cursor, 'stat')
-    if (stat === null) break
-    const text = stat.toString('utf8')
-    // Field 4 is the parent pid; comm may contain spaces, so parse after the closing parenthesis.
-    const rest = text.slice(text.lastIndexOf(')') + 2).split(' ')
-    cursor = Number(rest[1])
-  }
-  return seen
-}
-
-function cmdlineOf(pid) {
-  const raw = readProc(pid, 'cmdline')
-  return raw === null ? '' : raw.toString('utf8').split('\0').filter(Boolean).join(' ')
-}
-
-function testProcessScan() {
+async function testProcessScan() {
   if (RUN_ID === '') {
     process.stdout.write('ok process scan skipped: not running under tests/run-suite.mjs\n')
     return
   }
-  const skip = ancestorsOf(process.pid)
-  if (SUITE_PID > 0) skip.add(SUITE_PID)
-  let entries
-  try {
-    entries = readdirSync('/proc')
-  } catch {
-    process.stdout.write('ok process scan skipped: /proc is unavailable\n')
+  if (!hasProc()) {
+    process.stdout.write(`ok process scan skipped: /proc unavailable on ${process.platform}\n`)
     return
   }
-  const survivors = []
-  for (const name of entries) {
-    if (!/^\d+$/.test(name)) continue
-    const pid = Number(name)
-    if (skip.has(pid)) continue
-    const environ = readProc(pid, 'environ')
-    if (environ === null) continue
-    const marker = environ
-      .toString('utf8')
-      .split('\0')
-      .find(entry => entry.startsWith('WCA_TEST_RUN_ID='))
-    if (marker === undefined || marker.slice('WCA_TEST_RUN_ID='.length) !== RUN_ID) continue
-    const owner = environ
-      .toString('utf8')
-      .split('\0')
-      .find(entry => entry.startsWith('WCA_TEST_FILE='))
-    const command = cmdlineOf(pid)
-    if (command.includes('tests/run-suite.mjs') || command.includes('tests/test-hygiene.mjs')) continue
-    let cwd = '?'
-    try {
-      cwd = readlinkSync(`/proc/${pid}/cwd`)
-    } catch {
-      // A process can exit or hide its cwd between the scan and the read.
-    }
-    survivors.push(
-      `pid ${pid} cwd ${cwd} test ${owner?.slice('WCA_TEST_FILE='.length) ?? '(unknown)'} :: ${command || '(no cmdline)'}`,
-    )
+  let reaped
+  try {
+    reaped = (await reapRunMarked()).reaped
+  } catch (error) {
+    check('the guard could reap processes carrying WCA_TEST_RUN_ID', false, error?.stack ?? String(error))
+    return
   }
-  check('this run left no process carrying WCA_TEST_RUN_ID', survivors.length === 0, survivors.join(' | '))
+  // Re-scan after reaping instead of reusing the reaper's target list: a process that forked during
+  // the grace period would otherwise escape the report.
+  const verdict = reapVerdict({ reaped, survivors: scanRunMarked() })
+  for (const line of verdict.lines) {
+    if (line.startsWith('not ok ')) fail += 1
+    else if (line.startsWith('ok ')) pass += 1
+    process.stdout.write(`${line}\n`)
+  }
 }
 
 testReaper()
+testReapVerdict()
 testTempDirs()
-testProcessScan()
+testTrackedSpawnOnly()
+testSuiteCoverage()
+await testProcessScan()
 
 process.stdout.write(`\n${pass} passed, ${fail} failed\n`)
 process.exitCode = fail === 0 ? 0 : 1

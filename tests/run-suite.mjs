@@ -6,8 +6,10 @@
  * process or a temp directory, because a leak usually exits 0. This driver keeps the same order and
  * adds two checks:
  *
- *   1. after every test it compares the repo-prefixed entries in `os.tmpdir()` with the snapshot taken
- *      before the run, and names the test that left a new one behind;
+ *   1. after every test it compares the repo-prefixed entries in the run's private temp root (a
+ *      `mkdtemp` under `os.tmpdir()`) with the snapshot taken before the run, and reports the
+ *      directory's absolute creation time together with the test window that contains it (or says
+ *      that it fell between windows);
  *   2. it exports `WCA_TEST_RUN_ID` / `WCA_TEST_RUN_STARTED_AT` / `WCA_TEST_FILE`, so the end-of-run
  *      guard (`tests/test-hygiene.mjs`) can find survivors by environment and the real service manager
  *      refuses to start a dsh instance from inside the run.
@@ -21,18 +23,21 @@
  */
 import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const TMP = tmpdir()
+// Every test inherits its own TMPDIR, so its sandboxes cannot collide with an operator checkout or a
+// concurrent run that happens to use a repo-prefixed name under the system temp directory.
+let RUN_TMP = null
 const PREFIX = /^(?:wheelchair-|wca-)/
 const LOCK_PREFIX = 'wheelchair-agent-test-suite-'
 const LOCK_SUFFIX = '.json'
 
-const COMMANDS = [
+export const COMMANDS = [
   ['node', ['tests/test-spv-projects.mjs']],
   ['node', ['tests/test-preset.mjs']],
   ['node', ['tests/test-settings.mjs']],
@@ -76,10 +81,37 @@ function commandText([command, args]) {
 
 function tempEntries() {
   const names = new Set()
-  for (const name of readdirSync(TMP)) {
+  for (const name of readdirSync(RUN_TMP)) {
     if (PREFIX.test(name) && !(name.startsWith(LOCK_PREFIX) && name.endsWith(LOCK_SUFFIX))) names.add(name)
   }
   return names
+}
+
+function tempBirth(name) {
+  try {
+    const info = statSync(join(RUN_TMP, name))
+    return info.birthtimeMs > 0 ? info.birthtimeMs : info.ctimeMs
+  } catch {
+    return null
+  }
+}
+
+function clock(ms) {
+  return Number.isFinite(ms) ? `${new Date(ms).toISOString().slice(11, 19)}Z` : 'unknown'
+}
+
+function describeLeak(name, windows, current) {
+  const birth = tempBirth(name)
+  if (birth === null) return `${name} (its creation time could not be read)`
+  const owner = windows.find(window => birth >= window.startedAt && birth <= window.endedAt) ?? null
+  if (owner !== null) {
+    return `${name} (created ${clock(birth)}, inside the window of ${owner.text} (${clock(owner.startedAt)}-${clock(owner.endedAt)}))`
+  }
+  const previous = [...windows].reverse().find(window => window.endedAt <= birth)
+  const next = windows.find(window => window.startedAt >= birth)
+  const before = previous === undefined ? 'the start of the suite' : `${previous.text} (ended ${clock(previous.endedAt)})`
+  const after = next === undefined ? 'this scan' : `${next.text} (started ${clock(next.startedAt)})`
+  return `${name} (created ${clock(birth)}, between the windows of ${before} and ${after}; not attributable to ${current.text})`
 }
 
 function activeRuns() {
@@ -127,6 +159,9 @@ function main() {
     return 0
   }
 
+  // Created only for a real run: tests/test-hygiene.mjs imports COMMANDS, and an import must not
+  // create a temp root that the guard would then discover as a leftover of its own run.
+  RUN_TMP = mkdtempSync(join(TMP, 'wheelchair-agent-test-run-'))
   const runId = `${Date.now()}-${process.pid}-${randomUUID().slice(0, 8)}`
   const startedAt = Date.now()
   const lock = join(TMP, `${LOCK_PREFIX}${runId}${LOCK_SUFFIX}`)
@@ -139,35 +174,48 @@ function main() {
     WCA_TEST_RUN_ID: runId,
     WCA_TEST_RUN_STARTED_AT: String(startedAt),
     WCA_TEST_SUITE_PID: String(process.pid),
+    WCA_TEST_SYSTEM_TMP: TMP,
+    TMPDIR: RUN_TMP,
+    TMP: RUN_TMP,
+    TEMP: RUN_TMP,
   }
   let failure = 0
   let guardRan = false
+  const windows = []
   try {
     for (const entry of commands) {
       const text = commandText(entry)
       process.stdout.write(`\n$ ${text}\n`)
+      const testStartedAt = Date.now()
       const result = spawnSync(entry[0], entry[1], {
         cwd: ROOT,
         env: { ...env, WCA_TEST_FILE: text },
         stdio: 'inherit',
       })
       if (result.error) throw result.error
+      const window = { text, startedAt: testStartedAt, endedAt: Date.now() }
+      windows.push(window)
       if (entry === guard) guardRan = true
       if (result.status !== 0) {
         failure = result.status ?? 1
         process.stderr.write(`\ntest suite: ${text} failed with status ${failure}\n`)
         break
       }
-      if (otherRuns().length === 0) {
-        const leaked = [...tempEntries()].filter(name => !baseline.has(name))
-        if (leaked.length > 0) {
-          failure = 1
-          process.stderr.write(
-            `\nFAIL test hygiene: ${text} left temp entr${leaked.length === 1 ? 'y' : 'ies'} behind: ` +
-              `${leaked.join(', ')}\n`,
-          )
-          break
-        }
+      // The suite owns a private RUN_TMP, so another suite cannot contribute entries here; compare even
+      // while one is running, otherwise a leak would be silently skipped for the whole run.
+      const leaked = [...tempEntries()].filter(name => !baseline.has(name))
+      if (leaked.length > 0) {
+        const details = leaked.map(name => describeLeak(name, windows, window))
+        const ownedByCurrent = leaked.every(name => {
+          const birth = tempBirth(name)
+          return birth !== null && birth >= window.startedAt && birth <= window.endedAt
+        })
+        const heading = ownedByCurrent
+          ? `${text} left temp entr${leaked.length === 1 ? 'y' : 'ies'} behind`
+          : `${text} scan found new temp entr${leaked.length === 1 ? 'y' : 'ies'} its window does not explain`
+        failure = 1
+        process.stderr.write(`\nFAIL test hygiene: ${heading}: ${details.join(', ')}\n`)
+        break
       }
     }
     if (!guardRan) {
@@ -184,19 +232,20 @@ function main() {
     }
     const concurrent = otherRuns()
     if (concurrent.length > 0) {
-      process.stdout.write(
-        `\nnote: ${concurrent.length} other test suite(s) are running; temp-dir attribution is skipped\n`,
-      )
+      process.stdout.write(`\nnote: ${concurrent.length} other test suite(s) are running with their own temp root\n`)
     }
   } finally {
     rmSync(lock, { force: true })
+    rmSync(RUN_TMP, { recursive: true, force: true })
   }
   return failure
 }
 
-try {
-  process.exitCode = main()
-} catch (error) {
-  process.stderr.write(`run-suite: ${error?.stack ?? error}\n`)
-  process.exitCode = 1
+if (process.argv[1] !== undefined && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  try {
+    process.exitCode = main()
+  } catch (error) {
+    process.stderr.write(`run-suite: ${error?.stack ?? error}\n`)
+    process.exitCode = 1
+  }
 }
