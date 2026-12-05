@@ -10,7 +10,8 @@
  * This file drives the real `commands/prepare.sh` against throwaway repositories under `mkdtemp`:
  *   - two tickets prepared concurrently get independent worktrees, branches and commits;
  *   - the source repository's HEAD, branch and status are unchanged after preparing and committing;
- *   - the managed AGENTS.md still matches the template and stays hidden from `git status`;
+ *   - AGENTS.md is never written, overwritten or hidden, and prepare never adds an exclude entry;
+ *   - cleanup still removes a legacy marked AGENTS.md exclude pair under the old safety conditions;
  *   - cleanup removes exactly one registered path, keeps the branch, and leaves the other ticket alone;
  *   - the default (unset) mode still clones, with the same HEAD and tracked file list as before;
  *   - every documented failure (not a repository, existing target, already-registered path, source is
@@ -36,7 +37,6 @@ import { spawnTracked } from './lib/hygiene.mjs'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const PREPARE = join(REPO, 'commands', 'prepare.sh')
-const TEMPLATES = join(REPO, 'docs', 'agentsmd-examples')
 const MANAGED_AGENTS_COMMENT = '# wheelchair-agent managed prepare: hides the ticket AGENTS.md'
 const MANAGED_AGENTS_PADDED_COMMENT = `${MANAGED_AGENTS_COMMENT} (padded a trailing newline)`
 const MANAGED_AGENTS_CREATED_COMMENT = `${MANAGED_AGENTS_COMMENT} (created this file)`
@@ -68,7 +68,6 @@ function prepare(options = {}) {
     HOME,
     WHEELCHAIR_AGENT_HOME: DATA,
     SPV_PROJECTS_ROOT: options.root ?? PROJECTS,
-    SPV_PREPARE_TEMPLATES: options.templates ?? TEMPLATES,
     SPV_PREPARE_LOG: join(DATA, 'logs', 'prepare.log'),
     DSH_SUPERAGENT_STATE_DIR: STATE,
     DSH_SUPERAGENT_DIR: options.target,
@@ -144,7 +143,7 @@ async function seedSource() {
   git(SOURCE, 'config', 'user.name', 'test')
   git(SOURCE, 'config', 'user.email', 'test@example.com')
   await writeFile(join(SOURCE, 'README.md'), 'demo research project\n')
-  // Tracked, so prepare must use skip-worktree rather than the exclude file.
+  // Tracked and user-owned: prepare must leave it byte for byte.
   await writeFile(join(SOURCE, 'AGENTS.md'), 'old managed file\n')
   git(SOURCE, 'add', 'README.md', 'AGENTS.md')
   git(SOURCE, 'commit', '-q', '-m', 'initial research project')
@@ -191,8 +190,10 @@ for (const target of [targetA, targetB]) {
   assert.equal(git(target, 'rev-parse', '--show-toplevel'), target)
   assert.equal(git(target, 'rev-parse', 'HEAD'), original.head, `${target} should start at the source HEAD`)
   assert.equal(statusOf(target), '', `${target} should have a clean status after prepare`)
-  assert.equal(await readFile(join(target, 'AGENTS.md'), 'utf8'), await readFile(join(TEMPLATES, 'research-task-agentsmd.md'), 'utf8'))
-  assert.match(git(target, 'ls-files', '-v', 'AGENTS.md'), /^S/, 'the tracked managed AGENTS.md should be skip-worktree')
+  assert.equal(await readFile(join(target, 'AGENTS.md'), 'utf8'), 'old managed file\n',
+    'prepare must not rewrite the tracked AGENTS.md')
+  assert.match(git(target, 'ls-files', '-v', 'AGENTS.md'), /^H/,
+    'the tracked AGENTS.md must not be marked skip-worktree')
 }
 
 assert.equal(branchOf(targetA), 'agent/wt-a')
@@ -258,9 +259,10 @@ assert.equal(git(retryTarget, 'rev-parse', 'HEAD'), headA, 'a reused branch keep
 const retryCleanup = await prepare({ target: retryTarget, mode: 'cleanup' })
 assert.equal(retryCleanup.status, 0, `retry cleanup failed:\n${retryCleanup.stderr}`)
 
-// ------------------------------------------------- untracked AGENTS.md exclude
-// A linked worktree shares the source's info/exclude. Preparing must add exactly one marked pair, never
-// duplicate it, and cleanup must restore the file byte for byte once no worktree needs the hiding.
+// --------------------------------------- legacy AGENTS.md exclude cleanup
+// A pre-2026-12-05 prepare hid an untracked AGENTS.md with a marked pair in the source's info/exclude.
+// prepare no longer writes it; cleanup still removes a legacy pair under the old safety conditions.
+// Every prepare below must leave the exclude file byte for byte unchanged.
 const UNTRACKED = join(PROJECTS, 'research', 'untracked-demo')
 await mkdir(UNTRACKED, { recursive: true })
 git(UNTRACKED, 'init', '-q', '-b', 'main')
@@ -271,7 +273,7 @@ git(UNTRACKED, 'add', 'README.md')
 git(UNTRACKED, 'commit', '-q', '-m', 'untracked AGENTS source')
 const excludePath = join(UNTRACKED, '.git', 'info', 'exclude')
 const excludeBefore = await readFile(excludePath, 'utf8')
-const expectedExclude = `${excludeBefore}${MANAGED_AGENTS_COMMENT}\n/AGENTS.md\n`
+const legacyExclude = `${excludeBefore}${MANAGED_AGENTS_COMMENT}\n/AGENTS.md\n`
 const untrackedTargets = [
   join(WORK, 'untracked-a'),
   join(WORK, 'untracked-b'),
@@ -285,33 +287,36 @@ for (const [index, target] of untrackedTargets.entries()) {
     name: `untracked-${index}`,
   })
   assert.equal(result.status, 0, `untracked prepare ${index} failed:\n${result.stderr}`)
+  assert.equal(await readFile(excludePath, 'utf8'), excludeBefore,
+    'prepare must not write the source info/exclude')
+  assert.equal(existsSync(join(target, 'AGENTS.md')), false, 'prepare must not install AGENTS.md')
 }
-assert.equal(await readFile(excludePath, 'utf8'), expectedExclude,
-  'prepare must add exactly one marked pair, not one per ticket')
 
+// Seed the pair a legacy prepare would have left behind, then clean up one ticket at a time.
+await writeFile(excludePath, legacyExclude)
 const keepFirst = await prepare({ target: untrackedTargets[0], project: 'research/untracked-demo', mode: 'cleanup' })
 assert.equal(keepFirst.status, 0, `untracked cleanup 0 failed:\n${keepFirst.stderr}`)
-assert.equal(await readFile(excludePath, 'utf8'), expectedExclude,
-  'the pair must stay while another worktree still exists')
+assert.equal(await readFile(excludePath, 'utf8'), legacyExclude,
+  'the legacy pair must stay while another worktree still exists')
 assert.match(keepFirst.stderr, /still has other worktrees/)
 
 const keepSecond = await prepare({ target: untrackedTargets[1], project: 'research/untracked-demo', mode: 'cleanup' })
 assert.equal(keepSecond.status, 0, `untracked cleanup 1 failed:\n${keepSecond.stderr}`)
-assert.equal(await readFile(excludePath, 'utf8'), expectedExclude,
-  'the pair must stay while the last other worktree still exists')
+assert.equal(await readFile(excludePath, 'utf8'), legacyExclude,
+  'the legacy pair must stay while the last other worktree still exists')
 
 const restore = await prepare({ target: untrackedTargets[2], project: 'research/untracked-demo', mode: 'cleanup' })
 assert.equal(restore.status, 0, `untracked cleanup 2 failed:\n${restore.stderr}`)
 assert.equal(await readFile(excludePath, 'utf8'), excludeBefore,
-  'cleanup must restore the source exclude byte for byte')
+  'cleanup must remove the legacy pair and restore the source exclude byte for byte')
 assert.match(restore.stderr, /removed the managed AGENTS.md exclude entry/)
 
 // With the exclude entry gone, the user's own new AGENTS.md is visible to git again.
 await writeFile(join(UNTRACKED, 'AGENTS.md'), 'the user\'s own file\n')
 assert.match(statusOf(UNTRACKED), /AGENTS\.md/, 'the user\'s own AGENTS.md must reappear in git status')
 
-// If the source has its own AGENTS.md, cleanup must keep the pair: removing it would expose that file
-// to the source's git status, which is the user's decision, not cleanup's.
+// If the source has its own AGENTS.md, cleanup must keep a legacy pair: removing it would expose that
+// file to the source's git status, which is the user's decision, not cleanup's.
 const userAgentsTarget = join(WORK, 'untracked-user-agents')
 const userAgentsPrepare = await prepare({
   target: userAgentsTarget,
@@ -320,6 +325,9 @@ const userAgentsPrepare = await prepare({
   name: 'untracked-user',
 })
 assert.equal(userAgentsPrepare.status, 0, `user-agents prepare failed:\n${userAgentsPrepare.stderr}`)
+assert.equal(await readFile(excludePath, 'utf8'), excludeBefore,
+  'prepare must not add a pair even when the source has its own AGENTS.md')
+await writeFile(excludePath, legacyExclude)
 const userAgentsCleanup = await prepare({
   target: userAgentsTarget,
   project: 'research/untracked-demo',
@@ -327,11 +335,11 @@ const userAgentsCleanup = await prepare({
 })
 assert.equal(userAgentsCleanup.status, 0, `user-agents cleanup failed:\n${userAgentsCleanup.stderr}`)
 assert.match(userAgentsCleanup.stderr, /has its own AGENTS\.md/)
-assert.equal(await readFile(excludePath, 'utf8'), expectedExclude,
+assert.equal(await readFile(excludePath, 'utf8'), legacyExclude,
   'cleanup must not remove the pair while the source has its own AGENTS.md')
 
-// An exclude file without a final newline is a normal hand-edited shape. The write must pad one
-// newline so the marker stays its own line, and cleanup must remove that pad to restore exact bytes.
+// An exclude file without a final newline is a normal hand-edited shape. A legacy pair written with a
+// padding newline must be removed by cleanup without leaving that newline behind.
 const NO_NEWLINE = join(PROJECTS, 'research', 'untracked-no-newline')
 await mkdir(NO_NEWLINE, { recursive: true })
 git(NO_NEWLINE, 'init', '-q', '-b', 'main')
@@ -351,14 +359,12 @@ const noNewlinePrepare = await prepare({
   name: 'no-newline',
 })
 assert.equal(noNewlinePrepare.status, 0, `no-newline prepare failed:\n${noNewlinePrepare.stderr}`)
-assert.deepEqual(
-  await readFile(noNewlineExclude),
-  Buffer.concat([
-    noNewlineBefore,
-    Buffer.from(`\n${MANAGED_AGENTS_PADDED_COMMENT}\n/AGENTS.md\n`),
-  ]),
-  'prepare must pad one newline and write the marked pair without gluing it to the last pattern',
-)
+assert.deepEqual(await readFile(noNewlineExclude), noNewlineBefore,
+  'prepare must not touch an exclude file that has no final newline')
+await writeFile(noNewlineExclude, Buffer.concat([
+  noNewlineBefore,
+  Buffer.from(`\n${MANAGED_AGENTS_PADDED_COMMENT}\n/AGENTS.md\n`),
+]))
 const noNewlineCleanup = await prepare({
   target: noNewlineTarget,
   project: 'research/untracked-no-newline',
@@ -368,7 +374,7 @@ assert.equal(noNewlineCleanup.status, 0, `no-newline cleanup failed:\n${noNewlin
 assert.deepEqual(await readFile(noNewlineExclude), noNewlineBefore,
   'cleanup must remove the pad and restore the original bytes exactly')
 
-// When the source has no exclude file at all, prepare creates one and records that; cleanup must
+// When the source has no exclude file at all, a legacy prepare may have created one; cleanup must
 // remove it rather than leave behind a zero-byte file the user never had.
 const NO_EXCLUDE = join(PROJECTS, 'research', 'untracked-no-exclude')
 await mkdir(NO_EXCLUDE, { recursive: true })
@@ -389,12 +395,9 @@ const noExcludePrepare = await prepare({
   name: 'no-exclude',
 })
 assert.equal(noExcludePrepare.status, 0, `no-exclude prepare failed:\n${noExcludePrepare.stderr}`)
-assert.ok(existsSync(missingExclude), 'prepare must create the exclude file it needs')
-assert.equal(
-  await readFile(missingExclude, 'utf8'),
-  `${MANAGED_AGENTS_CREATED_COMMENT}\n/AGENTS.md\n`,
-  'the marker must record that prepare created the file',
-)
+assert.equal(existsSync(missingExclude), false,
+  'prepare must not create an exclude file')
+await writeFile(missingExclude, `${MANAGED_AGENTS_CREATED_COMMENT}\n/AGENTS.md\n`)
 const noExcludeCleanup = await prepare({
   target: noExcludeTarget,
   project: 'research/untracked-no-exclude',
@@ -402,7 +405,7 @@ const noExcludeCleanup = await prepare({
 })
 assert.equal(noExcludeCleanup.status, 0, `no-exclude cleanup failed:\n${noExcludeCleanup.stderr}`)
 assert.equal(existsSync(missingExclude), false,
-  'cleanup must remove an exclude file that prepare created')
+  'cleanup must remove an exclude file that a legacy prepare created')
 
 // ---------------------------------------------------------------- default clone
 
@@ -417,7 +420,10 @@ assert.equal(git(cloneTarget, 'rev-parse', 'HEAD'), original.head)
 assert.equal(branchOf(cloneTarget), original.branch)
 assert.equal(git(cloneTarget, 'ls-files'), original.files)
 assert.equal(statusOf(cloneTarget), '')
-assert.equal(git(cloneTarget, 'ls-files', '-v', 'AGENTS.md').slice(0, 1), 'S')
+assert.equal(await readFile(join(cloneTarget, 'AGENTS.md'), 'utf8'), 'old managed file\n',
+  'the default clone must leave the tracked AGENTS.md alone')
+assert.match(git(cloneTarget, 'ls-files', '-v', 'AGENTS.md'), /^H/,
+  'the default clone must not mark AGENTS.md skip-worktree')
 
 // The clone owns its history: a commit there must not appear in the source.
 await commit(cloneTarget, 'clone-only work')
@@ -594,17 +600,15 @@ assert.notEqual(badMode.status, 0)
 assert.match(badMode.stderr, /WHEELCHAIR_PREPARE_MODE must be 'clone', 'worktree' or 'cleanup'/)
 
 // A failure after the worktree exists rolls it back and unregisters it, without a repository-wide prune.
-const emptyTemplates = join(base, 'empty-templates')
-await mkdir(emptyTemplates, { recursive: true })
 const rollbackTarget = join(WORK, 'fail-rollback')
-const rollbackRun = await prepare({ target: rollbackTarget, mode: 'worktree', templates: emptyTemplates })
+const rollbackRun = await prepare({ target: rollbackTarget, mode: 'worktree', name: 'bad..name' })
 assert.notEqual(rollbackRun.status, 0)
-assert.match(rollbackRun.stderr, /template is not installed/)
+assert.match(rollbackRun.stderr, /not a valid git branch name/)
 assert.equal(existsSync(rollbackTarget), false)
 assert.equal(worktreesOf(SOURCE).includes(rollbackTarget), false)
 assert.equal(
-  git(SOURCE, 'for-each-ref', '--format=%(refname)', 'refs/heads/agent/fail-rollback'),
-  '',
+  git(SOURCE, 'for-each-ref', '--format=%(refname)', 'refs/heads/agent/').includes('bad..name'),
+  false,
   'a branch created by the failed run must be rolled back with it',
 )
 
@@ -625,6 +629,8 @@ assert.equal(help.status, 0, `--help failed:\n${help.stderr}`)
 assert.match(help.stdout, /WHEELCHAIR_PREPARE_MODE/)
 assert.match(help.stdout, /worktree/)
 assert.match(help.stdout, /cleanup/)
+assert.doesNotMatch(help.stdout, /AGENTS\.md/, '--help must not promise AGENTS.md handling')
+assert.doesNotMatch(help.stdout, /SPV_PREPARE_TEMPLATES/, '--help must not mention the retired template env')
 
 process.stdout.write('ok\n')
 await rm(base, { recursive: true, force: true })

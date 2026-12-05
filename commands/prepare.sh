@@ -2,30 +2,28 @@
 # The managed prepare command for dsh-superagent tickets, installed by wheelchair-agent/install.sh.
 #
 # It runs once per new Ticket, before the Ticket's directory exists, with the execution environment's
-# variables. Three jobs, in this order:
+# variables. Two jobs, in this order:
 #
 #   1. clone the project named by DSH_SUPERAGENT_SPV_PROJECT into DSH_SUPERAGENT_DIR (or, with
 #      WHEELCHAIR_PREPARE_MODE=worktree, create a linked git worktree there for a research project);
-#   2. give the Ticket's working copy a managed AGENTS.md matching the project type;
-#   3. for tools/<name> only, make sure the project has a PRIVATE GitHub remote and point the Ticket's
+#   2. for tools/<name> only, make sure the project has a PRIVATE GitHub remote and point the Ticket's
 #      clone at it, so a worker's `git push` and `gh pr create` reach the project, not the panel's
 #      configured repository.
 #
-# The six binding constraints (also recorded in ARCHITECTURE/preset.md):
+# `AGENTS.md` is each project's own environment file. This script never writes, overwrites or hides it.
+# The exclude helpers below exist only to clear a marked pair left by a pre-2026-12-05 prepare.
+#
+# The three binding constraints (also recorded in ARCHITECTURE/preset.md):
 #   1. a repository this script creates is PRIVATE, never public;
 #   2. creating a remote is external state, so it is logged (name, visibility, owner) and a failure
 #      names the step that failed instead of continuing;
-#   3. research/<name> is local-only: it never gets a remote and is never pushed;
-#   4. every Ticket's working copy gets an AGENTS.md matching its project type;
-#   5. that AGENTS.md is managed: missing => add, stale => overwrite (the template is the source of truth);
-#   6. the templates come from the installed preset, not from a hard-coded development tree.
+#   3. research/<name> is local-only: it never gets a remote and is never pushed.
 #
 # Environment:
 #   DSH_SUPERAGENT_SPV_PROJECT  tools/<name> or research/<name>; when empty, <root>/.superagent-project
 #   DSH_SUPERAGENT_DIR          the Ticket's directory (required)
 #   WHEELCHAIR_PREPARE_MODE     clone (default) | worktree | cleanup; see `prepare.sh --help`
 #   SPV_PROJECTS_ROOT           where the projects live; default $HOME/bioagentforge
-#   SPV_PREPARE_TEMPLATES       template directory; default <this script's directory>/agentsmd-examples
 #   SPV_PREPARE_DRY_RUN=1       do not mutate the project or GitHub; print what would be done (for tests)
 #   SPV_PREPARE_LOG             traceability log; default <root>/logs/prepare.log, where <root> is
 #                               $WHEELCHAIR_AGENT_HOME or $HOME/.wheelchair-agent. The old
@@ -54,18 +52,13 @@ Modes (environment variable WHEELCHAIR_PREPARE_MODE):
                     pushed. Existing target directories and already-registered paths are errors.
                     An existing agent/<name> branch (cleanup keeps branches) is reused. A target left
                     by an interrupted prepare is an error; remove that empty directory by hand.
-                    If the source's AGENTS.md is untracked, prepare adds one marked pair of lines to
-                    the source repository's .git/info/exclude; this is the only source-side change.
-                    If that file is absent or lacks a final newline, the marker records it and cleanup
-                    restores the original bytes (a file prepare created is removed again).
-                    Cleanup removes that pair only once no other worktree remains and the source has
-                    no AGENTS.md of its own; otherwise it keeps the pair and says why. Branches stay.
-                    While the pair exists, an untracked AGENTS.md at the source root is hidden from
-                    the source's git status.
+                    The source repository's working tree and current branch stay untouched; nothing
+                    is written to its .git/info/exclude.
   cleanup           one-off: remove the linked worktree at DSH_SUPERAGENT_DIR from its source
                     repository. The branch is kept, but uncommitted and untracked files are removed
-                    with the worktree. A missing directory is a no-op. Do not configure cleanup as a
-                    deployment's prepare mode.
+                    with the worktree. A missing directory is a no-op. A marked exclude pair left by
+                    an older prepare is removed when no other worktree needs it. Do not configure
+                    cleanup as a deployment's prepare mode.
 
 Examples:
   WHEELCHAIR_PREPARE_MODE=worktree wheelchair-agent prepare
@@ -195,17 +188,19 @@ exclude_file() {
   if [ -n "$path" ]; then printf '%s\n' "$path"; else printf '%s\n' "$1/.git/info/exclude"; fi
 }
 
-# The exclude entry hiding an untracked managed AGENTS.md is written as this exact marked pair. A linked
-# worktree cannot have its own info/exclude (git only reads the common file), so the pair lives in the
-# source repository's exclude; the marker lets cleanup remove only what prepare added.
+# The exclude entry was historically written as this exact marked pair to hide a managed AGENTS.md.
+# prepare no longer writes it, and a linked worktree cannot have its own info/exclude (git only reads
+# the common file), so cleanup looks for the pair in the source repository's exclude. The marker lets
+# cleanup remove only what an older prepare added.
 MANAGED_AGENTS_COMMENT='# wheelchair-agent managed prepare: hides the ticket AGENTS.md'
 MANAGED_AGENTS_PADDED_COMMENT="$MANAGED_AGENTS_COMMENT (padded a trailing newline)"
 MANAGED_AGENTS_CREATED_COMMENT="$MANAGED_AGENTS_COMMENT (created this file)"
 MANAGED_AGENTS_LINE='/AGENTS.md'
 
-# True when $1 contains a marked pair as adjacent lines. The comment variants record whether prepare
-# had to add a trailing newline to an existing file, or created the file, so cleanup can undo exactly
-# that. A bare /AGENTS.md written by an older prepare is left alone; this only claims marked pairs.
+# True when $1 contains a marked pair as adjacent lines. The comment variants record whether a legacy
+# prepare had to add a trailing newline to an existing file, or created the file, so cleanup can undo
+# exactly that. A bare /AGENTS.md written by an older prepare is left alone; this only claims marked
+# pairs.
 managed_agents_pair() {
   [ -f "$1" ] || return 1
   awk -v comment="$MANAGED_AGENTS_COMMENT" \
@@ -253,9 +248,10 @@ remove_managed_agents_pair() {
   fi
 }
 
-# After removing a worktree, remove the marked exclude pair only when it cannot be hiding something the
-# user owns: no other worktree of this source remains, the source does not track AGENTS.md, and the
-# source has no AGENTS.md of its own. Otherwise keep it and say why.
+# After removing a worktree, remove a legacy marked exclude pair only when it cannot be hiding
+# something the user owns: no other worktree of this source remains, the source does not track
+# AGENTS.md, and the source has no AGENTS.md of its own. Otherwise keep it and say why. This is the
+# only path that still touches info/exclude, and it never adds an entry.
 cleanup_managed_agents_pair() {
   src=$1
   exclude=$(exclude_file "$src") || return 0
@@ -476,7 +472,6 @@ if [ "$MODE" = worktree ] && [ "$KIND" != research ]; then
 fi
 SRC=$ROOT/$PROJECT
 [ -d "$SRC" ] || die "the project directory does not exist: $SRC"
-TEMPLATES=${SPV_PREPARE_TEMPLATES:-$SELF_DIR/agentsmd-examples}
 
 # ------------------------------------------------- tools: a project needs a repo
 
@@ -695,62 +690,6 @@ case $DIR in
   /*) ;;
   *) DIR=$(CDPATH= cd -- "$DIR" 2>/dev/null && pwd -P) || die "cannot resolve the Ticket directory $DIR to an absolute path" ;;
 esac
-
-# ------------------------------------------------------------------ AGENTS.md
-
-STEP=agentsmd
-case $KIND in
-  tools) TEMPLATE=$TEMPLATES/proj-dev-agentsmd.md ;;
-  research) TEMPLATE=$TEMPLATES/research-task-agentsmd.md ;;
-esac
-[ -f "$TEMPLATE" ] || die "the $KIND template is not installed at $TEMPLATE; run install.sh"
-TARGET=$DIR/AGENTS.md
-if [ -f "$TARGET" ] && cmp -s "$TEMPLATE" "$TARGET"; then
-  step "the Ticket's AGENTS.md already matches $TEMPLATE"
-else
-  if [ -f "$TARGET" ]; then
-    step "overwrote the Ticket's stale AGENTS.md with $TEMPLATE"
-    log "overwrote $TARGET with $TEMPLATE"
-  else
-    step "installed the Ticket's AGENTS.md from $TEMPLATE"
-    log "installed $TARGET from $TEMPLATE"
-  fi
-  cp "$TEMPLATE" "$TARGET" || die "cannot write $TARGET"
-  # The managed file is ticket scaffolding, not project content: keep it out of `git status` and out of a
-  # worker's `git add -A` / `git commit -a`, so it never becomes an accidental part of a PR. It stays
-  # readable, which is the point of installing it.
-  #
-  # An untracked AGENTS.md is hidden with the repository's own exclude file. A tracked one needs
-  # skip-worktree, because an exclude entry does not apply to tracked files. The cost is that a later
-  # rebase or merge whose upstream changed AGENTS.md stops with "local changes would be overwritten";
-  # that is loud and recoverable, unlike a managed file silently landing in a PR.
-  if has_own_repo "$DIR"; then
-    if git -C "$DIR" ls-files --error-unmatch AGENTS.md >/dev/null 2>&1; then
-      git -C "$DIR" update-index --skip-worktree AGENTS.md \
-        || die "cannot mark the tracked AGENTS.md as skip-worktree in $DIR"
-      step "AGENTS.md is tracked by the project; the managed copy is hidden from git (skip-worktree)"
-    else
-      EXCLUDE=$(exclude_file "$DIR")
-      mkdir -p "$(dirname "$EXCLUDE")" 2>/dev/null || true
-      if ! managed_agents_pair "$EXCLUDE"; then
-        # The marker records whether the write changed the file's shape, so cleanup can undo exactly
-        # that. A file with no final newline would otherwise glue our comment onto the user's last
-        # pattern, changing that pattern and making the pair unrecognizable.
-        write_comment=$MANAGED_AGENTS_COMMENT
-        if [ ! -e "$EXCLUDE" ] && [ ! -L "$EXCLUDE" ]; then
-          : > "$EXCLUDE" || die "cannot create $EXCLUDE"
-          write_comment=$MANAGED_AGENTS_CREATED_COMMENT
-        elif [ -s "$EXCLUDE" ] && [ "$(tail -c 1 "$EXCLUDE" | wc -l)" -eq 0 ]; then
-          printf '\n' >> "$EXCLUDE" || die "cannot add a trailing newline to $EXCLUDE"
-          write_comment=$MANAGED_AGENTS_PADDED_COMMENT
-        fi
-        printf '%s\n%s\n' "$write_comment" "$MANAGED_AGENTS_LINE" >> "$EXCLUDE" \
-          || die "cannot write $EXCLUDE"
-        step "hid the untracked AGENTS.md with a marked entry in $EXCLUDE"
-      fi
-    fi
-  fi
-fi
 
 # ------------------------------------------------------- tools: GitHub remote
 

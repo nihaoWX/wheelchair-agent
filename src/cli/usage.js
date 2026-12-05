@@ -8,8 +8,8 @@ commands:
                                wca-spv-web browser host when settings spv.surface is "web" (no
                                deployment selector; extra args go to dsh-tui). It starts no backend:
                                a deployment's instance starts on demand when a task is dispatched
-  prepare                      the panel's prepare command: clone the project, install a managed
-                               AGENTS.md, give tools/<name> a private GitHub remote
+  prepare                      the panel's prepare command: clone the project and give tools/<name>
+                               a private GitHub remote (it does not touch AGENTS.md)
   service <start|stop|restart|status|open|detach> [--all]
                                start, stop, restart or inspect a deployment's instance; without --all
                                the deployment is the project checkout this command runs in, --all does

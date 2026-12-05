@@ -9,16 +9,15 @@
 #   --keep   leave the sandbox in place and print its path
 # Exit status: 0 when every case passes, 1 otherwise.
 #
-# The assertions are checked against mutations of commands/prepare.sh: dropping the stale-AGENTS.md overwrite,
+# The assertions are checked against mutations of commands/prepare.sh: installing or overwriting AGENTS.md,
 # creating the repository --public, skipping the origin rewrite, giving research/ a remote, skipping the
-# AGENTS.md install, skipping the collision checks, and dropping the traceability log each turn at least
-# one case red. A case that cannot fail is not evidence.
+# collision checks, and dropping the traceability log each turn at least one case red. A case that cannot
+# fail is not evidence.
 set -u
 
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 REPO=$(CDPATH= cd -- "$SELF_DIR/.." && pwd -P)
 PREPARE=$REPO/commands/prepare.sh
-TEMPLATES=$REPO/docs/agentsmd-examples
 KEEP=0
 [ "${1:-}" = "--keep" ] && KEEP=1
 
@@ -55,7 +54,7 @@ git -C "$SB/projects/tools/no-remote" -c user.name=t -c user.email=t@t commit -q
 mkdir -p "$SB/projects/tools/no-git"
 printf 'c\n' > "$SB/projects/tools/no-git/c.txt"
 
-# A project whose AGENTS.md is tracked, so the managed copy needs skip-worktree.
+# A project whose AGENTS.md is tracked, so prepare must leave it byte for byte.
 git init -q -b main "$SB/projects/tools/tracked"
 printf 'OLD RULES\n' > "$SB/projects/tools/tracked/AGENTS.md"
 printf 'd\n' > "$SB/projects/tools/tracked/d.txt"
@@ -130,7 +129,6 @@ run() {
     export PATH="$SB/bin:$PATH" GIT_CONFIG_GLOBAL="$SB/gitconfig" \
       FAKE_GH_LOG="$SB/gh-calls.log" FAKE_GH_REMOTES="$SB/remotes" \
       SPV_PROJECTS_ROOT="$SB/projects" SPV_PREPARE_LOG="$SB/prepare.log" \
-      SPV_PREPARE_TEMPLATES="$TEMPLATES" \
       HOME="$SB/home" WHEELCHAIR_AGENT_HOME="$SB/data" \
       DSH_SUPERAGENT_SPV_PROJECT="$project" DSH_SUPERAGENT_DIR="$SB/work/$name"
     for assignment in "$@"; do export "$assignment"; done   # after the defaults, so a case can override them
@@ -139,7 +137,6 @@ run() {
 }
 
 origin_of() { git -C "$1" config --get remote.origin.url 2>/dev/null || true; }
-same_as() { cmp -s "$1" "$2" && echo yes || echo no; }
 
 # ------------------------------------------------------------------- cases
 
@@ -147,9 +144,9 @@ same_as() { cmp -s "$1" "$2" && echo yes || echo no; }
 run tools/with-remote a
 check '(a) exit status' "$?" 0
 check '(a) ticket origin is the GitHub URL' "$(origin_of "$SB/work/a")" https://github.com/testowner/with-remote.git
-check '(a) AGENTS.md is the project-development template' \
-  "$(same_as "$SB/work/a/AGENTS.md" "$TEMPLATES/proj-dev-agentsmd.md")" yes
-check '(a) the managed AGENTS.md is not in git status' "$(git -C "$SB/work/a" status --porcelain)" ''
+check '(a) prepare installs no AGENTS.md' \
+  "$([ -e "$SB/work/a/AGENTS.md" ] && echo present || echo absent)" absent
+check '(a) the clone is clean' "$(git -C "$SB/work/a" status --porcelain)" ''
 SPOOL=$(find "$SB/data/records/hook-events" -type f -name 'ticket.started-*.json' 2>/dev/null | head -1)
 check '(a) a successful prepare writes one ticket.started spool' "$([ -n "$SPOOL" ] && echo yes || echo no)" yes
 check '(a) the spool names the event' "$(grep -c '"event":"ticket.started"' "$SPOOL")" 1
@@ -213,38 +210,40 @@ check '(b4) the initial commit is attributed to the agent account' \
   'testowner <12345+testowner@users.noreply.github.com>'
 check '(b4) the ticket origin is the GitHub URL' "$(origin_of "$SB/work/b4")" https://github.com/testowner/no-git.git
 
-# (c) research project with .git: no remote is created, the research template is installed.
+# (c) research project with .git: no remote is created and no AGENTS.md is installed.
 run research/a-task c
 check '(c) exit status' "$?" 0
 check '(c) the project still has no remote' "$(git -C "$SB/projects/research/a-task" remote)" ''
 check '(c) the ticket origin is still the local path' "$(origin_of "$SB/work/c")" "$SB/projects/research/a-task"
-check '(c) AGENTS.md is the research-task template' \
-  "$(same_as "$SB/work/c/AGENTS.md" "$TEMPLATES/research-task-agentsmd.md")" yes
-check '(c) the research template keeps the local-only rule' \
-  "$(grep -c 'local-only' "$SB/work/c/AGENTS.md")" 1
+check '(c) prepare installs no AGENTS.md' \
+  "$([ -e "$SB/work/c/AGENTS.md" ] && echo present || echo absent)" absent
 
-# (c2) research project with no .git: copied, no .git invented, research template installed.
+# (c2) research project with no .git: copied, no .git invented, no AGENTS.md installed.
 run research/no-git-task c2
 check '(c2) exit status' "$?" 0
 check '(c2) the ticket has no .git' "$([ -d "$SB/work/c2/.git" ] && echo present || echo absent)" absent
-check '(c2) AGENTS.md is the research-task template' \
-  "$(same_as "$SB/work/c2/AGENTS.md" "$TEMPLATES/research-task-agentsmd.md")" yes
+check '(c2) prepare installs no AGENTS.md' \
+  "$([ -e "$SB/work/c2/AGENTS.md" ] && echo present || echo absent)" absent
 
-# (d) a stale AGENTS.md is overwritten, and a rerun is idempotent.
+# (d) a user-owned AGENTS.md in the ticket is left alone, a rerun is idempotent, and the ticket's
+# .git/info/exclude is byte-identical: prepare writes no managed pair.
 printf 'STALE\n' > "$SB/work/a/AGENTS.md"
+EXCLUDE_A=$(git -C "$SB/work/a" rev-parse --path-format=absolute --git-path info/exclude)
+EXCLUDE_A_BEFORE=$(cksum < "$EXCLUDE_A")
 run tools/with-remote a
 check '(d) exit status' "$?" 0
-check '(d) the stale AGENTS.md was overwritten' \
-  "$(same_as "$SB/work/a/AGENTS.md" "$TEMPLATES/proj-dev-agentsmd.md")" yes
+check '(d) the user-owned AGENTS.md was not rewritten' "$(cat "$SB/work/a/AGENTS.md")" STALE
 check '(d) the rerun did not clone again' "$(grep -c 'not cloning again' "$SB/stderr")" 1
+check '(d) the ticket exclude file is byte-identical' "$(cksum < "$EXCLUDE_A")" "$EXCLUDE_A_BEFORE"
 
-# (e) a tracked AGENTS.md is overwritten and hidden from git.
+# (e) a tracked AGENTS.md is left untouched and visible to git.
 run tools/tracked e
 check '(e) exit status' "$?" 0
-check '(e) the tracked AGENTS.md was overwritten' \
-  "$(same_as "$SB/work/e/AGENTS.md" "$TEMPLATES/proj-dev-agentsmd.md")" yes
-check '(e) the tracked AGENTS.md is hidden from git status' "$(git -C "$SB/work/e" status --porcelain)" ''
-check '(e) the tracked AGENTS.md carries skip-worktree' "$(git -C "$SB/work/e" ls-files -v AGENTS.md | cut -c1)" S
+check '(e) the tracked AGENTS.md was not rewritten' "$(cat "$SB/work/e/AGENTS.md")" 'OLD RULES'
+check '(e) the tracked AGENTS.md is not hidden from git status' \
+  "$(git -C "$SB/work/e" status --porcelain)" ''
+check '(e) the tracked AGENTS.md is not skip-worktree' \
+  "$(git -C "$SB/work/e" ls-files -v AGENTS.md | cut -c1)" H
 
 # (f) a name collision with an existing non-empty repository fails loudly and changes nothing.
 run tools/collides f FAKE_GH_EXISTS=1 FAKE_GH_BRANCHES=1
@@ -313,7 +312,7 @@ done
   export PATH="$SB/no-rsync"
   export HOME="$SB/home" WHEELCHAIR_AGENT_HOME="$SB/data-n" \
     GIT_CONFIG_GLOBAL="$SB/gitconfig" SPV_PROJECTS_ROOT="$SB/projects" \
-    SPV_PREPARE_LOG="$SB/prepare.log" SPV_PREPARE_TEMPLATES="$TEMPLATES" \
+    SPV_PREPARE_LOG="$SB/prepare.log" \
     DSH_SUPERAGENT_SPV_PROJECT=research/no-git-task DSH_SUPERAGENT_DIR="$SB/work/n"
   sh "$PREPARE"
 ) 2>"$SB/stderr"
@@ -381,7 +380,6 @@ check '(s1) exit status' "$?" 0
   export PATH="$SB/bin:$PATH" GIT_CONFIG_GLOBAL="$SB/gitconfig" \
     FAKE_GH_LOG="$SB/gh-calls.log" FAKE_GH_REMOTES="$SB/remotes" \
     SPV_PROJECTS_ROOT="$SB/projects" SPV_PREPARE_LOG="$SB/prepare.log" \
-    SPV_PREPARE_TEMPLATES="$TEMPLATES" \
     HOME="$SB/home" WHEELCHAIR_AGENT_HOME="$SB/data-s2" \
     DSH_SUPERAGENT_SPV_PROJECT=tools/with-remote/ DSH_SUPERAGENT_DIR=relative-ticket
   sh "$PREPARE"
@@ -391,13 +389,6 @@ check '(s2) the relative-ticket run writes its spool under the sandbox data root
   "$(find "$SB/data-s2/records/hook-events" -type f -name 'ticket.started-*.json' 2>/dev/null | wc -l | tr -d ' ')" 1
 check '(s2) a relative ticket directory resolves from the cwd' \
   "$(origin_of "$SB/work/relative-ticket")" https://github.com/testowner/with-remote.git
-
-# (k) a missing template fails at agentsmd instead of leaving the Ticket without rules.
-run tools/with-remote k SPV_PREPARE_TEMPLATES=/nonexistent WHEELCHAIR_AGENT_HOME="$SB/data-fail"
-check '(k) exit status' "$?" 1
-check '(k) the failure names the step' "$(grep -c 'FAILED at agentsmd' "$SB/stderr")" 1
-check '(k) a failed prepare writes no hook spool' \
-  "$([ -e "$SB/data-fail/records/hook-events" ] && echo present || echo absent)" absent
 
 # (t) the default log is under the data root; the old log is moved there once and stays readable on failure.
 mkdir -p "$SB/state"
