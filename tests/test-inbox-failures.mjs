@@ -3,7 +3,8 @@
  *
  * 每个场景都在临时目录里跑一个假的本部署 HTTP API（`/orchestrator/api/tickets`）与假 `gh`，不碰真实
  * 收件箱、registry 或服务。覆盖：failed report、ended 但没有 report 的中断、幂等（第二轮 0 新增）、
- * subspv 通道，以及投递失败时 anomaly 保持 open、`wca_box` 的 remind 仍能报出来。
+ * subspv 派单（两种派单方都写 `kind: failure`，用 source 区分），以及投递失败时 anomaly 保持 open、
+ * `wca_box` 的 remind 仍能报出来。
  */
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
@@ -14,6 +15,7 @@ import { join } from 'node:path'
 import { listEntries, remind } from '../src/shared/box.js'
 import { pollOnce } from '../src/spv/inbox.js'
 import { readItems } from '../src/spv/inbox/items.js'
+import { coreHint, mailboxOp } from '../src/shared/queue.js'
 import { failuresOf, safeSummary } from '../src/spv/inbox/failures.js'
 
 const PASS = []
@@ -24,6 +26,22 @@ function ok(name) {
 
 const SECRET = 'sk-abcdefgh12345678'
 const TOKEN = 'token=supersecret-value'
+
+/** 先把「core 太旧/缺失」说清楚，别让计数断言替它背锅。 */
+function probeMailbox() {
+  const root = mkdtempSync(join(tmpdir(), 'wca-failure-probe-'))
+  try {
+    mailboxOp({ root, op: 'stats' })
+  } catch (error) {
+    const message = String(error?.message ?? error)
+    if (/unknown subcommand/i.test(message)) {
+      throw coreHint('has no `wca-box` subcommand (this checkout\'s artifact is older than the feature)')
+    }
+    throw error
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
 
 function makeBox() {
   const base = mkdtempSync(join(tmpdir(), 'wca-failure-'))
@@ -91,6 +109,7 @@ function failedTicket() {
     id: 't1',
     title: 'Alpha 工单',
     state: 'open',
+    updatedAt: '2026-12-05T05:00:00.000Z',
     threads: [{ key: 'spv:alpha' }],
     mandate: {
       basis: {
@@ -115,6 +134,7 @@ function subspvTicket() {
     id: 't2',
     title: 'Beta 工单',
     state: 'open',
+    updatedAt: '2026-12-05T05:00:00.000Z',
     mandate: { basis: { scope: { queueId: 'q-beta', project: 'tools/beta', thread: 'beta', source: 'spv_tools' } } },
     assignments: [{ id: '1111aaaa2222', state: 'ended', report: { state: 'failed', summary: 'boom' } }],
   }
@@ -180,7 +200,18 @@ async function testPureHelpers() {
   assert.equal(notices[0].project, 'tools/alpha')
   assert.match(notices[0].detail, /工单：t1 Alpha 工单/)
   assert.match(notices[0].detail, /来源：spv \/ q-alpha/)
-  ok('failuresOf classifies failures and safeSummary redacts and clamps the report')
+  const logs = []
+  const legacy = {
+    id: 't9',
+    title: 'Legacy',
+    assignments: [{ id: 'deadbeef0000', state: 'ended' }],
+  }
+  assert.deepEqual(failuresOf(legacy, { log: line => logs.push(line) }), [], 'an empty endedReason is not guessed as a failure')
+  assert.ok(
+    logs.some(line => /t9\/deadbeef0000 ended without report and without endedReason; not reported/.test(line)),
+    `the legacy ended assignment is warned about: ${JSON.stringify(logs)}`,
+  )
+  ok('failuresOf classifies failures, warns about unexplained ended assignments, and safeSummary redacts and clamps the report')
 }
 
 async function testSpvInjectionAndIdempotency() {
@@ -189,9 +220,15 @@ async function testSpvInjectionAndIdempotency() {
   mkdirSync(join(box.queue, 'done'), { recursive: true })
   writeFileSync(join(box.queue, 'done', 'q-alpha.json'), '{}')
   const api = await fakeApi(box, {
-    open: [{ id: 't1', title: 'Alpha 工单', state: 'open', ended: null }],
+    open: [{ id: 't1', title: 'Alpha 工单', state: 'open', ended: null, updatedAt: '2026-12-05T05:00:00.000Z' }],
     ended: [
-      { id: 't0', title: 'Old', state: 'ended', ended: { at: '2000-01-01T00:00:00.000Z', outcome: 'cancelled' } },
+      {
+        id: 't0',
+        title: 'Old',
+        state: 'ended',
+        updatedAt: '2000-01-01T00:00:00.000Z',
+        ended: { at: '2000-01-01T00:00:00.000Z', outcome: 'cancelled' },
+      },
     ],
     details: { t1: failedTicket(), t0: { ...failedTicket(), id: 't0' } },
   })
@@ -230,6 +267,7 @@ async function testSpvInjectionAndIdempotency() {
     )
     assert.ok(items.every(item => !item.body.includes(SECRET)), 'the inbox body is redacted')
     assert.ok(items.every(item => /已先记入 wca-box：box-/.test(item.body)), 'the body names the anomaly id')
+    assert.ok(items.every(item => /派单方：spv（q-alpha）/.test(item.body)), 'the body names the dispatcher')
     assert.deepEqual(
       items.map(item => item.title).sort(),
       ['worker 失败：Alpha 工单 (aaaa1111)', 'worker 失败：Alpha 工单 (cccc2222)'],
@@ -237,9 +275,16 @@ async function testSpvInjectionAndIdempotency() {
 
     const cursor = JSON.parse(readFileSync(join(box.data, 'records', 'failure-notices.json'), 'utf8'))
     assert.deepEqual(Object.keys(cursor.handled).sort(), ['t1:aaaa1111bbbb', 't1:cccc2222dddd'])
+    assert.deepEqual(cursor.seen, { t1: '2026-12-05T05:00:00.000Z' }, 'the cursor remembers the ticket updatedAt')
 
+    const detailsBefore = box.requests.filter(request => request.url.startsWith('/orchestrator/api/tickets/')).length
     const second = await pollOnce({ root: box.inbox, projectsRoot: box.projects, gh, log: line => logs.push(line), dataRoot: box.data })
     assert.equal(second.failures, 0, 'the second poll injects nothing')
+    assert.equal(
+      box.requests.filter(request => request.url.startsWith('/orchestrator/api/tickets/')).length,
+      detailsBefore,
+      'an unchanged ticket is not fetched again (steady state is 0 detail requests)',
+    )
     assert.equal((await listEntries(box.data, { status: 'all' })).total, 2, 'the box stays at two anomalies')
     assert.equal((await itemsIn(box)).length, 2, 'the inbox stays at two notices')
     ok('a failed worker enters wca-box first, is injected once, and the second poll is a no-op')
@@ -257,7 +302,7 @@ async function testSubspvChannel() {
   writeFileSync(join(box.subspv, 'done', 'q-beta.json'), '{}')
   mkdirSync(box.inbox, { recursive: true })
   const api = await fakeApi(box, {
-    open: [{ id: 't2', title: 'Beta 工单', state: 'open', ended: null }],
+    open: [{ id: 't2', title: 'Beta 工单', state: 'open', ended: null, updatedAt: '2026-12-05T05:00:00.000Z' }],
     details: { t2: subspvTicket() },
   })
   try {
@@ -265,12 +310,14 @@ async function testSubspvChannel() {
     assert.equal(counts.failures, 1)
     const items = await itemsIn(box)
     assert.equal(items.length, 1)
-    assert.equal(items[0].kind, 'subspv_message', 'a subspv-dispatched ticket uses the subspv_message channel')
+    assert.equal(items[0].kind, 'failure', 'a subspv-dispatched failure is still a failure letter')
     assert.equal(items[0].thread, 'beta')
+    assert.equal(items[0].title, 'worker 失败：Beta 工单 (1111aaaa)', 'the failure title is kept')
     assert.match(items[0].body, /Beta 工单/)
+    assert.match(items[0].body, /派单方：subspv（q-beta）/, 'the body names the subspv dispatcher')
     const entry = (await listEntries(box.data, { status: 'all' })).entries[0]
     assert.equal(entry.source, 'subspv:q-beta')
-    ok('a subspv-dispatched failure is recorded once and injected through subspv_message')
+    ok('a subspv-dispatched failure keeps its title and is recorded once as a failure letter')
   } finally {
     await api.close()
     restore()
@@ -287,7 +334,7 @@ async function testInjectionFailureStaysOpen() {
   const inboxFile = join(box.base, 'inbox-is-a-file')
   writeFileSync(inboxFile, 'not a directory')
   const api = await fakeApi(box, {
-    open: [{ id: 't1', title: 'Alpha 工单', state: 'open', ended: null }],
+    open: [{ id: 't1', title: 'Alpha 工单', state: 'open', ended: null, updatedAt: '2026-12-05T05:00:00.000Z' }],
     details: { t1: failedTicket() },
   })
   try {
@@ -315,6 +362,7 @@ async function testInjectionFailureStaysOpen() {
 }
 
 async function main() {
+  probeMailbox()
   await testPureHelpers()
   await testSpvInjectionAndIdempotency()
   await testSubspvChannel()

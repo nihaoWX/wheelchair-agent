@@ -8,8 +8,9 @@
  * 顺序与语义（INSTRUCTIONS `## worker失败保护`）：
  *   1. 先 `wca-box add`（`kind: anomaly`，status `open`）：入库失败就整条跳过、下一轮重试，绝不出现
  *      "只通知、没记录"；
- *   2. 再按 `mandate.basis.scope.queueId` 认派单方：spv 队列（`pending/` `done/` `outbox/` `read/`）→
- *      写 spv 收件箱的 `kind: failure`；subspv 队列 → 写 `subspv_message` 通道；
+ *   2. 再按 `mandate.basis.scope.queueId` 认派单方，两种派单方都写操作者收件箱的 `kind: failure`，用
+ *      `source: spv:<queueId>` / `subspv:<queueId>` 区分来源（`subspv_message` 留给 subspv 自己的消息，
+ *      别混用）；
  *   3. 投递失败只记一行并保留 anomaly 的 `open`：`wca_box` 的 `remind` 会再次把它报给操作者。
  *
  * 幂等键是 `ticketId + assignmentId`，游标在 `<数据根>/records/failure-notices.json`。除了游标，写库
@@ -22,7 +23,7 @@ import { dirname, join } from 'node:path'
 
 import { KIND_ANOMALY, addEntry, searchEntries } from '../../shared/box.js'
 import { messageOf } from './items.js'
-import { createFailureMessage, createSubspvMessage } from './messages.js'
+import { createFailureMessage } from './messages.js'
 
 /** 游标文件名；与审查通知的 `records/` 同级，便于备份和排查。 */
 export const FAILURE_CURSOR = 'failure-notices.json'
@@ -86,7 +87,7 @@ export function queueKind({ scope, spvQueueDir, subspvQueueDir } = {}) {
 }
 
 /** 一张工单里所有需要通知的失败任务；纯函数，测试直接对着它写。 */
-export function failuresOf(ticket, { spvQueueDir, subspvQueueDir } = {}) {
+export function failuresOf(ticket, { spvQueueDir, subspvQueueDir, log = () => {} } = {}) {
   const ticketId = text(ticket?.id)
   const ticketTitle = text(ticket?.title) || ticketId
   if (ticketId === '') return []
@@ -102,7 +103,13 @@ export function failuresOf(ticket, { spvQueueDir, subspvQueueDir } = {}) {
     const failed = report?.state === 'failed'
     const ended = text(assignment?.state) === 'ended'
     const endedReason = text(assignment?.endedReason)
-    const interrupted = ended && (report === undefined || report === null) && INTERRUPTED.test(endedReason)
+    const withoutReport = report === undefined || report === null
+    if (ended && withoutReport && endedReason === '') {
+      // dsh-superagent 的 endAssignment() 恒写 reason；历史残留不该静默，也不该按「中断」误报。
+      log(`warning: failure scan: ${ticketId}/${assignmentId} ended without report and without endedReason; not reported`)
+      continue
+    }
+    const interrupted = ended && withoutReport && INTERRUPTED.test(endedReason)
     if (!failed && !interrupted) continue
     const summary = safeSummary(failed ? report?.summary : '')
     const short = assignmentId.slice(0, 8)
@@ -163,6 +170,7 @@ export async function failedTickets({
   fetchImpl = globalThis.fetch,
   timeoutMs = FETCH_TIMEOUT_MS,
   now = Date.now(),
+  seen = {},
   log = () => {},
 } = {}) {
   if (!Number.isInteger(port) || port <= 0) return []
@@ -174,7 +182,7 @@ export async function failedTickets({
         const id = text(row?.id)
         if (id === '') continue
         if (state === 'ended' && !recent(row?.ended?.at, now)) continue
-        rows.set(id, state)
+        rows.set(id, { state, updatedAt: text(row?.updatedAt) })
       }
     } catch (error) {
       // 一轮读不到就下一轮再试；收件箱的 PR 轮询不能被它拖垮。
@@ -182,7 +190,10 @@ export async function failedTickets({
     }
   }
   const tickets = []
-  for (const id of rows.keys()) {
+  for (const [id, row] of rows) {
+    // 游标里记着上次处理时的 `updatedAt`：没变就不必再拉详情（稳态下一轮 0 次详情请求）。
+    const last = seen[id]
+    if (last !== undefined && last !== '' && last === row.updatedAt) continue
     try {
       const ticket = await getJson(fetchImpl, port, `/orchestrator/api/tickets/${encodeURIComponent(id)}`, timeoutMs)
       if (ticket !== null && typeof ticket === 'object') tickets.push(ticket)
@@ -193,30 +204,34 @@ export async function failedTickets({
   return tickets
 }
 
+function emptyCursor() {
+  return { handled: {}, seen: {} }
+}
+
 async function readCursor(path, log) {
   let raw
   try {
     raw = await readFile(path, 'utf8')
   } catch (error) {
-    if (error.code === 'ENOENT') return {}
+    if (error.code === 'ENOENT') return emptyCursor()
     throw error
   }
   try {
     const parsed = JSON.parse(raw)
     if (parsed !== null && typeof parsed === 'object' && parsed.handled !== null && typeof parsed.handled === 'object') {
-      return parsed.handled
+      return { handled: parsed.handled, seen: parsed.seen !== null && typeof parsed.seen === 'object' ? parsed.seen : {} }
     }
   } catch {
     // 落到下面的告警。
   }
   log(`warning: ${path} is not a failure cursor; treating it as empty (a failure may be notified twice)`)
-  return {}
+  return emptyCursor()
 }
 
-async function writeCursor(path, handled) {
+async function writeCursor(path, { handled, seen }) {
   await mkdir(dirname(path), { recursive: true })
   const temporary = `${path}.tmp-${randomUUID()}`
-  await writeFile(temporary, `${JSON.stringify({ version: 1, handled }, null, 2)}\n`, { encoding: 'utf8', mode: 0o644 })
+  await writeFile(temporary, `${JSON.stringify({ version: 1, handled, seen }, null, 2)}\n`, { encoding: 'utf8', mode: 0o644 })
   await rename(temporary, path)
 }
 
@@ -232,10 +247,12 @@ async function alreadyInBox(root, notice) {
   }
 }
 
-/** 通知正文：操作者先看到结论，再看到异常 id；摘要已经在 `failuresOf()` 里截断脱敏。 */
+/** 通知正文：操作者先看到结论和派单方，再看到异常 id；摘要已经在 `failuresOf()` 里截断脱敏。 */
 function bodyOf(notice, entryId) {
+  const dispatch = `${notice.queue}${notice.queueId === '' ? '' : `（${notice.queueId}）`}`
   return [
     `工单 ${notice.ticketTitle ? `${notice.ticketTitle}（${notice.ticketId}）` : notice.ticketId} 的 worker 失败了（任务 ${notice.assignmentId}，${notice.state}）。`,
+    `派单方：${dispatch}。`,
     ...(notice.endedReason === '' ? [] : [`结束原因：${notice.endedReason}`]),
     ...(notice.project === '' ? [] : [`项目：${notice.project}`]),
     `摘要：${notice.summary === '' ? '(没有 report.summary)' : notice.summary}`,
@@ -247,6 +264,7 @@ function bodyOf(notice, entryId) {
  * 入库 + 投递。返回本轮计数；`recorded` 只统计真正新写入的 anomaly，`injected` 只统计写进收件箱的通知。
  *
  * `dataRoot` 是数据根字符串（信箱 `addEntry(root)` 要的就是它），`inboxRoot` 是 spv 收件箱目录。
+ * `cursor` 可由 `scanFailures()` 传入（同一轮已经读过共享的 `seen`）；不传就自己读。
  */
 export async function recordFailures({
   tickets = [],
@@ -254,14 +272,19 @@ export async function recordFailures({
   inboxRoot,
   spvQueueDir,
   subspvQueueDir,
+  cursor,
   log = () => {},
   now = new Date().toISOString(),
 } = {}) {
   const counts = { recorded: 0, injected: 0, injectionFailed: 0, duplicates: 0 }
   if (typeof dataRoot !== 'string' || dataRoot === '' || typeof inboxRoot !== 'string' || inboxRoot === '') return counts
   const cursorPath = join(dataRoot, 'records', FAILURE_CURSOR)
-  const handled = await readCursor(cursorPath, log)
-  const notices = tickets.flatMap(ticket => failuresOf(ticket, { spvQueueDir, subspvQueueDir }))
+  const state = cursor ?? (await readCursor(cursorPath, log))
+  const handled = state.handled ?? {}
+  const seen = state.seen ?? {}
+  const retry = new Set()
+  let dirty = false
+  const notices = tickets.flatMap(ticket => failuresOf(ticket, { spvQueueDir, subspvQueueDir, log }))
   for (const notice of notices) {
     if (handled[notice.key] !== undefined) {
       counts.duplicates += 1
@@ -269,7 +292,7 @@ export async function recordFailures({
     }
     if (await alreadyInBox(dataRoot, notice)) {
       handled[notice.key] = { at: now, ticket: notice.ticketId, assignment: notice.assignmentId, source: notice.queue }
-      await writeCursor(cursorPath, handled)
+      dirty = true
       counts.duplicates += 1
       continue
     }
@@ -288,20 +311,17 @@ export async function recordFailures({
       })
     } catch (error) {
       // 入库失败：这条失败仍未被记录，下一轮从列表再取一次，不能只投递。
+      retry.add(notice.ticketId)
       log(`warning: failure scan: ${notice.key}: could not enter wca-box (${messageOf(error)}); retried next poll`)
       continue
     }
-    // 先把 anomaly 落进游标，再投递：投递失败时下一轮不会重复入库，而是靠 wca_box remind 提醒。
+    // 先记游标再投递：投递失败时下一轮不会重复入库，而是靠 wca_box remind 提醒。
     handled[notice.key] = { at: now, ticket: notice.ticketId, assignment: notice.assignmentId, source: notice.queue }
-    await writeCursor(cursorPath, handled)
+    dirty = true
     counts.recorded += 1
     try {
       const body = bodyOf(notice, entry?.id ?? '(wca-box)')
-      if (notice.queue === 'subspv') {
-        await createSubspvMessage(inboxRoot, { body, thread: notice.thread })
-      } else {
-        await createFailureMessage(inboxRoot, { title: notice.title, body, thread: notice.thread })
-      }
+      await createFailureMessage(inboxRoot, { title: notice.title, body, thread: notice.thread })
       counts.injected += 1
       log(`failure ${notice.ticketId}/${notice.assignmentId}: recorded ${entry?.id ?? '?'} and injected to ${notice.queue}`)
     } catch (error) {
@@ -310,6 +330,18 @@ export async function recordFailures({
       log(`warning: failure scan: ${notice.key}: wca-box ${entry?.id ?? '?'} stays open, injection to ${notice.queue} failed (${messageOf(error)})`)
     }
   }
+  // `seen` 是详情请求的游标，不是投递游标：只有整张工单的失败都入库成功才推进它，否则下一轮必须重拉。
+  for (const ticket of tickets) {
+    const id = text(ticket?.id)
+    if (id === '' || retry.has(id)) continue
+    const updatedAt = text(ticket?.updatedAt)
+    if (updatedAt === '') continue
+    if (seen[id] !== updatedAt) {
+      seen[id] = updatedAt
+      dirty = true
+    }
+  }
+  if (dirty) await writeCursor(cursorPath, { handled, seen })
   return counts
 }
 
@@ -333,11 +365,19 @@ export async function scanFailures({
     log(`warning: failure scan: deployment ${entry.project ?? '?'} has no port in the registry; its failures cannot be read`)
     return counts
   }
-  const tickets = await failedTickets({ port, fetchImpl, timeoutMs, now: Date.parse(now), log })
+  const cursorPath = join(dataRoot, 'records', FAILURE_CURSOR)
+  let cursor
+  try {
+    cursor = await readCursor(cursorPath, log)
+  } catch (error) {
+    log(`warning: failure scan: ${messageOf(error)}; retried next poll`)
+    return counts
+  }
+  const tickets = await failedTickets({ port, fetchImpl, timeoutMs, now: Date.parse(now), seen: cursor.seen, log })
   if (tickets.length === 0) return counts
   let recorded
   try {
-    recorded = await recordFailures({ tickets, dataRoot, inboxRoot, spvQueueDir, subspvQueueDir, log, now })
+    recorded = await recordFailures({ tickets, dataRoot, inboxRoot, spvQueueDir, subspvQueueDir, cursor, log, now })
   } catch (error) {
     // 游标读不了/写不了也不能让收件箱轮询失败；下一轮再试。
     log(`warning: failure scan: ${messageOf(error)}; retried next poll`)
