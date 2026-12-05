@@ -259,6 +259,16 @@ async function spvAllLine(action) {
     ...process.env,
     WHEELCHAIR_SPV_SYS_PROMPT: join(PRESET_DIR, 'sys-prompts', 'spv-sys-prompts.md'),
   }
+  // Same preflight as `wheelchair-agent spv`: the manager starts dsh in tmux, where a plugin that cannot
+  // read its file is only a warning in the artifact log. This line must report the failure, not "started".
+  if (action === 'start') {
+    const { loadPromptFile } = await load('src', 'spv', 'sys-prompt.js')
+    try {
+      loadPromptFile(env.WHEELCHAIR_SPV_SYS_PROMPT)
+    } catch (error) {
+      return `spv: ${error.message}`
+    }
+  }
   const result = runServiceManagerQuiet(args, { env })
   if (result.status !== 0) return `spv: ${failureSummary(result)}`
   if (action === 'start') {

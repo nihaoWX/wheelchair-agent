@@ -13,6 +13,11 @@
 - **`interpolate: false`**：提示词是给模型看的字面文本，文件里的 `{{...}}` 不能被 dsh 当变量解析。
 - **失败必须响亮**：文件缺失、为空、不是绝对路径、首行不是 `# ` 标题，插件都抛错并点名路径和修法
   （`rerun install.sh` / 从 `docs/sys_prompts/` 恢复），绝不静默退化成“只用 dsh 原生提示词”。
+- **启动前还要自行校验**：dsh 只把少量必要 boot entry 的失败当致命，其他插件行失败只在 artifact log
+  里留 warning。dsh 的输出被服务管理器重定向后，这等于“启动成功、只用原生提示词”。因此
+  `src/cli/spv.js`、`src/cli/service.js`（`start --all` 的浏览器 SPV）、`src/cli/subspv.js` 在启动
+  前都调用同一个 `loadPromptFile()`，`preset/spv-launcher.sh` 的受监督分支也检查文件存在且首行是
+  `# `；任何一处不通过都以非零状态退出并打印路径和修法。
 
 依据：`@deepseek-ai/dsh-system-prompt`（dsh 0.2.1-rc.3）的 `lib/index.js` 与 `lib/types/index.d.ts`。
 `section()` 用 `layers.effect` 登记 NamedEntries，`assemble()` 合并 global + scope 链、按
@@ -52,8 +57,9 @@
   overlay 的非 insert 行只能覆盖已存在的 id，不能新增；每个项目的文件差异由环境变量携带。
   `tools/*` 与 `research/*` 之外的 project 在 start 阶段直接失败，没有默认值。
 - doctor：`spv.sys-prompt`（basis `INSTRUCTIONS/4_agent.md:105`，anchor `spv由前到后加载`）检查
-  preset/镜像各恰好一行、插件恰好注册一个 section、三个文件存在；如果本机已安装 preset，还检查安装目录里
-  的那一行和 `sys-prompts/spv-sys-prompts.md`，避免“源码改了但没重装”静默通过。
+  preset/镜像各恰好一行、插件恰好注册一个 section、三个文件存在，以及四条启动路径确实调用了
+  `loadPromptFile` / launcher 的前置检查；如果本机已安装 preset，还检查安装目录里的那一行和三个
+  `sys-prompts/*.md`，避免“源码改了但没重装”静默通过。
 
 ## 与 `INSTRUCTIONS/4_agent.md:28` 的关系
 

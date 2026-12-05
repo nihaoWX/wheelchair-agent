@@ -35,11 +35,21 @@ async function commandSpv(argv) {
   // need the path: the web host is started from here, and the TUI launcher exports the same variable for
   // sessions started without this process. Setting it here as well keeps the two paths identical and makes
   // an invocation that bypasses the launcher (for example a custom WHEELCHAIR_AGENT_LAUNCHER) still load
-  // the prompt. The plugin fails loudly when the file is missing, so a stale install cannot silently start
-  // an SPV session with only dsh's native prompt.
+  // the prompt.
   const spvEnv = {
     ...process.env,
     WHEELCHAIR_SPV_SYS_PROMPT: join(PRESET_DIR, 'sys-prompts', 'spv-sys-prompts.md'),
+  }
+  // dsh only makes a few boot entries fatal; a failed plugin row is a warning in its log. Validate here,
+  // before either surface starts, so a stale install cannot report success while running on the native
+  // prompt alone. This is the same check the plugin performs at apply time, with the same path and fix.
+  const { loadPromptFile } = await load('src', 'spv', 'sys-prompt.js')
+  try {
+    loadPromptFile(spvEnv.WHEELCHAIR_SPV_SYS_PROMPT)
+  } catch (error) {
+    process.stderr.write(`${error.message}\n`)
+    process.exitCode = 1
+    return
   }
   if (spvHost.spvSurface({ stateDir: STATE_DIR }) === 'web') {
     const overlay = spvHost.spvOverlayPath({ stateDir: STATE_DIR })

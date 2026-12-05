@@ -273,6 +273,16 @@ async function commandSubspv(argv) {
   // Pick the appended prompt before anything is rendered: an unregistered project type must stop the start
   // here, not launch a host that then runs with the wrong role prompt (or only dsh's native prompt).
   const promptFile = subspvHost.subspvSysPromptFile(project, { presetDir: PRESET_DIR })
+  // The host is long-lived and dsh logs a bad plugin row as a warning, so fail the start here instead of
+  // reporting success and serving the native prompt alone.
+  const { loadPromptFile } = await load('src', 'spv', 'sys-prompt.js')
+  try {
+    loadPromptFile(promptFile)
+  } catch (error) {
+    process.stderr.write(`${error.message}\n`)
+    process.exitCode = 1
+    return
+  }
   const panel = await load('src', 'spv', 'panel-instance.js')
   // The overlay is the record of the choice: an explicit --port wins, then the port it already recorded,
   // then the first free one in the reserved block. Once chosen, the port is written down literally so it

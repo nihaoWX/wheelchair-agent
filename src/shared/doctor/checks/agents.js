@@ -181,6 +181,21 @@ export const CHECKS = [
       if (!read(ctx, 'src/cli/subspv.js').includes('[subspvHost.SUBSPV_ENV.prompt]: promptFile')) {
         return fail('the subspv CLI does not pass the chosen prompt file to the host')
       }
+      // dsh only warns when a non-required plugin row fails, and its output goes to the artifact log. Every
+      // launch path must therefore validate the file itself; otherwise "started" can mean native-only.
+      if (!read(ctx, 'src/cli/spv.js').includes('loadPromptFile(spvEnv.WHEELCHAIR_SPV_SYS_PROMPT)')) {
+        return fail('the spv CLI does not validate the prompt file before launching')
+      }
+      if (!read(ctx, 'src/cli/service.js').includes('loadPromptFile(env.WHEELCHAIR_SPV_SYS_PROMPT)')) {
+        return fail('service start --all does not validate the spv prompt file')
+      }
+      if (!read(ctx, 'src/cli/subspv.js').includes('loadPromptFile(promptFile)')) {
+        return fail('the subspv CLI does not validate the prompt file before launching')
+      }
+      const launcher = read(ctx, 'preset/spv-launcher.sh')
+      if (!launcher.includes('[ ! -f "$WHEELCHAIR_SPV_SYS_PROMPT" ]') || !launcher.includes("'# '*")) {
+        return fail('the supervised spv launcher does not validate the prompt file')
+      }
       const installCheck = read(ctx, 'src/spv/check.js')
       for (const file of ['src/spv/sys-prompt.js', 'sys-prompts/spv-sys-prompts.md']) {
         if (!installCheck.includes(`'${file}'`)) {

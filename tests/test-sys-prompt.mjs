@@ -222,6 +222,76 @@ function fakeSystemPrompt() {
   }
 }
 
+/* ------------------- every launch path must reject a bad install before starting dsh */
+{
+  const home = mkdtempSync(join(tmpdir(), 'wheelchair-agent-sys-prompt-launch-'))
+  const spv = spawnSync(process.execPath, [join(REPO, 'bin/wheelchair-agent.mjs'), 'spv'], {
+    encoding: 'utf8',
+    env: { ...process.env, DSH_HOME: home, WHEELCHAIR_AGENT_SPV_SURFACE: 'web' },
+  })
+  assert.equal(spv.status, 1, 'spv must not start when its installed prompt is missing')
+  assert.match(spv.stderr, /spv-sys-prompts\.md/, 'the spv failure must name the missing file')
+  assert.match(spv.stderr, /does not exist/)
+  assert.doesNotMatch(spv.stdout, /starting the SPV/, 'the spv failure must happen before launch')
+
+  // The subspv start path has its own role choice and its own preflight before any host/overlay work.
+  const data = join(home, 'data')
+  mkdirSync(data, { recursive: true })
+  writeFileSync(
+    join(data, 'deployments.json'),
+    JSON.stringify({
+      version: 1,
+      deployments: [
+        {
+          project: 'tools/alpha',
+          profile: 'wca',
+          stateDir: join(data, 'state', 'superagent'),
+          queueDir: join(data, 'state', 'superagent', 'spv'),
+          port: 3082,
+          installedSha: null,
+          repository: 'nihaoWX/alpha',
+        },
+      ],
+    }),
+  )
+  const subspv = spawnSync(
+    process.execPath,
+    [join(REPO, 'bin/wheelchair-agent.mjs'), 'subspv', 'start', '--project', 'tools/alpha'],
+    {
+      encoding: 'utf8',
+      env: { ...process.env, DSH_HOME: home, WHEELCHAIR_AGENT_HOME: data },
+    },
+  )
+  assert.equal(subspv.status, 1, 'subspv start must not launch when its installed role prompt is missing')
+  assert.match(subspv.stderr, /proj-dev-subspv-sys-prompts\.md/, 'the subspv failure must name the role file')
+  assert.match(subspv.stderr, /does not exist/)
+
+  // The supervised launcher bypasses the CLI web branch, so its own check is exercised here.
+  const preset = join(home, 'preset')
+  mkdirSync(join(preset, 'sys-prompts'), { recursive: true })
+  writeFileSync(join(preset, 'preset-default.patch.yml'), '')
+  const launcher = join(home, 'spv-launcher.sh')
+  writeFileSync(
+    launcher,
+    readFileSync(join(REPO, 'preset/spv-launcher.sh'), 'utf8').replace('@SPV_HOME@', preset),
+  )
+  const runLauncher = () =>
+    spawnSync('sh', [launcher], {
+      encoding: 'utf8',
+      env: { ...process.env, WHEELCHAIR_AGENT_SUPERVISED: '1', DSH_HOME: home },
+    })
+  const missing = runLauncher()
+  assert.equal(missing.status, 1, 'the supervised launcher must not start without its prompt')
+  assert.match(missing.stderr, /spv-sys-prompts\.md/)
+  assert.match(missing.stderr, /missing at/)
+  const prompt = join(preset, 'sys-prompts', 'spv-sys-prompts.md')
+  writeFileSync(prompt, 'this is not a heading\n')
+  const badHeading = runLauncher()
+  assert.equal(badHeading.status, 1, 'the supervised launcher must reject a prompt with no heading')
+  assert.match(badHeading.stderr, /does not start with a markdown '# ' heading/)
+  rmSync(home, { recursive: true, force: true })
+}
+
 /* ------------------- the real service manager must re-export the env into its tmux command */
 {
   const home = mkdtempSync(join(tmpdir(), 'wheelchair-agent-sys-prompt-manager-'))
