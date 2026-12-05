@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
 import { join, sep } from 'node:path'
 
-import { UsageError, load, SERVICE, DSH_HOME, STATE_DIR, DATA_ROOT, PROJECTS_ROOT } from './io.js'
+import { UsageError, load, SERVICE, DSH_HOME, STATE_DIR, DATA_ROOT, PROJECTS_ROOT, PRESET_DIR } from './io.js'
 
 /** `service` / `spv` / `restart-all` 需要注册表：不存在时给一句话指路，不打印栈。 */
 async function requiredRegistry() {
@@ -147,11 +147,11 @@ function runServiceManager(args, { env = process.env } = {}) {
 }
 
 /** Run the manager with captured output, for the panel lines `--all` summarises instead of forwarding. */
-function runServiceManagerQuiet(args) {
+function runServiceManagerQuiet(args, { env = process.env } = {}) {
   if (!existsSync(SERVICE)) {
     return { status: 1, stdout: '', stderr: `the service manager is missing at ${SERVICE}` }
   }
-  const child = spawnSync('python3', [SERVICE, ...args], { env: process.env, encoding: 'utf8' })
+  const child = spawnSync('python3', [SERVICE, ...args], { env, encoding: 'utf8' })
   if (child.error) return { status: 1, stdout: '', stderr: `cannot run the service manager: ${child.error.message}` }
   return { status: child.status ?? 1, stdout: child.stdout ?? '', stderr: child.stderr ?? '' }
 }
@@ -252,7 +252,24 @@ async function spvAllLine(action) {
   } catch (error) {
     return `spv: not configured (${error.message})`
   }
-  const result = runServiceManagerQuiet(args)
+  // The service manager only forwards names that exist in its own environment (it runs dsh under
+  // tmux, which keeps the tmux server's env). `service start --all` is the documented start path for
+  // the web surface, so the SPV prompt has to be exported here too, not only by `wheelchair-agent spv`.
+  const env = {
+    ...process.env,
+    WHEELCHAIR_SPV_SYS_PROMPT: join(PRESET_DIR, 'sys-prompts', 'spv-sys-prompts.md'),
+  }
+  // Same preflight as `wheelchair-agent spv`: the manager starts dsh in tmux, where a plugin that cannot
+  // read its file is only a warning in the artifact log. This line must report the failure, not "started".
+  if (action === 'start') {
+    const { loadPromptFile } = await load('src', 'spv', 'sys-prompt.js')
+    try {
+      loadPromptFile(env.WHEELCHAIR_SPV_SYS_PROMPT)
+    } catch (error) {
+      return `spv: ${error.message}`
+    }
+  }
+  const result = runServiceManagerQuiet(args, { env })
   if (result.status !== 0) return `spv: ${failureSummary(result)}`
   if (action === 'start') {
     return /already running/i.test(result.stdout) ? 'spv: already running' : 'spv: started'

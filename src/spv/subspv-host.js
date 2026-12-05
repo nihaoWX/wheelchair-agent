@@ -41,7 +41,44 @@ export const SUBSPV_ENV = Object.freeze({
   project: 'WHEELCHAIR_SUBSPV_PROJECT',
   stateDir: 'WHEELCHAIR_SUBSPV_STATE_DIR',
   port: 'WHEELCHAIR_SUBSPV_PORT',
+  prompt: 'WHEELCHAIR_SUBSPV_SYS_PROMPT',
 })
+
+/** The appended prompt file for each project kind, exactly as `docs/sys_prompts/` names them. */
+const SUBSPV_PROMPT_FILES = Object.freeze({
+  'proj-dev': 'proj-dev-subspv-sys-prompts.md',
+  'research-task': 'research-task-subspv-sys-prompts.md',
+})
+
+/**
+ * Which appended prompt a subspv project gets. `INSTRUCTIONS/4_agent.md` splits subspv by project type:
+ * `tools/<name>` is project development, `research/<name>` is research. There is deliberately no default:
+ * an unknown project must fail at start, not run with the other role's prompt.
+ */
+export function subspvPromptKind(project) {
+  const wanted = String(project ?? '').trim().replace(/\/+$/, '')
+  if (wanted.startsWith('tools/')) return 'proj-dev'
+  if (wanted.startsWith('research/')) return 'research-task'
+  throw new Error(
+    `cannot choose a subspv system prompt for ${JSON.stringify(project)}: expected a project under ` +
+      'tools/ (project development) or research/ (research task)',
+  )
+}
+
+/**
+ * Absolute path of the prompt file this project's host appends, under the install directory.
+ *
+ * The CLI reads this before starting the host and exports it as `WHEELCHAIR_SUBSPV_SYS_PROMPT`; the
+ * overlay row passes it to `wheelchair-agent/sys-prompt`. The filename choice is pure so it can be tested
+ * without starting a host.
+ */
+export function subspvSysPromptFile(project, { presetDir } = {}) {
+  const directory = String(presetDir ?? '').trim()
+  if (directory === '') {
+    throw new Error('subspvSysPromptFile needs the preset directory that holds sys-prompts/')
+  }
+  return join(directory, 'sys-prompts', SUBSPV_PROMPT_FILES[subspvPromptKind(project)])
+}
 /** Where the host listens; one loopback port per project. */
 const SUBSPV_HOST = '127.0.0.1'
 /** Ports handed out to subspv hosts; 3080-3082 belong to the panel, the SPV host and deployments. */

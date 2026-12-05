@@ -72,6 +72,13 @@
 # Keeping them as `!!js` expressions also means a stale value can never pin the wrong project: the
 # plugin reads whatever this process was started for.
 - insert:
+    # The appended prompt is chosen per project by `wheelchair-agent subspv start` (tools/* vs
+    # research/*) and exported as WHEELCHAIR_SUBSPV_SYS_PROMPT. It must be declared here, in the
+    # profile patch: a non-insert overlay row can only override an existing id, never add one.
+    - id: subspv-sys-prompt
+      name: "wheelchair-agent/sys-prompt"
+      config:
+        promptFile: !!js process.env.WHEELCHAIR_SUBSPV_SYS_PROMPT
     - id: subspv-watch
       name: "wheelchair-agent/subspv-watch"
       config:

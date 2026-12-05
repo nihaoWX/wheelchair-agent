@@ -60,6 +60,10 @@ async function sandbox() {
   await mkdir(box.home, { recursive: true })
   await mkdir(box.dsh, { recursive: true })
   await mkdir(box.data, { recursive: true })
+  // `spv` validates its installed appended prompt before launching; the fixture install carries a real one.
+  const prompts = join(box.dsh, '.agent-presets', 'spv', 'sys-prompts')
+  await mkdir(prompts, { recursive: true })
+  await writeFile(join(prompts, 'spv-sys-prompts.md'), '# spv fixture\n')
   await writeManager(box)
   return box
 }

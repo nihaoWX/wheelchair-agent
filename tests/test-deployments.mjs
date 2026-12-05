@@ -48,6 +48,9 @@ const FILE_TIME_LIMIT_MS = 15_000
 async function sandbox() {
   const base = await mkdtemp(join(tmpdir(), 'wheelchair-agent-deployments-test-'))
   SANDBOXES.push(base)
+  const prompts = join(base, 'dsh', '.agent-presets', 'spv', 'sys-prompts')
+  await mkdir(prompts, { recursive: true })
+  await writeFile(join(prompts, 'spv-sys-prompts.md'), '# spv fixture\n')
   return {
     base,
     home: join(base, 'home'),

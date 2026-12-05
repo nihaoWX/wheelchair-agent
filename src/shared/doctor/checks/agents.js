@@ -6,6 +6,9 @@
  * finding, and the finding names both sides.
  */
 
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
 function read(ctx, relative) {
   const value = ctx.read(relative)
   return typeof value === 'string' ? value : ''
@@ -142,17 +145,130 @@ export const CHECKS = [
     },
   },
   {
-    id: 'spv.no-extra-prompt',
-    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 28, anchor: '系统提示词与普通dsh一致' },
-    describe: 'no wheelchair-agent/spv system prompt is injected around the plain dsh prompt',
+    id: 'spv.sys-prompt',
+    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 105, anchor: 'spv由前到后加载' },
+    describe: 'spv and subspv append exactly one installed prompt file, chosen by role, through the systemPrompt API',
     run(ctx) {
-      const offenders = []
-      for (const [name, source] of Object.entries(ctx.files || {})) {
-        if (!/^(src\/spv\/|preset\/)/.test(name) || !/\.(js|yml)$/.test(name)) continue
-        if (/systemPrompt|system_prompt/.test(source)) offenders.push(name)
+      const preset = withoutComments(read(ctx, 'preset/agent.cordis.yml'))
+      const spvRows = preset.match(/^\s*- id: spv-sys-prompt\s*$/gm) || []
+      if (spvRows.length !== 1) {
+        return fail(`the spv preset mounts the appended prompt ${spvRows.length} times, expected exactly one`)
       }
-      if (offenders.length) return fail(`system prompt injection found in ${offenders.join(', ')}`)
-      return pass('the spv host adds tools but no extra system prompt')
+      const spvRow = preset.slice(preset.indexOf('spv-sys-prompt'))
+      if (!spvRow.includes("name: '@SPV_SYS_PROMPT_PLUGIN@'")) {
+        return fail('the spv prompt row does not load the installed sys-prompt plugin')
+      }
+      if (!spvRow.includes('promptFile: !!js process.env.WHEELCHAIR_SPV_SYS_PROMPT')) {
+        return fail('the spv prompt row does not read WHEELCHAIR_SPV_SYS_PROMPT')
+      }
+      const plugin = read(ctx, 'src/spv/sys-prompt.js')
+      if (plugin === '') return fail('src/spv/sys-prompt.js is missing')
+      if ((plugin.match(/\.section\s*\(/g) || []).length !== 1) {
+        return fail('the sys-prompt plugin must register exactly one systemPrompt section')
+      }
+      if (!plugin.includes('interpolate: false')) {
+        return fail('the sys-prompt plugin does not keep the file text literal (interpolate: false)')
+      }
+      for (const file of ['spv-sys-prompts.md', 'proj-dev-subspv-sys-prompts.md', 'research-task-subspv-sys-prompts.md']) {
+        if (!ctx.exists(join(ctx.root, 'docs', 'sys_prompts', file))) {
+          return fail(`docs/sys_prompts/${file} is missing`)
+        }
+      }
+      const web = withoutComments(read(ctx, 'preset/profiles/wca-spv-web.patch.yml'))
+      if ((web.match(/^\s*- id: spv-sys-prompt\s*$/gm) || []).length !== 1) {
+        return fail('the browser SPV profile does not mount the appended prompt exactly once')
+      }
+      // A subspv prompt is per project, but the plugin row is shared: a non-insert overlay row can only
+      // override an existing id, so the row must be in the profile template while the overlay/CLI supplies
+      // the project-specific file through WHEELCHAIR_SUBSPV_SYS_PROMPT.
+      const subspvProfile = withoutComments(read(ctx, 'preset/profiles/wca-subspv.patch.yml'))
+      if ((subspvProfile.match(/- id: subspv-sys-prompt/g) || []).length !== 1) {
+        return fail('the subspv profile does not mount the appended prompt exactly once')
+      }
+      if (!subspvProfile.includes('name: "wheelchair-agent/sys-prompt"')) {
+        return fail('the subspv prompt row does not load wheelchair-agent/sys-prompt')
+      }
+      if (!subspvProfile.includes('process.env.WHEELCHAIR_SUBSPV_SYS_PROMPT')) {
+        return fail('the subspv prompt row does not read WHEELCHAIR_SUBSPV_SYS_PROMPT')
+      }
+      const subspvHost = read(ctx, 'src/spv/subspv-host.js')
+      if (!/prompt:\s*'WHEELCHAIR_SUBSPV_SYS_PROMPT'/.test(subspvHost)) {
+        return fail('SUBSPV_ENV does not export WHEELCHAIR_SUBSPV_SYS_PROMPT')
+      }
+      // The tmux-based service manager only forwards names it re-exports, and `service start --all`
+      // builds its own environment. Grep those call sites: a row can be perfect while the path never
+      // reaches the dsh process, which is exactly the silent native-prompt-only failure we must catch.
+      const manager = read(ctx, 'commands/superagent-service.py')
+      for (const name of ['WHEELCHAIR_SPV_SYS_PROMPT', 'WHEELCHAIR_SUBSPV_SYS_PROMPT']) {
+        if (!manager.includes(`'${name}'`)) {
+          return fail(`the service manager does not forward ${name} into tmux`)
+        }
+      }
+      if (!read(ctx, 'src/cli/spv.js').includes('WHEELCHAIR_SPV_SYS_PROMPT')) {
+        return fail('the spv CLI does not export WHEELCHAIR_SPV_SYS_PROMPT to its web/TUI sessions')
+      }
+      if (!read(ctx, 'src/cli/service.js').includes('WHEELCHAIR_SPV_SYS_PROMPT')) {
+        return fail('service start --all does not export WHEELCHAIR_SPV_SYS_PROMPT')
+      }
+      if (!read(ctx, 'src/cli/subspv.js').includes('[subspvHost.SUBSPV_ENV.prompt]: promptFile')) {
+        return fail('the subspv CLI does not pass the chosen prompt file to the host')
+      }
+      // dsh only warns when a non-required plugin row fails, and its output goes to the artifact log. Every
+      // launch path must therefore validate the file itself; otherwise "started" can mean native-only.
+      if (!read(ctx, 'src/cli/spv.js').includes('loadPromptFile(spvEnv.WHEELCHAIR_SPV_SYS_PROMPT)')) {
+        return fail('the spv CLI does not validate the prompt file before launching')
+      }
+      if (!read(ctx, 'src/cli/service.js').includes('loadPromptFile(env.WHEELCHAIR_SPV_SYS_PROMPT)')) {
+        return fail('service start --all does not validate the spv prompt file')
+      }
+      if (!read(ctx, 'src/cli/subspv.js').includes('loadPromptFile(promptFile)')) {
+        return fail('the subspv CLI does not validate the prompt file before launching')
+      }
+      const launcher = read(ctx, 'preset/spv-launcher.sh')
+      if (
+        !launcher.includes('[ ! -f "$WHEELCHAIR_SPV_SYS_PROMPT" ]') ||
+        !launcher.includes("grep -Eq '^#[[:space:]]+[^[:space:]]'")
+      ) {
+        return fail('the supervised spv launcher does not validate the prompt file')
+      }
+      const installCheck = read(ctx, 'src/spv/check.js')
+      for (const file of ['src/spv/sys-prompt.js', 'sys-prompts/spv-sys-prompts.md']) {
+        if (!installCheck.includes(`'${file}'`)) {
+          return fail(`wheelchair-agent check does not require ${file}`)
+        }
+      }
+      // The installed preset is what a session actually boots. When it is absent (unit tests, a checkout only)
+      // there is nothing to compare; when it exists, a stale install must be visible instead of silently
+      // starting without the appended prompt.
+      const installed = join(ctx.dshHome, '.agent-presets', 'spv')
+      if (ctx.exists(installed)) {
+        let rendered = ''
+        try {
+          rendered = readFileSync(join(installed, 'agent.cordis.yml'), 'utf8')
+        } catch {
+          return fail(`the installed preset at ${installed} has no readable agent.cordis.yml`)
+        }
+        const rows = withoutComments(rendered).match(/^\s*- id: spv-sys-prompt\s*$/gm) || []
+        if (rows.length !== 1) {
+          const state = rows.length === 0
+            ? 'predates this change (0 sys-prompt rows)'
+            : `mounts the appended prompt ${rows.length} times, expected exactly one`
+          return fail(
+            `the installed preset at ${installed} ${state}; ` +
+              'this is the installed copy, not the checkout; fix: rerun install.sh --project <project>',
+          )
+        }
+        for (const file of ['spv-sys-prompts.md', 'proj-dev-subspv-sys-prompts.md', 'research-task-subspv-sys-prompts.md']) {
+          if (!ctx.exists(join(installed, 'sys-prompts', file))) {
+            return fail(
+              `the installed preset at ${installed} predates this change (no sys-prompts/${file}); ` +
+                'this is the installed copy, not the checkout; fix: rerun install.sh --project <project>',
+            )
+          }
+        }
+        return pass('spv and subspv append one installed prompt file each through the systemPrompt API')
+      }
+      return pass('spv and subspv prompt rows are wired; the preset is not installed, so only sources were checked')
     },
   },
   {

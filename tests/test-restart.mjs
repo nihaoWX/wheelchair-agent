@@ -242,6 +242,8 @@ async function makeSandbox() {
   // A real deployment always has the installed preset CLI next to the patch the chain was found through.
   // The launch must use this file, not the invoking checkout's bin/wheelchair-agent.mjs.
   await writeFile(box.presetCli, '// fake installed preset CLI\n', 'utf8')
+  await mkdir(join(box.presetDir, 'sys-prompts'), { recursive: true })
+  await writeFile(join(box.presetDir, 'sys-prompts', 'spv-sys-prompts.md'), '# spv fixture\n', 'utf8')
   // The CLI resolves a deployment only from the registry now (no default `<stateDir>/spv`), so a real
   // deployment entry and its overlay make `spv`/`service` usable in these sandboxed cases.
   await mkdir(join(box.root, 'deployments'), { recursive: true })

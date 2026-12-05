@@ -86,6 +86,9 @@ async function sandbox() {
   const tmp = join(base, 'tmp')
   await mkdir(tmp, { recursive: true })
   const dsh = join(base, 'dsh')
+  const prompts = join(dsh, '.agent-presets', 'spv', 'sys-prompts')
+  await mkdir(prompts, { recursive: true })
+  await writeFile(join(prompts, 'spv-sys-prompts.md'), '# spv fixture\n')
   // A fake /proc keeps the restart preflight entirely inside the sandbox: one dsh session carries the
   // sandbox preset patch, so the guard can name a chain instead of scanning the operator's real processes.
   const proc = join(base, 'proc')

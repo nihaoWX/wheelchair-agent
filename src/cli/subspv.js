@@ -13,7 +13,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-import { UsageError, load, DSH_HOME, STATE_DIR } from './io.js'
+import { UsageError, load, DSH_HOME, PRESET_DIR, STATE_DIR } from './io.js'
 import { runServiceManager } from './service.js'
 
 /** The `subspv` command's own help; kept here so `src/cli/usage.js` stays inside its export budget. */
@@ -270,6 +270,19 @@ async function commandSubspv(argv) {
   // start: refuse an unregistered project before rendering anything, then render the overlay and run.
   // Its registry entry also carries the SPV stateDir the overlay needs (see `env` below).
   const deployment = subspvHost.resolveSubspvProject(project, { env: process.env })
+  // Pick the appended prompt before anything is rendered: an unregistered project type must stop the start
+  // here, not launch a host that then runs with the wrong role prompt (or only dsh's native prompt).
+  const promptFile = subspvHost.subspvSysPromptFile(project, { presetDir: PRESET_DIR })
+  // The host is long-lived and dsh logs a bad plugin row as a warning, so fail the start here instead of
+  // reporting success and serving the native prompt alone.
+  const { loadPromptFile } = await load('src', 'spv', 'sys-prompt.js')
+  try {
+    loadPromptFile(promptFile)
+  } catch (error) {
+    process.stderr.write(`${error.message}\n`)
+    process.exitCode = 1
+    return
+  }
   const panel = await load('src', 'spv', 'panel-instance.js')
   // The overlay is the record of the choice: an explicit --port wins, then the port it already recorded,
   // then the first free one in the reserved block. Once chosen, the port is written down literally so it
@@ -295,6 +308,8 @@ async function commandSubspv(argv) {
     ...process.env,
     [subspvHost.SUBSPV_ENV.project]: project,
     [subspvHost.SUBSPV_ENV.stateDir]: deployment.stateDir,
+    // The overlay's sys-prompt row reads this; the CLI owns the choice because PRESET_DIR is install layout.
+    [subspvHost.SUBSPV_ENV.prompt]: promptFile,
   }
   if (parsed.foreground === true) {
     const spvHost = await load('src', 'spv', 'spv-host.js')

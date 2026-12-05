@@ -15,6 +15,8 @@
   仓库那一层叫 **subspv 项目**（`#99`）；内部键 `workers` 与 `--orchestrator` 别名保留。
 - **记忆**：自托管 Hindsight（docker `127.0.0.1:8888`）只给 spv 与 worker 挂——靠 `optInPaths` 划界，
   orchestrator 与面板天然在外（`docs/setup/hindsight.md`，`#95`）。
+- **系统提示词**：spv/subspv 用 dsh `systemPrompt.section` 追加 `docs/sys_prompts/` 对应文件（不替换原生、
+  只注入一次），subspv 按 `tools/*` / `research/*` 选文件；坏文件启动即报错（`ARCHITECTURE/sys-prompts.md`）。
 - **HARNESS**：`ARCHITECTURE.md` 只留定义与索引，细节在 `ARCHITECTURE/*.md` 与 `decisions/<主题>.md`；
   `tests/test-guards.mjs` 把模块体量、单一真源、生成物、安装拷贝表、文档体量变成守卫。
 
@@ -25,15 +27,11 @@
   `subspv/inbox/` 由消费者盖 `deliveredAt`；升级首轮只播种；`src/spv/replies.js` 只记注入成功的回信（`cdb309c`）
 - `#109`/`#110` 测试卫生：子进程/临时目录入台账，末尾收尸且**收过尸仍判红**、非 `/proc` 明说跳过、
   裸 `spawn` 与漏登记的测试文件都红；CI 改为一条 `node tests/run-suite.mjs`（`7562048`）
-- `#107`/`#108` 失败不许静默 + prepare worktree：收件箱轮询读本部署 loopback API，`failed report` 或「ended
-  无 report 且 reason 是中断」→ **先**写 `wca-box` anomaly（写不进就下轮重试）→ 再投递 `kind: failure`
-  （`source: spv|subspv:<queueId>`），`ticketId+assignmentId` 双道幂等、投递失败留 `open` 等 `remind`、
-  `seen` 游标按 `updatedAt` 跳过未变工单（实测 5 条真失败全落库、第二轮 0 次详情）（`38a140f`）；
-  worktree 模式（`WHEELCHAIR_PREPARE_MODE=worktree`，只对 `research/*`）拒绝一切歧义、`mkdir` 原子占位、
-  从不 `git worktree prune`、分支留证据（`cbcb358`/`393d7a2`）
+- `#107`/`#108` 失败不许静默 + prepare worktree：失败 report/中断结束先写 `wca-box` anomaly 再投递，
+  双道幂等；worktree 模式只对 `research/*`，拒绝歧义、`mkdir` 原子占位、不 prune（`38a140f`/`cbcb358`）
 - 自动合并下线：删 effect、`builtin:autoMerge`、`merge.autoMerge`；旧文件兼容，合并由 spv/subspv 审核后手动。
-- `#117` prepare 不再管 `AGENTS.md`：模板选择、`skip-worktree`、写 `.git/info/exclude`、
-  `SPV_PREPARE_TEMPLATES` 全删，只留「清理旧标记对」且永不新增（实测两种模式都不写、exclude 逐字节不变）（`e3a4577`）
+- `#117` prepare 不再管 `AGENTS.md`：模板选择、`skip-worktree`、`SPV_PREPARE_TEMPLATES` 全删，只在 dry-run 里
+  报告旧标记且永不新增（`e3a4577`）
 - `#99`–`#105` subspv 四批：改名（`dc45246`）→ 队列与协议（`<stateDir>/subspv/*` 走 Rust `queue-op`、
   每 spv 项目 2 槽、四个工具；`136dd60`/`d068d7a`）→ 宿主 profile `wca-subspv` + `subspv-watch` +
   `subspv start|stop|status`（端口 3100–3199；`34b4692`/`d5436d8`）→ 3b 消费循环（`pending/` → claim →

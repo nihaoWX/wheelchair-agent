@@ -46,6 +46,24 @@ fi
 if [ "${WHEELCHAIR_AGENT_SUPERVISED:-}" = "1" ]; then
   DSH_TUI_PRESET=spv
   export DSH_TUI_PRESET
+  # The appended system prompt is installed next to the plugin that reads it (see install.sh render_into).
+  # The CLI sets the same variable for the web host; exporting it here covers a supervised TUI session that
+  # does not pass through that branch. dsh treats a failed prompt row as a warning in its log, so check the
+  # file here too: a stale install must fail this launch, not quietly run on the native prompt alone.
+  WHEELCHAIR_SPV_SYS_PROMPT="$SPV_PRESET_HOME/sys-prompts/spv-sys-prompts.md"
+  if [ ! -f "$WHEELCHAIR_SPV_SYS_PROMPT" ]; then
+    echo "FAIL: the SPV appended prompt is missing at $WHEELCHAIR_SPV_SYS_PROMPT" >&2
+    echo 'fix: rerun the installer: bash install.sh --project <project>' >&2
+    exit 1
+  fi
+  spv_first_line=$(awk 'NF { print; exit }' "$WHEELCHAIR_SPV_SYS_PROMPT")
+  # Same rule as the plugin: a hash, whitespace, then a non-whitespace title character.
+  if ! printf '%s\n' "$spv_first_line" | grep -Eq '^#[[:space:]]+[^[:space:]]'; then
+    echo "FAIL: the SPV appended prompt at $WHEELCHAIR_SPV_SYS_PROMPT does not start with a markdown '# ' heading" >&2
+    echo 'fix: restore it from docs/sys_prompts/ and rerun the installer' >&2
+    exit 1
+  fi
+  export WHEELCHAIR_SPV_SYS_PROMPT
   DSH_HOME_DIR=${DSH_HOME:-$HOME/.dsh}
   if [ -d "$DSH_HOME_DIR/profiles/wca-spv-tui" ]; then
     DSH_TUI_PROFILE=wca-spv-tui

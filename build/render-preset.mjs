@@ -3,9 +3,9 @@
  * 把 `preset/` 里的 preset 源文件渲染成可安装形态。
  *
  * 要做三件事：
- *  1. `agent.cordis.yml` 里的 `@SPV_PLUGIN@` / `@SPV_CRON_PLUGIN@` / `@SPV_RESTART_COMMAND@` 占位符换成
- *     `file://<安装目录>/spv-tools.js`、`file://<安装目录>/spv-cron-plugin.js` 与
- *     `file://<安装目录>/restart-command.js`。
+ *  1. `agent.cordis.yml` 里的 `@SPV_PLUGIN@` / `@SPV_CRON_PLUGIN@` / `@SPV_RESTART_COMMAND@` / `@SPV_SYS_PROMPT_PLUGIN@`
+ *     占位符换成 `file://<安装目录>/spv-tools.js`、`file://<安装目录>/spv-cron-plugin.js`、
+ *     `file://<安装目录>/restart-command.js` 与 `file://<安装目录>/sys-prompt.js`。
  *     为什么是 file URL 而不是包名：preset 的声明来自 dsh profile 的 patch 层，那一层的模块解析基址是
  *     profile 目录，`wheelchair-agent` 不在 dsh 的安装树里，bare specifier 会 MODULE_NOT_FOUND，整个
  *     preset mount 失败（错误只表现为 "never started"）。file URL 不依赖任何解析表。
@@ -41,6 +41,19 @@ async function readMeta(file) {
 function indent(text, spaces) {
   const pad = ' '.repeat(spaces)
   return text.split('\n').map(line => (line.trim() === '' ? '' : pad + line)).join('\n')
+}
+
+/** 每个渲染产物里都不许留下 `@SPV_...@` 占位符：拼错或改名时宁可安装失败，也不要静默启动成 native-only。 */
+const UNRENDERED = /@SPV_[A-Z_]+[ \t]*@/g
+
+async function assertNoPlaceholders(files) {
+  for (const file of files) {
+    const text = await readFile(file, 'utf8')
+    const found = [...new Set(text.match(UNRENDERED) ?? [])]
+    if (found.length > 0) {
+      throw new Error(`${file} still contains unrendered placeholder(s): ${found.join(', ')}`)
+    }
+  }
 }
 
 /** 生成 patch 文件内容：一条 preset 声明 + 把 registry 的默认 preset 指向它。 */
@@ -85,6 +98,10 @@ async function main() {
   // because docs/PITFALLS/round-data/R1/test.py renders a preset that way.
   const restartPluginUrl = restartPluginUrlArg ||
     pluginUrl.replace(/[^/]*$/, 'restart-command.js')
+  // Same derivation for the appended system-prompt plugin: install.sh always passes the FINAL preset URL
+  // even when rendering into a staging directory (so the install-stamp digest is identical), so all four
+  // placeholders point at the location the installed preset will actually load.
+  const sysPromptPluginUrl = pluginUrl.replace(/[^/]*$/, 'sys-prompt.js')
   const id = 'spv'
   const meta = await readMeta(join(presetDir, 'preset.yml'))
   const name = meta.name || 'SPV'
@@ -95,6 +112,7 @@ async function main() {
     .replaceAll('@SPV_PLUGIN@', pluginUrl)
     .replaceAll('@SPV_CRON_PLUGIN@', cronPluginUrl)
     .replaceAll('@SPV_RESTART_COMMAND@', restartPluginUrl)
+    .replaceAll('@SPV_SYS_PROMPT_PLUGIN@', () => sysPromptPluginUrl)
   await mkdir(outDir, { recursive: true })
   // Node treats a .js file with no nearby package.json as CommonJS first and re-parses it as ESM, which prints a
   // MODULE_TYPELESS_PACKAGE_JSON warning on every boot. `type: module` removes it.
@@ -124,6 +142,12 @@ async function main() {
     plugins: rendered,
   })
   await writeFile(join(outDir, 'preset-default.patch.yml'), patch, 'utf8')
+  await assertNoPlaceholders([
+    join(outDir, 'package.json'),
+    join(outDir, 'agent.cordis.yml'),
+    join(outDir, 'preset.yml'),
+    join(outDir, 'preset-default.patch.yml'),
+  ])
   return 0
 }
 

@@ -31,6 +31,26 @@ async function commandSpv(argv) {
   }
 
   const spvHost = await load('src', 'spv', 'spv-host.js')
+  // The appended prompt lives in the install directory, next to the plugin that reads it. Both entry points
+  // need the path: the web host is started from here, and the TUI launcher exports the same variable for
+  // sessions started without this process. Setting it here as well keeps the two paths identical and makes
+  // an invocation that bypasses the launcher (for example a custom WHEELCHAIR_AGENT_LAUNCHER) still load
+  // the prompt.
+  const spvEnv = {
+    ...process.env,
+    WHEELCHAIR_SPV_SYS_PROMPT: join(PRESET_DIR, 'sys-prompts', 'spv-sys-prompts.md'),
+  }
+  // dsh only makes a few boot entries fatal; a failed plugin row is a warning in its log. Validate here,
+  // before either surface starts, so a stale install cannot report success while running on the native
+  // prompt alone. This is the same check the plugin performs at apply time, with the same path and fix.
+  const { loadPromptFile } = await load('src', 'spv', 'sys-prompt.js')
+  try {
+    loadPromptFile(spvEnv.WHEELCHAIR_SPV_SYS_PROMPT)
+  } catch (error) {
+    process.stderr.write(`${error.message}\n`)
+    process.exitCode = 1
+    return
+  }
   if (spvHost.spvSurface({ stateDir: STATE_DIR }) === 'web') {
     const overlay = spvHost.spvOverlayPath({ stateDir: STATE_DIR })
     if (!existsSync(overlay)) {
@@ -68,7 +88,7 @@ async function commandSpv(argv) {
       port,
       stateDir: spvHost.spvStateDir({ stateDir: STATE_DIR }),
       log: spvHost.spvLogPath({ dshHome: DSH_HOME }),
-      env: process.env,
+      env: spvEnv,
     })
     return
   }
@@ -93,7 +113,7 @@ async function commandSpv(argv) {
   const session = resumeId === undefined
     ? undefined
     : resolveSession({ env: process.env, cwd: process.cwd(), id: resumeId })
-  const env = { ...process.env }
+  const env = { ...spvEnv }
   delete env.SPV_QUEUE_DIR
   delete env.DSH_SUPERAGENT_STATE_DIR
   process.exitCode = await runSpvSession({

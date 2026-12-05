@@ -57,7 +57,11 @@ async function sandbox() {
     data: join(base, 'data'),
     project: join(base, 'tools', 'alpha'),
   }
-  for (const dir of [box.home, box.dsh, box.data, box.project]) await mkdir(dir, { recursive: true })
+  const prompts = join(box.dsh, '.agent-presets', 'spv', 'sys-prompts')
+  for (const dir of [box.home, box.dsh, box.data, box.project, prompts]) await mkdir(dir, { recursive: true })
+  for (const name of ['spv', 'proj-dev-subspv', 'research-task-subspv']) {
+    await writeFile(join(prompts, `${name}-sys-prompts.md`), `# ${name}\n\nfixture prompt\n`)
+  }
   return box
 }
 
@@ -673,10 +677,11 @@ async function fakeManager(box) {
     '#!/bin/sh',
     `printf '%s\\n' "$*" >> ${JSON.stringify(log)}`,
     // `>` per call: testStartRecordsItsPort starts the manager three times and only the last call's
-    // environment matters. The three names are `host.SUBSPV_ENV`'s contract.
+    // environment matters. Four names are `host.SUBSPV_ENV`'s contract.
     `printf '%s\\n' "WHEELCHAIR_SUBSPV_PROJECT=\${WHEELCHAIR_SUBSPV_PROJECT-}" > ${JSON.stringify(envLog)}`,
     `printf '%s\\n' "WHEELCHAIR_SUBSPV_STATE_DIR=\${WHEELCHAIR_SUBSPV_STATE_DIR-}" >> ${JSON.stringify(envLog)}`,
     `printf '%s\\n' "WHEELCHAIR_SUBSPV_PORT=\${WHEELCHAIR_SUBSPV_PORT-}" >> ${JSON.stringify(envLog)}`,
+    `printf '%s\\n' "WHEELCHAIR_SUBSPV_SYS_PROMPT=\${WHEELCHAIR_SUBSPV_SYS_PROMPT-}" >> ${JSON.stringify(envLog)}`,
     'exit 0',
   ].join('\n')
   await writeFile(join(bin, 'python3'), `${script}\n`, { mode: 0o755 })

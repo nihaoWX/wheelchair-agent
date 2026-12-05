@@ -7,6 +7,7 @@
   "exports": {
     "./spv-watch": "./src/superagent/watch.js",
     "./spv-tools": "./src/spv/tools.js",
+    "./sys-prompt": "./src/spv/sys-prompt.js",
     "./spv-cron-plugin": "./src/spv/cron-plugin.js",
     "./subspv-watch": "./src/spv/subspv-watch.js",
     "./subspv-consumer": "./src/spv/subspv-consumer.js",
