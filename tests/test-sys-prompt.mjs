@@ -1,0 +1,210 @@
+#!/usr/bin/env node
+/**
+ * tests/test-sys-prompt.mjs — the spv/subspv appended system prompts load through dsh's real extension point.
+ *
+ * What this proves, without booting dsh:
+ *   1. `src/spv/sys-prompt.js` reads `config.promptFile` byte-for-byte and registers exactly one
+ *      `systemPrompt.section` — so the text is appended after the native prompt, never sent as a user
+ *      message and never a replacement (`complete` is absent).
+ *   2. Applying the same plugin twice in one scope is rejected by the registry contract (the fake below
+ *      enforces the same unique-name rule as dsh), so a reconnect/restart cannot duplicate the text.
+ *   3. A missing file, an empty file, a relative path and a file without a `# ` heading all fail loudly and
+ *      name the path; nothing degrades to "start without the role prompt".
+ *   4. The subspv file is chosen from the project type (`tools/*` vs `research/*`) with no fallback.
+ *   5. `build/render-preset.mjs` (the entry install.sh calls) points both the preset and its patch at the
+ *      installed `sys-prompt.js`, and the installed prompt files are part of install.sh's copy list and
+ *      whitelist.
+ *
+ * Usage: node tests/test-sys-prompt.mjs
+ * Exit status: 0 when every assertion passes, 1 otherwise.
+ */
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+import * as plugin from '../src/spv/sys-prompt.js'
+import * as host from '../src/spv/subspv-host.js'
+
+const root = fileURLToPath(new URL('..', import.meta.url))
+
+/** Drop `#` comment lines so a comment can never satisfy a row assertion. */
+function withoutComments(text) {
+  return text
+    .split('\n')
+    .filter(line => !/^\s*#/.test(line))
+    .join('\n')
+}
+
+const REPO = fileURLToPath(new URL('..', import.meta.url))
+const RENDER = join(REPO, 'build', 'render-preset.mjs')
+const INSTALLED = 'file:///opt/wheelchair-agent'
+const PROMPT = '# Appended role prompt\n\nMark $(pwd) stays literal {{not-a-variable}}.\n'
+
+function tempFile(contents) {
+  const dir = mkdtempSync(join(tmpdir(), 'wheelchair-agent-sys-prompt-'))
+  const file = join(dir, 'role.md')
+  writeFileSync(file, contents, 'utf8')
+  return { dir, file }
+}
+
+/** A stand-in registry with dsh's contract: unique name per scope, ordered join with a blank line. */
+function fakeSystemPrompt() {
+  const sections = new Map([
+    ['harness:identity', { name: 'harness:identity', order: -1000, text: 'native dsh prompt', interpolate: true }],
+  ])
+  return {
+    sections,
+    ctx: {
+      systemPrompt: {
+        getSectionOrder: name => ({ DEPLOYMENT_PERSONA_SUFFIX: 10200, HARNESS_IDENTITY: -1000 })[name] ?? 0,
+        section(options) {
+          if (sections.has(options.name)) {
+            throw new Error(`prompt section "${options.name}" is already registered in this scope`)
+          }
+          sections.set(options.name, options)
+          return () => sections.delete(options.name)
+        },
+      },
+    },
+    assemble() {
+      return [...sections.values()]
+        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+        .map(section => section.text)
+        .join('\n\n')
+    },
+  }
+}
+
+/* ------------------------------------------------------------- plugin: exact text, once */
+{
+  const { dir, file } = tempFile(PROMPT)
+  const registry = fakeSystemPrompt()
+  plugin.apply(registry.ctx, { promptFile: file })
+
+  const section = registry.sections.get(plugin.NAME)
+  assert.ok(section, 'the plugin did not register its section')
+  assert.equal(section.text, readFileSync(file, 'utf8'), 'the registered text differs from the file')
+  assert.equal(section.order, 10200, 'the appended prompt must come after the deployment suffix')
+  assert.equal(section.interpolate, false, 'literal {{...}} must not be interpolated')
+  assert.equal(section.complete, undefined, 'the appended prompt must not replace the native prompt')
+  const assembled = registry.assemble()
+  assert.ok(assembled.startsWith('native dsh prompt\n\n'), 'the native prompt must stay first')
+  assert.equal(assembled.split(PROMPT.trim()).length - 1, 1, 'the appended prompt appears more than once')
+  assert.throws(() => plugin.apply(registry.ctx, { promptFile: file }), /already registered in this scope/)
+  assert.equal(registry.assemble().split(PROMPT.trim()).length - 1, 1, 'a second apply duplicated the prompt')
+  rmSync(dir, { recursive: true, force: true })
+}
+
+/* ------------------------------------------------------------- plugin: loud failures */
+{
+  const { dir, file } = tempFile(PROMPT)
+  const cases = [
+    [join(dir, 'missing.md'), /does not exist.*rerun install\.sh/],
+    ['', /promptFile is empty/],
+    ['relative/prompt.md', /not an absolute path/],
+  ]
+  for (const [value, expected] of cases) {
+    assert.throws(() => plugin.loadPromptFile(value), expected, `expected a loud error for ${JSON.stringify(value)}`)
+  }
+  const empty = tempFile('   \n')
+  assert.throws(() => plugin.loadPromptFile(empty.file), /is empty/)
+  const noHeading = tempFile('plain prose without a heading\n')
+  assert.throws(() => plugin.loadPromptFile(noHeading.file), /does not start with a markdown "# " heading/)
+  assert.throws(() => plugin.loadPromptFile(dir), /is not a regular file/)
+  // The error names the path the operator has to repair, not just "missing".
+  assert.throws(() => plugin.loadPromptFile(file.replace('role.md', 'gone.md')), new RegExp('gone\\.md'))
+  rmSync(dir, { recursive: true, force: true })
+  rmSync(empty.dir, { recursive: true, force: true })
+  rmSync(noHeading.dir, { recursive: true, force: true })
+}
+
+/* ------------------------------------------------------------- subspv: project type picks the file */
+{
+  assert.equal(host.subspvPromptKind('tools/alpha'), 'proj-dev')
+  assert.equal(host.subspvPromptKind('research/beta'), 'research-task')
+  assert.throws(() => host.subspvPromptKind('docs/other'), /cannot choose a subspv system prompt.*tools\//)
+  assert.equal(
+    host.subspvSysPromptFile('tools/alpha', { presetDir: '/opt/wheelchair-agent' }),
+    '/opt/wheelchair-agent/sys-prompts/proj-dev-subspv-sys-prompts.md',
+  )
+  assert.equal(
+    host.subspvSysPromptFile('research/beta', { presetDir: '/opt/wheelchair-agent' }),
+    '/opt/wheelchair-agent/sys-prompts/research-task-subspv-sys-prompts.md',
+  )
+  assert.throws(() => host.subspvSysPromptFile('tools/alpha'), /needs the preset directory/)
+  assert.equal(host.SUBSPV_ENV.prompt, 'WHEELCHAIR_SUBSPV_SYS_PROMPT')
+  // The row lives in the shared profile, not the per-project overlay: a non-insert overlay row can only
+  // override an existing id. The overlay supplies the project-specific value through the environment.
+  const profile = withoutComments(readFileSync(join(root, 'preset/profiles/wca-subspv.patch.yml'), 'utf8'))
+  assert.match(profile, /- id: subspv-sys-prompt/)
+  assert.match(profile, /name: "wheelchair-agent\/sys-prompt"/)
+  assert.match(profile, /promptFile: !!js process\.env\.WHEELCHAIR_SUBSPV_SYS_PROMPT/)
+  assert.equal(profile.split('- id: subspv-sys-prompt').length - 1, 1)
+  const overlay = host.renderSubspvOverlay('tools/alpha', { port: 3111 })
+  assert.doesNotMatch(overlay, /- id: subspv-sys-prompt/, 'the overlay must not try to add the row')
+}
+
+/* ------------------------------------------------------------- render + install wiring */
+{
+  const out = mkdtempSync(join(tmpdir(), 'wheelchair-agent-sys-prompt-render-'))
+  const result = spawnSync(process.execPath, [
+    RENDER,
+    join(REPO, 'preset'),
+    `${INSTALLED}/src/spv/tools.js`,
+    `${INSTALLED}/src/spv/cron-plugin.js`,
+    out,
+    `${INSTALLED}/src/spv/restart-command.js`,
+  ], { cwd: REPO, encoding: 'utf8' })
+  assert.equal(result.status, 0, `render-preset failed:\n${result.stderr}`)
+  const preset = readFileSync(join(out, 'agent.cordis.yml'), 'utf8')
+  const patch = readFileSync(join(out, 'preset-default.patch.yml'), 'utf8')
+  assert.ok(!preset.includes('@SPV_SYS_PROMPT_PLUGIN@'), 'the preset still contains the sys-prompt placeholder')
+  assert.ok(preset.includes(`${INSTALLED}/src/spv/sys-prompt.js`), 'the preset does not load the installed plugin')
+  assert.equal(preset.split('- id: spv-sys-prompt').length - 1, 1, 'the preset mounts the prompt row more than once')
+  assert.ok(patch.includes(`${INSTALLED}/src/spv/sys-prompt.js`), 'the generated patch lost the prompt plugin')
+  rmSync(out, { recursive: true, force: true })
+
+  const install = readFileSync(join(REPO, 'install.sh'), 'utf8')
+  assert.ok(install.includes('sys-prompts/spv-sys-prompts.md'), 'install.sh does not whitelist the spv prompt file')
+  assert.ok(install.includes('spv/sys-prompt.js'), 'install.sh does not install src/spv/sys-prompt.js')
+  assert.ok(
+    install.includes('for file in spv-sys-prompts.md proj-dev-subspv-sys-prompts.md research-task-subspv-sys-prompts.md'),
+    'install.sh does not copy the subspv prompts',
+  )
+}
+
+/* --------------------------------- installed layout: copied plugin + copied file, fake session */
+{
+  const home = mkdtempSync(join(tmpdir(), 'wheelchair-agent-sys-prompt-installed-'))
+  const preset = join(home, '.agent-presets', 'spv')
+  mkdirSync(join(preset, 'src', 'spv'), { recursive: true })
+  mkdirSync(join(preset, 'sys-prompts'), { recursive: true })
+  const rendered = spawnSync(process.execPath, [
+    RENDER,
+    join(REPO, 'preset'),
+    `file://${preset}/src/spv/tools.js`,
+    `file://${preset}/src/spv/cron-plugin.js`,
+    preset,
+    `file://${preset}/src/spv/restart-command.js`,
+  ], { cwd: REPO, encoding: 'utf8' })
+  assert.equal(rendered.status, 0, `render-preset failed for the installed layout:\n${rendered.stderr}`)
+  // install.sh copies exactly these two files next to the rendered preset.
+  copyFileSync(join(REPO, 'src/spv/sys-prompt.js'), join(preset, 'src/spv/sys-prompt.js'))
+  copyFileSync(join(REPO, 'docs/sys_prompts/spv-sys-prompts.md'), join(preset, 'sys-prompts/spv-sys-prompts.md'))
+  const installed = await import(pathToFileURL(join(preset, 'src/spv/sys-prompt.js')).href)
+  const registry = fakeSystemPrompt()
+  const promptFile = join(preset, 'sys-prompts/spv-sys-prompts.md')
+  installed.apply(registry.ctx, { promptFile })
+  const text = readFileSync(promptFile, 'utf8')
+  assert.equal(registry.assemble(), `native dsh prompt\n\n${text}`, 'the installed prompt is not appended exactly once')
+  assert.ok(
+    readFileSync(join(preset, 'agent.cordis.yml'), 'utf8').includes(`file://${preset}/src/spv/sys-prompt.js`),
+    'the installed preset does not point at the installed sys-prompt plugin',
+  )
+  rmSync(home, { recursive: true, force: true })
+}
+
+process.stdout.write('sys-prompt: all assertions passed\n')

@@ -673,10 +673,11 @@ async function fakeManager(box) {
     '#!/bin/sh',
     `printf '%s\\n' "$*" >> ${JSON.stringify(log)}`,
     // `>` per call: testStartRecordsItsPort starts the manager three times and only the last call's
-    // environment matters. The three names are `host.SUBSPV_ENV`'s contract.
+    // environment matters. Four names are `host.SUBSPV_ENV`'s contract.
     `printf '%s\\n' "WHEELCHAIR_SUBSPV_PROJECT=\${WHEELCHAIR_SUBSPV_PROJECT-}" > ${JSON.stringify(envLog)}`,
     `printf '%s\\n' "WHEELCHAIR_SUBSPV_STATE_DIR=\${WHEELCHAIR_SUBSPV_STATE_DIR-}" >> ${JSON.stringify(envLog)}`,
     `printf '%s\\n' "WHEELCHAIR_SUBSPV_PORT=\${WHEELCHAIR_SUBSPV_PORT-}" >> ${JSON.stringify(envLog)}`,
+    `printf '%s\\n' "WHEELCHAIR_SUBSPV_SYS_PROMPT=\${WHEELCHAIR_SUBSPV_SYS_PROMPT-}" >> ${JSON.stringify(envLog)}`,
     'exit 0',
   ].join('\n')
   await writeFile(join(bin, 'python3'), `${script}\n`, { mode: 0o755 })

@@ -46,6 +46,11 @@ fi
 if [ "${WHEELCHAIR_AGENT_SUPERVISED:-}" = "1" ]; then
   DSH_TUI_PRESET=spv
   export DSH_TUI_PRESET
+  # The appended system prompt is installed next to the plugin that reads it (see install.sh render_into).
+  # The CLI sets the same variable for the web host; exporting it here covers a supervised TUI session that
+  # does not pass through that branch.
+  WHEELCHAIR_SPV_SYS_PROMPT="$SPV_PRESET_HOME/sys-prompts/spv-sys-prompts.md"
+  export WHEELCHAIR_SPV_SYS_PROMPT
   DSH_HOME_DIR=${DSH_HOME:-$HOME/.dsh}
   if [ -d "$DSH_HOME_DIR/profiles/wca-spv-tui" ]; then
     DSH_TUI_PROFILE=wca-spv-tui

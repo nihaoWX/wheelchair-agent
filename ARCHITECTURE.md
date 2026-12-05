@@ -42,6 +42,7 @@
 | 交付目标：仓库随项目走、受管 `AGENTS.md` 的六条约束 | `ARCHITECTURE/preset.md` |
 | 一仓一部署：注册表、派单路由、安装/服务/收件箱的分阶段改造 | `ARCHITECTURE/deployments.md` |
 | 三份自建 dsh profile（`wca`/`wca-spv-tui`/`wca-spv-web`）：模板与渲染、迁移、`spv.surface`、活体判定契约 | `ARCHITECTURE/profiles.md` |
+| 系统提示词怎么追加（dsh `systemPrompt.section`、追加/替换、只注入一次、spv/subspv 选文件） | `ARCHITECTURE/sys-prompts.md` |
 | spv 项目（spv 根 → orchestrator 项目的绑定）、四条校验、面板「项目」段 | `ARCHITECTURE/spv-projects.md` |
 | Rust 核心：边界、JSON 契约、为什么不是 `.node`、分发待办 | `ARCHITECTURE/core.md` |
 | 已定型的结论（每条附证据，**勿重新推导**；索引 + 主题分册） | `ARCHITECTURE/decisions.md` → `ARCHITECTURE/decisions/<主题>.md` |

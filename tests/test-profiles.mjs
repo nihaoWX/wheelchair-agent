@@ -579,7 +579,7 @@ function testSpvWebSurface() {
     )
     const sourceNames = pluginNames(readFileSync(join(ROOT, 'preset', 'agent.cordis.yml'), 'utf8'))
     const mirroredNames = pluginNames(readFileSync(join(TEMPLATE_DIR, 'wca-spv-web.patch.yml'), 'utf8'))
-    for (const id of ['spv-tools', 'spv-cron', 'restart-command']) {
+    for (const id of ['spv-sys-prompt', 'spv-tools', 'spv-cron', 'restart-command']) {
       check(
         `the browser SPV patch mirrors ${id} verbatim`,
         sourceNames[id] !== undefined && sourceNames[id] === mirroredNames[id],
@@ -608,7 +608,7 @@ function pluginNames(text) {
   const names = {}
   const lines = text.split('\n')
   for (let i = 0; i < lines.length; i += 1) {
-    const found = /^\s*- id:\s*(spv-tools|spv-cron|restart-command)\s*$/.exec(lines[i])
+    const found = /^\s*- id:\s*(spv-sys-prompt|spv-tools|spv-cron|restart-command)\s*$/.exec(lines[i])
     if (found === null) continue
     const next = lines.slice(i + 1).find(line => /^\s*name:/.test(line))
     names[found[1]] = next === undefined ? null : next.replace(/^\s*name:\s*/, '').trim()

@@ -241,6 +241,8 @@ function renderPatch(text, { stateDir, port }) {
     .replaceAll('@SPV_PLUGIN@', () => pluginUrl('src', 'spv', 'tools.js'))
     .replaceAll('@SPV_CRON_PLUGIN@', () => pluginUrl('src', 'spv', 'cron-plugin.js'))
     .replaceAll('@SPV_RESTART_COMMAND@', () => pluginUrl('src', 'spv', 'restart-command.js'))
+    // The appended system prompt plugin (spv preset and the wca-spv-web whole-process profile).
+    .replaceAll('@SPV_SYS_PROMPT_PLUGIN@', () => pluginUrl('src', 'spv', 'sys-prompt.js'))
 }
 
 /**

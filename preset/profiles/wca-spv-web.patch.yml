@@ -69,6 +69,10 @@
 # dsh-superagent and never watches a deployment queue, so `wheelchair-spv` (the local Source) is
 # deliberately absent here.
 - insert:
+    - id: spv-sys-prompt
+      name: '@SPV_SYS_PROMPT_PLUGIN@'
+      config:
+        promptFile: !!js process.env.WHEELCHAIR_SPV_SYS_PROMPT
     - id: spv-tools
       name: '@SPV_PLUGIN@'
     - id: spv-cron

@@ -61,6 +61,15 @@
 
 # ── spv 工具 ─────────────────────────────────────────────────────────────────
 
+# 追加系统提示词：`INSTRUCTIONS/4_agent.md` 要求 spv 的系统提示词是 dsh 原生提示词 + `spv-sys-prompts.md`。
+# 插件把安装目录里的文件注册成一条 systemPrompt 段落（追加，不替换、不冒充用户消息），只注册一次。
+# `WHEELCHAIR_SPV_SYS_PROMPT` 由安装器渲染进启动器、并由 `wheelchair-agent spv` 导出；文件缺失/为空时
+# 插件在会话启动阶段直接报错并点名路径，绝不静默跳过。
+- id: spv-sys-prompt
+  name: '@SPV_SYS_PROMPT_PLUGIN@'
+  config:
+    promptFile: !!js process.env.WHEELCHAIR_SPV_SYS_PROMPT
+
 # 我们自己实现的自定义工具（派活 / 查看队列 / 信箱），外加把 worker 回信推进本会话的后台注入器。不提供 service，
 # 只往 tools 注册表注册，因此不需要 realm。它不 import superagent 的任何代码，只按文件队列约定通信。
 - id: spv-tools

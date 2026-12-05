@@ -70,8 +70,8 @@
     "reason": "explicit facade and the profiles CLI entry"
   },
   "src/spv/profiles/render.js": {
-    "lines": 295,
-    "exports": 35,
+    "lines": 296,
+    "exports": 34,
     "reason": "profile templates, rendering and the path/URL resolution they need"
   },
   "src/spv/restart-ux.js": {
@@ -103,5 +103,10 @@
     "lines": 195,
     "exports": 13,
     "reason": "SPV host plugin entry: source registration and lifecycle wiring"
+  },
+  "src/spv/subspv-host.js": {
+    "lines": 190,
+    "exports": 14,
+    "reason": "per-project subspv host: paths, port, overlay and the role-prompt choice the overlay carries"
   }
 }
