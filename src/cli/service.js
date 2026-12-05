@@ -127,14 +127,18 @@ async function panelArgs(action, { port } = {}) {
   })
 }
 
-/** 同步运行 service manager，保留它的输出与退出码（不 execve：跑完还要打提示）。 */
-function runServiceManager(args) {
+/**
+ * 同步运行 service manager，保留它的输出与退出码（不 execve：跑完还要打提示）。
+ * `env` 会被原样传给 manager：subspv 的 overlay 用 `!!js process.env.<NAME>` 读项目与账本目录，
+ * 而 Python 那层只会把**自己环境里已有**的变量导进 tmux，所以这些值必须从这里就开始传下去。
+ */
+function runServiceManager(args, { env = process.env } = {}) {
   if (!existsSync(SERVICE)) {
     process.stderr.write(`wheelchair-agent: the service manager is missing at ${SERVICE}\n`)
     process.stderr.write('fix: run "bash install.sh" from the wheelchair-agent checkout\n')
     return 1
   }
-  const child = spawnSync('python3', [SERVICE, ...args], { stdio: 'inherit' })
+  const child = spawnSync('python3', [SERVICE, ...args], { stdio: 'inherit', env })
   if (child.error) {
     process.stderr.write(`wheelchair-agent: cannot run the service manager: ${child.error.message}\n`)
     return 1

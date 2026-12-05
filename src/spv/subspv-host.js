@@ -29,7 +29,14 @@ import { deploymentSlug, listDeployments } from '../shared/deployments.js'
 export const SUBSPV_PROFILE_ID = 'wca-subspv'
 /** tmux session prefix; the full name is `wca-subspv-<slug>`. */
 export const SUBSPV_SESSION_PREFIX = 'wca-subspv'
-/** Names of the three values the per-project overlay reads from the host environment. */
+/**
+ * Names of the three values the per-project overlay reads from the host environment.
+ *
+ * `stateDir` is the deployment's SPV state dir (`entry.stateDir`), i.e. the PARENT of the
+ * `<stateDir>/subspv` ledger/queue: the overlay's consumer/tools join `subspv` onto it and
+ * `subspv-watch` appends `subspv`; dispatch writes the queue from the same entry. Do not pass
+ * `subspvPaths().subspvRoot` (the ledger root) here, or every reader appends a second `subspv`.
+ */
 export const SUBSPV_ENV = Object.freeze({
   project: 'WHEELCHAIR_SUBSPV_PROJECT',
   stateDir: 'WHEELCHAIR_SUBSPV_STATE_DIR',
