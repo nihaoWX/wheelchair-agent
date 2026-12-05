@@ -3,7 +3,7 @@
  *
  * 这段文字是 subspv 醒来后能看到的全部上下文：它会新开会话/复用旧会话，手里只有我们喂进去的这段
  * 提示词。所以任务目标、验收、thread/project 必须全部写进去，并且明确要求它干完用
- * `subspv_message_spv` 发一次 `report`——宿主靠这条 report 判断这单有没有回话。
+ * `message_spv` 发一次 `report`——宿主靠这条 report 判断这单有没有回话。
  *
  * 纯函数、零 I/O：测试可以直接断言文本内容，宿主只负责把返回值交给 `ask()`。
  */
@@ -12,7 +12,7 @@ export const DEFAULT_TASK_TIMEOUT_MS = 24 * 60 * 60 * 1000
 
 /** 给 subspv 的 report 要求：一次任务恰好一条，结论 + 证据 + 未完成的部分。 */
 export const REPORT_RULE =
-  '干完必须用 `subspv_message_spv` 发一条 `report`（kind="report"、taskId 填上面的任务 id）：' +
+  '干完必须用 `message_spv` 发一条 `report`（kind="report"、taskId 填上面的任务 id）：' +
   '写清做了什么、怎么验的、还有什么没做。一次任务只发一条 report，不要多发。'
 
 /** 只有在 claiming 之后、且任务确实是被"重喂"时才用这句，避免 subspv 以为自己接了个新任务。 */
@@ -48,7 +48,7 @@ export function renderTaskPrompt(task, { reopen = false } = {}) {
   parts.push('', '## 结束时要做的')
   parts.push(`- ${REPORT_RULE}`)
   parts.push(`- 这单的时限是 ${Math.round(timeoutMs / 60000)} 分钟；遇到必须先问 spv 的问题，用 kind="question" 发，` +
-    '超时（1 小时）没回复就自己决策，并用 `subspv_notify` 把决定记下来。')
+    '超时（1 小时）没回复就自己决策，并用 `wca_box_add` 把决定记下来。')
   parts.push('- 不要把这单再交回队列：干完就是干完，剩下的用 report 说清楚。')
   return parts.join('\n')
 }
@@ -65,13 +65,13 @@ export function renderQuestionPrompt(question, { now = new Date().toISOString() 
     '',
     '按规矩现在由你自己决策：',
     '- 选一个最合理的方案继续做，不要卡在这条问题上。',
-    `- 决策和理由用 \`subspv_notify\` 记下来（thread 用原问题的 thread）。`,
-    `- 如果这单还没结束，仍然要在最后用 \`subspv_message_spv\` 发一条 \`report\`（taskId 用原任务 id）。`,
+    `- 决策和理由用 \`wca_box_add\` 记下来（thread 用原问题的 thread）。`,
+    `- 如果这单还没结束，仍然要在最后用 \`message_spv\` 发一条 \`report\`（taskId 用原任务 id）。`,
     `- 检查时间是 ${now}。`,
   ].join('\n')
 }
 
-/** 任务结束时如果没等到 report，给 SPV 留痕的措辞（宿主用它调 `subspv_notify`）。 */
+/** 任务结束时如果没等到 report，给 SPV 留痕的措辞（宿主用它调 `wca_box_add`）。 */
 export function renderMissingReportNotice(task) {
   if (task === null || typeof task !== 'object') throw new Error('renderMissingReportNotice needs a task')
   const id = String(task.id ?? '').trim()

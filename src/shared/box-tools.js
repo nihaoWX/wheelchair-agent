@@ -1,14 +1,18 @@
 /**
- * The two mailbox tools `wca_box` and `wca_box_resolve`, shared by the spv and subspv tool tables.
+ * The three mailbox tools — `wca_box_list`, `wca_box_add`, `wca_box_resolve` — shared by the spv
+ * and subspv tool tables.
  *
  * Both actors use one mailbox (`<data root>/wca-box/box.jsonl`), so the definitions live in one
  * module rather than once per tool file. Each factory takes the function that resolves the data
  * root, which the two sides resolve differently, and returns plain dsh tool objects: no import of
  * `@deepseek-ai/dsh-tools`, exactly like `src/spv/tools.js` and `src/subspv/tools.js`.
  *
- * `wca_box` always puts `remind` first: the first call after a new unresolved anomaly reports it and
- * advances the cursor, the next call does not repeat it. That reminder is the whole point of the
- * mailbox — a subspv that never looks, or an spv between tickets, still sees the anomaly once.
+ * The old single tool both read and wrote; that made an accidental `add` possible while a model
+ * was only trying to look. Reading (`wca_box_list`) and writing (`wca_box_add`) are separate
+ * definitions now, and `wca_box_list` always puts `remind` first: the first call after a new
+ * unresolved anomaly reports it and advances the cursor, the next call does not repeat it. That
+ * reminder is the whole point of the mailbox — a subspv that never looks, or an spv between
+ * tickets, still sees the anomaly once.
  */
 import {
   addEntry,
@@ -31,21 +35,22 @@ function describeEntries(entries, empty) {
 }
 
 /**
- * `wca_box`: the reminder plus one query. Exactly one of id/query/list is the query; no query at all
- * lists the open entries, so a bare call is "what is unresolved, and is there anything new for me".
+ * `wca_box_list`: the reminder plus one read-only query. Exactly one of id/query/list is the
+ * query; no query at all lists the open entries, so a bare call is "what is unresolved, and is
+ * there anything new for me". It cannot create an entry: use `wca_box_add` for that.
  */
-export function boxTool({ boxRoot }) {
+export function boxListTool({ boxRoot }) {
   return {
-    name: 'wca_box',
+    name: 'wca_box_list',
     description:
-      'The wheelchair-agent mailbox shared by spv and subspv: open items and runtime anomaly records. ' +
-      'Every call first returns the reminder for unresolved anomalies recorded since this mailbox was last ' +
-      'looked at (it starts with `<wca_box_anomalies unresolved=N>` and lists each one once; the cursor moves, ' +
-      'so a second call does not repeat them), then the query you asked for. Call it with no arguments to see ' +
-      'what is unresolved and whether anything new landed; pass id to read one entry, query for a ' +
-      'case-insensitive substring of title/detail, or list:true for the whole open list. Record a new anomaly ' +
-      'with kind "anomaly" and a one-line title; the detail field is free text and is truncated past 1 KB. ' +
-      'Use wca_box_resolve to close an entry; do not try to edit the mailbox files.',
+      'Read the wheelchair-agent mailbox shared by spv and subspv: the open items and the runtime anomaly ' +
+      'records. Every call first returns the reminder for unresolved anomalies recorded since this mailbox was ' +
+      'last looked at (it starts with `<wca_box_anomalies unresolved=N>` and lists each one once; the cursor ' +
+      'moves, so a second call does not repeat them), then the query you asked for. Call it with no arguments ' +
+      'to see what is unresolved and whether anything new landed; pass id to read one entry, query for a ' +
+      'case-insensitive substring of title/detail, or list:true for the whole open list. This tool never writes: ' +
+      'record an entry with wca_box_add and close one with wca_box_resolve. Do not try to edit the mailbox files ' +
+      'directly.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -57,22 +62,6 @@ export function boxTool({ boxRoot }) {
         status: { type: 'string', enum: STATE_ENUM, description: 'open (default), resolved, or all.' },
         project: { type: 'string', description: 'Only entries recorded for this project (list form).' },
         limit: { type: 'integer', description: 'At most this many entries (1-200; the core caps it).' },
-        add: {
-          type: 'object',
-          additionalProperties: false,
-          required: ['kind', 'title'],
-          description: 'Record a new entry. The first batch has no automatic ingestion, so this is how a new anomaly enters.',
-          properties: {
-            kind: { type: 'string', description: 'Open string; "anomaly" is the first convention.' },
-            title: { type: 'string', description: 'One line the reminder shows verbatim.' },
-            detail: { type: 'string', description: 'Free text, truncated past 1 KB.' },
-            project: { type: 'string' },
-            thread: { type: 'string' },
-            ticket: { type: 'string' },
-            assignment: { type: 'string' },
-            source: { type: 'string' },
-          },
-        },
       },
     },
     output: {
@@ -94,10 +83,6 @@ export function boxTool({ boxRoot }) {
       const report = await remind(root)
       const header = reminderText(report)
       if (header !== '') parts.push(header)
-      if (args.add !== undefined) {
-        const entry = await addEntry(root, { ...args.add, source: args.add.source ?? 'wca_box' })
-        parts.push(`added ${entry.id} [${entry.kind}] ${entry.title}`)
-      }
       if (args.id !== undefined) {
         const entry = await getEntry(root, String(args.id))
         const body = entry.detail === undefined ? '' : `\n${entry.detail}`
@@ -132,6 +117,59 @@ export function boxTool({ boxRoot }) {
   }
 }
 
+/**
+ * `wca_box_add`: append exactly one entry. It does not read back the box or move the reminder
+ * cursor; the next `wca_box_list` reports the entry once if it is an unresolved anomaly.
+ */
+export function boxAddTool({ boxRoot }) {
+  return {
+    name: 'wca_box_add',
+    description:
+      'Append one entry to the wheelchair-agent mailbox shared by spv and subspv. Use it for a to-do, a ' +
+      'runtime anomaly, or the decision taken after a subspv question expires; the reminder in ' +
+      '`wca_box_list` reports each unresolved anomaly once. One call writes exactly one entry; it does not ' +
+      'list, search, or resolve anything. Keep the title to one line, put the reproduction or rationale in ' +
+      'detail, and close the entry later with wca_box_resolve.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['kind', 'title'],
+      properties: {
+        kind: { type: 'string', description: 'Open string; "anomaly" is the first convention, "todo" is common.' },
+        title: { type: 'string', description: 'One line the reminder shows verbatim.' },
+        detail: { type: 'string', description: 'Free text, truncated past 1 KB.' },
+        project: { type: 'string' },
+        thread: { type: 'string' },
+        ticket: { type: 'string' },
+        assignment: { type: 'string' },
+        source: { type: 'string' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id', 'text', 'status'],
+        properties: {
+          id: { type: 'string' },
+          text: { type: 'string', description: 'The entry id, kind, title and its initial status.' },
+          status: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args = {}) {
+      const root = boxRoot()
+      const entry = await addEntry(root, { ...args, source: args.source ?? 'wca_box_add' })
+      return {
+        id: entry.id,
+        text: `added ${entry.id} [${entry.kind}] ${entry.status}  ${entry.title}`,
+        status: entry.status,
+      }
+    },
+  }
+}
+
 /** `wca_box_resolve`: close (or reopen) one entry. Idempotent, so a repeated call is not an error. */
 export function boxResolveTool({ boxRoot }) {
   return {
@@ -139,15 +177,16 @@ export function boxResolveTool({ boxRoot }) {
     description:
       'Close an entry in the wheelchair-agent mailbox (or reopen it with reopen:true). Marking an ' +
       'already-resolved entry resolved again is not an error and changes nothing. The anomaly reminder counts ' +
-      'only unresolved entries, so the next `wca_box` call stops reporting this one. The cursor remembers ids ' +
-      'already reported, so reopening an entry that was already reported does not report it again; reopening ' +
-      'one that was resolved before its first report does. Pass note to record why.',
+      'only unresolved entries, so the next `wca_box_list` call stops reporting this one. The cursor remembers ' +
+      'ids already reported, so reopening an entry that was already reported does not report it again; reopening ' +
+      'one that was resolved before its first report does. Pass note to record why. Use wca_box_list to find the ' +
+      'id first.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['id'],
       properties: {
-        id: { type: 'string', description: 'The entry id from wca_box or the CLI.' },
+        id: { type: 'string', description: 'The entry id from wca_box_list or the CLI.' },
         by: { type: 'string', description: 'Who resolves it, e.g. "spv" or "subspv:<project>".' },
         note: { type: 'string', description: 'Why; stored on the entry as the resolution text.' },
         reopen: { type: 'boolean', description: 'Reopen instead of resolve.' },

@@ -10,7 +10,7 @@ superagent 的原设计就是「一份部署 = 一个仓库」——`deployment.
 |---|---|---|
 | 一份部署 | 一个 dsh profile + 一个 stateDir + 一个面板端口 + 一个 orchestrator 主会话 + 一份收件箱 watcher + 一份 wheelchair-agent 安装（preset / webui / core） | `~/.dsh/profiles/<profile>`、`<stateDir>` |
 | 部署的身份 | 一个项目名 `tools/<name>` 或 `research/<name>`，**一个项目一份部署** | 注册表 `~/.wheelchair-agent/deployments.json` |
-| spv | 普通 dsh 会话 + spv 工具（`spv_dispatch` / `spv_status` / `spv_notify`），cwd = 管理所有仓库的顶层目录 | `~/bioagentforge`（可配 `SPV_PROJECTS_ROOT`），**不是部署** |
+| spv | 普通 dsh 会话 + spv 工具（`dispatch_worker` / `dispatch_subspv` / `message_subspv` / `queue_wca_status` / `wca_box_list` / `wca_box_add` / `wca_box_resolve`），cwd = 管理所有仓库的顶层目录 | `~/bioagentforge`（可配 `SPV_PROJECTS_ROOT`），**不是部署** |
 
 由此退休两件旧设计：
 
@@ -27,11 +27,11 @@ superagent 的原设计就是「一份部署 = 一个仓库」——`deployment.
   `{ "version": 1, "deployments": [{ "project", "profile", "stateDir", "queueDir", "port", "installedSha" }] }`。
 - 队列**归部署自己**：`<queueDir>/<pending|done|outbox>`（默认 `<stateDir>/spv`，与 `src/superagent/spv.js`
   的 `queueDir` 配置一致）。每份部署的 spv Source 只读自己的队列——这一点不需要改，改的是**往哪写**。
-- `spv_dispatch` 与 `wheelchair-agent dispatch` 先查注册表拿 `project → deployment`，再写那份部署的
+- `dispatch_worker` 与 `wheelchair-agent dispatch` 先查注册表拿 `project → deployment`，再写那份部署的
   `<queueDir>/pending/`。找不到该项目的部署 → **报错并给出下一步**（`wheelchair-agent deployment add <project>`），
   **不自动创建**：创建部署要 profile、端口、systemd 单元，属于显式动作。
 - **结果回收与观测**：注入器监听**所有**已注册部署的 `outbox/`，按「队列根 + 队列文件名 + thread」去重，
-  各根的游标互不覆盖；`spv_status` 按部署分组打印队列深度，`--project` 只看一个。
+  各根的游标互不覆盖；`queue_wca_status` 按部署分组打印队列深度，`--project` 只看一个。
   显式 `queueDir` 设置或 `$SPV_QUEUE_DIR` 一旦给出，就只有一个根，不再聚合——显式设置永远赢。
 - 注册表是**唯一**来源（`#48` 起）：没有注册表、或本实例认不出自己读的是哪份部署的队列，一律**报错并给下一步**
   （`cannot tell which deployment this process belongs to …` / `no deployment for project "…"`），不再退回
@@ -75,9 +75,9 @@ superagent 的原设计就是「一份部署 = 一个仓库」——`deployment.
   由 `setupProblemText()` 归一化成一句话，`projects-view.js` 与 `deployment-setup.js` 共用；读不到/空对象/缺
   `code` 一律 fail open（旧式队列、测试假实例都不能被误拒）。启动/暂停/失败三种情形都**不**留下任务文件。
 - **"实例活着"不等于"会接单"**（`#64`）：候选条件还有两项**每部署独立**的设置，缺了就静默坏掉——
-  `policy.sources.spv.allowed` 为空 ⇒ 队列文件被消费后以 `not_a_member` 被 ignore（`spv_dispatch` 却报成功，
+  `policy.sources.spv.allowed` 为空 ⇒ 队列文件被消费后以 `not_a_member` 被 ignore（`dispatch_worker` 却报成功，
   工单表 0 行）；`executor.prepare` 为空 ⇒ 工单在空目录里开跑，不 clone、不建分支。由
-  `src/spv/deployment-policy.js` 补：`deployment setup` 成功时补齐并打 note、`spv_dispatch`/`dispatch` 在写
+  `src/spv/deployment-policy.js` 补：`deployment setup` 成功时补齐并打 note、`dispatch_worker`/`dispatch` 在写
   `pending/<id>.json` **之前**补齐（补不上就报错、一个字节都不写）、`install.sh --check` 用 `audit` 只读巡检。
   **派单侧两项都补是 `#71` 才补齐的**：`#64` 只接了 `ensureAllowed()`，于是"注册 → 直接派单"这条最短路径上
   `allowed` 会被补、`prepare` 不会（真机上 3083/3085 就是这么躺在"能接单但不 clone"的状态里的）。
@@ -94,7 +94,7 @@ superagent 的原设计就是「一份部署 = 一个仓库」——`deployment.
   另外 spv 根不能再是某份 worker checkout 的**子目录**（`normalizeEntry()` 用 `inside()` 判，不只是相等）。
 
 - `wheelchair-agent spv` **不启动任何后端**（`#59`）：任务进的是各部署自己的队列文件，读它的是那份部署自己的实例，
-  所以派单路径（`spv_dispatch` / `dispatch`）先确保目标部署在跑、**成功之后**才写队列文件。没被用到的部署就一直不跑，
+  所以派单路径（`dispatch_worker` / `dispatch`）先确保目标部署在跑、**成功之后**才写队列文件。没被用到的部署就一直不跑，
   它的收件箱轮询也随之不发生——这是有意的（"没用到就不启动"）；PR 合并由 spv/subspv 审核后手动执行。
 - `wheelchair-agent spv` 仍只有一个（spv 不是部署），它的目标由 cwd 落在
   `<projectsRoot>/<project>` 推断，推不出就报错列清单，**不再有 `--project`**（`#50` 删掉：项目没有自己的 spv）。
@@ -135,7 +135,7 @@ superagent 的原设计就是「一份部署 = 一个仓库」——`deployment.
 
 | 阶段 | 交付 | 验收 |
 |---|---|---|
-| 1（已完成，`#42`/`#43`） | 注册表 + `deployment add|list|remove|migrate` + `dispatch`/`spv_dispatch` 走注册表 + 注入器/`spv_status` 聚合所有注册部署 + 安装契约记 project | 两份注册表条目下 `dispatch` 各写各的队列、两边的回信都回到同一个 spv 会话且不重复；没有条目时报错文案指明下一步；`npm test` 全绿（"注册表缺失时行为逐字不变"这半条在 `#48` 后被翻转成"给出指路错误"） |
+| 1（已完成，`#42`/`#43`） | 注册表 + `deployment add|list|remove|migrate` + `dispatch`/`dispatch_worker` 走注册表 + 注入器/`queue_wca_status` 聚合所有注册部署 + 安装契约记 project | 两份注册表条目下 `dispatch` 各写各的队列、两边的回信都回到同一个 spv 会话且不重复；没有条目时报错文案指明下一步；`npm test` 全绿（"注册表缺失时行为逐字不变"这半条在 `#48` 后被翻转成"给出指路错误"） |
 | 2（已完成：`#44` 实例 overlay + `#45` 重启/状态作用域 + `#48` 去单部署 + `#59` 按 checkout 定位） | 每部署实例 overlay（`<data root>/deployments/<slug>.yml`：端口 + stateDir + queueDir）+ `service … [--all]`（目标由 cwd 决定，按注册表找实例、端口、会话、日志）+ `install.sh --project` 按项目分配 stateDir/端口 | 两个部署同时运行、各自面板可达、互不干扰；`/restart-wheelchair-agent` 仍能 resume 原会话；认不出部署的 `service` 报错指路，绝不猜基服务 |
 | 3（已完成，`#46`） | watcher 按项目归属 + `kind: review` 路由 | 任一面板审一封属于别的部署的信，注入落到正确部署的工单 |
 
@@ -176,7 +176,7 @@ superagent 的原设计就是「一份部署 = 一个仓库」——`deployment.
 - 归属由 `src/spv/ownership.js` 回答两个问题，**不新增注册表字段**：
   - *本实例是谁*：注册表里 `queueDir` 等于本进程 `resolveRoot()` 读到的那条。对不上（注册表不存在、
     条目被删、`$SPV_QUEUE_DIR` 覆盖）→ `{entry: null, reason}`；`#48` 之后 watcher 遇到这种状态**什么都不轮询**，
-    只打一行 `ownership: <reason>; polling nothing until this instance can be identified`，`spv_status` 把它当问题显示
+    只打一行 `ownership: <reason>; polling nothing until this instance can be identified`，`queue_wca_status` 把它当问题显示
     ——猜一份部署会让两份部署抢同一个 PR。
   - *repo 属于哪个项目*：先读 `<projectsRoot>/<project>` 的 `git config --get remote.origin.url` 反查
     （`githubRemote()` 解析 https/ssh），读不到时退到「repo 名 == 项目叶子名」，报告里标明是兜底。

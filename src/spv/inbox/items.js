@@ -137,7 +137,7 @@ async function writeItem(root, item) {
 /**
  * 写入一封 SPV 决策信（`kind: "spv_message"`），返回落盘的 item。
  *
- * 这是 `wheelchair-agent inbox add` 与 `spv_notify` 工具共用的唯一代码路径。id 由 thread、UTC 秒级时间戳
+ * 这是 `wheelchair-agent inbox add` 的唯一代码路径。id 由 thread、UTC 秒级时间戳
  * 与 4 个随机字符组成：同一秒内写两封也不会撞名，且仍满足 `ID_PATTERN`（id 同时是文件名）。
  *
  * 标题与正文先全部校验，然后才写文件；`thread` 复用队列线程的校验规则（缺省 `main`），因为 `issue` 的

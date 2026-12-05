@@ -1,17 +1,18 @@
 /**
- * `/subspv-tools` — the three `subspv_*` tools, mounted in the SUBSPV host process.
+ * `/subspv-tools` — the subspv host's tools, mounted in the SUBSPV process.
  *
  * Batch 2 shipped them as plain objects (`src/subspv/tools.js`) so the queue tests could call them
  * without a dsh context. Without a plugin row they exist only in that library: the first real
  * end-to-end run proved it — the subspv session woke, did the work, and then spent its turns
- * searching the filesystem for `subspv_message_spv` because the tool was never in its tool table.
+ * searching the filesystem for `message_spv` because the tool was never in its tool table.
  *
  * The queue root is the same directory `subspv-consumer` reads: `<stateDir>/subspv`. Both values come
  * from the process environment the host was started with (`wheelchair-agent subspv start` exports
- * them), so one profile serves every project.
+ * them), so one profile serves every project. The project is needed by `dispatch_worker`: it selects
+ * the deployment queue the worker is dispatched into.
  *
- * These are tools, not commands: the model decides when to report or ask, exactly like `spv_*` in the
- * SPV host. The inbox is resolved inside the host, which is why the queue root alone is not enough.
+ * These are tools, not commands: the model decides when to report or ask, exactly like the SPV host's
+ * tools. The mailbox is resolved inside the host, which is why the queue root alone is not enough.
  */
 import { join } from 'node:path'
 
@@ -20,15 +21,19 @@ import { defineSubspvTools } from '../subspv/tools.js'
 /**
  * dsh's tool registry requires an `output` descriptor with a `render` function on every tool
  * (`tool "x" must declare output { schema, render }`). Batch 2's objects predate that rule, so the
- * plugin adds the descriptors here instead of teaching the pure library about dsh's presentation model.
+ * plugin adds the descriptors here instead of teaching the pure library about dsh's presentation
+ * model. Tools that already carry their own descriptor (the shared mailbox factories) keep it.
  */
 function withOutput(tool) {
-  return { ...tool, output: OUTPUTS[tool.name] }
+  if (tool.output !== undefined) return tool
+  const output = OUTPUTS[tool.name]
+  if (output === undefined) throw new Error(`subspv-tools has no output descriptor for ${tool.name}`)
+  return { ...tool, output }
 }
 
 /** One text line per tool: the model reads it, dsh shows it in the tool result. */
 const OUTPUTS = {
-  subspv_message_spv: {
+  message_spv: {
     schema: {
       type: 'object',
       additionalProperties: true,
@@ -51,7 +56,7 @@ const OUTPUTS = {
         : `Question ${value.id} sent; the answer deadline is ${value.deadlineAt}. Keep working and decide yourself if it expires.`,
     }],
   },
-  subspv_status: {
+  runtime_status: {
     schema: {
       type: 'object',
       additionalProperties: true,
@@ -65,24 +70,26 @@ const OUTPUTS = {
     render: (_args, value) => [{
       type: 'text',
       text: `queued ${value?.queued ?? 0}, ${value?.busy === true ? 'busy' : 'idle'}` +
-        (value?.lastReportAt ? `, last report ${value.lastReportAt}` : ''),
+        (value?.lastReportAt ? `, last report ${value.lastReportAt}` : '') +
+        (value?.host?.pid ? ` (pid ${value.host.pid})` : ''),
     }],
   },
-  subspv_notify: {
+  dispatch_worker: {
     schema: {
       type: 'object',
-      additionalProperties: true,
-      required: ['id', 'kind', 'body'],
+      additionalProperties: false,
+      required: ['id', 'thread', 'project'],
       properties: {
         id: { type: 'string' },
-        kind: { type: 'string' },
-        body: { type: 'string' },
         thread: { type: 'string' },
+        project: { type: 'string' },
+        note: { type: 'string' },
       },
     },
     render: (_args, value) => [{
       type: 'text',
-      text: `Notification ${value.id} written to the operator inbox.`,
+      text: `Dispatched ${value.id} on thread "${value.thread}" for project ${value.project}. ` +
+        'The worker result goes to the deployment queue owner, not back into this session; do not wait for it.',
     }],
   },
 }
@@ -94,7 +101,7 @@ export const inject = ['tools']
 
 /**
  * Where this host's subspv queue lives: `<stateDir>/subspv`, the batch-2 layout that
- * `spv_dispatch_subspv` writes and `subspv-consumer` polls.
+ * `dispatch_subspv` writes and `subspv-consumer` polls.
  */
 export function queueRootOf({ stateDir = '' } = {}) {
   const dir = String(stateDir ?? '').trim()
@@ -109,7 +116,8 @@ export function apply(ctx, config = {}) {
     throw new Error('subspv-tools needs stateDir: set WHEELCHAIR_SUBSPV_STATE_DIR or the `stateDir` config')
   }
   const root = queueRootOf({ stateDir })
-  const tools = defineSubspvTools({ root }).map(withOutput)
+  const project = String(config.project ?? process.env.WHEELCHAIR_SUBSPV_PROJECT ?? '').trim()
+  const tools = defineSubspvTools({ root, project, config }).map(withOutput)
   for (const tool of tools) ctx.tools.register(tool)
   return { root, tools: tools.map(tool => tool.name) }
 }

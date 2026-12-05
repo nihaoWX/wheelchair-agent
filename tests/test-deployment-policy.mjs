@@ -339,7 +339,7 @@ async function testFailedAdmissionWritesNoQueueFile() {
     // 工具走同一个 ensureDispatchAllowed：失败同样不能落盘。
     await withStateEnv(box, async () => {
       const tools = defineSpvTools(join(box.state, 'spv'), {}, {})
-      const dispatch = tools.find(tool => tool.name === 'spv_dispatch')
+      const dispatch = tools.find(tool => tool.name === 'dispatch_worker')
       assert.ok(dispatch)
       await assert.rejects(
         () => dispatch.execute({ project: 'tools/alpha', task: 'must not land either' }, {}),
@@ -385,7 +385,7 @@ async function testDispatchFillsPrepareBeforeWritingTheTask() {
     assert.equal(added.status, 0, added.stderr)
     await withStateEnv(toolBox, async () => {
       const tools = defineSpvTools(join(toolBox.state, 'spv'), {}, {})
-      const dispatch = tools.find(tool => tool.name === 'spv_dispatch')
+      const dispatch = tools.find(tool => tool.name === 'dispatch_worker')
       const result = await dispatch.execute({ project: 'tools/beta', task: 'the tool fills prepare first' }, {})
       assert.match(result.note, /filled the empty executor\.prepare/)
       assert.equal(putCalls(toolPanel, '/settings/executor').length, 1)
@@ -444,7 +444,7 @@ async function testFailedPrepareAdmissionWritesNoQueueFile() {
     // 工具走同一个 ensureDispatchAllowed：失败同样不落盘，且错误点名 prepare。
     await withStateEnv(box, async () => {
       const tools = defineSpvTools(join(box.state, 'spv'), {}, {})
-      const dispatch = tools.find(tool => tool.name === 'spv_dispatch')
+      const dispatch = tools.find(tool => tool.name === 'dispatch_worker')
       await assert.rejects(
         () => dispatch.execute({ project: 'tools/alpha', task: 'must not land either' }, {}),
         error => /executor\.prepare could not be filled/.test(error.message) &&

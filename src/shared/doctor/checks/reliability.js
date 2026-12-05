@@ -66,7 +66,7 @@ export const CHECKS = [
   {
     id: 'box.reminder-on-next-call',
     basis: { file: 'INSTRUCTIONS/reliability.md', line: 28, anchor: '下一次spv或者subspv调用`wca-box`的时候就会返回提醒' },
-    describe: 'wca_box asks for the reminder on every call, and the reminder only repeats new anomalies once',
+    describe: 'wca_box_list asks for the reminder on every call, and the reminder only repeats new anomalies once',
     run(ctx) {
       const box = read(ctx, 'src/shared/box.js')
       const tools = read(ctx, 'src/shared/box-tools.js')
@@ -75,9 +75,9 @@ export const CHECKS = [
         return fail('reminderText no longer gates on report.new, so it either never reminds or always repeats')
       }
       if (!/wca_box_anomalies unresolved=/.test(box)) return fail('the reminder header is gone from box.js')
-      const tool = tools.slice(tools.indexOf("name: 'wca_box'"))
-      if (!tool.includes('remind(')) return fail('wca_box no longer calls remind before answering, so a call cannot surface anomalies')
-      return pass('every wca_box call fetches the reminder first; only anomalies new since the cursor are repeated')
+      const tool = tools.slice(tools.indexOf("name: 'wca_box_list'"))
+      if (!tool.includes('remind(')) return fail('wca_box_list no longer calls remind before answering, so a call cannot surface anomalies')
+      return pass('every wca_box_list call fetches the reminder first; only anomalies new since the cursor are repeated')
     },
   },
   {
@@ -153,21 +153,21 @@ export const CHECKS = [
   },
   {
     id: 'spv-cron-prompt',
-    basis: { file: 'INSTRUCTIONS/reliability.md', line: 37, anchor: '`/spv-corn`的提示词里提示spv使用`wca-box`' },
-    describe: 'the /spv-cron prompt asks spv to check wca-box anomalies and spv_status',
+    basis: { file: 'INSTRUCTIONS/reliability.md', line: 37, anchor: '/spv-corn' },
+    describe: 'the /spv-cron prompt asks spv to check wca_box_list anomalies and queue_wca_status',
     run(ctx) {
       const cron = read(ctx, 'src/spv/cron.js')
       if (cron === '') return fail('src/spv/cron.js is missing, so the /spv-cron prompt cannot be checked')
       const missing = []
-      if (!cron.includes('wca-box')) missing.push('wca-box')
-      if (!cron.includes('spv_status')) missing.push('spv_status')
+      if (!cron.includes('wca_box_list')) missing.push('wca_box_list')
+      if (!cron.includes('queue_wca_status')) missing.push('queue_wca_status')
       if (missing.length) {
         return warn(
           `the /spv-cron brief text never mentions ${missing.join(' or ')}; ` +
           'the protection described for /spv-corn is not in the prompt yet',
         )
       }
-      return pass('the /spv-cron brief tells spv to check wca-box anomalies and spv_status')
+      return pass('the /spv-cron brief tells spv to check wca_box_list anomalies and queue_wca_status')
     },
   },
   {

@@ -1,7 +1,7 @@
 /**
  * SPV agent 侧的工具从哪个目录读写文件队列。
  *
- * 队列是本包 `spv_*` 工具（SPV agent preset）与 superagent 侧（`src/superagent/spv.js`、`src/superagent/watch.js`）
+ * 队列是本包的自定义工具（SPV agent preset）与 superagent 侧（`src/superagent/spv.js`、`src/superagent/watch.js`）
  * 之间**唯一**的接口，两侧必须指同一个目录，所以这里的规则与 `src/superagent/spv.js` 刻意保持一致。
  *
  * 部署注册表（`<data root>/deployments.json`）是**唯一**的部署来源。每份部署有自己的队列，队列由项目在

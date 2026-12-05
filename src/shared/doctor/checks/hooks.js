@@ -85,20 +85,16 @@ export const CHECKS = [
   {
     id: 'hooks.id-spelling',
     basis: { file: 'INSTRUCTIONS/hook.md', line: 10, anchor: '`spv.dispatchsubspv`spv派遣subspv' },
-    describe: 'the spv.dispatchsubspv id and the spv_dispatch_subspv tool name are distinguishable spellings',
+    describe: 'the spv.dispatchsubspv event id is documented and emitted by the dispatch_subspv tool',
     run(ctx) {
       const doc = read(ctx, 'INSTRUCTIONS/hook.md')
       const tools = read(ctx, 'src/spv/tools.js')
       if (!doc.includes('spv.dispatchsubspv')) return fail('INSTRUCTIONS/hook.md no longer uses `spv.dispatchsubspv`')
-      if (!tools.includes('spv.dispatchsubspv')) return fail('src/spv/tools.js no longer emits `spv.dispatchsubspv`')
-      const bare = (value) => value.replace(/[._-]/g, '').toLowerCase()
-      if (bare('spv.dispatchsubspv') !== bare('spv_dispatch_subspv')) {
-        return fail('`spv.dispatchsubspv` and the tool `spv_dispatch_subspv` no longer identify the same dispatch')
+      if (!tools.includes("name: 'dispatch_subspv'")) {
+        return fail('src/spv/tools.js no longer defines the dispatch_subspv tool')
       }
-      return warn(
-        'doc and code agree on `spv.dispatchsubspv`, but the id drops the underscore of `spv_dispatch_subspv`, ' +
-        'so it reads as one word; renaming it is a compatibility change, not a doctor fix',
-      )
+      if (!tools.includes("'spv.dispatchsubspv'")) return fail('dispatch_subspv no longer emits `spv.dispatchsubspv`')
+      return pass('the event id `spv.dispatchsubspv` is documented and emitted by `dispatch_subspv`')
     },
   },
   {
@@ -124,14 +120,14 @@ export const CHECKS = [
   },
   {
     id: 'hooks.emit-spv-dispatchsubspv',
-    basis: { file: 'INSTRUCTIONS/hook.md', line: 10, anchor: 'spv调用了工具`spv_dispatch_subspv`后触发' },
-    describe: 'spv_dispatch_subspv emits spv.dispatchsubspv after the dispatch is accepted',
+    basis: { file: 'INSTRUCTIONS/hook.md', line: 10, anchor: 'spv调用了工具' },
+    describe: 'dispatch_subspv emits spv.dispatchsubspv after the dispatch is accepted',
     run(ctx) {
       const tools = read(ctx, 'src/spv/tools.js')
       if (!tools.includes("'spv.dispatchsubspv'")) {
-        return fail('src/spv/tools.js no longer emits spv.dispatchsubspv for spv_dispatch_subspv')
+        return fail('src/spv/tools.js no longer emits spv.dispatchsubspv for dispatch_subspv')
       }
-      return pass('spv_dispatch_subspv emits the documented spv.dispatchsubspv occurrence')
+      return pass('dispatch_subspv emits the documented spv.dispatchsubspv occurrence')
     },
   },
   {

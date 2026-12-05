@@ -139,7 +139,7 @@ function pendingFiles(queue) {
 async function dispatch(box, project, extra = {}) {
   const script = `
 import { defineSpvTools } from ${JSON.stringify(pathToFileURL(join(ROOT, 'src', 'spv', 'tools.js')).href)}
-const tool = defineSpvTools('/', {}, {}).find(item => item.name === 'spv_dispatch')
+const tool = defineSpvTools('/', {}, {}).find(item => item.name === 'dispatch_worker')
 try {
   const result = await tool.execute({ project: ${JSON.stringify(project)}, task: 'binding test task', thread: 'binding' }, {})
   console.log(JSON.stringify({ ok: true, project: result.project }))

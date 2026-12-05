@@ -138,8 +138,7 @@ Every item carries a `kind`:
 | `spv_message` | one decision the SPV agent made on its own while running unattended | `title`, Markdown `body`, `thread`, `at`; **no** `repo` and **no** `pr` |
 
 An `spv_message` letter exists so the operator can later accept the call or object to it. Its writer
-is `wheelchair-agent inbox add --title <text> --body <markdown|@file> [--thread <name>]`, or the
-`spv_notify({title, body, thread?})` tool the SPV preset registers. Both call the same
+is `wheelchair-agent inbox add --title <text> --body <markdown|@file> [--thread <name>]`. It calls
 `createSpvMessage()`; ids are `spv-<thread>-<UTC timestamp>-<4 random chars>`, so two letters in the
 same second cannot collide. The panel shows a `PR` / localized `SPV decision` badge on every row;
 PR rows keep repo + number, decision rows show their thread.

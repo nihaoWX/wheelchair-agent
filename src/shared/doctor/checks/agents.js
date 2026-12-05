@@ -30,11 +30,29 @@ function warn(finding) {
   return { status: 'warn', finding }
 }
 
+/**
+ * The user edits `INSTRUCTIONS/4_agent.md` by hand and may land that edit separately from this
+ * branch. Until it does, accept the names the document used before the rename as aliases of the
+ * current ones; the registered side is never aliased, so code that keeps an old name still fails.
+ */
+const LEGACY_TOOL_NAMES = new Map([
+  ['spv_dispatch', ['dispatch_worker']],
+  ['spv_subspv_message', ['message_subspv']],
+  ['spv_dispatch_subspv', ['dispatch_subspv']],
+  ['spv_status', ['queue_wca_status']],
+  ['wca_box', ['wca_box_list', 'wca_box_add', 'wca_box_resolve']],
+  ['subspv_dispatch', ['dispatch_worker']],
+  ['subspv_status', ['runtime_status']],
+  ['subspv_spv_message', ['message_spv']],
+  ['subspv_message_spv', ['message_spv']],
+])
+
 /** Markdown bullet tool names in `section`, with `wca-box` normalised to `wca_box`. */
 function documentedTools(section) {
   const names = []
   for (const match of section.matchAll(/^- `([a-z][a-z0-9_-]*)`/gm)) {
-    names.push(match[1].replaceAll('-', '_'))
+    const name = match[1].replaceAll('-', '_')
+    names.push(...(LEGACY_TOOL_NAMES.get(name) ?? [name]))
   }
   return names
 }
@@ -70,13 +88,13 @@ function difference(left, right) {
 export const CHECKS = [
   {
     id: 'spv.tool-set',
-    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 32, anchor: '`spv_dispatch`: spv直接派遣worker' },
+    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 32, anchor: 'spv直接派遣worker，派遣信息发送给orchestrator' },
     describe: 'the tools INSTRUCTIONS lists for spv match the tools src/spv/tools.js registers',
     run(ctx) {
       const doc = read(ctx, 'INSTRUCTIONS/4_agent.md')
       const tools = read(ctx, 'src/spv/tools.js') + read(ctx, 'src/shared/box-tools.js')
       if (doc === '' || tools === '') return fail('INSTRUCTIONS/4_agent.md or src/spv/tools.js is unreadable')
-      const documented = uniqueSorted(documentedTools(sectionOf(doc, '### spv工具', ['### `spv_dispatch`'])))
+      const documented = uniqueSorted(documentedTools(sectionOf(doc, '### spv工具', ['### `dispatch_worker`', '### `spv_dispatch`'])))
       const registered = uniqueSorted(registeredTools(tools))
       if (documented.length === 0) return fail('the spv工具 section no longer lists any tool')
       const missing = difference(documented, registered)
@@ -124,11 +142,11 @@ export const CHECKS = [
   },
   {
     id: 'subspv.tool-set',
-    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 64, anchor: '`subspv_dispatch`：subspv派遣worker' },
+    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 64, anchor: 'subspv派遣worker' },
     describe: 'the tools INSTRUCTIONS lists for subspv match the subspv host registration',
     run(ctx) {
       const doc = read(ctx, 'INSTRUCTIONS/4_agent.md')
-      const tools = read(ctx, 'src/subspv/tools.js')
+      const tools = read(ctx, 'src/subspv/tools.js') + read(ctx, 'src/shared/box-tools.js')
       if (doc === '' || tools === '') return fail('INSTRUCTIONS/4_agent.md or src/subspv/tools.js is unreadable')
       const documented = uniqueSorted(documentedTools(sectionOf(doc, '工具：', ['触发方式：'])))
       const registered = uniqueSorted(registeredTools(tools))
@@ -148,7 +166,7 @@ export const CHECKS = [
   },
   {
     id: 'subspv.wake-only-by-spv',
-    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 70, anchor: 'subspv只能由spv通过`spv_dispatch_subspv`唤醒' },
+    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 70, anchor: 'subspv只能由spv通过' },
     describe: 'the subspv profile wakes from the shared queue and exposes no self-dispatch tool',
     run(ctx) {
       const patch = withoutComments(read(ctx, 'preset/profiles/wca-subspv.patch.yml'))
@@ -157,11 +175,11 @@ export const CHECKS = [
       if (/dsh-superagent|wheelchair-spv/.test(patch)) {
         return fail('the subspv host now mounts a user-facing/superagent Source, so it can be woken from outside')
       }
-      const tools = read(ctx, 'src/subspv/tools.js')
-      if (/name: 'subspv_dispatch'|name: 'spv_dispatch'/.test(tools)) {
+      const tools = read(ctx, 'src/subspv/tools.js') + read(ctx, 'src/shared/box-tools.js')
+      if (/name: 'dispatch_subspv'|name: 'spv_dispatch_subspv'/.test(tools)) {
         return fail('src/subspv/tools.js registers a dispatch tool, so a subspv can wake itself')
       }
-      return pass('a subspv host only wakes from the queue fed by spv_dispatch_subspv and has no dispatch tool')
+      return pass('a subspv host only wakes from the queue fed by dispatch_subspv and cannot wake another subspv')
     },
   },
   {

@@ -37,10 +37,10 @@ try {
   assert.match(list.stdout, /INSTRUCTIONS\/4_agent\.md:32/, '--list prints each check\'s basis line')
 
   const json = doctor(['--json'])
-  assert.equal(json.status, 1, 'three known failures exit 1')
+  assert.equal(json.status, 1, 'two known failures exit 1')
   const report = JSON.parse(json.stdout)
   assert.equal(report.ok, false)
-  assert.deepEqual(report.failures.map(item => item.id).sort(), ['hooks.event-set', 'profiles.wca-spv-web', 'spv.tool-set'])
+  assert.deepEqual(report.failures.map(item => item.id).sort(), ['hooks.event-set', 'profiles.wca-spv-web'])
   assert.equal(report.stale.length, 0)
   assert.ok(Array.isArray(report.uncovered) && report.uncovered.length > 0)
 
@@ -50,9 +50,9 @@ try {
   assert.match(human.stdout, /← INSTRUCTIONS\/hook\.md:9/, 'the anchor is part of the line')
   assert.match(human.stdout, /in INSTRUCTIONS but not checked:/, 'the uncovered summary is not optional')
 
-  const explain = doctor(['--explain', 'spv.tool-set'])
+  const explain = doctor(['--explain', 'hooks.event-set'])
   assert.equal(explain.status, 1)
-  assert.match(explain.stdout, /basis: INSTRUCTIONS\/4_agent\.md:32/)
+  assert.match(explain.stdout, /basis: INSTRUCTIONS\/hook\.md:9/)
   assert.match(explain.stdout, /current: FAIL /)
 
   const help = doctor(['-h'])

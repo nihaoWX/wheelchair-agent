@@ -9,7 +9,7 @@
  *     → claim（queue-op 把文件 rename 进 `done/`，同一个任务只喂一次）
  *     → `ask(renderTaskPrompt(task))` 把任务喂进会话
  *     → 一轮结束：结束任务（释放槽位）→ `promoteWaitingTasks()` 提升下一个
- *     → 没等到 `report` 就写一条 `subspv_notify`，让 spv 知道"这单没回话"
+ *     → 没等到 `report` 就写一条 `wca_box_add`，让 spv 知道"这单没回话"
  *
  * 另外每一轮扫 `questions/*.json`，`deadlineAt` 过了就用 `prompt()` 催一次（同一问题只催一次）。
  *
@@ -71,7 +71,7 @@ function warn(logger, message) {
 }
 
 /**
- * `<stateDir>/subspv`: the queue root this host shares with `spv_dispatch_subspv`.
+ * `<stateDir>/subspv`: the queue root this host shares with `dispatch_subspv`.
  *
  * `project` is only a fallback for a hand-started host, and it must be an ABSOLUTE checkout then: the
  * queue identity `tools/alpha` is a name, so `tools/alpha/../subspv` would be a path inside the cwd.
@@ -114,7 +114,7 @@ function crashedClaim(task, now, refeedMs) {
   return now - claimedAt >= budget
 }
 
-/** 一条 subspv 通知：写 `subspv_notify` 的收件箱；失败只记日志。 */
+/** 一条 subspv 通知：写 `wca_box_add` 的收件箱；失败只记日志。 */
 async function notify({ body, thread, logger }) {
   try {
     await createSubspvMessage(resolveInboxRoot(), { body, thread: thread ?? 'main' })
@@ -123,7 +123,7 @@ async function notify({ body, thread, logger }) {
   }
 }
 
-/** 这单有没有回过 `report`：`subspv_message_spv` 把 report 写进 `outbox/`。 */
+/** 这单有没有回过 `report`：`message_spv` 把 report 写进 `outbox/`。 */
 async function reportArrived(root, taskId) {
   const messages = await readOutboxMessages(root).catch(() => [])
   return messages.some(message => String(message?.taskId ?? '') === taskId && String(message?.kind ?? '') === 'report')

@@ -6,7 +6,7 @@ import { INBOX_USAGE, INBOX_ADD_USAGE, INBOX_WATCH_USAGE } from './usage.js'
 /**
  * `inbox add`：写一封 SPV 决策信。
  *
- * 与 `spv_notify` 工具共用 `createSpvMessage()`，所以 CLI 与模型写出的信件字段完全一致。`--body @file`
+ * 调用 `createSpvMessage()` 生成信件字段。`--body @file`
  * 让长正文走文件，避免命令行引号与长度限制；读文件失败时在写任何东西之前报错。
  */
 async function commandInboxAdd(argv) {

@@ -8,7 +8,7 @@
 
 **问题**：`ensureDeploymentStarted()` 只证明实例活着，而"会接单"是另一份**每部署独立**的配置：
 `policy.sources.spv.allowed` 为空时，队列里的任务照常被消费、然后以 `not_a_member` 被 ignore——
-`spv_dispatch` 报成功，工单表 0 行，操作者在面板上只看到"没人能发起工单"。同一个坑还有一面：
+`dispatch_worker` 报成功，工单表 0 行，操作者在面板上只看到"没人能发起工单"。同一个坑还有一面：
 新部署的 `executor.prepare` 是空串，工单会在空目录里开跑，不 clone、不建分支。
 根因是 dsh-superagent 的 `validatePolicy()` 只对**已存在**的 `policy.sources.<id>` 套用 Source 声明的默认值，
 而新部署的 `policy.sources` 是 `{}`——所以默认值永远不会自己出现。
@@ -17,7 +17,7 @@
 `src/spv/deployment-policy.js`（只走面板 loopback API，不碰 dsh-superagent 源码）：`ensureAllowed()` 往
 `policy.sources.spv.allowed` 补 `operator`（幂等、保留其余来源与手填条目、409 重读一次再写、写后重读确认），
 `ensureExecutorPrepare()` 只在 `prepare` 为空时写默认命令（非空一律不动）。三个入口共用：
-`deployment setup` 成功时补齐（把 note 打给操作者）、`spv_dispatch`/`dispatch` 写队列**之前**补齐（补不上就报错且
+`deployment setup` 成功时补齐（把 note 打给操作者）、`dispatch_worker`/`dispatch` 写队列**之前**补齐（补不上就报错且
 不写队列）、`install.sh --check` 用 `audit` 子命令只读巡检（每份部署一行事实，不把"没在跑"当成安装失败）。
 
 **理由**："派成功但被静默丢弃"是最坏的失败形态——没有任何一方会报错，人只会以为智能体偷懒。
@@ -31,7 +31,7 @@
 
 **问题**：`INSTRUCTIONS.md` 要求"一个 orchestrator 项目路径只能绑定一个实例"（`#73` 之前称 worker 项目）。注册表原先只拒绝重复的项目名/端口/
 实例名，两个不同的项目名照样能指向同一份 checkout（符号链接、目录改名、`tools/x` 与 `tools/x-link`）——
-那种情况下 `spv_dispatch` 按项目名能找到唯一一条，但"这份 checkout 到底归哪个实例"没有答案，同一个仓库会被
+那种情况下 `dispatch_worker` 按项目名能找到唯一一条，但"这份 checkout 到底归哪个实例"没有答案，同一个仓库会被
 两份实例同时 clone、两份 worker 同时提交。
 
 **决定**：所有"这两个项目是不是同一处"的判定都先拼 `<projectsRoot>/<project>` 再 `realpathSync`，然后比较规范

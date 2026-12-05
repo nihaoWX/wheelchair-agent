@@ -1,5 +1,6 @@
 /**
- * SPV preset 的 `spv_*` 工具，外加把结果推进会话的后台注入器。
+ * SPV preset 的自定义工具（dispatch_worker / dispatch_subspv / message_subspv /
+ * queue_wca_status / wca_box_list / wca_box_add / wca_box_resolve），外加把结果推进会话的后台注入器。
  *
  * 这是**工具插件**（`ctx.tools.register`），不是斜杠命令：用户希望 SPV 这个 agent 自己调用它们来派活，所以它们必须出现在
  * 模型的工具表里，由模型决定何时调用。
@@ -7,10 +8,12 @@
  * 与 superagent 侧严格分开：本文件不 import `~/opt/dsh-plugins/dsh-superagent/` 的任何东西，只按下文描述的文件布局与它对话。
  * 唯一的接口是 `<queue>/{pending,done,outbox}/` 里的 JSON 文件（见 `src/shared/queue.js` 与 `ARCHITECTURE/spv-source.md`）。
  *
- * 三个工具：
- *   spv_dispatch  确保该部署在跑，写 pending/，立刻返回 id/thread/project
- *   spv_status    非阻塞：pending 里还没取走的任务 + 已到但未读的消息
- *   spv_notify    写一封 `spv_message` 决策信进操作者的收件箱，返回 id/thread
+ * 工具：
+ *   dispatch_worker   确保该部署在跑，写 pending/，立刻返回 id/thread/project
+ *   dispatch_subspv   把任务写进某个部署的 subspv 队列，返回 id/thread
+ *   message_subspv    给某个部署的 subspv 留一条消息，下次唤醒时送达
+ *   queue_wca_status  非阻塞：pending 里还没取走的任务 + 已到但未读的消息
+ *   wca_box_list / wca_box_add / wca_box_resolve  读写共享信箱
  *
  * 结果不是工具：阻塞式的结果工具已删除。worker 的 reply/notice 由 `src/spv/injector.js` 在后台轮询 outbox，
  * 消费后作为一条新消息 `followup` 进本会话（见 `apply` 里的 `ctx.effect`）。所以模型没有「读结果」这个动作，
@@ -31,7 +34,7 @@ import { resolveData, resolveLegacyStateDir } from '../shared/home.js'
 import { writeHookSpoolEvent } from '../shared/hooks.js'
 import { dirsOf } from '../shared/queue.js'
 import { resolveBoxRoot } from '../shared/box.js'
-import { boxResolveTool, boxTool } from '../shared/box-tools.js'
+import { boxAddTool, boxListTool, boxResolveTool } from '../shared/box-tools.js'
 import { findSpvProjectOfWorker } from '../shared/spv-projects.js'
 import { parseTask } from '../shared/subspv/schema.js'
 import { dispatchSubspvTask } from '../shared/subspv/tasks.js'
@@ -47,7 +50,6 @@ import {
   submitTask,
 } from './dispatch.js'
 import { probe, serviceDown } from './health.js'
-import { createSpvMessage, resolveInboxRoot } from './inbox.js'
 import { startResultInjector } from './injector.js'
 import { ownDeployment } from './ownership.js'
 import { pendingTasks, unreadMessages } from './outbox.js'
@@ -88,7 +90,7 @@ function preview(text, limit) {
 }
 
 /**
- * The SPV project a `spv_dispatch_subspv` call belongs to.
+ * The SPV project a `dispatch_subspv` call belongs to.
  *
  * `root` is this SPV session's own queue dir (`<stateDir>/spv`), so its parent directory is the SPV
  * project's state dir — the place the two-slot ledger has to live, because one SPV project owns
@@ -121,13 +123,13 @@ function startSubspvHostOf(config) {
 
 /**
  * 三个工具的定义。派单按项目解析：`queueDir` 设置 > `$SPV_QUEUE_DIR` > 注册表中该项目 > 报错。
- * 挂载时不知道这次会话会派给哪个项目，所以 `spv_dispatch` 在调用时用 `config` 再解析一次。
- * `spv_status` 也按注册表现场解析，逐份部署分组汇报，`--project` 只报一份；注册表不存在（或本进程无法
+ * 挂载时不知道这次会话会派给哪个项目，所以 `dispatch_worker` 在调用时用 `config` 再解析一次。
+ * `queue_wca_status` 也按注册表现场解析，逐份部署分组汇报，`--project` 只报一份；注册表不存在（或本进程无法
  * 识别自己属于哪份部署）时，把原因作为 `problem` 报出来，而不是退回旧队列。
  *
  * 队列目录不存在不在挂载时报错——那时 superagent 可能只是还没启动，报错会挡住整个会话；改由每次调用报。
  *
- * `state` 是插件实例的共享状态：`spv_dispatch` 从 `exec.agent` 记下这个会话的 agent，注入器用
+ * `state` 是插件实例的共享状态：`dispatch_worker` 从 `exec.agent` 记下这个会话的 agent，注入器用
  * `getAgent()` 读它。会话没派过活之前是 undefined，注入器此时不会消费任何消息。
  */
 export function defineSpvTools(root, state, config = {}) {
@@ -135,11 +137,11 @@ export function defineSpvTools(root, state, config = {}) {
   // 与收件箱、work 记录一致。解析放成闭包，挂载时拿不到数据根也不该挡住整个会话。
   const boxTools = () => {
     const boxRoot = () => resolveBoxRoot(config).root
-    return [boxTool({ boxRoot }), boxResolveTool({ boxRoot })]
+    return [boxListTool({ boxRoot }), boxAddTool({ boxRoot }), boxResolveTool({ boxRoot })]
   }
   return [
     {
-      name: 'spv_dispatch',
+      name: 'dispatch_worker',
       description:
         'Hand one self-contained task to a background worker and return immediately. Do not do implementation ' +
         'work yourself: code changes and PR delivery go through this tool, because editing the repository here ' +
@@ -150,7 +152,9 @@ export function defineSpvTools(root, state, config = {}) {
         'add" command that creates one; deployments are never created automatically. The worker cannot see this ' +
         'conversation, so the task must carry everything it needs, including the outcome and how to verify it. ' +
         'Reuse the thread name for follow-ups on the same line of work. For dsh plugin, dsh web UI or panel ' +
-        'work pass preset "cordis" (creator mode); otherwise omit it.\n\n' +
+        'work pass preset "cordis" (creator mode); otherwise omit it. Do not use this for a project that has a ' +
+        'subspv deployment and should be handled by that subspv: use `dispatch_subspv`. Do not use it to send ' +
+        'a note: use `message_subspv`.\n\n' +
         'Do not wait, do not poll, and do not look for a tool that reads the result: there is no timeout and ' +
         'no such tool. The result arrives later by itself as a new user message on the thread; "reply" means ' +
         'the worker finished, "notice" needs the operator\'s attention. The deployment that reads the ' +
@@ -234,10 +238,10 @@ export function defineSpvTools(root, state, config = {}) {
       },
     },
     {
-      name: 'spv_dispatch_subspv',
+      name: 'dispatch_subspv',
       description:
         'Hand one task to a deployed subspv project. `project` must be a registered deployment (the same path ' +
-        '`spv_dispatch` uses for its queue); the call first lets actor `subspv:<project slug>` dispatch into that ' +
+        '`dispatch_worker` uses for its queue); the call first lets actor `subspv:<project slug>` dispatch into that ' +
         'deployment, then writes the task into `<stateDir>/subspv/pending/` and returns immediately. At most two ' +
         'subspv tasks per SPV project are wakeable; a third is recorded as waiting for a slot (排队中：当前 2 个 ' +
         'subspv 在跑) and is promoted when one of the first two reports. Nothing is written when the project or ' +
@@ -352,11 +356,11 @@ export function defineSpvTools(root, state, config = {}) {
       },
     },
     {
-      name: 'spv_subspv_message',
+      name: 'message_subspv',
       description:
         'Buffer one message for a deployed subspv. It is written into `<stateDir>/subspv/inbox/<n>.json` and ' +
         'delivered in write order when subspv next wakes; an idle subspv does not lose it. Use this for context ' +
-        'or answers, not for new work (that is `spv_dispatch_subspv`).',
+        'or answers, not for new work (that is `dispatch_subspv`).',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -390,71 +394,15 @@ export function defineSpvTools(root, state, config = {}) {
       },
     },
     {
-      name: 'spv_notify',
+      name: 'queue_wca_status',
       description:
-        'Push one autonomous decision into the human review inbox. Use this when you run unattended, make a call ' +
-        'on the operator\'s behalf while they are away, and need them to review it later: the letter records what ' +
-        'you decided and why, and the operator later accepts it or objects. It writes one `spv_message` letter ' +
-        '(title + Markdown body + optional thread, default "main") and returns immediately; it does not dispatch a ' +
-        'worker and does not wait for an answer. Do not use it for routine progress or for work you are handing to ' +
-        'a worker.',
-      parameters: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['title', 'body'],
-        properties: {
-          title: {
-            type: 'string',
-            description: 'One line naming the decision; this is the first thing the operator sees in the inbox.',
-          },
-          body: {
-            type: 'string',
-            description: 'Markdown: what you decided, why, and anything the operator needs to judge it.',
-          },
-          thread: {
-            type: 'string',
-            description: 'SPV queue thread this decision belongs to; defaults to "main". An objection comes back on it.',
-          },
-        },
-      },
-      output: {
-        schema: {
-          type: 'object',
-          additionalProperties: false,
-          required: ['id', 'thread'],
-          properties: {
-            id: { type: 'string' },
-            thread: { type: 'string' },
-          },
-        },
-        render: (_args, value) => [{
-          type: 'text',
-          text: `Added decision letter ${value.id} to the review inbox on thread "${value.thread}". ` +
-            'It stays there until the operator accepts it or objects; do not wait for an answer.',
-        }],
-      },
-      async execute(args, exec) {
-        const item = await createSpvMessage(resolveInboxRoot(), {
-          title: args.title,
-          body: args.body,
-          thread: args.thread,
-        })
-        // 与 spv_dispatch 一样记下会话的 agent：即使这个会话没派过 worker，操作者之后对信的质疑
-        // 也要由注入器推进本会话。
-        if (exec?.agent) state.agent = exec.agent
-        return { id: item.id, thread: item.thread }
-      },
-    },
-    {
-      name: 'spv_status',
-      description:
-        'Report the SPV queue without waiting: tasks still waiting to be picked up, and messages that arrived and ' +
-        'were not read yet. Once projects have their own deployments the report is grouped by deployment, so a ' +
-        'queue is never invisible just because it is not the one this session mounted with; pass project to report ' +
-        'one deployment only. Use it to check whether superagent is alive and whether a dispatched task has been ' +
-        'taken in. Results are not read here: the background injector pushes each reply or notice into the ' +
-        'conversation by itself. A result older than this session stays listed as unread on purpose, so do not ' +
-        'treat that list as news.',
+        'Report the dispatch queue without waiting: tasks written but not picked up yet, and worker messages that ' +
+        'arrived but were not read. This is the queue, not the mailbox: use `wca_box_list` for decisions and ' +
+        'anomalies. It never injects results into the conversation; the background injector pushes each reply or ' +
+        'notice by itself, so outbox entries are not news here. Once projects have their own deployments the report ' +
+        'is grouped by deployment, so a queue is never invisible just because it is not the one this session ' +
+        'mounted with; pass project to report one deployment only. Use it to confirm a dispatch was taken in or to ' +
+        'see what is still running. A result older than this session stays listed as unread on purpose.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -599,13 +547,13 @@ export function defineSpvTools(root, state, config = {}) {
  * 注册三个工具，并让插件自己持有结果注入器。
  *
  * 注入器每轮重新解析注册表，监听**所有**已登记部署的队列（外加旧规则那条），所以会话运行期间新增的部署
- * 也会被接上，它第一次出现时取自己的基线、不重放积压结果。派活时 `spv_dispatch` 再按项目解析。
+ * 也会被接上，它第一次出现时取自己的基线、不重放积压结果。派活时 `dispatch_worker` 再按项目解析。
  * 注入器挂在 `ctx.effect` 上，返回的 stop 函数交给插件 fiber，所以会话关闭时定时器随之清掉，不会在进程里
  * 空转；它本身没有超时，插件挂着就一直等。
  */
 export function apply(ctx, config = {}) {
-  // 没有部署上下文不能挡住整个会话挂载：spv_dispatch_subspv 会退到 CLI 的 SPV state dir；
-  // spv_dispatch/spv_status 会在调用时报出指路错误，状态工具会把它显示成 problem。
+  // 没有部署上下文不能挡住整个会话挂载：dispatch_subspv 会退到 CLI 的 SPV state dir；
+  // dispatch_worker/queue_wca_status 会在调用时报出指路错误，状态工具会把它显示成 problem。
   let root
   try {
     root = resolveRoot(config)

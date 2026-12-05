@@ -210,7 +210,7 @@ dsh plugin --profile superagent add "link:$PWD"
   `patch: entry "dsh-superagent" not found`。
 - `--dump-config` 是校验手段：出现 `- id: dsh-superagent` 和 `stateDir:` 才算成功。
 - 构建产物在 `~/opt/dsh-plugins/dsh-superagent/lib/`，`link:` 方式安装所以改代码后重新 `pnpm build` 即可，不用重装。
-- 没有 `~/bioagentforge/tools/dsh-superagent` 这个路径（早先的符号链接已删）。它不在 `tools/` 下，不是 `tools/<name>` 项目，所以**不派 worker 维护**：它是跑 worker 的那个服务本身，改完要 `pnpm build` + 重启服务才生效，而重启会打断正在跑的工单（闭环在 worker 手里合不上），坏的 build 还会让 `spv_dispatch` 这条派活通道一起挂。改它属于 SPV 自己的活。
+- 没有 `~/bioagentforge/tools/dsh-superagent` 这个路径（早先的符号链接已删）。它不在 `tools/` 下，不是 `tools/<name>` 项目，所以**不派 worker 维护**：它是跑 worker 的那个服务本身，改完要 `pnpm build` + 重启服务才生效，而重启会打断正在跑的工单（闭环在 worker 手里合不上），坏的 build 还会让 `dispatch_worker` 这条派活通道一起挂。改它属于 SPV 自己的活。
 
 ## 7. 启动与状态
 

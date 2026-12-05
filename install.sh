@@ -3,7 +3,7 @@
 #
 # Cold installs only. This script refuses to write while anything that loads the installed files is
 # running: the superagent service (it mounts the webui package) and a live SPV session (it loads the
-# preset's spv_* tools in-process). A half-applied install that still reports "up to date" is worse than a
+# preset's custom tools in-process). A half-applied install that still reports "up to date" is worse than a
 # refusal: on 2026-11-15 a run while the service was up left a stale cli.js without `inbox` while saying
 # "up to date".
 #

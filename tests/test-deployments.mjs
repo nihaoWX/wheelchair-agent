@@ -489,7 +489,7 @@ async function testToolDispatchUsesTheRegistry() {
   process.env.DSH_SUPERAGENT_URL = SERVICE_URL
   try {
     const tools = defineSpvTools(join(box.state, 'spv'), {}, {})
-    const dispatchTool = tools.find(tool => tool.name === 'spv_dispatch')
+    const dispatchTool = tools.find(tool => tool.name === 'dispatch_worker')
     assert.ok(dispatchTool, 'spv_dispatch is registered')
 
     const result = await dispatchTool.execute({ project: 'tools/beta', task: 'via the tool', thread: 'tool-thread' }, {})

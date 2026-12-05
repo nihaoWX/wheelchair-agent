@@ -26,7 +26,7 @@
 <stateDir>/spv/done/         # 已消费；rename 到这里即"标记已读"
 <stateDir>/spv/done/*.bad    # 解析失败的任务，移到这里不再重试
 <stateDir>/spv/outbox/       # Channel 写回，一条消息一个 .json
-<stateDir>/spv/outbox/read/  # 被注入器消费的消息移到这里；spv_status 只读，不移动
+<stateDir>/spv/outbox/read/  # 被注入器消费的消息移到这里；queue_wca_status 只读，不移动
 ```
 
 `stateDir` = `/home/nihao/.dsh/state/superagent`（`ctx.deployment.stateDir`，只在 setup 完成后可读）。
@@ -69,7 +69,7 @@ worker 的 `progress` 在 `app/notices.ts:reportRelay()` 里 `return undefined`�
 
 ## 5. 命令行入口
 
-队列的读写只有一份实现（`src/shared/queue.js` + `src/spv/{dispatch,outbox}.js`），`spv_dispatch` 工具与
+队列的读写只有一份实现（`src/shared/queue.js` + `src/spv/{dispatch,outbox}.js`），`dispatch_worker` 工具与
 `wheelchair-agent` 的 `dispatch` / `status` 子命令都 import 它。**曾经有两个 Python 脚本
 （`scripts/spv_send.py` / `spv_read.py`）各写一份，已删除**：两份实现必须永远保持字节兼容，是个真隐患。
 
@@ -136,7 +136,7 @@ worker preset）。`triggerOf()` 把除 `text` / `thread` / `actor` 之外的字
 | item | 来源 | 字段 |
 |---|---|---|
 | `pr` | `wheelchair-agent inbox watch` 轮询 `gh pr list` | `repo` / `pr` / diff / `url` / `body` / `createdAt` / `updatedAt` / `at` |
-| `spv_message` | `wheelchair-agent inbox add` 或 SPV 的 `spv_notify` 工具 | `title` / Markdown `body` / `thread` / `at`；没有 `repo`、没有 `pr` |
+| `spv_message` | `wheelchair-agent inbox add`（SPV 不再有专门的通知工具） | `title` / Markdown `body` / `thread` / `at`；没有 `repo`、没有 `pr` |
 
 `spv_message` 的语义是：SPV 在无人看管时碰到需要操作者的事，它自己先做决定，然后写一封信记录**决定了
 什么、为什么**。操作者之后在面板里接受（`approve`）或质疑（`issue`）。两条写入入口共用
@@ -156,7 +156,7 @@ worker preset）。`triggerOf()` 把除 `text` / `thread` / `actor` 之外的字
 
 这条 `notice` 由 `src/spv/injector.js` 在 SPV 会话里消费，作为一条新消息出现；它和 worker 停下来的
 `notice` 走同一个 outbox 通道，因此队列格式没有第二种。与 worker 的答复一样，注入器只投递**会话挂载之后**
-到达的消息：SPV 会话关闭期间写下的质疑会留在 `outbox/`，`spv_status` 能看到，但不会在下次启动时补投。
+到达的消息：SPV 会话关闭期间写下的质疑会留在 `outbox/`，`queue_wca_status` 能看到，但不会在下次启动时补投。
 
 ## 7. 合并 PR 与冷安装通知
 
@@ -246,5 +246,5 @@ zstd -dc ~/.dsh/sessions/--home-nihao-.dsh-state-superagent--/orchestrator-*/ses
 
 `outbox/` 的消息靠 `rename(outbox/x.json → outbox/read/x.json)` 标记已读。注入器（`src/spv/injector.js`）
 先 `consumeMessage` 再注入；`consumeMessage` 只在真正搬走文件时返回 id，被别的读者抢先时返回 `undefined`，
-调用方据此跳过，所以同一条结果只会注入一次。`spv_status` 只读，不移动任何文件。`--consume` / `--watch`
+调用方据此跳过，所以同一条结果只会注入一次。`queue_wca_status` 只读，不移动任何文件。`--consume` / `--watch`
 这类旧开关已经不存在了。

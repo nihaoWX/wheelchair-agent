@@ -17,6 +17,8 @@
  *    and every listed source exists.
  * G5 HARNESS stays a snapshot: `PROGRESS.md` ≤9KB, `ARCHITECTURE.md` ≤10KB, the decisions index
  *    ≤6KB, and each thematic decisions book ≤12KB.
+ * G6 no retired tool name comes back as a code string: the pre-rename names are gone from the
+ *    runtime sources and presets, so a stale caller fails here with file:line instead of at use.
  *
  * Everything is read-only. Mutations that must turn a guard red are listed in the PR description;
  * this file only checks the committed tree.
@@ -129,6 +131,42 @@ function exportCount(text) {
     }
   }
   return count
+}
+
+
+/** G6: retired tool names as quoted strings, the shape a registry or prompt would actually use. */
+const RETIRED_TOOL_NAMES = [
+  'spv_dispatch_subspv',
+  'spv_subspv_message',
+  'subspv_message_spv',
+  'subspv_spv_message',
+  'spv_dispatch',
+  'spv_status',
+  'spv_notify',
+  'subspv_dispatch',
+  'subspv_status',
+  'subspv_notify',
+  'wca_box',
+]
+const RETIRED_TOOL_PATTERN = new RegExp(
+  `(['"])(${RETIRED_TOOL_NAMES.map(name => name.replaceAll('_', '\\_')).join('|')})\\1`,
+  'g',
+)
+
+function retiredToolNameErrors() {
+  const errors = []
+  const allow = new Set(['src/shared/doctor/checks/agents.js'])
+  for (const file of [...walk('src'), ...walk('bin'), ...walk('webui/lib')]) {
+    if (allow.has(file)) continue
+    const lines = readFileSync(file, 'utf8').split('\n')
+    lines.forEach((line, index) => {
+      if (line.includes('legacy-name-ok')) return
+      RETIRED_TOOL_PATTERN.lastIndex = 0
+      const match = RETIRED_TOOL_PATTERN.exec(line)
+      if (match) errors.push(`${file}:${index + 1} still uses the retired tool name ${match[2]}`)
+    })
+  }
+  return errors
 }
 
 function budgetErrors() {
@@ -350,6 +388,10 @@ check('G2 timeout constants, KEY_SPECS and resolveRoot have one source', () => {
 })
 check('G2 comments do not point at the retired ARCHITECTURE/hooks.md', () => {
   const errors = stalePointerErrors()
+  if (errors.length > 0) throw new Error(`\n${errors.join('\n')}`)
+})
+check('G6 no retired tool name comes back as a code string', () => {
+  const errors = retiredToolNameErrors()
   if (errors.length > 0) throw new Error(`\n${errors.join('\n')}`)
 })
 check('G4 install.sh copy tables cover the real panel and preset imports', () => {

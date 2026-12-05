@@ -23,7 +23,7 @@
 
 ## 提醒语义（游标是 id 表，不是时间戳）
 
-只要有新的未解决 `anomaly`，下一次 spv/subspv 调用 `wca_box` 就先拿到提醒——这是信箱存在的理由。
+只要有新的未解决 `anomaly`，下一次 spv/subspv 调用 `wca_box_list` 就先拿到提醒——这是信箱存在的理由。
 
 - `remind` 返回游标里没有的 open 条目（`new`），随即把它们记进游标：**每条只报一次**。
 - `unresolvedAnomalies` 是**整个信箱**里 open 的 `anomaly` 条数，与游标无关；`new` 才是本次增量。
@@ -41,8 +41,8 @@
 |---|---|---|
 | Rust | `crates/wca-core/src/mailbox.rs` + `main.rs` 的 `wca-box` | op：`add`/`list`/`search`/`get`/`resolve`/`reopen`/`remind`/`stats` |
 | 壳 | `src/shared/box.js` | `resolveBoxRoot`（`migrate:false`，只解析路径）、`addEntry`/`listEntries`/`remind`/`reminderText` 等 |
-| 工具 | `src/shared/box-tools.js` | `wca_box`（先 `remind` 再查询，可 `add`）、`wca_box_resolve`；两宿主共用一份定义 |
-| 注册 | `src/spv/tools.js`（spv 表第 8 个工具族）、`src/spv/subspv-watch.js`（`ctx.tools.register`，fake ctx 有守卫） | |
+| 工具 | `src/shared/box-tools.js` | `wca_box_list`（先 `remind` 再查询，只读）、`wca_box_add`（写一条）、`wca_box_resolve`（解决/重开）；spv 与 subspv 共用一份定义 |
+| 注册 | `src/spv/tools.js`（spv 表）、`src/spv/subspv-tools.js`（subspv 表） | |
 | CLI | `src/cli/box.js` | `wheelchair-agent wca-box add\|list\|search\|get\|resolve\|reopen\|remind\|stats`，`--json` 打核心信封 |
 | 跨界 | `src/shared/queue.js` 的 `coreOp()` → `mailboxOp()` | 保持 `runCore([…])` 只有 5 个调用点（`tests/test-guards.mjs`） |
 
@@ -58,7 +58,7 @@
 | `state === 'ended'`、无 `report`、`endedReason` 为空 | 只打一行 `warning:`，不投递（历史残留；`endAssignment()` 恒写 reason） |
 
 - **幂等**：`<数据根>/records/failure-notices.json` 的 `handled[ticketId:assignmentId]` + 写库前按 assignment 查一次信箱。
-- **顺序不可换**：入库失败整条跳过、下轮重来；投递失败**不**标已投递，anomaly 留 `open` 等 `wca_box` 的 `remind`。
+- **顺序不可换**：入库失败整条跳过、下轮重来；投递失败**不**标已投递，anomaly 留 `open` 等 `wca_box_list` 的 `remind`。
 - **稳态成本**：`seen[ticketId] = updatedAt` 让没变的工单不再拉详情（实测第二轮 2 次列表、0 次详情）。
 
 ## 结束通知 → 回信派单方（`#116`，`src/spv/inbox/ends.js`）

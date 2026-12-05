@@ -11,7 +11,7 @@
  *   2. 再按 `mandate.basis.scope.queueId` 认派单方，两种派单方都写操作者收件箱的 `kind: failure`，用
  *      `source: spv:<queueId>` / `subspv:<queueId>` 区分来源（`subspv_message` 留给 subspv 自己的消息，
  *      别混用）；
- *   3. 投递失败只记一行并保留 anomaly 的 `open`：`wca_box` 的 `remind` 会再次把它报给操作者。
+ *   3. 投递失败只记一行并保留 anomaly 的 `open`：`wca_box_list` 的 `remind` 会再次把它报给操作者。
  *
  * 幂等键是 `ticketId + assignmentId`，游标在 `<数据根>/records/failure-notices.json`。除了游标，写库
  * 前还会按 assignment 查一次已有条目（`status: all`），所以游标丢失/半写也不会把同一失败记两遍。
@@ -82,7 +82,9 @@ export function queueKind({ scope, spvQueueDir, subspvQueueDir } = {}) {
       }
     }
   }
-  if (text(scope?.source) === 'spv_dispatch_subspv') return 'subspv'
+  const source = text(scope?.source)
+  // A superagent started before the rename can still report the old tool name.
+  if (source === 'spv_dispatch_subspv' || source === 'dispatch_subspv' || source === 'subspv_tools') return 'subspv' // legacy-name-ok
   return 'spv'
 }
 
@@ -315,7 +317,7 @@ export async function recordFailures({
       log(`warning: failure scan: ${notice.key}: could not enter wca-box (${messageOf(error)}); retried next poll`)
       continue
     }
-    // 先记游标再投递：投递失败时下一轮不会重复入库，而是靠 wca_box remind 提醒。
+    // 先记游标再投递：投递失败时下一轮不会重复入库，而是靠 wca_box_list remind 提醒。
     handled[notice.key] = { at: now, ticket: notice.ticketId, assignment: notice.assignmentId, source: notice.queue }
     dirty = true
     counts.recorded += 1
@@ -325,7 +327,7 @@ export async function recordFailures({
       counts.injected += 1
       log(`failure ${notice.ticketId}/${notice.assignmentId}: recorded ${entry?.id ?? '?'} and injected to ${notice.queue}`)
     } catch (error) {
-      // 投递失败不 resolve、不推进任何东西：anomaly 仍是 open，`wca_box` 的 remind 会再次报出来。
+      // 投递失败不 resolve、不推进任何东西：anomaly 仍是 open，`wca_box_list` 的 remind 会再次报出来。
       counts.injectionFailed += 1
       log(`warning: failure scan: ${notice.key}: wca-box ${entry?.id ?? '?'} stays open, injection to ${notice.queue} failed (${messageOf(error)})`)
     }

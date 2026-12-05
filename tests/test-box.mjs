@@ -11,9 +11,9 @@
  *   - a `detail` longer than 1 KB is truncated by the core and says how much it dropped;
  *   - the CLI runs all eight subcommands, prints `--json` envelopes, and three malformed invocations
  *     exit 2 (usage) instead of writing anything;
- *   - the `wca_box` / `wca_box_resolve` tools (the same definitions the spv and subspv tables carry)
- *     put the reminder first, do not repeat it on the second call, and resolve idempotently;
- *   - `defineSpvTools` exposes both tools, and every tool it returns declares an `output` block, which
+ *   - the `wca_box_list` / `wca_box_add` / `wca_box_resolve` tools (the same definitions the spv and
+ *     subspv tables carry) put the reminder first on list, do not repeat it, and resolve idempotently;
+ *   - `defineSpvTools` exposes all three, and every tool it returns declares an `output` block, which
  *     `ctx.tools.register` requires.
  *
  * Everything runs in a `mkdtemp` sandbox with `HOME`, `WHEELCHAIR_AGENT_HOME` and
@@ -43,7 +43,7 @@ import {
   searchEntries,
   stats,
 } from '../src/shared/box.js'
-import { boxResolveTool, boxTool } from '../src/shared/box-tools.js'
+import { boxAddTool, boxListTool, boxResolveTool } from '../src/shared/box-tools.js'
 import { defineSpvTools } from '../src/spv/tools.js'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
@@ -249,31 +249,33 @@ async function testCli() {
 async function testTools() {
   const box = await sandbox()
   const boxRoot = () => box.root
-  const tool = boxTool({ boxRoot })
+  const listTool = boxListTool({ boxRoot })
+  const addTool = boxAddTool({ boxRoot })
   const resolveTool = boxResolveTool({ boxRoot })
 
-  check('the tool is named wca_box', tool.name === 'wca_box')
+  check('the list tool is named wca_box_list', listTool.name === 'wca_box_list')
+  check('the add tool is named wca_box_add', addTool.name === 'wca_box_add')
   check('the resolve tool is named wca_box_resolve', resolveTool.name === 'wca_box_resolve')
+  check('the list tool cannot add', listTool.parameters.properties.add === undefined)
 
-  const added = await tool.execute({ add: { kind: KIND_ANOMALY, title: 'dispatch failed', detail: 'queue locked' } })
-  check('the add branch reports what it added', added.text.includes('added box-'), JSON.stringify(added))
+  const added = await addTool.execute({ kind: KIND_ANOMALY, title: 'dispatch failed', detail: 'queue locked' })
+  check('the add tool reports what it added', added.text.includes('added box-'), JSON.stringify(added))
   const id = (await listEntries(box.root, {})).entries[0].id
   check('the entry added by the tool is the one listed', added.text.includes(id))
-  // The reminder describes entries the cursor had not reported *before* this call; the entry this call
-  // just added is reported by the next one, which is what the second assertion below pins down.
-  const quiet = await tool.execute({})
-  check('a second call reports the entry once and then stops', quiet.new === 1 && quiet.unresolvedAnomalies === 1, JSON.stringify(quiet))
-  const again = await tool.execute({})
-  check('a third call does not repeat the reminder', again.new === 0 && again.unresolvedAnomalies === 1, JSON.stringify(again))
-  check('a bare call lists the unresolved entry', again.text.includes('dispatch failed'), again.text)
+  // The add does not move the reminder cursor; the first list after it reports the entry once.
+  const quiet = await listTool.execute({})
+  check('the first list reports the new entry once', quiet.new === 1 && quiet.unresolvedAnomalies === 1, JSON.stringify(quiet))
+  const again = await listTool.execute({})
+  check('a second list does not repeat the reminder', again.new === 0 && again.unresolvedAnomalies === 1, JSON.stringify(again))
+  check('a bare list shows the unresolved entry', again.text.includes('dispatch failed'), again.text)
 
-  const described = await tool.execute({ id })
+  const described = await listTool.execute({ id })
   check('the id branch prints the detail', described.text.includes('queue locked'), described.text)
-  const queried = await tool.execute({ query: 'QUEUE' })
+  const queried = await listTool.execute({ query: 'QUEUE' })
   check('the query branch searches', queried.text.includes(id), queried.text)
-  const empty = await tool.execute({ query: 'no-such-words' })
+  const empty = await listTool.execute({ query: 'no-such-words' })
   check('an empty search says so', empty.text.includes('no entry matches'))
-  const listedArguments = await tool.execute({ status: 'all' })
+  const listedArguments = await listTool.execute({ status: 'all' })
   check('the filter branch lists', listedArguments.text.includes(id), listedArguments.text)
 
   const resolved = await resolveTool.execute({ id, by: 'spv', note: 'fixed' })
@@ -282,7 +284,7 @@ async function testTools() {
   check('wca_box_resolve is idempotent', twice.changed === false && twice.text.includes('unchanged'), JSON.stringify(twice))
   const reopened = await resolveTool.execute({ id, reopen: true })
   check('wca_box_resolve reopens', reopened.changed === true && reopened.text.includes('open'))
-  const afterReopen = await tool.execute({})
+  const afterReopen = await listTool.execute({})
   check('reopening an already reported entry reports it once more', afterReopen.new === 1 && afterReopen.text.includes(id), JSON.stringify(afterReopen))
   await assert.rejects(() => resolveTool.execute({}), /needs an id/)
 }
@@ -290,15 +292,18 @@ async function testTools() {
 async function testToolTable() {
   const tools = defineSpvTools(undefined, {}, {})
   const names = tools.map(tool => tool.name)
-  check('the spv table carries wca_box', names.includes('wca_box'), names.join())
+  check('the spv table carries wca_box_list', names.includes('wca_box_list'), names.join())
+  check('the spv table carries wca_box_add', names.includes('wca_box_add'))
   check('the spv table carries wca_box_resolve', names.includes('wca_box_resolve'))
-  check('the other tools are unchanged', names.includes('spv_dispatch') && names.includes('spv_status'))
+  check('the other tools use their new names', names.includes('dispatch_worker') && names.includes('queue_wca_status') && names.includes('dispatch_subspv') && names.includes('message_subspv'))
+  check('the spv table no longer carries the old notify tool', !names.includes('spv_notify'))
   for (const tool of tools) {
     check(`tool ${tool.name} declares an output block`, tool.output !== undefined && typeof tool.output.render === 'function')
     check(`tool ${tool.name} declares parameters`, tool.parameters !== undefined && tool.parameters.type === 'object')
   }
-  const box = tools.find(tool => tool.name === 'wca_box')
-  check('wca_box accepts the kinds as an open string', box.parameters.properties.add.properties.kind.type === 'string')
+  const add = tools.find(tool => tool.name === 'wca_box_add')
+  check('wca_box_add requires kind and title', add.parameters.required.includes('kind') && add.parameters.required.includes('title'))
+  check('wca_box_add accepts the kinds as an open string', add.parameters.properties.kind.type === 'string')
   const resolve = tools.find(tool => tool.name === 'wca_box_resolve')
   check('wca_box_resolve requires the id', resolve.parameters.required.includes('id'))
 }
