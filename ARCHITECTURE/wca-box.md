@@ -46,11 +46,26 @@
 | CLI | `src/cli/box.js` | `wheelchair-agent wca-box add\|list\|search\|get\|resolve\|reopen\|remind\|stats`，`--json` 打核心信封 |
 | 跨界 | `src/shared/queue.js` 的 `coreOp()` → `mailboxOp()` | 保持 `runCore([…])` 只有 5 个调用点（`tests/test-guards.mjs`） |
 
+## worker 失败 → anomaly → 注入派单方（`#107`，`src/spv/inbox/failures.js`）
+
+住在收件箱轮询里（不是新进程、不是新配置开关）：每轮读**本部署**的 loopback API，按
+`mandate.basis.scope.queueId` 认派单方，然后**先** `addEntry(KIND_ANOMALY)`、**再**投递收件箱 `kind: failure`。
+
+| 判据 | 结果 |
+|---|---|
+| `report.state === 'failed'` | 记 `failed`；摘要取 `report.summary`（前 3 行 / 400 字，`sk-…`、`Bearer`、`token=` 脱敏） |
+| `state === 'ended'`、无 `report`、`endedReason` 命中 `/restart\|interrupt\|shutdown\|crash\|host\|killed\|abort/i` | 记 `ended without report`（宿主重启/被杀） |
+| `state === 'ended'`、无 `report`、`endedReason` 为空 | 只打一行 `warning:`，不投递（历史残留；`endAssignment()` 恒写 reason） |
+
+- **幂等**：`<数据根>/records/failure-notices.json` 的 `handled[ticketId:assignmentId]` + 写库前按 assignment 查一次信箱。
+- **顺序不可换**：入库失败整条跳过、下轮重来；投递失败**不**标已投递，anomaly 留 `open` 等 `wca_box` 的 `remind`。
+- **稳态成本**：`seen[ticketId] = updatedAt` 让没变的工单不再拉详情（实测第二轮 2 次列表、0 次详情）。
+
 ## 不做什么
 
-- **不从 worker 失败自动入库**：那是 `error-injection` 那张单；接线时在失败路径调
-  `addEntry(root, { kind: 'anomaly', … })`，并按"谁派的注给谁"投递。
 - **不做部署隔离**：信箱在数据根下，一个数据根一个信箱。
+- **不解析 `subspv/inbox/`**：subspv 派的失败写成同一份 `kind: failure` 收件箱信（`source: subspv:<queueId>`），
+  那个目录目前没有消费者（`readSpvMessages()` 只给 `subspvStatus()` 用）。
 
 证据：`crates/wca-core/tests/mailbox.rs`（并发、截断、游标边界、reopen 重提醒、全量计数）与
 `tests/test-box.mjs`（CLI 八子命令、

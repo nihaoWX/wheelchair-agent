@@ -20,6 +20,14 @@
 
 # Completed
 
+- `#107` 失败不许静默：收件箱轮询读本部署 loopback API 的工单（open 200 + ended 100/近 7 天），`failed report`
+  或「ended 无 report 且 `endedReason` 命中中断」→ **先**写 `wca-box` anomaly（写不进就整条跳过、下轮重试）→
+  再投递收件箱 `kind: failure`（`source: spv:<queueId>` / `subspv:<queueId>`，标题统一"worker 失败"）；
+  `ticketId+assignmentId` 双道幂等（`records/failure-notices.json` 的 `handled` + 按 assignment 查信箱），
+  投递失败不 resolve、留 `open` 等 `remind`；`seen` 游标按 `updatedAt` 跳过未变工单（实测稳态 2 次列表 0 次详情，
+  首轮把 5 条真失败全部落库并注入）（`38a140f`）
+- `#106` prepare 的 worktree 模式（`WHEELCHAIR_PREPARE_MODE=worktree`，只对 `research/*`）：拒绝一切歧义、
+  `mkdir` 原子占位、失败只回滚自己那一条、从不 `git worktree prune`、`agent/<name>` 分支留作证据（`cbcb358`）
 - `#99`–`#105` subspv 四批：改名（`dc45246`）→ 队列与协议（`<stateDir>/subspv/*` 全走 Rust `queue-op`、
   每 spv 项目 2 槽、四个工具、两个插口事件；`136dd60`/`d068d7a`）→ 宿主 profile `wca-subspv` + `subspv-watch`
   + `subspv start|stop|status`（端口 3100–3199；`34b4692`/`d5436d8`）→ 3b 消费循环（`pending/` → claim →
