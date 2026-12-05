@@ -42,59 +42,7 @@ jobs:
       - name: Syntax-check every JS file
         run: npm run check
 
-      - name: SPV preset has no persona; spv_dispatch carries the dispatch contract
-        run: node tests/test-preset.mjs
-
-      - name: Panel settings store and backend consumers
-        run: node tests/test-settings.mjs
-
-      - name: "Hook engine: event table, settings, records and cursor"
-        run: node tests/test-hooks.mjs
-
-      - name: "SPV cron: tick event and brief injection order"
-        run: node tests/test-cron.mjs
-
-      - name: SPV result injector header
-        run: node tests/test-injector.mjs
-
-      - name: Inbox letter types and review semantics
-        run: node tests/test-inbox.mjs
-
-      - name: Worker failures enter wca-box and reach the dispatcher
-        run: node tests/test-inbox-failures.mjs
-
-      - name: Hand-authored dsh client entry
-        run: node tests/test-webui-client.mjs
-
-      - name: Ticket-directory reclamation
-        run: node tests/test-work.mjs
-
-      - name: Data root and one-shot migration
-        run: node tests/test-home.mjs
-
-      - name: Ticket-clone data-root guard
-        run: node tests/test-clone-guard.mjs
-
-      - name: Layout boundary rules
-        run: bash tests/test-layout.sh
-
-      - name: prepare.sh sandbox test
-        run: sh tests/test-prepare.sh
-
-      - name: prepare.sh worktree sandbox test
-        run: node tests/test-prepare-worktree.mjs
-
-      - name: subspv host, ensure and status sandbox test
-        run: node tests/test-subspv-host.mjs
-
-      - name: subspv consumer sandbox test
-        run: node tests/test-subspv-consumer.mjs
-
-      - name: Install stamp fingerprint
-        run: node tests/test-install-stamp.mjs
-
-      - name: install.sh cold-install sandbox test
-        run: sh tests/test-install.sh
-
-      - name: restart-all orchestration
-        run: node tests/test-restart.mjs
+      # Run the whole inventory in one place: this is the same driver operators use, and it fails on a
+      # leaked child process, a leaked temp directory, or a test file that is missing from its list.
+      - name: Full test suite (inventory, attribution and leak guard)
+        run: node tests/run-suite.mjs

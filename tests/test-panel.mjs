@@ -82,7 +82,27 @@ function realPackage(name) {
   return candidates.find(candidate => existsSync(candidate)) ?? null
 }
 
+function requireRealPackage(name) {
+  const target = realPackage(name)
+  if (target === null) {
+    throw new SkipTest(
+      `the real package ${name} is not installed (looked in ~/.dsh/profiles/{wca,superagent,wheelchair-agent,dsh-tui}/node_modules and ~/opt/dsh-plugins; install dsh / dsh-tui / dsh-superagent)`,
+    )
+  }
+  return target
+}
+
 function makeBox() {
+  const names = [
+    '@mars-sea/dsh-commandcode-provider',
+    'billion-context',
+    'dsh-context',
+    'dsh-superagent',
+  ]
+  // Resolve every real package before creating the sandbox, so a CI machine without dsh installed
+  // reports a clean skip instead of leaving a half-built profile under TMPDIR.
+  const targets = new Map(names.map(name => [name, requireRealPackage(name)]))
+  const tuiScope = requireRealPackage('@deepseek-harness-tui')
   const base = mkdtempSync(join(tmpdir(), 'wheelchair-panel-'))
   const box = {
     base,
@@ -100,14 +120,8 @@ function makeBox() {
   // the panel then boots the same dsh-superagent/provider/webui rows a real install would.
   const superagent = join(box.dsh, 'profiles', 'superagent')
   const dependencies = {}
-  for (const name of [
-    '@mars-sea/dsh-commandcode-provider',
-    'billion-context',
-    'dsh-context',
-    'dsh-superagent',
-  ]) {
-    const target = realPackage(name)
-    assert.ok(target, `the test needs the real package ${name} (looked in ~/.dsh/profiles/{wca,superagent,wheelchair-agent,dsh-tui}/node_modules and ~/opt/dsh-plugins; install dsh / dsh-tui / dsh-superagent)`)
+  for (const name of names) {
+    const target = targets.get(name)
     mkdirSync(join(superagent, 'node_modules', dirname(name)), { recursive: true })
     symlinkSync(target, join(superagent, 'node_modules', name), 'dir')
     dependencies[name] = name === 'dsh-superagent' ? `link:${target}` : '0.0.0-test'
@@ -116,8 +130,6 @@ function makeBox() {
     join(superagent, 'package.json'),
     `${JSON.stringify({ name: 'dsh-profile-superagent', private: true, dependencies, dsh: { profile: { bundles: [] } } }, null, 2)}\n`,
   )
-  const tuiScope = realPackage('@deepseek-harness-tui')
-  assert.ok(tuiScope, 'the test needs the real @deepseek-harness-tui package (dsh-tui installed)')
   const tui = join(box.dsh, 'profiles', 'dsh-tui')
   mkdirSync(join(tui, 'node_modules'), { recursive: true })
   writeFileSync(join(tui, 'package.json'), `${JSON.stringify({ name: 'dsh-profile-dsh-tui', private: true, dependencies: {}, dsh: { profile: { bundles: [] } } }, null, 2)}\n`)
