@@ -4,7 +4,8 @@
 # It runs once per new Ticket, before the Ticket's directory exists, with the execution environment's
 # variables. Three jobs, in this order:
 #
-#   1. clone the project named by DSH_SUPERAGENT_SPV_PROJECT into DSH_SUPERAGENT_DIR;
+#   1. clone the project named by DSH_SUPERAGENT_SPV_PROJECT into DSH_SUPERAGENT_DIR (or, with
+#      WHEELCHAIR_PREPARE_MODE=worktree, create a linked git worktree there for a research project);
 #   2. give the Ticket's working copy a managed AGENTS.md matching the project type;
 #   3. for tools/<name> only, make sure the project has a PRIVATE GitHub remote and point the Ticket's
 #      clone at it, so a worker's `git push` and `gh pr create` reach the project, not the panel's
@@ -22,6 +23,7 @@
 # Environment:
 #   DSH_SUPERAGENT_SPV_PROJECT  tools/<name> or research/<name>; when empty, <root>/.superagent-project
 #   DSH_SUPERAGENT_DIR          the Ticket's directory (required)
+#   WHEELCHAIR_PREPARE_MODE     clone (default) | worktree | cleanup; see `prepare.sh --help`
 #   SPV_PROJECTS_ROOT           where the projects live; default $HOME/bioagentforge
 #   SPV_PREPARE_TEMPLATES       template directory; default <this script's directory>/agentsmd-examples
 #   SPV_PREPARE_DRY_RUN=1       do not mutate the project or GitHub; print what would be done (for tests)
@@ -36,6 +38,32 @@ STEP=start
 step() { printf 'prepare: %s\n' "$*" >&2; }
 die() { printf 'prepare: FAILED at %s: %s\n' "$STEP" "$*" >&2; exit 1; }
 dry_run() { [ "${SPV_PREPARE_DRY_RUN:-0}" = 1 ]; }
+
+usage() {
+  cat <<'EOF'
+Usage: prepare.sh [--help]
+
+Runs once per Ticket, before the Ticket's directory exists, with the execution environment's variables.
+See the header of this file for the full contract.
+
+Modes (environment variable WHEELCHAIR_PREPARE_MODE):
+  (unset) or clone  clone the project into DSH_SUPERAGENT_DIR (the default, unchanged behavior)
+  worktree          research/* only: create a linked git worktree at DSH_SUPERAGENT_DIR from the
+                    project's current HEAD, then create (or attach) the ticket branch inside it. The
+                    source repository's working tree and current branch are untouched; nothing is
+                    pushed. Existing target directories and already-registered paths are errors.
+                    An existing agent/<name> branch (cleanup keeps branches) is reused. A target left
+                    by an interrupted prepare is an error; remove that empty directory by hand.
+  cleanup           one-off: remove the linked worktree at DSH_SUPERAGENT_DIR from its source
+                    repository. The branch is kept, but uncommitted and untracked files are removed
+                    with the worktree. A missing directory is a no-op. Do not configure cleanup as a
+                    deployment's prepare mode.
+
+Examples:
+  WHEELCHAIR_PREPARE_MODE=worktree wheelchair-agent prepare
+  WHEELCHAIR_PREPARE_MODE=cleanup DSH_SUPERAGENT_DIR=/work/t-123 wheelchair-agent prepare
+EOF
+}
 
 # The script is installed at <DSH_HOME>/.agent-presets/spv/prepare.sh, so its own location names the legacy
 # state directory. Do not read $DSH_HOME: the prepare command runs as a child process, and DSH_* names are
@@ -152,17 +180,85 @@ github_remote() {
 # would clone the whole workspace instead of the project.
 has_own_repo() { [ -d "$1/.git" ] || [ -f "$1/.git" ]; }
 
-# Print the exclude file git actually reads for $1, which differs for a linked worktree.
+# Print the exclude file git actually reads for $1. A linked worktree shares the common file: git does
+# not read a per-worktree info/exclude, so this resolves to the source repository's .git/info/exclude.
 exclude_file() {
   path=$(git -C "$1" rev-parse --path-format=absolute --git-path info/exclude 2>/dev/null || true)
   if [ -n "$path" ]; then printf '%s\n' "$path"; else printf '%s\n' "$1/.git/info/exclude"; fi
 }
 
+# True when $2 is registered, by exact path, as a worktree of the git repository at $1.
+#
+# `git worktree list --porcelain` is the only stable interface here: the admin directories under
+# .git/worktrees are private. The paths in the listing are absolute, so callers normalize first.
+worktree_registered() {
+  git -C "$1" worktree list --porcelain 2>/dev/null | grep -Fxq -e "worktree $2"
+}
+
+# Print the repository owning the linked worktree at $1; fail when $1 is not a linked worktree.
+#
+# A linked worktree's git-dir differs from its common dir. The first `worktree list` entry then names
+# the main worktree (or its separate git directory), which is the repository to remove the worktree
+# from. This is also the check that refuses to create a worktree from another worktree.
+worktree_source() {
+  wt_gitdir=$(git -C "$1" rev-parse --path-format=absolute --git-dir 2>/dev/null) || return 1
+  wt_common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+  [ "$wt_gitdir" != "$wt_common" ] || return 1
+  # The first listing entry is the repository's main worktree (its git directory when the repository
+  # uses --separate-git-dir). `dirname` of the common directory would be wrong in that last case.
+  wt_main=$(git -C "$1" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')
+  [ -n "$wt_main" ] || return 1
+  [ "$wt_main" != "$1" ] || return 1
+  printf '%s\n' "$wt_main"
+}
+
 # ------------------------------------------------------------------ arguments
 
 STEP=arguments
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown argument '$1' (try --help)" ;;
+  esac
+  shift
+done
+MODE=${WHEELCHAIR_PREPARE_MODE:-clone}
+case $MODE in
+  ''|clone) MODE=clone ;;
+  worktree|cleanup) ;;
+  *) die "WHEELCHAIR_PREPARE_MODE must be 'clone', 'worktree' or 'cleanup', got '$MODE'" ;;
+esac
 DIR=${DSH_SUPERAGENT_DIR:-}
 [ -n "$DIR" ] || die 'DSH_SUPERAGENT_DIR is empty: the executor did not name the Ticket directory'
+# Tolerate trailing slashes, which spv_dispatch already strips but a hand-written path may not.
+while [ "${DIR%/}" != "$DIR" ] && [ "$DIR" != / ]; do DIR=${DIR%/}; done
+
+# A one-off cleanup, before project resolution: it needs only the Ticket directory. It removes exactly
+# the registered path and never runs `git worktree prune`, which is repository-wide and can drop
+# another ticket's live worktree metadata. The branch is left in place: the worker's commits are the
+# deliverable, and removing a branch is a separate decision.
+if [ "$MODE" = cleanup ]; then
+  STEP=cleanup
+  if [ ! -e "$DIR" ] && [ ! -L "$DIR" ]; then
+    step "no worktree at $DIR; nothing to clean up"
+    exit 0
+  fi
+  [ -d "$DIR" ] || die "the Ticket directory is not a directory: $DIR"
+  DIR=$(CDPATH= cd -- "$DIR" 2>/dev/null && pwd -P) || die "cannot resolve the Ticket directory $DIR"
+  SOURCE=$(worktree_source "$DIR") || die "the Ticket directory is not a linked git worktree: $DIR"
+  [ -d "$SOURCE" ] || die "the source repository named by $DIR does not exist: $SOURCE"
+  LIST=$(git -C "$SOURCE" worktree list --porcelain 2>/dev/null) || die "cannot list the worktrees of $SOURCE"
+  printf '%s\n' "$LIST" | grep -Fxq -e "worktree $DIR" \
+    || die "$DIR is not registered with $SOURCE; refusing to remove it"
+  if dry_run; then
+    step "dry run: would remove the worktree $DIR from $SOURCE"
+  else
+    git -C "$SOURCE" worktree remove --force "$DIR" || die "git -C $SOURCE worktree remove --force $DIR failed"
+    step "removed the worktree $DIR from $SOURCE"
+    log "removed worktree $DIR from $SOURCE"
+  fi
+  exit 0
+fi
 ROOT=${SPV_PROJECTS_ROOT:-$HOME/bioagentforge}
 PROJECT=${DSH_SUPERAGENT_SPV_PROJECT:-}
 if [ -z "$PROJECT" ] && [ -f "$ROOT/.superagent-project" ]; then
@@ -180,6 +276,9 @@ esac
 case $NAME in
   ''|.|..|*/*) die "the project name '$NAME' is not a single directory name" ;;
 esac
+if [ "$MODE" = worktree ] && [ "$KIND" != research ]; then
+  die "worktree mode is for research/* projects only; a tools/* project needs its own clone and GitHub remote"
+fi
 SRC=$ROOT/$PROJECT
 [ -d "$SRC" ] || die "the project directory does not exist: $SRC"
 TEMPLATES=${SPV_PREPARE_TEMPLATES:-$SELF_DIR/agentsmd-examples}
@@ -216,7 +315,120 @@ fi
 # ---------------------------------------------------------------------- clone
 
 STEP=clone
-if has_own_repo "$DIR"; then
+if [ "$MODE" = worktree ]; then
+  # A linked worktree shares the source repository's object store and refs. It is for local-only
+  # research projects, where the worker never pushes; tools projects need an independent clone whose
+  # origin is the private GitHub repository, which is a different lifecycle.
+  #
+  # Refuse everything ambiguous instead of silently falling back to a clone: a stale directory, an
+  # already-registered path, a source that is itself a linked worktree, or a source without a commit.
+  if [ -e "$DIR" ] || [ -L "$DIR" ]; then
+    die "the Ticket directory already exists; worktree mode will not reuse or replace it: $DIR"
+  fi
+  SRC_ABS=$(CDPATH= cd -- "$SRC" 2>/dev/null && pwd -P) || die "cannot resolve the project directory $SRC"
+  # `git -C` walks up to the enclosing repository: a project directory without its own .git would
+  # otherwise become a worktree of the SPV root repository. Bare repositories are their own root and
+  # are still valid sources for `git worktree add`.
+  if ! has_own_repo "$SRC" && [ "$(git -C "$SRC" rev-parse --is-bare-repository 2>/dev/null || true)" != true ]; then
+    die "worktree mode needs a git repository at $SRC (the project directory must be its own repository, not a subdirectory of one)"
+  fi
+  SRC_GITDIR=$(git -C "$SRC" rev-parse --path-format=absolute --git-dir 2>/dev/null) \
+    || die "worktree mode needs a git repository at $SRC"
+  SRC_COMMON=$(git -C "$SRC" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) \
+    || die "worktree mode needs a git repository at $SRC"
+  [ "$SRC_GITDIR" = "$SRC_COMMON" ] \
+    || die "the project is already a linked worktree; run prepare from its main repository: $SRC"
+  BASE=$(git -C "$SRC" rev-parse --verify 'HEAD^{commit}' 2>/dev/null) \
+    || die "the project has no commit to start the worktree from: $SRC"
+  case $DIR in
+    /) die "refusing to use / as the Ticket directory" ;;
+  esac
+  DIR_BASE=$(basename "$DIR")
+  case $DIR_BASE in
+    .|..) die "the Ticket directory must name a directory, not '$DIR_BASE': $DIR" ;;
+  esac
+  DIR_PARENT=$(dirname "$DIR")
+  mkdir -p "$DIR_PARENT" || die "cannot create $DIR_PARENT"
+  # Absolute and symlink-resolved, because `git worktree list` records an absolute path and the
+  # cleanup mode compares against it exactly.
+  DIR_PARENT=$(CDPATH= cd -- "$DIR_PARENT" 2>/dev/null && pwd -P) || die "cannot resolve $DIR_PARENT"
+  DIR=$DIR_PARENT/$DIR_BASE
+  case $DIR in
+    "$SRC_ABS"|"$SRC_ABS"/*) die "the Ticket directory must be outside the source repository: $DIR" ;;
+  esac
+  if worktree_registered "$SRC" "$DIR"; then
+    die "the path is already registered as a worktree of $SRC: $DIR (remove it with: git -C $SRC worktree remove --force $DIR)"
+  fi
+
+  # Claim the target with an atomic `mkdir` before adding the worktree. Git accepts an existing empty
+  # directory, so this reservation is what makes the path ours: a concurrent prepare for the same
+  # target loses at `mkdir` and can never mistake the winner's worktree for its own half-built one.
+  if ! mkdir "$DIR" 2>/dev/null; then
+    die "the Ticket directory could not be created (it already exists or is not writable): $DIR"
+  fi
+  DIR_RESERVED=1
+
+  # Roll back only this path on any later failure. `git worktree remove --force` deletes the admin
+  # directory for this worktree; a repository-wide `git worktree prune` would also drop another
+  # ticket's registration and is therefore never used. If a signal lands during `worktree add`, the
+  # reservation may already have a registration, so clean that exact path too. The branch is deleted
+  # only when this run created it; an existing branch is the retry-attach case and is kept.
+  WORKTREE_CREATED=0
+  BRANCH_CREATED=0
+  worktree_rollback() {
+    if [ "$WORKTREE_CREATED" = 1 ]; then
+      step "rolling back the worktree $DIR"
+      git -C "$SRC" worktree remove --force "$DIR" >/dev/null 2>&1 || true
+    elif [ "$DIR_RESERVED" = 1 ]; then
+      if worktree_registered "$SRC" "$DIR"; then
+        git -C "$SRC" worktree remove --force "$DIR" >/dev/null 2>&1 || true
+      fi
+      rm -rf "$DIR" 2>/dev/null || true
+    fi
+    if [ "$BRANCH_CREATED" = 1 ] && [ -n "${WT_BRANCH:-}" ]; then
+      git -C "$SRC" branch -D "$WT_BRANCH" >/dev/null 2>&1 || true
+    fi
+    WORKTREE_CREATED=0
+    DIR_RESERVED=0
+    BRANCH_CREATED=0
+  }
+  trap 'worktree_rollback' EXIT
+  trap 'exit 1' HUP INT TERM
+
+  if ! git -C "$SRC" worktree add --detach --quiet "$DIR" "$BASE"; then
+    # The reservation above showed this path was ours, so any registration or files here are this
+    # run's partial state. Remove that exact registration and directory, without pruning anything.
+    if worktree_registered "$SRC" "$DIR"; then
+      git -C "$SRC" worktree remove --force "$DIR" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$DIR" 2>/dev/null || true
+    DIR_RESERVED=0
+    die "git -C $SRC worktree add --detach $DIR $BASE failed"
+  fi
+  WORKTREE_CREATED=1
+  DIR_RESERVED=0
+  step "created the linked worktree $DIR from $SRC at $BASE"
+  log "created worktree $DIR from $SRC at $BASE"
+
+  # Detached `worktree add` leaves the source repository's checked-out branch untouched; the worker's
+  # branch is created here, inside the worktree. An existing branch is reused so a retried prepare
+  # does not fail, but a branch checked out in another worktree is a hard error from git.
+  SHORT=${DSH_SUPERAGENT_NAME:-$(basename "$DIR")}
+  WT_BRANCH=agent/$SHORT
+  git check-ref-format --branch "$WT_BRANCH" >/dev/null 2>&1 \
+    || die "the ticket branch name '$WT_BRANCH' is not a valid git branch name"
+  if git -C "$DIR" show-ref --verify --quiet "refs/heads/$WT_BRANCH"; then
+    git -C "$DIR" checkout --quiet "$WT_BRANCH" \
+      || die "cannot check out the existing branch $WT_BRANCH in $DIR"
+    step "attached the worktree to its existing branch $WT_BRANCH"
+  else
+    git -C "$DIR" checkout --quiet -b "$WT_BRANCH" \
+      || die "cannot create the branch $WT_BRANCH in $DIR"
+    BRANCH_CREATED=1
+    step "created the branch $WT_BRANCH in the worktree (the project's branch is unchanged)"
+    log "created branch $WT_BRANCH in $DIR"
+  fi
+elif has_own_repo "$DIR"; then
   step "the Ticket directory already holds a git checkout; not cloning again"
 elif [ -d "$DIR" ] && [ -n "$(ls -A "$DIR" 2>/dev/null || true)" ]; then
   step "the Ticket directory already exists and is not empty; not cloning again"
@@ -429,6 +641,13 @@ if ! dry_run; then
   if ! spool_ticket_started; then
     step "warning: could not write the ticket.started hook spool; the Ticket continues (that hook will not run for this launch)"
   fi
+fi
+if [ "$MODE" = worktree ]; then
+  # The Ticket is ready; from here nothing may roll back the worktree.
+  WORKTREE_CREATED=0
+  DIR_RESERVED=0
+  BRANCH_CREATED=0
+  trap - EXIT HUP INT TERM
 fi
 STEP=done
 step "ready: $PROJECT -> $DIR"
