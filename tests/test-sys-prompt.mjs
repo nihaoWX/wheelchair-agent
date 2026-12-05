@@ -13,7 +13,7 @@
  *   4. The subspv file is chosen from the project type (`tools/*` vs `research/*`) with no fallback.
  *   5. `build/render-preset.mjs` (the entry install.sh calls) points both the preset and its patch at the
  *      installed `sys-prompt.js`, and the installed prompt files are part of install.sh's copy list and
- *      whitelist.
+ *      whitelist. A mistyped placeholder must fail the render, not produce a preset that boots native-only.
  *
  * Usage: node tests/test-sys-prompt.mjs
  * Exit status: 0 when every assertion passes, 1 otherwise.
@@ -166,6 +166,29 @@ function fakeSystemPrompt() {
   assert.equal(preset.split('- id: spv-sys-prompt').length - 1, 1, 'the preset mounts the prompt row more than once')
   assert.ok(patch.includes(`${INSTALLED}/src/spv/sys-prompt.js`), 'the generated patch lost the prompt plugin')
   rmSync(out, { recursive: true, force: true })
+
+  // A typo in a placeholder name must fail the render with the file and the leftover token. Otherwise the
+  // installer reports success and dsh only warns about an unknown plugin, leaving the role prompt absent.
+  const brokenRoot = mkdtempSync(join(tmpdir(), 'wheelchair-agent-sys-prompt-broken-'))
+  mkdirSync(join(brokenRoot, 'preset'), { recursive: true })
+  const typo = readFileSync(join(REPO, 'preset', 'agent.cordis.yml'), 'utf8')
+    .replaceAll('@SPV_SYS_PROMPT_PLUGIN@', '@SPV_SYS_PROMPT_PLUGIN @')
+  assert.notEqual(typo, readFileSync(join(REPO, 'preset', 'agent.cordis.yml'), 'utf8'))
+  writeFileSync(join(brokenRoot, 'preset', 'agent.cordis.yml'), typo, 'utf8')
+  copyFileSync(join(REPO, 'preset', 'preset.yml'), join(brokenRoot, 'preset', 'preset.yml'))
+  writeFileSync(join(brokenRoot, 'package.json'), '{"name":"broken","version":"0.0.0"}\n', 'utf8')
+  const broken = spawnSync(process.execPath, [
+    RENDER,
+    join(brokenRoot, 'preset'),
+    `${INSTALLED}/src/spv/tools.js`,
+    `${INSTALLED}/src/spv/cron-plugin.js`,
+    join(brokenRoot, 'out'),
+    `${INSTALLED}/src/spv/restart-command.js`,
+  ], { cwd: REPO, encoding: 'utf8' })
+  assert.equal(broken.status, 1, 'a mistyped placeholder must fail the render')
+  assert.match(broken.stderr, /agent\.cordis\.yml still contains unrendered placeholder/)
+  assert.match(broken.stderr, /@SPV_SYS_PROMPT_PLUGIN/)
+  rmSync(brokenRoot, { recursive: true, force: true })
 
   const install = readFileSync(join(REPO, 'install.sh'), 'utf8')
   assert.ok(install.includes('sys-prompts/spv-sys-prompts.md'), 'install.sh does not whitelist the spv prompt file')

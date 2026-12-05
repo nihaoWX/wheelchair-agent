@@ -218,11 +218,20 @@ export const CHECKS = [
         }
         const rows = withoutComments(rendered).match(/^\s*- id: spv-sys-prompt\s*$/gm) || []
         if (rows.length !== 1) {
-          return fail(`the installed spv preset mounts the appended prompt ${rows.length} times, expected exactly one`)
+          const state = rows.length === 0
+            ? 'predates this change (0 sys-prompt rows)'
+            : `mounts the appended prompt ${rows.length} times, expected exactly one`
+          return fail(
+            `the installed preset at ${installed} ${state}; ` +
+              'this is the installed copy, not the checkout; fix: rerun install.sh --project <project>',
+          )
         }
         for (const file of ['spv-sys-prompts.md', 'proj-dev-subspv-sys-prompts.md', 'research-task-subspv-sys-prompts.md']) {
           if (!ctx.exists(join(installed, 'sys-prompts', file))) {
-            return fail(`the installed preset has no sys-prompts/${file} at ${installed}`)
+            return fail(
+              `the installed preset at ${installed} predates this change (no sys-prompts/${file}); ` +
+                'this is the installed copy, not the checkout; fix: rerun install.sh --project <project>',
+            )
           }
         }
         return pass('spv and subspv append one installed prompt file each through the systemPrompt API')

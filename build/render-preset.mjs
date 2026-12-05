@@ -43,6 +43,19 @@ function indent(text, spaces) {
   return text.split('\n').map(line => (line.trim() === '' ? '' : pad + line)).join('\n')
 }
 
+/** 每个渲染产物里都不许留下 `@SPV_...@` 占位符：拼错或改名时宁可安装失败，也不要静默启动成 native-only。 */
+const UNRENDERED = /@SPV_[A-Z_]+[ \t]*@/g
+
+async function assertNoPlaceholders(files) {
+  for (const file of files) {
+    const text = await readFile(file, 'utf8')
+    const found = [...new Set(text.match(UNRENDERED) ?? [])]
+    if (found.length > 0) {
+      throw new Error(`${file} still contains unrendered placeholder(s): ${found.join(', ')}`)
+    }
+  }
+}
+
 /** 生成 patch 文件内容：一条 preset 声明 + 把 registry 的默认 preset 指向它。 */
 function buildPatch({ id, name, description, order, plugins }) {
   const lines = [
@@ -129,6 +142,12 @@ async function main() {
     plugins: rendered,
   })
   await writeFile(join(outDir, 'preset-default.patch.yml'), patch, 'utf8')
+  await assertNoPlaceholders([
+    join(outDir, 'package.json'),
+    join(outDir, 'agent.cordis.yml'),
+    join(outDir, 'preset.yml'),
+    join(outDir, 'preset-default.patch.yml'),
+  ])
   return 0
 }
 
