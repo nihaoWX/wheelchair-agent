@@ -395,12 +395,18 @@ async function testOverlay() {
     const text = await readFile(file, 'utf8')
     check('the overlay names the project in a comment', text.includes('tools/alpha'), text.slice(0, 200))
     check(
-      'the overlay renders the port from the host environment',
+      'an overlay with no chosen port renders the port from the host environment',
       /port:\s*!!js Number\(process\.env\.WHEELCHAIR_SUBSPV_PORT \?\? \d+\)/.test(text),
       text,
     )
     check('the overlay reads the project and state dir from the environment', /project:\s*!!js process\.env\.WHEELCHAIR_SUBSPV_PROJECT/.test(text) && /stateDir:\s*!!js process\.env\.WHEELCHAIR_SUBSPV_STATE_DIR/.test(text), text)
     check('the overlay names the subspv-watch row', /-\s*id:\s*subspv-watch/.test(text), text)
+
+    const chosen = host.writeSubspvOverlay('tools/alpha', { env: envFor(box), dshHome: box.dsh, port: 3117 })
+    const literal = await readFile(chosen, 'utf8')
+    check('a chosen port is recorded literally in the overlay', /\n\s*port: 3117\n/.test(literal), literal)
+    check('a chosen port drops the environment fallback', !literal.includes('!!js Number(process.env'), literal)
+    check('the recorded port is read back', overlayPort(chosen) === 3117, String(overlayPort(chosen)))
   } finally {
     await rm(box.base, { recursive: true, force: true })
   }
@@ -443,12 +449,12 @@ async function testHostState() {
   try {
     const paths = host.subspvPaths('tools/alpha', { env: envFor(box), dshHome: box.dsh })
     await mkdir(dirname(paths.log), { recursive: true })
-    const free = host.subspvHostState({ project: 'tools/alpha', paths, port: 3123 })
+    const free = await host.subspvHostState({ project: 'tools/alpha', paths, port: 3123 })
     check('nothing on the port and no token reads as free', free.state === 'free', JSON.stringify(free))
 
     const token = 'http://127.0.0.1:3123/?token=abc123'
     await writeFile(paths.log, `note: starting\nready: ${token}\n`)
-    const running = host.subspvHostState({
+    const running = await host.subspvHostState({
       project: 'tools/alpha',
       paths,
       port: 3123,
@@ -461,18 +467,51 @@ async function testHostState() {
     check('the token URL and the check result are reported', running.url === token && running.check === 200, JSON.stringify(running))
     check('the recorded session id is reported', running.sessionId === 'session-1')
 
-    const foreign = host.subspvHostState({
+    const foreignCmdline = 'node /usr/bin/dsh --profile wca --patch /other/overlay.yml'
+    const foreign = await host.subspvHostState({
       project: 'tools/alpha',
       paths,
       port: 3123,
       probe: () => 200,
       listenerPid: () => 4242,
-      cmdline: () => 'node /usr/bin/dsh --profile wca --patch /other/overlay.yml',
+      cmdline: () => foreignCmdline,
     })
     check('a foreign process on the port reads as occupied', foreign.state === 'occupied', JSON.stringify(foreign))
     check('the occupied state reports the pid', foreign.pid === 4242)
+    check(
+      'the occupied state reports the holder pid and command line',
+      foreign.configured === true && foreign.free === false && foreign.holder?.pid === 4242 && foreign.holder?.cmdline === foreignCmdline,
+      JSON.stringify(foreign),
+    )
 
-    const oursWithoutPid = host.subspvHostState({ project: 'tools/alpha', paths, port: 3123, probe: () => 200 })
+    const unreadable = await host.subspvHostState({
+      project: 'tools/alpha',
+      paths,
+      port: 3123,
+      probe: () => 200,
+      listenerPid: () => 4242,
+      cmdline: () => [],
+    })
+    check(
+      'an unreadable holder command line is null, never a guess',
+      unreadable.state === 'occupied' && unreadable.holder?.pid === 4242 && unreadable.holder?.cmdline === null,
+      JSON.stringify(unreadable),
+    )
+
+    const unconfigured = await host.subspvHostState({
+      project: 'tools/alpha',
+      paths,
+      port: 0,
+      probe: () => { throw new Error('port 0 must never be probed') },
+      listenerPid: () => { throw new Error('port 0 must never be probed') },
+    })
+    check(
+      'port 0 is unconfigured, never free and never occupied',
+      unconfigured.state === 'unconfigured' && unconfigured.configured === false && unconfigured.free === false && unconfigured.holder === null,
+      JSON.stringify(unconfigured),
+    )
+
+    const oursWithoutPid = await host.subspvHostState({ project: 'tools/alpha', paths, port: 3123, probe: () => 200 })
     check('our token without a listener pid still reads as running', oursWithoutPid.state === 'running', JSON.stringify(oursWithoutPid))
   } finally {
     await rm(box.base, { recursive: true, force: true })
@@ -527,12 +566,20 @@ async function testOverlayPort() {
 }
 
 /** Run the real `subspv status` command in the sandbox; no process is started. */
-function statusCli(box, extra = {}) {
-  return spawnSync(process.execPath, [CLI, 'subspv', 'status', '--project', 'tools/alpha'], {
+function statusCli(box, extra = {}, words = []) {
+  return spawnSync(process.execPath, [CLI, 'subspv', 'status', '--project', 'tools/alpha', ...words], {
     cwd: box.base,
     env: { ...envFor(box), ...extra },
     encoding: 'utf8',
   })
+}
+
+/** The one JSON object `subspv status --json` prints; a throw when the command failed oddly. */
+function statusJsonOf(result) {
+  if (result.error !== undefined && result.error !== null) throw result.error
+  const text = String(result.stdout ?? '').trim()
+  if (!text.startsWith('{')) throw new Error(`status printed no JSON object: ${text}${result.stderr ?? ''}`)
+  return JSON.parse(text)
 }
 
 async function testStatusWithoutPort() {
@@ -552,16 +599,111 @@ async function testStatusWithoutPort() {
     const paths = host.subspvPaths('tools/alpha', { env: envFor(box), dshHome: box.dsh })
     await mkdir(dirname(paths.overlay), { recursive: true })
     await writeFile(paths.overlay, '- id: webserver\n  config:\n    port: 0\n')
+    const autoJson = statusJsonOf(statusCli(box, holder, ['--json']))
+    check(
+      'unconfigured JSON says port.configured is false',
+      autoJson.port?.configured === false && autoJson.state === 'unconfigured',
+      JSON.stringify(autoJson),
+    )
+
     const zero = statusCli(box, holder)
     check('a configured 0 is still an unconfigured port', zero.status === 0 && /port \(auto\) unconfigured/.test(zero.stdout), zero.stdout)
-    check('a configured 0 is never occupied', !/occupied|belongs to another process/.test(zero.stdout), zero.stdout)
+    check('a configured 0 is never occupied', !/occupied|belongs to another process|fix:/.test(zero.stdout), zero.stdout)
 
     await writeFile(paths.overlay, '- id: webserver\n  config:\n    port: 3123\n')
     const occupied = statusCli(box, holder)
     check(
       'a genuinely occupied configured port is reported with its pid',
-      occupied.status === 0 && /port 3123 occupied by another process \(pid 424242\)/.test(occupied.stdout),
+      occupied.status === 1 && /port 3123 occupied by another process \(pid 424242\)/.test(occupied.stdout),
+      `${occupied.status}: ${occupied.stdout}`,
+    )
+    check(
+      'the occupied port keeps the fix line',
+      /fix: stop that process, or pass --port with a free port/.test(occupied.stdout),
       occupied.stdout,
+    )
+    const occupiedJson = statusJsonOf(statusCli(box, holder, ['--json']))
+    check(
+      'occupied JSON says configured, not free, and names the holder',
+      occupiedJson.port?.configured === true && occupiedJson.port?.free === false &&
+        occupiedJson.port?.port === 3123 && occupiedJson.port?.holder?.pid === 424242,
+      JSON.stringify(occupiedJson),
+    )
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/* ---------------------------------------------------------------- start persistence */
+
+/**
+ * `subspv start` must record the port it picked, so a later `status` (and a restart) sees a configured
+ * port instead of "auto". The manager is replaced with a fake `python3` on PATH: production renders the
+ * overlay and then runs `commands/superagent-service.py`, so the fake both proves the overlay was written
+ * and keeps this test from booting dsh or binding a real port.
+ */
+async function fakeManager(box) {
+  const bin = join(box.base, 'fake-bin')
+  await mkdir(bin, { recursive: true })
+  const log = join(box.base, 'manager.log')
+  await writeFile(
+    join(bin, 'python3'),
+    `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\nexit 0\n`,
+    { mode: 0o755 },
+  )
+  return { bin, log }
+}
+
+function startCli(box, extra = {}, words = []) {
+  return spawnSync(process.execPath, [CLI, 'subspv', 'start', '--project', 'tools/alpha', ...words], {
+    cwd: box.base,
+    env: { ...envFor(box), ...extra },
+    encoding: 'utf8',
+    timeout: 30_000,
+  })
+}
+
+async function testStartRecordsItsPort() {
+  const box = await sandbox()
+  try {
+    await registryOf(box)
+    const fake = await fakeManager(box)
+    const env = { PATH: `${fake.bin}:${process.env.PATH ?? ''}` }
+    const first = startCli(box, env)
+    check('start exits 0 through the fake manager', first.status === 0, `${first.status}: ${first.stderr}`)
+    check('start says which port it picked in the reserved block', /picked port (3[1-9]\d\d) \(3100-3199\)/.test(first.stdout), first.stdout)
+    const picked = Number(/picked port (3[1-9]\d\d) \(3100-3199\)/.exec(first.stdout)?.[1])
+    const paths = host.subspvPaths('tools/alpha', { env: envFor(box), dshHome: box.dsh })
+    check('the picked port lands in the overlay', overlayPort(paths.overlay) === picked, String(overlayPort(paths.overlay)))
+    const recorded = await readFile(paths.overlay, 'utf8')
+    check('the recorded port is literal, not an environment fallback', new RegExp(`port:\\s*${picked}\\b`).test(recorded) && !recorded.includes('!!js Number(process.env'), recorded)
+    const managerLog = await readFile(fake.log, 'utf8')
+    check('the manager was asked for that exact port', managerLog.includes(`--port ${picked}`), managerLog)
+
+    const second = startCli(box, env)
+    check('a second start reuses the recorded port', /reusing the recorded port (3[1-9]\d\d)/.test(second.stdout) && overlayPort(paths.overlay) === picked, second.stdout)
+    const again = startCli(box, env, ['--port', '3188'])
+    check('an explicit --port overrides and is recorded', /using the port from --port: 3188/.test(again.stdout) && overlayPort(paths.overlay) === 3188, again.stdout)
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/** A free recorded port must say so, and the probe seam must not be needed to see it. */
+async function testStatusFreeWithoutHolder() {
+  const box = await sandbox()
+  try {
+    const paths = host.subspvPaths('tools/alpha', { env: envFor(box), dshHome: box.dsh })
+    await mkdir(dirname(paths.overlay), { recursive: true })
+    await writeFile(paths.overlay, '- id: webserver\n  config:\n    port: 3131\n')
+    const free = statusCli(box)
+    check('a configured port nobody holds is free', free.status === 0 && /port 3131 free/.test(free.stdout), `${free.status}: ${free.stdout}`)
+    check('a free port has no fix line and no holder', !/fix:|holder:/.test(free.stdout), free.stdout)
+    const freeJson = statusJsonOf(statusCli(box, {}, ['--json']))
+    check(
+      'free JSON says configured and free',
+      freeJson.port?.configured === true && freeJson.port?.free === true && freeJson.port?.port === 3131,
+      JSON.stringify(freeJson),
     )
   } finally {
     await rm(box.base, { recursive: true, force: true })
@@ -600,6 +742,8 @@ async function main() {
   testParseArgv()
   await testOverlayPort()
   await testStatusWithoutPort()
+  await testStatusFreeWithoutHolder()
+  await testStartRecordsItsPort()
   process.stdout.write(`\n${PASS} passed, ${FAIL} failed\n`)
   process.exitCode = FAIL === 0 ? 0 : 1
 }
