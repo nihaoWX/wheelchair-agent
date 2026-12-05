@@ -61,11 +61,27 @@
 - **顺序不可换**：入库失败整条跳过、下轮重来；投递失败**不**标已投递，anomaly 留 `open` 等 `wca_box` 的 `remind`。
 - **稳态成本**：`seen[ticketId] = updatedAt` 让没变的工单不再拉详情（实测第二轮 2 次列表、0 次详情）。
 
+## 结束通知 → 回信派单方（`#116`，`src/spv/inbox/ends.js`）
+
+和失败扫描同住在收件箱轮询里，判据互补：失败走 `#107`，**其余**「已结束、worker 没回信」的工单走这条。
+
+| 判据 | 结果 |
+|---|---|
+| `report.state === 'failed'`，或没有 `report` | 不归这里（前者是 `#107`，后者是历史残留，只打 `warning:`） |
+| `ended`、有 `report`、`state !== 'failed'`、派单方没收到过该工单的回信 | 投递一条普通 `kind: reply` 结果，带 `report.state` 与摘要 |
+
+- **谁派给谁**：`queueKind()` 认派单方；spv 派的走 outbox，注入器照常交给 spv；subspv 派的写
+  `<stateDir>/subspv/inbox/`，由 `src/spv/subspv-consumer.js` 的 `deliverSpvInbox()` 盖 `deliveredAt` 后交给会话。
+- **幂等**：`records/end-notices.json` 游标 + 定 id `end-<ticket>-<assignment>`（`write_message` 按 id 命名文件），
+  写成功才推进；写失败下轮重试，同一个 id 不会变成两封。
+- **首轮只播种**：游标里没有 `seededAt` 时只把当前可见的结束记下、不投递，升级不会把历史工单全补发一遍。
+- **`records/spv-replies.json`**（`src/spv/replies.js`）只记**真正注入成功**的回信；注入失败不记，所以下一轮仍会通知。
+
 ## 不做什么
 
 - **不做部署隔离**：信箱在数据根下，一个数据根一个信箱。
-- **不解析 `subspv/inbox/`**：subspv 派的失败写成同一份 `kind: failure` 收件箱信（`source: subspv:<queueId>`），
-  那个目录目前没有消费者（`readSpvMessages()` 只给 `subspvStatus()` 用）。
+- **不解析 `subspv/inbox/` 里的失败**：subspv 派的失败写成同一份 `kind: failure` 收件箱信
+  （`source: subspv:<queueId>`）。该目录现在由 `deliverSpvInbox()` 消费，但只消费 `#116` 的结束通知。
 
 证据：`crates/wca-core/tests/mailbox.rs`（并发、截断、游标边界、reopen 重提醒、全量计数）与
 `tests/test-box.mjs`（CLI 八子命令、

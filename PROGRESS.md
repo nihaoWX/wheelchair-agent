@@ -20,6 +20,9 @@
 
 # Completed
 
+- `#113`/`#116` 结束不许静默：轮询多扫一遍「已结束但 worker 没回信」的工单，带上 `report.state` 与摘要；
+  `records/end-notices.json` 游标 + 定 id 双道幂等、写成功才推进；spv 派走 outbox 注入，subspv 派写
+  `subspv/inbox/` 由消费者盖 `deliveredAt`；升级首轮只播种；`src/spv/replies.js` 只记注入成功的回信（`cdb309c`）
 - `#109`/`#110` 测试卫生：子进程/临时目录入台账，末尾收尸且**收过尸仍判红**、非 `/proc` 明说跳过、
   裸 `spawn` 与漏登记的测试文件都红；CI 改为一条 `node tests/run-suite.mjs`（`7562048`）
 - `#107`/`#108` 失败不许静默 + prepare worktree：收件箱轮询读本部署 loopback API，`failed report` 或「ended
@@ -30,20 +33,19 @@
   从不 `git worktree prune`、分支留证据，未跟踪 `AGENTS.md` 用带变体的 exclude 行对隐藏并在 cleanup
   逐字节还原（`cbcb358`/`393d7a2`）
 - `#99`–`#105` subspv 四批：改名（`dc45246`）→ 队列与协议（`<stateDir>/subspv/*` 走 Rust `queue-op`、
-  每 spv 项目 2 槽、四个工具、两个插口事件；`136dd60`/`d068d7a`）→ 宿主 profile `wca-subspv` + `subspv-watch`
-  + `subspv start|stop|status`（端口 3100–3199；`34b4692`/`d5436d8`）→ 3b 消费循环（`pending/` → claim →
-  `ask` → 关闭 → 提升，失败留证据仍提升、无 `report` 写"没回话"、`question` 到期催一次，派活前按需起宿主；
-  `10cbd76`）；`wca-box` 第一批（`box.jsonl` + id 游标：`reopen` 摘掉 id 好再提醒一次、`unresolvedAnomalies`
-  数全箱、`detail` 截 1 KB；`wca_box`/`wca_box_resolve` 双端注册 + CLI；`893e2e1`）
+  每 spv 项目 2 槽、四个工具；`136dd60`/`d068d7a`）→ 宿主 profile `wca-subspv` + `subspv-watch` +
+  `subspv start|stop|status`（端口 3100–3199；`34b4692`/`d5436d8`）→ 3b 消费循环（`pending/` → claim →
+  `ask` → 关闭 → 提升，失败留证据仍提升、无 `report` 写"没回话"、`question` 到期催一次；`10cbd76`）；
+  `wca-box` 第一批（`box.jsonl` + id 游标：`reopen` 再提醒一次、`unresolvedAnomalies` 数全箱、`detail`
+  截 1 KB；双端注册 + CLI；`893e2e1`）
 - `#97` 收件箱列表/卡片对齐原版：按天分组 + 日期栏、四段计数、**服务端**过滤、`+N −M K files`、
   描述折叠并渲染 Markdown（零依赖、转义、只放行 http(s)）（`b8081b4`）
 - `#96` `profiles` 把手工装的插件当"用户的东西"：`check` 只在模板行缺失/乱序时报 problem、多出的报 note，
   `sync` 写回模板行 + extras 并保留用户加的字段（`7aa92ad`）
 - `#95` 自托管 Hindsight：`install-hindsight.sh` + `docs/setup/hindsight.md`——镜像钉 `1.3.0`、
   `.env` 600、插件只进 `wca`/`wca-spv-tui`、`coding-agent.json` 由部署注册表推导并带反向闸（`b271534`）
-- `#93`/`#94` Rust 面板入装并回落原版：panel 与 core 同目录、一份 `core-stamp.json` 管两个二进制、
-  `install-stamp` 五项；`webui/src/`、生成链、`css_drift`、G3/G4 全删（+322/−15,392）；外壳 `head → nav`、
-  `data-wca-style` 读设置、iframe 补 `allow-popups`、项目页三端点并发、文案进 `copy.rs` + `?lang=`
+- `#93`/`#94` Rust 面板入装并回落原版：panel 与 core 同目录、`core-stamp.json` 管两个二进制；`webui/src/`
+  与生成链全删（+322/−15,392）；外壳 `head → nav`、iframe 补 `allow-popups`、文案进 `copy.rs` + `?lang=`
   （`44d1cf3`/`51c7670`）
 - `#90`–`#92` Rust 面板三步：`crates/wca-panel` 骨架（token/cookie + CSRF + gzip）→ 四页与两件写操作
   （设置走 `wca-core` specs/revision、409、只写差值）→ 接进 dsh（section 换 iframe、`appendReview` 拆写入/投递、
@@ -66,7 +68,7 @@
 
 # Known Issues
 
-- **没有部署在跑时 `merge.autoMerge`、inbox 轮询、冷安装提醒都不触发**：钩子住在部署宿主里，不是 bug。
+- **部署没在跑时自动合并、inbox 轮询、冷安装提醒都不触发**：钩子在部署宿主里，不是 bug。
 - **自动合并会赶在评审之前进 main**（`#106`/`#109`/`#111` 已三次）：绿只覆盖走到的分支，必须合并后也读。
 - **宿主 systemd 在 WSL2 时钟跳变时 SIGABRT**（logind 一崩就销毁 session scope）；`wsl --update` 仍是待试项。
 - **`dsh-superagent` 没有 HARNESS**：`docs/007-architecture.md`（71KB）在充当 ARCHITECTURE；拆分前先改
@@ -91,6 +93,4 @@
 2. 建 `dsh-superagent` HARNESS，拆 `007` 并 repoint `tests/docs.spec.ts:17-38`；冷安装后在 worker 工具表里
    验证 bili 六个工具可见。
 3. 按清单继续清 HARNESS 重述。
-4. `wca-box` 批次 2（`error-injection` 单）：worker 失败路径调 `addEntry(..., kind: 'anomaly')`，并按"谁派
-   的注给谁"投递；第一批只落了信箱本体、工具与调用时提醒。
-5. 发布前：核心按平台预编译、`CORE_BINARY`/`CORE_ARTIFACT_REL` 按 `process.platform`/`arch` 拼名。
+4. 发布前：核心按平台预编译、`CORE_BINARY`/`CORE_ARTIFACT_REL` 按 `process.platform`/`arch` 拼名。
