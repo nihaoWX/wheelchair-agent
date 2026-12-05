@@ -85,10 +85,36 @@ function difference(left, right) {
   return left.filter(name => !rightSet.has(name))
 }
 
+/**
+ * The operator's tool surface for each role, as written in `INSTRUCTIONS/4_agent.md`. Keeping the set here
+ * makes a document edit visible: the bullets can only drift by changing the anchored paragraph or these names.
+ */
+const SPV_TOOLS = [
+  'dispatch_subspv',
+  'dispatch_worker',
+  'message_subspv',
+  'queue_wca_status',
+  'wca_box_add',
+  'wca_box_list',
+  'wca_box_resolve',
+]
+const SUBSPV_TOOLS = [
+  'dispatch_worker',
+  'message_spv',
+  'runtime_status',
+  'wca_box_add',
+  'wca_box_list',
+  'wca_box_resolve',
+]
+
 export const CHECKS = [
   {
     id: 'spv.tool-set',
-    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 32, anchor: 'spv直接派遣worker，派遣信息发送给orchestrator' },
+    basis: {
+      file: 'INSTRUCTIONS/4_agent.md',
+      line: 32,
+      anchor: '`dispatch_worker`: spv直接派遣worker，派遣信息发送给orchestrator，orchestrator真正派遣worker。',
+    },
     describe: 'the tools INSTRUCTIONS lists for spv match the tools src/spv/tools.js registers',
     run(ctx) {
       const doc = read(ctx, 'INSTRUCTIONS/4_agent.md')
@@ -97,16 +123,22 @@ export const CHECKS = [
       const documented = uniqueSorted(documentedTools(sectionOf(doc, '### spv工具', ['### `dispatch_worker`', '### `spv_dispatch`'])))
       const registered = uniqueSorted(registeredTools(tools))
       if (documented.length === 0) return fail('the spv工具 section no longer lists any tool')
-      const missing = difference(documented, registered)
-      const extra = difference(registered, documented)
+      const docDrift = difference(documented, SPV_TOOLS).concat(difference(SPV_TOOLS, documented))
+      if (docDrift.length) {
+        return fail(
+          `the spv工具 section no longer lists the operator's seven tools; drifted: ${uniqueSorted(docDrift).join(', ')}`,
+        )
+      }
+      const missing = difference(SPV_TOOLS, registered)
+      const extra = difference(registered, SPV_TOOLS)
       if (missing.length || extra.length) {
-        const parts = [`INSTRUCTIONS lists ${documented.length} spv tools (${documented.join(', ')})`]
+        const parts = [`INSTRUCTIONS lists ${SPV_TOOLS.length} spv tools (${SPV_TOOLS.join(', ')})`]
         parts.push(`code registers ${registered.length} (${registered.join(', ')})`)
         if (extra.length) parts.push(`not in INSTRUCTIONS: ${extra.join(', ')}`)
         if (missing.length) parts.push(`documented but not registered: ${missing.join(', ')}`)
         return fail(parts.join('; '))
       }
-      return pass(`the ${documented.length} documented spv tools are exactly the registered ones`)
+      return pass(`the ${SPV_TOOLS.length} documented spv tools are exactly the registered ones`)
     },
   },
   {
@@ -142,26 +174,36 @@ export const CHECKS = [
   },
   {
     id: 'subspv.tool-set',
-    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 64, anchor: 'subspv派遣worker' },
+    basis: {
+      file: 'INSTRUCTIONS/4_agent.md',
+      line: 67,
+      anchor: '`dispatch_worker`：subspv派遣worker，机制和spv的`dispatch_worker`一样.',
+    },
     describe: 'the tools INSTRUCTIONS lists for subspv match the subspv host registration',
     run(ctx) {
       const doc = read(ctx, 'INSTRUCTIONS/4_agent.md')
       const tools = read(ctx, 'src/subspv/tools.js') + read(ctx, 'src/shared/box-tools.js')
-      if (doc === '' || tools === '') return fail('INSTRUCTIONS/4_agent.md or src/subspv/tools.js is unreadable')
+      if (doc === '' || tools === '') return fail('INSTRUCTIONS/4_agent.md, src/subspv/tools.js or src/shared/box-tools.js is unreadable')
       const documented = uniqueSorted(documentedTools(sectionOf(doc, '工具：', ['触发方式：'])))
       const registered = uniqueSorted(registeredTools(tools))
       if (documented.length === 0) return fail('the subspv 工具 section no longer lists any tool')
-      const missing = difference(documented, registered)
-      const extra = difference(registered, documented)
+      const docDrift = difference(documented, SUBSPV_TOOLS).concat(difference(SUBSPV_TOOLS, documented))
+      if (docDrift.length) {
+        return fail(
+          `the subspv 工具 section no longer lists the operator's six tools; drifted: ${uniqueSorted(docDrift).join(', ')}`,
+        )
+      }
+      const missing = difference(SUBSPV_TOOLS, registered)
+      const extra = difference(registered, SUBSPV_TOOLS)
       if (missing.length || extra.length) {
-        return warn(
-          `INSTRUCTIONS lists ${documented.length} subspv tools (${documented.join(', ')}); ` +
-          `src/subspv/tools.js registers ${registered.length} (${registered.join(', ')})` +
+        return fail(
+          `INSTRUCTIONS lists ${SUBSPV_TOOLS.length} subspv tools (${SUBSPV_TOOLS.join(', ')}); ` +
+          `the subspv host registers ${registered.length} (${registered.join(', ')})` +
           `${extra.length ? `; not in INSTRUCTIONS: ${extra.join(', ')}` : ''}` +
           `${missing.length ? `; documented but not registered: ${missing.join(', ')}` : ''}`,
         )
       }
-      return pass(`the ${documented.length} documented subspv tools are exactly the registered ones`)
+      return pass(`the ${SUBSPV_TOOLS.length} documented subspv tools are exactly the registered ones`)
     },
   },
   {
