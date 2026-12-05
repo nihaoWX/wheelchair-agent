@@ -3,7 +3,7 @@
  * dsh-superagent, the Command Code route and the wheelchair-agent webui, and the installed overlay
  * `<data root>/deployments/panel.yml` switches every deployment-only row off. This test installs into
  * a throwaway DSH_HOME with the same seams `tests/test-install.sh` uses, then starts the real instance
- * on 3997 and checks the browser-facing facts: the harness page, the three wheelchair-agent routes,
+ * on a probed free high port and checks the browser-facing facts: the harness page, the three wheelchair-agent routes,
  * no orchestrator state route, the status contract, and that stopping closes the port.
  *
  * The runtime section needs a machine with `dsh` and the dsh-tui/dsh-superagent packages already
@@ -13,17 +13,47 @@
  * Run with `node tests/test-panel.mjs`.
  */
 import assert from 'node:assert/strict'
-import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { userInfo } from 'node:os'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { reapRunMarked, spawnTracked } from './lib/hygiene.mjs'
+
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..')
 const CLI = join(ROOT, 'bin', 'wheelchair-agent.mjs')
-const PORT = 3997
+/** A port no other process chose, so a leftover listener cannot be mistaken for this test's panel. */
+async function pickFreePort(exclude = []) {
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const port = 20_000 + Math.floor(Math.random() * 20_000)
+    if (exclude.includes(port)) continue
+    const free = await new Promise(resolve => {
+      const server = createServer()
+      server.once('error', () => resolve(false))
+      server.once('listening', () => server.close(() => resolve(true)))
+      server.listen(port, '127.0.0.1')
+    })
+    if (free) return port
+  }
+  return null
+}
+
+class SkipTest extends Error {}
+
+const PORT = await pickFreePort()
+if (PORT === null) {
+  process.stdout.write('skip test-panel: no free high port for the foreground panel\n')
+  process.exit(0)
+}
+const RUST_PORT = await pickFreePort([PORT])
+if (RUST_PORT === null) {
+  process.stdout.write('skip test-panel: no second free high port for the Rust panel UI\n')
+  process.exit(0)
+}
 let PASS = 0
 let FAIL = 0
 
@@ -174,14 +204,14 @@ function cookieOf(response) {
 async function startForeground(box) {
   try {
     await fetch(`http://127.0.0.1:${PORT}/`, { signal: AbortSignal.timeout(300) })
-    throw new Error(`port ${PORT} is already in use`)
+    throw new SkipTest(`port ${PORT} became occupied before the panel started`)
   } catch (error) {
-    if (error.message === `port ${PORT} is already in use`) throw error
+    if (error instanceof SkipTest) throw error
   }
-  const child = spawn(process.execPath, [CLI, 'panel', '--foreground', '--port', String(PORT)], {
+  const child = spawnTracked(process.execPath, [CLI, 'panel', '--foreground', '--port', String(PORT)], {
     env: envFor(box),
     stdio: ['ignore', 'pipe', 'pipe'],
-  })
+  }, 'panel --foreground')
   let output = ''
   child.stdout.setEncoding('utf8')
   child.stderr.setEncoding('utf8')
@@ -297,7 +327,7 @@ async function testRunningPanel(box) {
     const status = cli(box, ['panel', 'status', '--port', String(PORT)])
     check('panel status exits 0 while running', status.status === 0, status.stderr)
     check('panel status names the port and pid', new RegExp(`panel: port ${PORT} running \\d+`).test(status.stdout), status.stdout)
-    check('panel status prints the tokenised url', /^url: https?:\/\/127\.0\.0\.1:3997\/\?token=/m.test(status.stdout), status.stdout)
+    check('panel status prints the tokenised url', new RegExp(`^url: https?://127\\.0\\.0\\.1:${PORT}/\\?token=`, 'm').test(status.stdout), status.stdout)
     check('panel status proves GET / answers 200', /check: http 200/.test(status.stdout), status.stdout)
     check('panel status names the shared profile', /^profile: wca$/m.test(status.stdout), status.stdout)
     check('panel status reports no drift', /^drift:\s+none$/m.test(status.stdout), status.stdout)
@@ -326,10 +356,11 @@ async function testRunningPanel(box) {
     check('panel stop closes the port', closed === true)
     const after = cli(box, ['panel', 'status', '--port', String(PORT)])
     check('stopped status exits 0', after.status === 0, after.stderr)
-    check('stopped status says stopped', /panel: port 3997 stopped/.test(after.stdout), after.stdout)
+    check('stopped status says stopped', new RegExp(`panel: port ${PORT} stopped`).test(after.stdout), after.stdout)
     check('stopped status prints no url line', !/^url:/m.test(after.stdout), after.stdout)
   } finally {
     if (started.child.exitCode === null) started.child.kill('SIGTERM')
+    await reapRunMarked()
   }
 }
 
@@ -364,8 +395,8 @@ async function testCheck(box) {
 
 async function testRustPanelUi(box) {
   const session = `wca-panel-ui-test-${process.pid}`
-  const port = '3998'
-  const extra = { SPV_PANEL_UI_SESSION: session }
+  const port = String(RUST_PORT)
+  const extra = { SPV_PANEL_UI_SESSION: session, WCA_TEST_ALLOW_REAL_SERVICE: '1' }
   const token = join(box.data, 'panel-token')
   try {
     const start = cli(box, ['panel', 'ui', 'start', '--port', port], extra)
@@ -387,6 +418,7 @@ async function testRustPanelUi(box) {
     check('panel ui stopped status says not running', /panel ui: not running/.test(after.stdout), after.stdout)
   } finally {
     try { execFileSync('tmux', ['kill-session', '-t', session], { stdio: 'ignore' }) } catch { /* already gone */ }
+    await reapRunMarked()
     try { rmSync(token, { force: true }) } catch { /* ignore */ }
   }
 }
@@ -394,17 +426,24 @@ async function testRustPanelUi(box) {
 async function main() {
   await testLegacyDetection()
   const box = await testProfile()
-  if (FAIL === 0) {
-    await testRunningPanel(box)
-  await testRustPanelUi(box)
-    await testCheck(box)
+  try {
+    if (FAIL === 0) {
+      await testRunningPanel(box)
+      await testRustPanelUi(box)
+      await testCheck(box)
+    }
+  } finally {
+    rmSync(box.base, { recursive: true, force: true })
   }
-  rmSync(box.base, { recursive: true, force: true })
   process.stdout.write(`\n${PASS} passed, ${FAIL} failed\n`)
   process.exit(FAIL === 0 ? 0 : 1)
 }
 
 main().catch(error => {
+  if (error instanceof SkipTest) {
+    process.stdout.write(`skip test-panel: ${error.message}\n`)
+    process.exit(0)
+  }
   process.stderr.write(`${error.stack ?? error}\n`)
   process.exit(1)
 })

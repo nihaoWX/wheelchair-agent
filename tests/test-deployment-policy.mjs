@@ -17,13 +17,13 @@
  * 用法：node tests/test-deployment-policy.mjs（任一断言失败则 exit 1）
  */
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
 import { createServer } from 'node:http'
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { promisify } from 'node:util'
+
+import { execFileTracked } from './lib/hygiene.mjs'
 
 import {
   DEFAULT_ACTOR,
@@ -71,7 +71,7 @@ function envFor(box, extra = {}) {
 
 async function cli(box, argv, extra = {}) {
   try {
-    const { stdout, stderr } = await promisify(execFile)(process.execPath, [CLI, ...argv], {
+    const { stdout, stderr } = await execFileTracked(process.execPath, [CLI, ...argv], {
       env: envFor(box, extra),
       encoding: 'utf8',
       cwd: box.base,

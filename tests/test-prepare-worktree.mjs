@@ -24,12 +24,14 @@
  * Exit status: 0 when every assertion passes, 1 otherwise.
  */
 import assert from 'node:assert/strict'
-import { spawn, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+
+import { spawnTracked } from './lib/hygiene.mjs'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const PREPARE = join(REPO, 'commands', 'prepare.sh')
@@ -74,7 +76,7 @@ function prepare(options = {}) {
   if (options.mode !== undefined) env.WHEELCHAIR_PREPARE_MODE = options.mode
   if (options.name !== undefined) env.DSH_SUPERAGENT_NAME = options.name
   return new Promise((resolve) => {
-    const child = spawn('sh', [PREPARE, ...(options.args ?? [])], { env })
+    const child = spawnTracked('sh', [PREPARE, ...(options.args ?? [])], { env }, 'commands/prepare.sh')
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', (chunk) => { stdout += chunk })

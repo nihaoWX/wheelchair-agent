@@ -126,11 +126,21 @@ function projectFromCwd(deployments) {
 }
 
 /** The status lines: process state first, then whatever identifies the session behind it. */
+function portLabel(port) {
+  return Number.isInteger(port) && port > 0 ? String(port) : '(auto)'
+}
+
 function printStatus(state, paths, port) {
   const where =
-    state.state === 'running' ? 'running' : state.state === 'occupied' ? 'occupied by another process' : 'stopped'
+    state.state === 'running'
+      ? 'running'
+      : state.state === 'occupied'
+        ? 'occupied by another process'
+        : state.state === 'unconfigured'
+          ? 'unconfigured'
+          : 'stopped'
   const pid = state.pid === null || state.pid === undefined ? '' : ` (pid ${state.pid})`
-  process.stdout.write(`subspv: ${state.project} port ${port} ${where}${pid}\n`)
+  process.stdout.write(`subspv: ${state.project} port ${portLabel(port)} ${where}${pid}\n`)
   if (state.state === 'running') {
     process.stdout.write(`url: ${state.url}\n`)
     const check = state.check === null || state.check === undefined ? 'unreachable' : `http ${state.check}`
@@ -138,6 +148,8 @@ function printStatus(state, paths, port) {
   } else if (state.state === 'occupied') {
     process.stdout.write(`note: port ${port} belongs to another process, not to ${state.project}\n`)
     process.stdout.write('fix: stop that process, or pass --port with a free port\n')
+  } else if (state.state === 'unconfigured') {
+    process.stdout.write('note: no port is configured yet; "subspv start" picks one from 3100-3199\n')
   }
   process.stdout.write(`session: ${state.sessionId ?? '(none yet)'}\n`)
   process.stdout.write(`state: ${paths.statePath}\n`)

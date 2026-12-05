@@ -13,12 +13,13 @@
  *     不写真实数据根，也不碰正在运行的服务。
  */
 import assert from 'node:assert/strict'
-import { execFile as execFileCallback, spawn, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
+
+import { execFileTracked, spawnTracked } from './lib/hygiene.mjs'
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { promisify } from 'node:util'
 
 import {
   allocatePort,
@@ -103,7 +104,6 @@ function envFor(box, extra = {}) {
   }
 }
 
-const execFile = promisify(execFileCallback)
 
 /**
  * Same CLI run as `cli()`, but asynchronous. A synchronously blocked test process cannot reap a killed
@@ -112,7 +112,7 @@ const execFile = promisify(execFileCallback)
  */
 async function cliAsync(box, argv, extra = {}, { timeoutMs } = {}) {
   try {
-    const { stdout, stderr } = await execFile(process.execPath, [CLI, ...argv], {
+    const { stdout, stderr } = await execFileTracked(process.execPath, [CLI, ...argv], {
       env: envFor(box, extra),
       encoding: 'utf8',
       ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }),
@@ -552,7 +552,7 @@ async function testServiceAllIncludesThePanel() {
 
   // The manager cannot see a pre-#58 `cli.js panel --foreground` host: stop --all stops that one too.
   fake = await writeFakeManager(box, { panelBody: 'echo "OK: not running; nothing to stop"' })
-  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: true })
+  const holder = spawnTracked(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: true }, 'process holder')
   try {
     await mkdir(join(box.proc, String(holder.pid)), { recursive: true })
     await writeFile(
@@ -572,7 +572,7 @@ async function testServiceAllIncludesThePanel() {
 
   // A host that refuses SIGINT is reported with the exact command; we never escalate to SIGKILL.
   fake = await writeFakeManager(box, { panelBody: 'echo "OK: not running; nothing to stop"' })
-  const stubborn = spawn(
+  const stubborn = spawnTracked(
     process.execPath,
     ['-e', "process.on('SIGINT', () => {}); setInterval(() => {}, 1000)"],
     { stdio: 'ignore', detached: true },

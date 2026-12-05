@@ -15,6 +15,7 @@
  * 用法：node tests/test-subspv-host.mjs（任一断言失败则 exit 1）
  */
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -27,6 +28,7 @@ import * as host from '../src/spv/subspv-host.js'
 import { overlayPort, parseSubspvArgv } from '../src/cli/subspv.js'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
+const CLI = join(ROOT, 'bin', 'wheelchair-agent.mjs')
 const TEMPLATE_DIR = join(ROOT, 'preset', 'profiles')
 const SANDBOXES = []
 
@@ -524,6 +526,48 @@ async function testOverlayPort() {
   }
 }
 
+/** Run the real `subspv status` command in the sandbox; no process is started. */
+function statusCli(box, extra = {}) {
+  return spawnSync(process.execPath, [CLI, 'subspv', 'status', '--project', 'tools/alpha'], {
+    cwd: box.base,
+    env: { ...envFor(box), ...extra },
+    encoding: 'utf8',
+  })
+}
+
+async function testStatusWithoutPort() {
+  const box = await sandbox()
+  try {
+    // The PID seam makes every `ss`/probe look occupied; a status command with no port must not use it.
+    const holder = { SPV_INSTALL_PANEL_HOLDER: '424242' }
+    const auto = statusCli(box, holder)
+    check('status without a port exits 0', auto.status === 0, auto.stderr)
+    check('status without a port says the port is auto', /port \(auto\) unconfigured/.test(auto.stdout), auto.stdout)
+    check(
+      'status without a port never calls it occupied',
+      !/occupied|belongs to another process/.test(`${auto.stdout}${auto.stderr}`),
+      auto.stdout,
+    )
+
+    const paths = host.subspvPaths('tools/alpha', { env: envFor(box), dshHome: box.dsh })
+    await mkdir(dirname(paths.overlay), { recursive: true })
+    await writeFile(paths.overlay, '- id: webserver\n  config:\n    port: 0\n')
+    const zero = statusCli(box, holder)
+    check('a configured 0 is still an unconfigured port', zero.status === 0 && /port \(auto\) unconfigured/.test(zero.stdout), zero.stdout)
+    check('a configured 0 is never occupied', !/occupied|belongs to another process/.test(zero.stdout), zero.stdout)
+
+    await writeFile(paths.overlay, '- id: webserver\n  config:\n    port: 3123\n')
+    const occupied = statusCli(box, holder)
+    check(
+      'a genuinely occupied configured port is reported with its pid',
+      occupied.status === 0 && /port 3123 occupied by another process \(pid 424242\)/.test(occupied.stdout),
+      occupied.stdout,
+    )
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
 async function testTemplateHygiene() {
   for (const name of ['wca-subspv.package.json', 'wca-subspv.patch.yml']) {
     const text = await readFile(join(TEMPLATE_DIR, name), 'utf8')
@@ -555,6 +599,7 @@ async function main() {
   await testSessionIdOf()
   testParseArgv()
   await testOverlayPort()
+  await testStatusWithoutPort()
   process.stdout.write(`\n${PASS} passed, ${FAIL} failed\n`)
   process.exitCode = FAIL === 0 ? 0 : 1
 }

@@ -63,7 +63,7 @@
  * Exit status: 0 when every case passes, 1 otherwise.
  */
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawnTracked } from './lib/hygiene.mjs'
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -376,11 +376,11 @@ function cliEnv(box, overrides = {}) {
 /** Run the CLI asynchronously: the HTTP fake lives in this process, so `spawnSync` would deadlock it. */
 function cli(box, args, { env = {}, cwd } = {}) {
   return new Promise(done => {
-    const child = spawn(process.execPath, [CLI, ...args], {
+    const child = spawnTracked(process.execPath, [CLI, ...args], {
       cwd: cwd ?? box.base,
       env: cliEnv(box, env),
       stdio: ['ignore', 'pipe', 'pipe'],
-    })
+    }, `wheelchair-agent ${args[0]}`)
     let stdout = ''
     let stderr = ''
     const timer = setTimeout(() => child.kill('SIGKILL'), 20_000)
@@ -465,7 +465,7 @@ async function addFakeHolder(box, { pid, target, argv = ['sleep', '300'], state 
 
 /** A real process we own, used as a placeholder holder pid for the CLI end-to-end cases. */
 async function spawnSleep() {
-  const child = spawn('sleep', ['300'], { stdio: 'ignore' })
+  const child = spawnTracked('sleep', ['300'], { stdio: 'ignore' }, 'sleep holder')
   await new Promise(done => child.once('spawn', done))
   return child
 }
