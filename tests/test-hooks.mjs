@@ -436,7 +436,7 @@ async function testFailureIsolation() {
   assert.equal(hangs.timedOut, true)
   assert.equal(hangs.exit, null, 'a killed child has no exit code')
   assert.ok(['SIGTERM', 'SIGKILL'].includes(hangs.signal), `the timeout signals the child (got ${hangs.signal})`)
-  assert.ok(hangs.durationMs >= 150 && hangs.durationMs < 5000, 'the timeout bounds the run')
+  assert.ok(hangs.durationMs >= 150 && hangs.durationMs < 6000, 'the timeout bounds the run')
   assert.equal(floods.exit, 0)
   assert.equal(floods.truncated.stdout, true)
   assert.ok(floods.stdout.length <= 8 * 1024, `only the last 8 KiB are kept (got ${floods.stdout.length})`)

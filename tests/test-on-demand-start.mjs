@@ -16,13 +16,14 @@
  * 用法：node tests/test-on-demand-start.mjs（任一断言失败则 exit 1）
  */
 import assert from 'node:assert/strict'
-import { execFile, execFileSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { promisify } from 'node:util'
+
+import { execFileTracked } from './lib/hygiene.mjs'
 
 const CLI = fileURLToPath(new URL('../bin/wheelchair-agent.mjs', import.meta.url))
 const SANDBOXES = []
@@ -140,7 +141,7 @@ function envFor(box, extra = {}) {
 
 async function cli(box, argv, extra = {}) {
   try {
-    const { stdout, stderr } = await promisify(execFile)(process.execPath, [CLI, ...argv], {
+    const { stdout, stderr } = await execFileTracked(process.execPath, [CLI, ...argv], {
       env: envFor(box, extra),
       encoding: 'utf8',
       cwd: box.base,

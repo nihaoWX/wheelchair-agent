@@ -506,6 +506,7 @@ try {
   process.exitCode = 1
 } finally {
   for (const base of SANDBOXES) await rm(base, { recursive: true, force: true }).catch(() => {})
+  await rm(BOOTSTRAP, { recursive: true, force: true }).catch(() => {})
 }
 
 // ---------------------------------------------------------------- subspv tools plugin

@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createServer } from 'node:http'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -22,6 +22,7 @@ import {
   upsertSpvProject,
 } from '../src/shared/spv-projects.js'
 import { projectCards as projectCardsDirect } from '../src/spv/projects-view.js'
+import { forgetTempDir, mkdtempSyncTracked } from './lib/hygiene.mjs'
 
 const CLI = join(import.meta.dirname, '..', 'bin', 'wheelchair-agent.mjs')
 let pass = 0
@@ -47,8 +48,11 @@ function match(name, text, pattern) {
   }
 }
 
+const BOXES = []
+
 function makeBox() {
-  const base = mkdtempSync(join(tmpdir(), 'wca-spv-projects-'))
+  const base = mkdtempSyncTracked(join(tmpdir(), 'wca-spv-projects-'))
+  BOXES.push(base)
   const box = {
     base,
     home: join(base, 'home'),
@@ -425,8 +429,15 @@ async function main() {
   await testSetupProblemShapes()
   // projectCards is re-exported by panel-routes only through createPanelHandlers; this import keeps
   // the module graph honest (it must be free of dsh imports, like the rest of the panel core).
-  process.stdout.write(`\n${pass} passed, ${fail} failed\n`)
-  process.exit(fail === 0 ? 0 : 1)
 }
 
-await main()
+try {
+  await main()
+} finally {
+  for (const base of BOXES) {
+    rmSync(base, { recursive: true, force: true })
+    forgetTempDir(base)
+  }
+}
+process.stdout.write(`\n${pass} passed, ${fail} failed\n`)
+process.exit(fail === 0 ? 0 : 1)

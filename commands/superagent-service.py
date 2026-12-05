@@ -60,6 +60,25 @@ def fail(message, fix=None):
     return 1
 
 
+def refuse_real_start_during_tests(args):
+    """Fail before tmux/dsh starts when a test run reached the real service manager.
+
+    `tests/run-suite.mjs` puts `WCA_TEST_RUN_ID` in every test's environment. Tests must use a fake
+    `python3` manager; reaching this process means a fixture lost its fake and would otherwise leave a
+    real tmux session, a real `dsh` and a sandbox data root behind after the test exits. The one test
+    that intentionally boots a real panel sets `WCA_TEST_ALLOW_REAL_SERVICE=1` for that call only.
+    """
+    run_id = os.environ.get('WCA_TEST_RUN_ID', '').strip()
+    allowed = os.environ.get('WCA_TEST_ALLOW_REAL_SERVICE', '').strip() == '1'
+    if not run_id or allowed or args.action not in ('start', 'restart', 'open'):
+        return None
+    return fail(
+        f'refusing to start a real instance during test run {run_id}: tests run against fake managers',
+        'put a fake python3 first on PATH, or set WCA_TEST_ALLOW_REAL_SERVICE=1 only for a test that '
+        'intentionally starts a real instance',
+    )
+
+
 def dsh_path():
     """Absolute path of the dsh executable, or None when it is not installed."""
     for directory in os.environ.get('PATH', '').split(os.pathsep):
@@ -716,6 +735,10 @@ def main():
         args.log = dsh_home / '.artifacts' / name
     if args.timeout <= 0 or args.stop_timeout <= 0:
         return fail('--timeout and --stop-timeout must be positive', 'omit them to use the defaults')
+
+    refused = refuse_real_start_during_tests(args)
+    if refused is not None:
+        return refused
 
     handlers = {'status': cmd_status, 'start': cmd_start, 'stop': cmd_stop, 'restart': cmd_restart,
                 'open': cmd_open, 'probe': cmd_probe}

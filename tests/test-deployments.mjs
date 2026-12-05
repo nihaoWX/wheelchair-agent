@@ -16,13 +16,14 @@
  * 用法：node tests/test-deployments.mjs（任一断言失败则 exit 1）
  */
 import assert from 'node:assert/strict'
-import { execFile, execFileSync } from 'node:child_process'
-import { promisify } from 'node:util'
+import { execFileSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+
+import { execFileTracked } from './lib/hygiene.mjs'
 
 import { installStampPath, writeStamp } from '../src/shared/install-stamp.js'
 import { defineSpvTools } from '../src/spv/tools.js'
@@ -111,7 +112,7 @@ function envFor(box, extra = {}) {
 /** 子进程跑 CLI。必须异步：同进程里的健康检查服务要能在 CLI 等待期间应答。 */
 async function cli(box, argv, extra = {}, options = {}) {
   try {
-    const { stdout, stderr } = await promisify(execFile)(process.execPath, [CLI, ...argv], {
+    const { stdout, stderr } = await execFileTracked(process.execPath, [CLI, ...argv], {
       env: envFor(box, extra),
       encoding: 'utf8',
       ...options,

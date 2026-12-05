@@ -2155,5 +2155,6 @@ try {
   process.exitCode = 1
 } finally {
   for (const base of SANDBOXES) await rm(base, { recursive: true, force: true })
+  await rm(ISOLATED_STATE, { recursive: true, force: true })
   restoreEnv(ORIGINAL_ENV)
 }

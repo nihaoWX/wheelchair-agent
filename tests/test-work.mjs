@@ -28,12 +28,14 @@
  * Exit status: 0 when every assertion passes, 1 otherwise.
  */
 import assert from 'node:assert/strict'
-import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+
+import { spawnTracked } from './lib/hygiene.mjs'
 
 import {
   KEEP_DAYS_DEFAULT,
@@ -153,10 +155,10 @@ function cli(box, args, options = {}) {
  */
 function cliAsync(box, args, options = {}) {
   return new Promise(resolve => {
-    const child = spawn(process.execPath, [CLI, ...args], {
+    const child = spawnTracked(process.execPath, [CLI, ...args], {
       cwd: options.cwd ?? box.base,
       env: { ...box.env, DSH_SUPERAGENT_STATE_DIR: box.state, ...(options.env ?? {}) },
-    })
+    }, `wheelchair-agent ${args[0]}`)
     let stdout = ''
     let stderr = ''
     child.stdout.setEncoding('utf8')
@@ -330,7 +332,7 @@ async function testNoRemoteKept() {
 async function testCwdHeldKept() {
   const box = await sandbox()
   const dir = await cloneTicket(box, 'epsilon')
-  const child = spawn('sleep', ['30'], { cwd: dir, stdio: 'ignore' })
+  const child = spawnTracked('sleep', ['30'], { cwd: dir, stdio: 'ignore' }, 'cwd holder')
   try {
     await waitFor(async () => {
       const holders = await cwdHolders(dir)

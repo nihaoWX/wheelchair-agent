@@ -15,13 +15,14 @@
  * 用法：node --test tests/test-worker-binding.mjs（或经 npm test 串联）
  */
 import assert from 'node:assert/strict'
-import { execFile, execFileSync } from 'node:child_process'
-import { promisify } from 'node:util'
+import { execFileSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+
+import { execFileTracked } from './lib/hygiene.mjs'
 import test from 'node:test'
 
 const ROOT = join(import.meta.dirname, '..')
@@ -148,7 +149,7 @@ try {
 }
 `
   try {
-    const { stdout, stderr } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script], {
+    const { stdout, stderr } = await execFileTracked(process.execPath, ['--input-type=module', '-e', script], {
       env: envFor(box, extra),
       encoding: 'utf8',
     })

@@ -13,13 +13,12 @@
  * 用法：node tests/test-subspv-queue.mjs（任一断言失败则 exit 1）
  */
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
+import { execFileTracked, mkdtempTracked } from './lib/hygiene.mjs'
 import { createServer } from 'node:http'
-import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { promisify } from 'node:util'
 
 import { formatResult } from '../src/spv/injector.js'
 import { defineSpvTools } from '../src/spv/tools.js'
@@ -34,7 +33,7 @@ const CLI = fileURLToPath(new URL('../bin/wheelchair-agent.mjs', import.meta.url
 const SANDBOXES = []
 
 async function sandbox() {
-  const base = await mkdtemp(join(tmpdir(), 'wheelchair-agent-subspv-test-'))
+  const base = await mkdtempTracked(join(tmpdir(), 'wheelchair-agent-subspv-test-'))
   SANDBOXES.push(base)
   const box = {
     base,
@@ -64,7 +63,7 @@ function envFor(box, extra = {}) {
 
 async function cli(box, argv) {
   try {
-    const { stdout, stderr } = await promisify(execFile)(process.execPath, [CLI, ...argv], {
+    const { stdout, stderr } = await execFileTracked(process.execPath, [CLI, ...argv], {
       env: envFor(box),
       encoding: 'utf8',
       cwd: box.base,

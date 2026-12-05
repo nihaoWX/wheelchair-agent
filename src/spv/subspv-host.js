@@ -190,6 +190,8 @@ function tokenUrlOf(log) {
  * "ours" needs positive evidence, exactly like `spvHostState`: the startup token in this project's log,
  * and either no listener pid (the log is proof enough) or a listener whose command line names this
  * profile and this project's overlay. A foreign process on the port is `occupied`, never `running`.
+ * No configured port is `unconfigured`: the caller must not probe port 0, which an HTTP client treats
+ * as port 80 and would report as somebody else's listener.
  */
 export function subspvHostState({
   project,
@@ -200,10 +202,17 @@ export function subspvHostState({
   cmdline = () => '',
   sessionId = null,
 }) {
+  // Port 0 means "not chosen yet", not a port to probe. Passing it to the HTTP probe is especially
+  // wrong: Node's http client treats port 0 as port 80, so a machine with anything on :80 would make
+  // an unconfigured host look occupied by a foreign listener. Report the missing choice as its own
+  // state; `subspv start` picks a concrete port in the reserved block.
+  const knownPort = Number.isInteger(port) && port > 0 && port <= 65535
+  const base = { project, port: knownPort ? port : 0, path: paths?.statePath ?? null, sessionId, log: null }
+  if (!knownPort) return { ...base, state: 'unconfigured' }
   const pid = listenerPid(port)
   const log = tokenUrlOf(paths?.log)
   const status = probe(port)
-  const base = { project, port, path: paths?.statePath ?? null, sessionId, log }
+  base.log = log
   if (log === null && pid === null && status === null) return { ...base, state: 'free' }
   if (log === null) return { ...base, state: 'occupied', pid }
   if (pid !== null) {
