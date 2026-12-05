@@ -285,6 +285,110 @@ worktree_registered() {
   git -C "$1" worktree list --porcelain 2>/dev/null | grep -Fxq -e "worktree $2"
 }
 
+# Test-only latch: a sandbox test can hold a prepare at a chosen point by naming a file it creates
+# when it wants the run to continue. Inert unless a file is named; bounded so a broken test cannot
+# hang a prepare forever. Never documented as user-facing behavior.
+test_hold() {
+  wt_hold_file=${1:-}
+  [ -n "$wt_hold_file" ] || return 0
+  wt_hold=0
+  while [ ! -e "$wt_hold_file" ] && [ "$wt_hold" -lt 50 ]; do
+    sleep 0.1
+    wt_hold=$((wt_hold + 1))
+  done
+}
+
+# Count the registered worktrees of $1 whose real path is $2. `git worktree list` can print a path
+# whose parent is a symlink without resolving it, so comparing the strings alone would miss a duplicate
+# registration written under another spelling. A registration whose path no longer exists cannot be
+# resolved and is not counted here; a successful `worktree add` always produces one that exists.
+worktree_registration_count() {
+  wt_count_src=$1
+  wt_count_want=$2
+  wt_count_target=$(CDPATH= cd -- "$wt_count_want" 2>/dev/null && pwd -P) || wt_count_target=$wt_count_want
+  wt_count=0
+  wt_count_list=$(git -C "$wt_count_src" worktree list --porcelain 2>/dev/null) || wt_count_list=
+  while IFS= read -r wt_count_line; do
+    case $wt_count_line in
+      'worktree '*) ;;
+      *) continue ;;
+    esac
+    wt_count_path=${wt_count_line#worktree }
+    wt_count_real=$(CDPATH= cd -- "$wt_count_path" 2>/dev/null && pwd -P) || continue
+    if [ "$wt_count_real" = "$wt_count_target" ]; then
+      wt_count=$((wt_count + 1))
+    fi
+  done <<EOF
+$wt_count_list
+EOF
+  printf '%s\n' "$wt_count"
+}
+
+# Mark the registration this run just created, so a duplicate-registration cleanup never has to trust
+# the path's `.git` file: another add can rewrite that file after this run's add. The token lives in
+# the admin directory git created, leaves with that directory, and is inert to git.
+mark_own_worktree() {
+  wt_mark_src=$1
+  wt_mark_dir=$2
+  wt_mark_token=$3
+  wt_mark_admin=$(git -C "$wt_mark_dir" rev-parse --path-format=absolute --git-dir 2>/dev/null) || return 1
+  wt_mark_common=$(git -C "$wt_mark_src" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+  case $wt_mark_admin in
+    "$wt_mark_common"/worktrees/*) ;;
+    *) return 1 ;;
+  esac
+  [ -d "$wt_mark_admin" ] || return 1
+  [ "$(cat "$wt_mark_admin/gitdir" 2>/dev/null)" = "$wt_mark_dir/.git" ] || return 1
+  printf '%s\n' "$wt_mark_token" > "$wt_mark_admin/wheelchair-agent-owner" || return 1
+}
+
+# Remove only this run's registration for $2, leaving another run's registration and files alone.
+# `git worktree remove` cannot do that when two registrations share one path: it validates the path's
+# `.git` file, so it would either remove the registration last written there (deleting the shared
+# directory) or fail. The token written by mark_own_worktree names this run's registration; point the
+# path back at the remaining registration, then delete only this run's admin directory.
+remove_own_worktree_registration() {
+  wt_own_src=$1
+  wt_own_dir=$2
+  wt_own_token=$3
+  wt_own_common=$(git -C "$wt_own_src" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+  wt_own_admin=
+  for wt_own_other in "$wt_own_common"/worktrees/*; do
+    [ -d "$wt_own_other" ] || continue
+    [ "$(cat "$wt_own_other/wheelchair-agent-owner" 2>/dev/null)" = "$wt_own_token" ] || continue
+    # Two admins claiming one token is ambiguous; touching either could destroy another run's work.
+    [ -n "$wt_own_admin" ] && return 1
+    wt_own_admin=$wt_own_other
+  done
+  [ -n "$wt_own_admin" ] || return 1
+  [ "$(cat "$wt_own_admin/gitdir" 2>/dev/null)" = "$wt_own_dir/.git" ] || return 1
+  wt_own_winner=
+  for wt_own_other in "$wt_own_common"/worktrees/*; do
+    [ -d "$wt_own_other" ] || continue
+    [ "$wt_own_other" = "$wt_own_admin" ] && continue
+    [ "$(cat "$wt_own_other/gitdir" 2>/dev/null)" = "$wt_own_dir/.git" ] || continue
+    [ -n "$wt_own_winner" ] && return 1
+    wt_own_winner=$wt_own_other
+  done
+  [ -n "$wt_own_winner" ] || return 1
+  wt_own_current=$(cat "$wt_own_dir/.git" 2>/dev/null) || return 1
+  case $wt_own_current in
+    "gitdir: $wt_own_admin"|"gitdir: $wt_own_winner") ;;
+    *) return 1 ;;
+  esac
+  if [ "$wt_own_current" = "gitdir: $wt_own_admin" ]; then
+    printf 'gitdir: %s\n' "$wt_own_winner" > "$wt_own_dir/.git" || return 1
+  fi
+  rm -rf "$wt_own_admin" || return 1
+}
+
+# Remove this run's ownership token from its admin directory after the registration is settled.
+unmark_own_worktree() {
+  wt_unmark_dir=$1
+  wt_unmark_admin=$(git -C "$wt_unmark_dir" rev-parse --path-format=absolute --git-dir 2>/dev/null) || return 0
+  rm -f "$wt_unmark_admin/wheelchair-agent-owner" 2>/dev/null || true
+}
+
 # Print the repository owning the linked worktree at $1; fail when $1 is not a linked worktree.
 #
 # A linked worktree's git-dir differs from its common dir. The first `worktree list` entry then names
@@ -459,6 +563,10 @@ if [ "$MODE" = worktree ]; then
   fi
   DIR_RESERVED=1
 
+  # Test-only latch after the reservation and before any registration, so the sandbox test can fire
+  # two prepares for one target and observe the interleaving deterministically.
+  test_hold "${WHEELCHAIR_PREPARE_TEST_HOLD_AFTER_RESERVE:-}"
+
   # Roll back only this path on any later failure. `git worktree remove --force` deletes the admin
   # directory for this worktree; a repository-wide `git worktree prune` would also drop another
   # ticket's registration and is therefore never used. If a signal lands during `worktree add`, the
@@ -485,6 +593,7 @@ if [ "$MODE" = worktree ]; then
   }
   trap 'worktree_rollback' EXIT
   trap 'exit 1' HUP INT TERM
+  WT_OWN_TOKEN="wheelchair-agent-$$-$(date +%s)"
 
   # `git worktree add` on a path another prepare reserved and then released is not ours: `--force`
   # writes the registration even when the path is already a registered worktree, so a prepare that
@@ -507,6 +616,37 @@ if [ "$MODE" = worktree ]; then
   fi
   WORKTREE_CREATED=1
   DIR_RESERVED=0
+
+  mark_own_worktree "$SRC" "$DIR" "$WT_OWN_TOKEN" || true
+  # Test-only latch after a successful add and before the registration count, so the sandbox test can
+  # plant a second registration for the same path and exercise the duplicate-registration guard.
+  test_hold "${WHEELCHAIR_PREPARE_TEST_HOLD_AFTER_ADD:-}"
+
+  # `worktree add` can race with another process that also reached the add (for example after this
+  # run's reservation was released by a crash): both may write a registration for the same path and
+  # both report success. The listing is the authority, not the exit status. Exactly one registration is
+  # this run's successful add; more means this run lost, and zero means the add lied. Paths in the
+  # listing may be unresolved, so count by real path.
+  WT_COUNT=$(worktree_registration_count "$SRC" "$DIR")
+  if [ "$WT_COUNT" -eq 0 ]; then
+    if worktree_registered "$SRC" "$DIR"; then
+      git -C "$SRC" worktree remove --force "$DIR" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$DIR" 2>/dev/null || true
+    WORKTREE_CREATED=0
+    die "git -C $SRC worktree add --detach $DIR $BASE reported success but registered no worktree at $DIR"
+  fi
+  if [ "$WT_COUNT" -gt 1 ]; then
+    if remove_own_worktree_registration "$SRC" "$DIR" "$WT_OWN_TOKEN"; then
+      WT_REMAINING=$(worktree_registration_count "$SRC" "$DIR")
+      WORKTREE_CREATED=0
+      die "this prepare created a worktree registration, but the path now has $WT_REMAINING registrations: $DIR (saw $WT_COUNT; removed only this run's registration and left the winner alone)"
+    fi
+    WORKTREE_CREATED=0
+    die "this prepare created a worktree registration, but the path now has $WT_COUNT registrations: $DIR; this run could not remove its own registration without risking the other owner, so nothing was removed"
+  fi
+  unmark_own_worktree "$DIR"
+
   step "created the linked worktree $DIR from $SRC at $BASE"
   log "created worktree $DIR from $SRC at $BASE"
 

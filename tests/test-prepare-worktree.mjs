@@ -25,10 +25,11 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, statSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { cpSync, existsSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
 import { spawnTracked } from './lib/hygiene.mjs'
@@ -75,6 +76,12 @@ function prepare(options = {}) {
   }
   if (options.mode !== undefined) env.WHEELCHAIR_PREPARE_MODE = options.mode
   if (options.name !== undefined) env.DSH_SUPERAGENT_NAME = options.name
+  if (options.holdAfterReserve !== undefined) {
+    env.WHEELCHAIR_PREPARE_TEST_HOLD_AFTER_RESERVE = options.holdAfterReserve
+  }
+  if (options.holdAfterAdd !== undefined) {
+    env.WHEELCHAIR_PREPARE_TEST_HOLD_AFTER_ADD = options.holdAfterAdd
+  }
   return new Promise((resolve) => {
     const child = spawnTracked('sh', [PREPARE, ...(options.args ?? [])], { env }, 'commands/prepare.sh')
     let stdout = ''
@@ -105,6 +112,26 @@ function worktreesOf(cwd) {
     .split('\n')
     .filter((line) => line.startsWith('worktree '))
     .map((line) => line.slice('worktree '.length))
+}
+
+function realWorktreesOf(cwd) {
+  return worktreesOf(cwd).map((path) => {
+    try {
+      return realpathSync(path)
+    } catch {
+      return path
+    }
+  })
+}
+
+function registrationCount(cwd, target) {
+  let real
+  try {
+    real = realpathSync(target)
+  } catch {
+    return 0
+  }
+  return realWorktreesOf(cwd).filter((path) => path === real).length
 }
 
 async function commit(cwd, message) {
@@ -397,31 +424,106 @@ await commit(cloneTarget, 'clone-only work')
 assert.notEqual(git(cloneTarget, 'rev-parse', 'HEAD'), original.head)
 assert.equal(git(SOURCE, 'rev-parse', 'HEAD'), original.head)
 
-// Two prepares for the same target: the atomic directory reservation gives exactly one winner, and
-// the loser must not remove the winner's worktree. The two children are started one after the other
-// so the second is always the loser: firing them together from one `Promise.all` let both children
-// pass the reservation — one claimed it, the other ran `git worktree add --force` on the claimed path,
-// both reported success, and the claimed directory was left registered twice.
+// Two prepares for the same target, genuinely concurrent. The test-only latch holds the winner after
+// its atomic reservation and before the registration, so this is not a lucky "both were fast" race:
+// while the latch file is absent the path must be reserved but not registered. Releasing the latch
+// makes exactly one run add the worktree; the other must fail without touching the winner or its
+// branch, and the source must be left with exactly one registration for the path.
 const raceTarget = join(WORK, 'ticket-race')
-const first = prepare({ target: raceTarget, mode: 'worktree', name: 'race-a' })
-const second = prepare({ target: raceTarget, mode: 'worktree', name: 'race-b' })
-const raceRuns = await Promise.all([first, second])
+const raceLatch = join(WORK, 'ticket-race.latch')
+const racing = [
+  prepare({ target: raceTarget, mode: 'worktree', name: 'race-a', holdAfterReserve: raceLatch }),
+  prepare({ target: raceTarget, mode: 'worktree', name: 'race-b', holdAfterReserve: raceLatch }),
+]
+let latchObserved = false
+for (let waited = 0; waited < 100; waited += 1) {
+  if (existsSync(raceTarget)) {
+    assert.equal(
+      registrationCount(SOURCE, raceTarget),
+      0,
+      'the prepare held after its reservation must not register the path before the latch is released',
+    )
+    latchObserved = true
+    break
+  }
+  await delay(20)
+}
+assert.ok(latchObserved, 'at least one concurrent prepare must reach the reservation and wait on the latch')
+await writeFile(raceLatch, 'release\n')
+const raceRuns = await Promise.all(racing)
 assert.equal(
   raceRuns.filter((run) => run.status === 0).length,
   1,
-  `exactly one prepare for one target must win:\n${raceRuns.map((run) => run.stderr).join('\n---\n')}`,
+  `exactly one concurrent prepare for one target must win:\n${raceRuns.map((run) => run.stderr).join('\n---\n')}`,
 )
 const raceLoser = raceRuns.find((run) => run.status !== 0)
 assert.match(
   raceLoser.stderr,
-  /the Ticket directory could not be created|the Ticket directory already exists|the path became a registered worktree/,
-  'the loser must fail at the reservation or at the guard before adding the worktree',
+  /the Ticket directory could not be created|the Ticket directory already exists|the path became a registered worktree|registrations:/,
+  'the loser must fail at the reservation or at a registration guard',
 )
+assert.equal(registrationCount(SOURCE, raceTarget), 1, 'the source must hold exactly one registration for the target')
 assert.ok(existsSync(raceTarget), 'the winner must leave a worktree')
 assert.match(branchOf(raceTarget), /^agent\/race-[ab]$/)
+assert.equal(
+  realWorktreesOf(SOURCE).filter((path) => path === realpathSync(raceTarget)).length,
+  1,
+  'the path must not be registered twice',
+)
+assert.equal(statusOf(SOURCE), '', 'the concurrent race must leave the source working tree clean')
+const raceEntries = (await readdir(WORK)).filter((name) => name === 'ticket-race' || name.startsWith('ticket-race-'))
+assert.deepEqual(raceEntries, ['ticket-race'], 'the loser must not leave a second directory behind')
 const raceCleanup = await prepare({ target: raceTarget, mode: 'cleanup' })
 assert.equal(raceCleanup.status, 0, `race cleanup failed:\n${raceCleanup.stderr}`)
 assert.equal(existsSync(raceTarget), false)
+
+// A second registration for the same path can only appear if something else wrote it after this
+// run's successful add (the reservation normally prevents it). Hold this run after the add, plant a
+// duplicate admin registration, then release it: the post-add count must see two, remove only this
+// run's registration, leave the planted owner and the directory, and fail instead of reporting a
+// successful prepare that quietly owns a doubly registered path.
+const duplicateTarget = join(WORK, 'ticket-duplicate')
+const duplicateLatch = join(WORK, 'ticket-duplicate.latch')
+const duplicateReady = prepare({
+  target: duplicateTarget,
+  mode: 'worktree',
+  name: 'duplicate',
+  holdAfterAdd: duplicateLatch,
+})
+let duplicateAdmin
+for (let waited = 0; waited < 100; waited += 1) {
+  if (existsSync(join(duplicateTarget, '.git')) && registrationCount(SOURCE, duplicateTarget) === 1) {
+    duplicateAdmin = git(duplicateTarget, 'rev-parse', '--path-format=absolute', '--git-dir')
+    break
+  }
+  await delay(20)
+}
+assert.ok(duplicateAdmin, 'the prepare must add the worktree and hold before counting registrations')
+cpSync(duplicateAdmin, `${duplicateAdmin}-duplicate`, { recursive: true })
+// The planted registration must not inherit this run's ownership token: it stands for another run.
+rmSync(`${duplicateAdmin}-duplicate/wheelchair-agent-owner`, { force: true })
+// Make the planted registration the one the path currently points at, as if the other add happened
+// last: the guard must still remove this run's token-bearing registration, not the winner's.
+await writeFile(join(duplicateTarget, '.git'), `gitdir: ${duplicateAdmin}-duplicate\n`)
+await writeFile(duplicateLatch, 'release\n')
+const duplicateRun = await duplicateReady
+assert.notEqual(duplicateRun.status, 0, 'a prepare that sees two registrations must fail')
+assert.match(
+  duplicateRun.stderr,
+  /this prepare created a worktree registration, but the path now has 1 registrations: .*\(saw 2; removed only this run's registration and left the winner alone\)/,
+  'the duplicate guard must name the path and the counts it saw',
+)
+assert.equal(registrationCount(SOURCE, duplicateTarget), 1, 'the guard must leave exactly the other registration')
+assert.equal(
+  (await readFile(join(duplicateTarget, '.git'), 'utf8')).trim(),
+  `gitdir: ${duplicateAdmin}-duplicate`,
+  'the guard must leave the winner registration linked from the path',
+)
+assert.ok(existsSync(duplicateTarget), 'the guard must not remove the directory owned by the other registration')
+assert.equal(statusOf(SOURCE), '', 'the duplicate guard must leave the source working tree clean')
+const duplicateCleanup = await prepare({ target: duplicateTarget, mode: 'cleanup' })
+assert.equal(duplicateCleanup.status, 0, `duplicate cleanup failed:\n${duplicateCleanup.stderr}`)
+assert.equal(existsSync(duplicateTarget), false)
 
 // ---------------------------------------------------------------- failures
 
