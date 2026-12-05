@@ -193,7 +193,10 @@ export const CHECKS = [
         return fail('the subspv CLI does not validate the prompt file before launching')
       }
       const launcher = read(ctx, 'preset/spv-launcher.sh')
-      if (!launcher.includes('[ ! -f "$WHEELCHAIR_SPV_SYS_PROMPT" ]') || !launcher.includes("'# '*")) {
+      if (
+        !launcher.includes('[ ! -f "$WHEELCHAIR_SPV_SYS_PROMPT" ]') ||
+        !launcher.includes("grep -Eq '^#[[:space:]]+[^[:space:]]'")
+      ) {
         return fail('the supervised spv launcher does not validate the prompt file')
       }
       const installCheck = read(ctx, 'src/spv/check.js')
