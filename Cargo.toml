@@ -1,3 +1,0 @@
-[workspace]
-members = ["crates/wca-core", "crates/wca-panel"]
-resolver = "2"
