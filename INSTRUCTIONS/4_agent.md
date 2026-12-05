@@ -29,13 +29,16 @@
 
 ### spv工具
 
-- `spv_dispatch`: spv直接派遣worker，派遣信息发送给orchestrator，orchestrator真正派遣worker。可以选择preset，preset指的是dsh的preset，内置有普通模式，创造模式等。
-- `spv_subspv_message`: spv发消息给subspv。
-- `spv_dispatch_subspv`: spv派遣subspv。
-- `spv_status`: 获取worker，subspv状态
-- `wca-box`：spv和subspv都可以用，用来管理wheelchair-agent所有的信箱，或写消息。
+- `dispatch_worker`: spv直接派遣worker，派遣信息发送给orchestrator，orchestrator真正派遣worker。可以选择preset，preset指的是dsh的preset，内置有普通模式，创造模式等。
+- `message_subspv`: spv发消息给subspv。
+- `dispatch_subspv`: spv派遣subspv。
+- `queue_wca_status`: 获取worker，subspv状态
+- `wca_box_list`：spv和subspv都可以用，列出`wca-box`的信件等。
+- `wca_box_add`: spv和subspv都可以用，增加信息。
+- `wca_box_resolve`: spv和subspv都可以用，标记已解决。
+（`spv_notify`是历史遗留，现在已经被`wca_box`系列工具代替了）
 
-### `spv_dispatch`
+### `dispatch_worker`
 
 - 不同项目应派worker给：相同的superagent profile但是不同的实例
 
@@ -61,10 +64,13 @@
 - subspv可读写和完全权限：跟spv基本一致，也就只有我们自定义的wheelchair-agent工具略有不同。
 
 工具：
-- `subspv_dispatch`：subspv派遣worker，机制和`spv_dispatch`一样只是名字不一样。
-- `subspv_status`: 获取worker状态，同`spv_status`
-- `subspv_spv_message`: subspv发消息给spv。
-- `wca-box`：spv和subspv都可以用，同spv。
+- `dispatch_worker`：subspv派遣worker，机制和spv的`dispatch_worker`一样.
+- `runtime_status`: 获取worker状态等，有点类似`queue_wca_status`但返回的信息不太一样。
+- `message_spv`: subspv发消息给spv。
+- `wca_box_list`：spv和subspv都可以用，作用同spv。
+- `wca_box_add`: spv和subspv都可以用，作用同spv。
+- `wca_box_resolve`: spv和subspv都可以用，作用同spv
+（`subspv_notify`是历史遗留，现在已经被`wca_box`系列工具代替了）
 
 触发方式：
 - subspv只能由spv通过`spv_dispatch_subspv`唤醒，工作完后无法自行唤醒。
@@ -84,7 +90,11 @@ subspv的工作流程：
 
 ## worker
 
-worker只能提交PR不能通过PR，spv和subspv可以审核/通过PR。但是本wheelchair-agent我建议可以直接自动合并，自动合并是通过在wheelchair-agent的这个插口上挂一个脚本`ticket.delivered`，这个事件的意思相当于一次worker的成功工作完成结束（它有可能被再次拉起，所以名字不叫工单结束）。
+worker只能提交PR不能通过PR，spv和subspv可以审核/通过PR。但是不要自动合并，必须由spv或者subspv审核后手动合并。
+
+### 自动合并历史遗留
+
+在一开始还没有subspv这个概念的时候我曾规定脚本自动合并：自动合并是通过在wheelchair-agent的这个插口上挂一个脚本`ticket.delivered`。
 
 ## 4种agent的系统提示词和AGENTS.md
 
