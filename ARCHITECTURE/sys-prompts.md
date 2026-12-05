@@ -70,5 +70,6 @@
 - `tests/test-preset.mjs` / `tests/test-profiles.mjs` / `tests/test-subspv-host.mjs`：preset 无 persona、
   镜像行逐字一致、subspv overlay 的每个 `process.env.*` 都在 manager 环境里有值。
 - `install.sh --check` 的 preset 白名单同时校验新增的 `src/spv/sys-prompt.js` 与三个 `sys-prompts/*.md`；
-  `tests/test-sys-prompt.mjs` 还断言 service manager 白名单和三个 CLI 的导出字符串，doctor 的 mutation 测试
-  会删掉白名单里的名字并确认 `spv.sys-prompt` 变红。
+  `tests/test-sys-prompt.mjs` 还会用假的 `tmux`/`dsh` 真正运行一次 service manager，断言它拼出的 tmux
+  命令里带着两个 `WHEELCHAIR_*_SYS_PROMPT`；doctor 的 mutation 测试会删掉白名单里的名字并确认
+  `spv.sys-prompt` 变红。

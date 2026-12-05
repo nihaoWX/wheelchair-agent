@@ -20,7 +20,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -220,6 +220,52 @@ function fakeSystemPrompt() {
   for (const file of ['src/spv/sys-prompt.js', 'sys-prompts/spv-sys-prompts.md']) {
     assert.ok(installCheck.includes(`'${file}'`), `wheelchair-agent check does not require ${file}`)
   }
+}
+
+/* ------------------- the real service manager must re-export the env into its tmux command */
+{
+  const home = mkdtempSync(join(tmpdir(), 'wheelchair-agent-sys-prompt-manager-'))
+  const bin = join(home, 'bin')
+  const capture = join(home, 'capture')
+  mkdirSync(bin, { recursive: true })
+  mkdirSync(join(home, 'state'), { recursive: true })
+  const tmux = join(bin, 'tmux')
+  writeFileSync(tmux, `#!/bin/sh\nprintf '%s\\n' "$@" >> "$CAPTURE"\nexit 0\n`, { mode: 0o755 })
+  const dsh = join(bin, 'dsh')
+  writeFileSync(dsh, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  chmodSync(tmux, 0o755)
+  chmodSync(dsh, 0o755)
+  const overlay = join(home, 'overlay.yml')
+  writeFileSync(overlay, '')
+  const result = spawnSync(process.env.PYTHON ?? 'python3', [
+    join(REPO, 'commands/superagent-service.py'),
+    'start',
+    '--mode', 'spv',
+    '--profile', `wca-sys-prompt-test-${process.pid}`,
+    '--patch', overlay,
+    '--session', `wca-sys-prompt-test-${process.pid}`,
+    '--state-dir', join(home, 'state'),
+    '--log', join(home, 'log'),
+    '--url', 'http://127.0.0.1:0/',
+    '--port', '0',
+    '--timeout', '0.1',
+    '--cwd', home,
+  ], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      CAPTURE: capture,
+      WHEELCHAIR_SPV_SYS_PROMPT: '/preset/sys-prompts/spv-sys-prompts.md',
+      WHEELCHAIR_SUBSPV_SYS_PROMPT: '/preset/sys-prompts/proj-dev-subspv-sys-prompts.md',
+    },
+  })
+  // The probe cannot answer, but the tmux command has already been built and captured.
+  assert.equal(result.status, 1, `the manager should report the probe timeout, stderr: ${result.stderr}`)
+  const command = readFileSync(capture, 'utf8')
+  assert.ok(command.includes('WHEELCHAIR_SPV_SYS_PROMPT=/preset/sys-prompts/spv-sys-prompts.md'), 'the manager dropped the spv prompt env')
+  assert.ok(command.includes('WHEELCHAIR_SUBSPV_SYS_PROMPT=/preset/sys-prompts/proj-dev-subspv-sys-prompts.md'), 'the manager dropped the subspv prompt env')
+  rmSync(home, { recursive: true, force: true })
 }
 
 process.stdout.write('sys-prompt: all assertions passed\n')
