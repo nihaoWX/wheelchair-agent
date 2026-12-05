@@ -33,14 +33,17 @@ is the manual door to the same process.
 commands:
   start (default)              render the overlay, pick a free port in 3100-3199, start in tmux
   stop                         stop this project's host (SIGINT, like every instance)
-  status                       print the port, pid, token URL, a liveness check, the session id, the
-                               ledger and the log; says so when nothing runs
+  status                       print the port (unconfigured, free or occupied), pid, token URL, a
+                               liveness check, the session id, the ledger and the log; says so when
+                               nothing runs
 
 options:
   --project <p>                the registered deployment to serve, e.g. tools/<name>; required unless
                                the cwd is inside that project's checkout
   --port <n>                   override the port (default: the overlay's, else the first free one)
   --foreground                 run in this terminal instead of tmux (tests and debugging)
+  --json                       with "status": one JSON object instead of the lines (the port is
+                               {configured: false} / {configured: true, port, free} / ...)
   --help                       this text
 `
 
@@ -61,6 +64,7 @@ export function parseSubspvArgv(argv) {
   let project
   let port
   let foreground = false
+  let json = false
   const words = []
   const takeValue = (word, index) => {
     const inline = word.includes('=') ? word.slice(word.indexOf('=') + 1) : undefined
@@ -77,6 +81,10 @@ export function parseSubspvArgv(argv) {
     if (word === '-h' || word === '--help') return { help: true }
     if (word === '--foreground') {
       foreground = true
+      continue
+    }
+    if (word === '--json') {
+      json = true
       continue
     }
     if (word === '--project' || word.startsWith('--project=')) {
@@ -105,7 +113,7 @@ export function parseSubspvArgv(argv) {
     }
     action = words[0]
   }
-  return { action, project, port, foreground }
+  return { action, project, port, foreground, json }
 }
 
 /** The project this command acts on: `--project`, else the registered checkout the cwd is inside. */
@@ -125,9 +133,23 @@ function projectFromCwd(deployments) {
   return match ?? undefined
 }
 
-/** The status lines: process state first, then whatever identifies the session behind it. */
+/**
+ * The status lines. The port has three states and each gets its own sentence: "unconfigured" is the
+ * normal initial state (0 / missing says "no choice yet", never "somebody else holds port 0"), "free"
+ * means the configured port is ours to take, and only "occupied" is an error with a `fix:` line. The
+ * occupant's pid and command line are printed when they can be read; when they cannot, say so instead of
+ * guessing — the old wording told the operator to stop a process that did not exist.
+ */
 function portLabel(port) {
   return Number.isInteger(port) && port > 0 ? String(port) : '(auto)'
+}
+
+function holderLine(holder) {
+  if (holder === null || holder === undefined) return 'holder: cannot read the holder process (no permission?)'
+  const command = holder.cmdline === null || holder.cmdline === undefined || holder.cmdline === ''
+    ? 'cannot read the holder command line'
+    : holder.cmdline
+  return `holder: pid ${holder.pid} ${command}`
 }
 
 function printStatus(state, paths, port) {
@@ -138,23 +160,49 @@ function printStatus(state, paths, port) {
         ? 'occupied by another process'
         : state.state === 'unconfigured'
           ? 'unconfigured'
-          : 'stopped'
+          : 'free'
   const pid = state.pid === null || state.pid === undefined ? '' : ` (pid ${state.pid})`
   process.stdout.write(`subspv: ${state.project} port ${portLabel(port)} ${where}${pid}\n`)
-  if (state.state === 'running') {
+  if (state.state === 'unconfigured') {
+    process.stdout.write('note: "subspv start" picks a free port from 3100-3199 and records it\n')
+  } else if (state.state === 'occupied') {
+    process.stdout.write(`note: port ${port} belongs to another process, not to ${state.project}\n`)
+    process.stdout.write(`${holderLine(state.holder)}\n`)
+    process.stdout.write('fix: stop that process, or pass --port with a free port\n')
+  } else if (state.state === 'running') {
     process.stdout.write(`url: ${state.url}\n`)
     const check = state.check === null || state.check === undefined ? 'unreachable' : `http ${state.check}`
     process.stdout.write(`check: ${check}\n`)
-  } else if (state.state === 'occupied') {
-    process.stdout.write(`note: port ${port} belongs to another process, not to ${state.project}\n`)
-    process.stdout.write('fix: stop that process, or pass --port with a free port\n')
-  } else if (state.state === 'unconfigured') {
-    process.stdout.write('note: no port is configured yet; "subspv start" picks one from 3100-3199\n')
   }
   process.stdout.write(`session: ${state.sessionId ?? '(none yet)'}\n`)
   process.stdout.write(`state: ${paths.statePath}\n`)
   process.stdout.write(`overlay: ${paths.overlay}\n`)
   process.stdout.write(`log: ${paths.log}\n`)
+}
+
+/** The `--json` view: `port` is the three-state object; the rest is what identifies the host. */
+function statusJson(state, paths, port) {
+  const configured = state.configured === true
+  const portField = configured
+    ? {
+        configured: true,
+        port,
+        free: state.state === 'free',
+        ...(state.state === 'occupied' ? { holder: state.holder ?? { pid: state.pid ?? null, cmdline: null } } : {}),
+      }
+    : { configured: false }
+  return {
+    project: state.project,
+    state: state.state,
+    port: portField,
+    pid: state.pid ?? null,
+    url: state.url ?? null,
+    check: state.check ?? null,
+    sessionId: state.sessionId ?? null,
+    statePath: paths.statePath,
+    overlay: paths.overlay,
+    log: paths.log,
+  }
 }
 
 /**
@@ -176,12 +224,12 @@ async function commandSubspv(argv) {
     )
   }
   const paths = subspvHost.subspvPaths(project, { dshHome: DSH_HOME })
-  const port = parsed.port ?? overlayPort(paths.overlay)
+  const port = parsed.port ?? overlayPort(paths.overlay) ?? undefined
 
   if (parsed.action === 'status') {
     const chosen = port ?? 0
     const panel = await load('src', 'spv', 'panel-instance.js')
-    const state = subspvHost.subspvHostState({
+    const state = await subspvHost.subspvHostState({
       project,
       paths,
       port: chosen,
@@ -190,7 +238,14 @@ async function commandSubspv(argv) {
       cmdline: pid => panel.cmdlineOfProcess(pid),
       sessionId: subspvHost.subspvSessionIdOf(paths),
     })
-    printStatus(state, paths, chosen)
+    if (parsed.json === true) {
+      process.stdout.write(`${JSON.stringify(statusJson(state, paths, chosen), null, 2)}\n`)
+    } else {
+      printStatus(state, paths, chosen)
+    }
+    // Unconfigured is the normal initial state and free is the normal configured state; only a port that
+    // is configured AND held by somebody else is an error worth a nonzero exit.
+    if (state.state === 'occupied') process.exitCode = 1
     return
   }
 
@@ -214,11 +269,23 @@ async function commandSubspv(argv) {
 
   // start: refuse an unregistered project before rendering anything, then render the overlay and run.
   subspvHost.resolveSubspvProject(project, { env: process.env })
-  const overlay = subspvHost.writeSubspvOverlay(project, { dshHome: DSH_HOME })
   const panel = await load('src', 'spv', 'panel-instance.js')
+  // The overlay is the record of the choice: an explicit --port wins, then the port it already recorded,
+  // then the first free one in the reserved block. Once chosen, the port is written down literally so it
+  // survives a restart and `status` can call it configured, not "auto".
+  const recorded = overlayPort(paths.overlay)
   const chosen =
     port ??
+    recorded ??
     subspvHost.subspvPort(project, { inUse: candidate => panel.portListenerPid(candidate, process.env) !== null })
+  if (parsed.port !== undefined) {
+    process.stdout.write(`note: using the port from --port: ${chosen}\n`)
+  } else if (recorded !== null && recorded !== undefined) {
+    process.stdout.write(`note: reusing the recorded port ${chosen}\n`)
+  } else {
+    process.stdout.write(`picked port ${chosen} (3100-3199)\n`)
+  }
+  const overlay = subspvHost.writeSubspvOverlay(project, { dshHome: DSH_HOME, port: chosen })
   const env = {
     ...process.env,
     [subspvHost.SUBSPV_ENV.project]: project,

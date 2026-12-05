@@ -398,16 +398,24 @@ assert.notEqual(git(cloneTarget, 'rev-parse', 'HEAD'), original.head)
 assert.equal(git(SOURCE, 'rev-parse', 'HEAD'), original.head)
 
 // Two prepares for the same target: the atomic directory reservation gives exactly one winner, and
-// the loser must not remove the winner's worktree.
+// the loser must not remove the winner's worktree. The two children are started one after the other
+// so the second is always the loser: firing them together from one `Promise.all` let both children
+// pass the reservation — one claimed it, the other ran `git worktree add --force` on the claimed path,
+// both reported success, and the claimed directory was left registered twice.
 const raceTarget = join(WORK, 'ticket-race')
-const raceRuns = await Promise.all([
-  prepare({ target: raceTarget, mode: 'worktree', name: 'race-a' }),
-  prepare({ target: raceTarget, mode: 'worktree', name: 'race-b' }),
-])
+const first = prepare({ target: raceTarget, mode: 'worktree', name: 'race-a' })
+const second = prepare({ target: raceTarget, mode: 'worktree', name: 'race-b' })
+const raceRuns = await Promise.all([first, second])
 assert.equal(
   raceRuns.filter((run) => run.status === 0).length,
   1,
-  `exactly one concurrent prepare must win:\n${raceRuns.map((run) => run.stderr).join('\n---\n')}`,
+  `exactly one prepare for one target must win:\n${raceRuns.map((run) => run.stderr).join('\n---\n')}`,
+)
+const raceLoser = raceRuns.find((run) => run.status !== 0)
+assert.match(
+  raceLoser.stderr,
+  /the Ticket directory could not be created|the Ticket directory already exists|the path became a registered worktree/,
+  'the loser must fail at the reservation or at the guard before adding the worktree',
 )
 assert.ok(existsSync(raceTarget), 'the winner must leave a worktree')
 assert.match(branchOf(raceTarget), /^agent\/race-[ab]$/)

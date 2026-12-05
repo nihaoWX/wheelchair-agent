@@ -486,6 +486,15 @@ if [ "$MODE" = worktree ]; then
   trap 'worktree_rollback' EXIT
   trap 'exit 1' HUP INT TERM
 
+  # `git worktree add` on a path another prepare reserved and then released is not ours: `--force`
+  # writes the registration even when the path is already a registered worktree, so a prepare that
+  # regained a released path can land here twice and both runs would report success. Only this run's
+  # reservation can legitimately reach the add, so a pre-existing registration is a loser. It must not
+  # remove anything: the registration and the files under it belong to the winner.
+  if worktree_registered "$SRC" "$DIR"; then
+    DIR_RESERVED=0
+    die "the path became a registered worktree of $SRC before this prepare added it: $DIR"
+  fi
   if ! git -C "$SRC" worktree add --detach --quiet "$DIR" "$BASE"; then
     # The reservation above showed this path was ours, so any registration or files here are this
     # run's partial state. Remove that exact registration and directory, without pruning anything.

@@ -46,7 +46,8 @@ function safeSessionId(paths) {
  * 一个项目现在的宿主状态：`running` 才算活。
  *
  * 返回 `{project, paths, port, state}`；`state` 就是 `subspvHostState()` 的结果，`state.state` 是
- * `free|occupied|running`。证据不全（日志还没写、监听进程已经不在）一律按"没在跑"处理，交给 start 去修。
+ * `unconfigured|free|occupied|running`。证据不全（日志还没写、监听进程已经不在）一律按"没在跑"处理，
+ * 交给 start 去修。没有 overlay 的宿主从未启动过，按"未配置"处理（不是"空闲端口被占"）。
  * 探活三件套可以在 `deps` 里整体替换，测试因此不需要真的起进程。
  */
 export async function subspvHostNow(project, { dshHome, env = process.env, deps = {} } = {}) {
@@ -54,7 +55,22 @@ export async function subspvHostNow(project, { dshHome, env = process.env, deps 
   // No rendered overlay means this host was never started: nothing to probe, and port 0 would make every
   // probe look like a foreign listener.
   if (!existsSync(paths.overlay)) {
-    return { project, paths, port: 0, state: { project, port: 0, path: paths.statePath, state: 'free', sessionId: safeSessionId(paths), log: null } }
+    return {
+      project,
+      paths,
+      port: 0,
+      state: {
+        project,
+        port: 0,
+        configured: false,
+        free: false,
+        holder: null,
+        path: paths.statePath,
+        state: 'unconfigured',
+        sessionId: safeSessionId(paths),
+        log: null,
+      },
+    }
   }
   const panel = deps.panel ?? (await import('./panel-instance.js'))
   const listenerPid = deps.listenerPid ?? (candidate => panel.portListenerPid(candidate, env))
@@ -62,7 +78,7 @@ export async function subspvHostNow(project, { dshHome, env = process.env, deps 
   const cmdline = deps.cmdline ?? (pid => panel.cmdlineOfProcess(pid))
   const sessionId = deps.sessionId ?? (() => safeSessionId(paths))
   const port = deps.port ?? overlayPort(paths.overlay) ?? 0
-  const state = subspvHostState({ project, paths, port, probe: probeHttp, listenerPid, cmdline, sessionId })
+  const state = await subspvHostState({ project, paths, port, probe: probeHttp, listenerPid, cmdline, sessionId })
   return { project, paths, port, state }
 }
 
