@@ -285,10 +285,12 @@ function fakeSystemPrompt() {
   assert.match(missing.stderr, /spv-sys-prompts\.md/)
   assert.match(missing.stderr, /missing at/)
   const prompt = join(preset, 'sys-prompts', 'spv-sys-prompts.md')
-  writeFileSync(prompt, 'this is not a heading\n')
-  const badHeading = runLauncher()
-  assert.equal(badHeading.status, 1, 'the supervised launcher must reject a prompt with no heading')
-  assert.match(badHeading.stderr, /does not start with a markdown '# ' heading/)
+  for (const body of ['this is not a heading\n', '# \n', '#  \n']) {
+    writeFileSync(prompt, body)
+    const badHeading = runLauncher()
+    assert.equal(badHeading.status, 1, `the supervised launcher must reject heading ${JSON.stringify(body)}`)
+    assert.match(badHeading.stderr, /does not start with a markdown '# ' heading/)
+  }
   rmSync(home, { recursive: true, force: true })
 }
 

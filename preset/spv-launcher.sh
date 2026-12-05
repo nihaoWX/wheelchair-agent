@@ -57,14 +57,12 @@ if [ "${WHEELCHAIR_AGENT_SUPERVISED:-}" = "1" ]; then
     exit 1
   fi
   spv_first_line=$(awk 'NF { print; exit }' "$WHEELCHAIR_SPV_SYS_PROMPT")
-  case "$spv_first_line" in
-    '# '*) ;;
-    *)
-      echo "FAIL: the SPV appended prompt at $WHEELCHAIR_SPV_SYS_PROMPT does not start with a markdown '# ' heading" >&2
-      echo 'fix: restore it from docs/sys_prompts/ and rerun the installer' >&2
-      exit 1
-      ;;
-  esac
+  # Same rule as the plugin: a hash, whitespace, then a non-whitespace title character.
+  if ! printf '%s\n' "$spv_first_line" | grep -Eq '^#[[:space:]]+[^[:space:]]'; then
+    echo "FAIL: the SPV appended prompt at $WHEELCHAIR_SPV_SYS_PROMPT does not start with a markdown '# ' heading" >&2
+    echo 'fix: restore it from docs/sys_prompts/ and rerun the installer' >&2
+    exit 1
+  fi
   export WHEELCHAIR_SPV_SYS_PROMPT
   DSH_HOME_DIR=${DSH_HOME:-$HOME/.dsh}
   if [ -d "$DSH_HOME_DIR/profiles/wca-spv-tui" ]; then
