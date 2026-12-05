@@ -35,6 +35,8 @@ const REPO = fileURLToPath(new URL('..', import.meta.url))
 const PREPARE = join(REPO, 'commands', 'prepare.sh')
 const TEMPLATES = join(REPO, 'docs', 'agentsmd-examples')
 const MANAGED_AGENTS_COMMENT = '# wheelchair-agent managed prepare: hides the ticket AGENTS.md'
+const MANAGED_AGENTS_PADDED_COMMENT = `${MANAGED_AGENTS_COMMENT} (padded a trailing newline)`
+const MANAGED_AGENTS_CREATED_COMMENT = `${MANAGED_AGENTS_COMMENT} (created this file)`
 
 const base = await mkdtemp(join(tmpdir(), 'wheelchair-agent-prepare-worktree-'))
 const HOME = join(base, 'home')
@@ -298,6 +300,80 @@ assert.equal(userAgentsCleanup.status, 0, `user-agents cleanup failed:\n${userAg
 assert.match(userAgentsCleanup.stderr, /has its own AGENTS\.md/)
 assert.equal(await readFile(excludePath, 'utf8'), expectedExclude,
   'cleanup must not remove the pair while the source has its own AGENTS.md')
+
+// An exclude file without a final newline is a normal hand-edited shape. The write must pad one
+// newline so the marker stays its own line, and cleanup must remove that pad to restore exact bytes.
+const NO_NEWLINE = join(PROJECTS, 'research', 'untracked-no-newline')
+await mkdir(NO_NEWLINE, { recursive: true })
+git(NO_NEWLINE, 'init', '-q', '-b', 'main')
+git(NO_NEWLINE, 'config', 'user.name', 'test')
+git(NO_NEWLINE, 'config', 'user.email', 'test@example.com')
+await writeFile(join(NO_NEWLINE, 'README.md'), 'project whose exclude has no final newline\n')
+git(NO_NEWLINE, 'add', 'README.md')
+git(NO_NEWLINE, 'commit', '-q', '-m', 'no-newline exclude source')
+const noNewlineExclude = join(NO_NEWLINE, '.git', 'info', 'exclude')
+const noNewlineBefore = Buffer.from('no-newline-at-end')
+await writeFile(noNewlineExclude, noNewlineBefore)
+const noNewlineTarget = join(WORK, 'untracked-no-newline-ticket')
+const noNewlinePrepare = await prepare({
+  target: noNewlineTarget,
+  project: 'research/untracked-no-newline',
+  mode: 'worktree',
+  name: 'no-newline',
+})
+assert.equal(noNewlinePrepare.status, 0, `no-newline prepare failed:\n${noNewlinePrepare.stderr}`)
+assert.deepEqual(
+  await readFile(noNewlineExclude),
+  Buffer.concat([
+    noNewlineBefore,
+    Buffer.from(`\n${MANAGED_AGENTS_PADDED_COMMENT}\n/AGENTS.md\n`),
+  ]),
+  'prepare must pad one newline and write the marked pair without gluing it to the last pattern',
+)
+const noNewlineCleanup = await prepare({
+  target: noNewlineTarget,
+  project: 'research/untracked-no-newline',
+  mode: 'cleanup',
+})
+assert.equal(noNewlineCleanup.status, 0, `no-newline cleanup failed:\n${noNewlineCleanup.stderr}`)
+assert.deepEqual(await readFile(noNewlineExclude), noNewlineBefore,
+  'cleanup must remove the pad and restore the original bytes exactly')
+
+// When the source has no exclude file at all, prepare creates one and records that; cleanup must
+// remove it rather than leave behind a zero-byte file the user never had.
+const NO_EXCLUDE = join(PROJECTS, 'research', 'untracked-no-exclude')
+await mkdir(NO_EXCLUDE, { recursive: true })
+git(NO_EXCLUDE, 'init', '-q', '-b', 'main')
+git(NO_EXCLUDE, 'config', 'user.name', 'test')
+git(NO_EXCLUDE, 'config', 'user.email', 'test@example.com')
+await writeFile(join(NO_EXCLUDE, 'README.md'), 'project with no exclude file\n')
+git(NO_EXCLUDE, 'add', 'README.md')
+git(NO_EXCLUDE, 'commit', '-q', '-m', 'no-exclude source')
+const missingExclude = join(NO_EXCLUDE, '.git', 'info', 'exclude')
+await rm(missingExclude)
+assert.equal(existsSync(missingExclude), false, 'the test must start without an exclude file')
+const noExcludeTarget = join(WORK, 'untracked-no-exclude-ticket')
+const noExcludePrepare = await prepare({
+  target: noExcludeTarget,
+  project: 'research/untracked-no-exclude',
+  mode: 'worktree',
+  name: 'no-exclude',
+})
+assert.equal(noExcludePrepare.status, 0, `no-exclude prepare failed:\n${noExcludePrepare.stderr}`)
+assert.ok(existsSync(missingExclude), 'prepare must create the exclude file it needs')
+assert.equal(
+  await readFile(missingExclude, 'utf8'),
+  `${MANAGED_AGENTS_CREATED_COMMENT}\n/AGENTS.md\n`,
+  'the marker must record that prepare created the file',
+)
+const noExcludeCleanup = await prepare({
+  target: noExcludeTarget,
+  project: 'research/untracked-no-exclude',
+  mode: 'cleanup',
+})
+assert.equal(noExcludeCleanup.status, 0, `no-exclude cleanup failed:\n${noExcludeCleanup.stderr}`)
+assert.equal(existsSync(missingExclude), false,
+  'cleanup must remove an exclude file that prepare created')
 
 // ---------------------------------------------------------------- default clone
 

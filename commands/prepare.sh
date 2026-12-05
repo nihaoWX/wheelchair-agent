@@ -56,8 +56,12 @@ Modes (environment variable WHEELCHAIR_PREPARE_MODE):
                     by an interrupted prepare is an error; remove that empty directory by hand.
                     If the source's AGENTS.md is untracked, prepare adds one marked pair of lines to
                     the source repository's .git/info/exclude; this is the only source-side change.
+                    If that file is absent or lacks a final newline, the marker records it and cleanup
+                    restores the original bytes (a file prepare created is removed again).
                     Cleanup removes that pair only once no other worktree remains and the source has
                     no AGENTS.md of its own; otherwise it keeps the pair and says why. Branches stay.
+                    While the pair exists, an untracked AGENTS.md at the source root is hidden from
+                    the source's git status.
   cleanup           one-off: remove the linked worktree at DSH_SUPERAGENT_DIR from its source
                     repository. The branch is kept, but uncommitted and untracked files are removed
                     with the worktree. A missing directory is a no-op. Do not configure cleanup as a
@@ -195,31 +199,58 @@ exclude_file() {
 # worktree cannot have its own info/exclude (git only reads the common file), so the pair lives in the
 # source repository's exclude; the marker lets cleanup remove only what prepare added.
 MANAGED_AGENTS_COMMENT='# wheelchair-agent managed prepare: hides the ticket AGENTS.md'
+MANAGED_AGENTS_PADDED_COMMENT="$MANAGED_AGENTS_COMMENT (padded a trailing newline)"
+MANAGED_AGENTS_CREATED_COMMENT="$MANAGED_AGENTS_COMMENT (created this file)"
 MANAGED_AGENTS_LINE='/AGENTS.md'
 
-# True when $1 contains the marked pair as adjacent lines. A bare /AGENTS.md written by an older prepare
-# is left alone; this only claims the marked pair.
+# True when $1 contains a marked pair as adjacent lines. The comment variants record whether prepare
+# had to add a trailing newline to an existing file, or created the file, so cleanup can undo exactly
+# that. A bare /AGENTS.md written by an older prepare is left alone; this only claims marked pairs.
 managed_agents_pair() {
   [ -f "$1" ] || return 1
-  awk -v comment="$MANAGED_AGENTS_COMMENT" -v line="$MANAGED_AGENTS_LINE" '
-    $0 == comment { expect = 1; next }
+  awk -v comment="$MANAGED_AGENTS_COMMENT" \
+      -v padded="$MANAGED_AGENTS_PADDED_COMMENT" \
+      -v created="$MANAGED_AGENTS_CREATED_COMMENT" \
+      -v line="$MANAGED_AGENTS_LINE" '
+    $0 == comment || $0 == padded || $0 == created { expect = 1; next }
     expect { if ($0 == line) found = 1; expect = 0 }
     END { exit(found ? 0 : 1) }
   ' "$1"
 }
 
 # Remove every marked pair from $1, preserving all other bytes. The file is rewritten in place so its
-# permissions do not change.
+# permissions do not change. A padded variant also removes the one newline prepare added before the
+# pair, and a created-file variant removes an otherwise empty file prepare created.
 remove_managed_agents_pair() {
   file=$1
   tmp=$file.wheelchair-agent.$$
-  awk -v comment="$MANAGED_AGENTS_COMMENT" -v line="$MANAGED_AGENTS_LINE" '
+  padded=0
+  created=0
+  if grep -Fxq -e "$MANAGED_AGENTS_PADDED_COMMENT" "$file"; then padded=1; fi
+  if grep -Fxq -e "$MANAGED_AGENTS_CREATED_COMMENT" "$file"; then created=1; fi
+  awk -v comment="$MANAGED_AGENTS_COMMENT" \
+      -v padded="$MANAGED_AGENTS_PADDED_COMMENT" \
+      -v created="$MANAGED_AGENTS_CREATED_COMMENT" \
+      -v line="$MANAGED_AGENTS_LINE" '
     skip { if ($0 == line) { skip = 0; next } skip = 0 }
-    $0 == comment { skip = 1; next }
+    $0 == comment || $0 == padded || $0 == created { skip = 1; next }
     { print }
   ' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
   cat "$tmp" > "$file" || { rm -f "$tmp"; return 1; }
   rm -f "$tmp"
+  if [ "$padded" = 1 ]; then
+    size=$(wc -c < "$file")
+    if [ "${size:-0}" -gt 0 ]; then
+      trunc=$file.wheelchair-agent.$$.trunc
+      dd if="$file" of="$trunc" bs=1 count=$((size - 1)) 2>/dev/null \
+        || { rm -f "$trunc"; return 1; }
+      cat "$trunc" > "$file" || { rm -f "$trunc"; return 1; }
+      rm -f "$trunc"
+    fi
+  fi
+  if [ "$created" = 1 ] && [ ! -s "$file" ]; then
+    rm -f "$file" || return 1
+  fi
 }
 
 # After removing a worktree, remove the marked exclude pair only when it cannot be hiding something the
@@ -553,7 +584,18 @@ else
       EXCLUDE=$(exclude_file "$DIR")
       mkdir -p "$(dirname "$EXCLUDE")" 2>/dev/null || true
       if ! managed_agents_pair "$EXCLUDE"; then
-        printf '%s\n%s\n' "$MANAGED_AGENTS_COMMENT" "$MANAGED_AGENTS_LINE" >> "$EXCLUDE" \
+        # The marker records whether the write changed the file's shape, so cleanup can undo exactly
+        # that. A file with no final newline would otherwise glue our comment onto the user's last
+        # pattern, changing that pattern and making the pair unrecognizable.
+        write_comment=$MANAGED_AGENTS_COMMENT
+        if [ ! -e "$EXCLUDE" ] && [ ! -L "$EXCLUDE" ]; then
+          : > "$EXCLUDE" || die "cannot create $EXCLUDE"
+          write_comment=$MANAGED_AGENTS_CREATED_COMMENT
+        elif [ -s "$EXCLUDE" ] && [ "$(tail -c 1 "$EXCLUDE" | wc -l)" -eq 0 ]; then
+          printf '\n' >> "$EXCLUDE" || die "cannot add a trailing newline to $EXCLUDE"
+          write_comment=$MANAGED_AGENTS_PADDED_COMMENT
+        fi
+        printf '%s\n%s\n' "$write_comment" "$MANAGED_AGENTS_LINE" >> "$EXCLUDE" \
           || die "cannot write $EXCLUDE"
         step "hid the untracked AGENTS.md with a marked entry in $EXCLUDE"
       fi
