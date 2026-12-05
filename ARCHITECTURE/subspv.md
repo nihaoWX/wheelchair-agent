@@ -63,6 +63,9 @@ claim（queue-op 把文件 rename 进 done/）→ ask(renderTaskPrompt(task)) �
 - **不假报成功**：一轮结束若 `outbox/` 里没有同 `taskId` 的 `report`，写"没回话"通知。
 - **`question` 到期**：`deadlineAt` 过了、没解决、没催过，用 `prompt()` 催一次并打 `nudgedAt`。
 - 派活前由 `subspv-ensure.js` 保证宿主在跑（形状照 `#59`/`#60`）：起不来就**不写任务文件**。
+- **`inbox/` 有消费者了**（`#116`）：每轮最后 `deliverSpvInbox()` 读 `<stateDir>/subspv/inbox/`，跳过空 `body` 与
+  已盖 `deliveredAt` 的，`prompt(body)` 成功后用 `queue-op update-task` 写 `deliveredAt`；失败只警告、下轮重试。
+  `spv_subspv_message` 的"下次醒来投递"由此兑现，结束通知也从这里进（见 `ARCHITECTURE/wca-box.md`）。
 - 三个 `subspv_*` 工具靠 `subspv-tools.js` 挂进 `wca-subspv` 的工具表——否则模型会在文件系统里找它们。
 
 ## 5. 并发与记忆

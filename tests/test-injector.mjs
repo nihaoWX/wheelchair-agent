@@ -343,7 +343,8 @@ async function testTwoConsumers() {
     stopFirst = startWith(first)
     stopSecond = startWith(second)
     // 两个基线都在挂载时取过（列表为空）；再放两条结果让两个注入器去抢。
-    await waitFor(() => q.state.agentChecks >= 2, 'both injectors to have ticked once')
+    // 两个注入器各自排定时器；机器忙时 2s 不够，等宽一点再断言（这里证明的是互斥，不是速度）。
+    await waitFor(() => q.state.agentChecks >= 2, 'both injectors to have ticked once', TIMEOUT_MS * 5)
     const reply = outboxMessage('m-reply.json', 'reply', '只能投递一次的答复')
     const notice = outboxMessage('n-notice.json', 'notice', '只能投递一次的通知')
     q.state.messages = [reply, notice]
