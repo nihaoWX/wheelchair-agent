@@ -87,7 +87,7 @@ try {
   assert.match(human.stdout, /^FAIL profiles\.wca-spv-web /m, 'one line per check: status, id, finding, anchor')
   assert.match(human.stdout, /← INSTRUCTIONS\/hook\.md:9/, 'the anchor is part of the line')
   assert.match(human.stdout, /in INSTRUCTIONS but not checked:/, 'the uncovered summary is not optional')
-  assert.match(human.stdout, /\b43 checks:/, 'the default report covers every check')
+  assert.match(human.stdout, /\b44 checks:/, 'the default report covers every check')
 
   const fromBasis = doctor(['--basis-root', ROOT], OUTSIDE)
   assert.equal(fromBasis.status, human.status, '--basis-root reproduces the checkout run')
