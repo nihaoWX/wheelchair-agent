@@ -1,3 +1,12 @@
+# Current State
+
+冷安装后自检的两处小硬伤已修，PR #129 已开（CI 绿），等人工合并。
+
+# Completed
+
+- 冷安装自检两处：`wheelchair-agent spv` 导出 `WHEELCHAIR_SPV_DEPLOYMENT` 并从 checkout 兜底识别本实例
+  （不再每条 `queue_wca_status` 带 problem）；`doctor` 先定依据根（cwd/祖先的 `INSTRUCTIONS.md` 或
+  `--basis-root`），找不到即 usage 错误 exit 2，不再在 /tmp 报 "43 stale bases"（`f5a24fd`/`9ed005a`；PR #129）
 - `wca-spv-web` 始终安装，doctor 硬校验四份 profile、两份 overlay
 - `#113`/`#116` 结束不许静默：轮询多扫「已结束但 worker 没回信」的工单；`records/end-notices.json`
   游标 + 定 id 双道幂等；spv 派走 outbox，subspv 写 `subspv/inbox/`
@@ -52,7 +61,8 @@
   `tests/docs.spec.ts` 里硬编码的路径。
 - **发布前多一步前置**：需要 `bash build/build-core.sh`（cargo + crates.io）；`CORE_BINARY`/`CORE_ARTIFACT_REL`
   仍写死 `linux-x64`，发布前要按平台预编译并拼名。
-- **直接敲 `spv` 没有部署身份**：只能提示 `spv --project <p>`；"薄壳"与"唯一部署兜底"二选一（待定夺）。
+- **直接敲 `spv`（薄壳）仍没有部署身份**：它绕过 `wheelchair-agent spv`，所以拿不到后者导出的
+  `WHEELCHAIR_SPV_DEPLOYMENT`；"薄壳"与"唯一部署兜底"二选一（待定夺）。
 - **HARNESS 仍有约 55 处规则重述**：单一出处清单与第一批清理记录在 `#55`/`#56` 的 PR 描述里。
 - **prepare 的 padded 变体按字节数还原**：exclude 原本无结尾换行时我们用 `(padded)` 标注；若用户之后又往
   exclude 追加内容，cleanup 会多吃一个末尾换行（内容不变、git 仍能解析，低危）。
