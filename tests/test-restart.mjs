@@ -244,6 +244,9 @@ async function makeSandbox() {
   await writeFile(box.presetCli, '// fake installed preset CLI\n', 'utf8')
   await mkdir(join(box.presetDir, 'sys-prompts'), { recursive: true })
   await writeFile(join(box.presetDir, 'sys-prompts', 'spv-sys-prompts.md'), '# spv fixture\n', 'utf8')
+  for (const role of ['proj-dev-worker', 'proj-dev-orchestrator', 'research-task-worker', 'research-task-orchestrator']) {
+    await writeFile(join(box.presetDir, 'sys-prompts', `${role}-sys-prompts.md`), `# ${role} fixture\n`, 'utf8')
+  }
   // The CLI resolves a deployment only from the registry now (no default `<stateDir>/spv`), so a real
   // deployment entry and its overlay make `spv`/`service` usable in these sandboxed cases.
   await mkdir(join(box.root, 'deployments'), { recursive: true })

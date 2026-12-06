@@ -64,6 +64,9 @@ async function sandbox() {
   const prompts = join(box.dsh, '.agent-presets', 'spv', 'sys-prompts')
   await mkdir(prompts, { recursive: true })
   await writeFile(join(prompts, 'spv-sys-prompts.md'), '# spv fixture\n')
+  for (const role of ['proj-dev-worker', 'proj-dev-orchestrator', 'research-task-worker', 'research-task-orchestrator']) {
+    await writeFile(join(prompts, `${role}-sys-prompts.md`), `# ${role} fixture\n`)
+  }
   await writeManager(box)
   return box
 }

@@ -453,28 +453,45 @@ async function commandService(argv) {
   for (const entry of entries) {
     if (entries.length > 1) process.stdout.write(`== ${entry.project} ==\n`)
     let code
-    const remembered = detach === null ? null : detach.detachRecord.entry(entry, { env: process.env })
-    if (remembered === null) {
-      code = runServiceManager(await serviceArgsFor(entry, rest))
+    // The worker/orchestrator prompt file is validated before anything is started: dsh only warns when
+    // the plugin row cannot read its file, and that warning goes to the artifact log, so a stale install
+    // would otherwise report "started" while every session runs with the native prompt only.
+    let promptError = null
+    if (action === 'start' || action === 'restart') {
+      try {
+        const { preflightDeploymentPrompts } = await load('src', 'spv', 'service-instance.js')
+        preflightDeploymentPrompts(entry, { presetRoot: PRESET_DIR })
+      } catch (error) {
+        promptError = error
+      }
+    }
+    if (promptError !== null) {
+      process.stdout.write(`FAIL: ${promptError.message}\n`)
+      code = 1
     } else {
-      // `restart` is stop-then-start: stop through the manager, then bring the instance back under its
-      // unit. `startInstance` alone cannot stop the dsh, because `KillMode=none` deliberately leaves it be.
-      const stopped = action === 'restart' ? runServiceManager(await serviceArgsFor(entry, ['stop'])) : 0
-      if (stopped !== 0) {
-        code = stopped
+      const remembered = detach === null ? null : detach.detachRecord.entry(entry, { env: process.env })
+      if (remembered === null) {
+        code = runServiceManager(await serviceArgsFor(entry, rest))
       } else {
-        const outcome = detach.startInstance(entry, { run: runArgvInherit, env: process.env, detached: true })
-        if (outcome.mode === 'unit') {
-          if (outcome.status === 0) {
-            process.stdout.write(
-              `note: ${entry.project} runs under unit ${remembered.unit} (detached from this session)\n`,
-            )
-          }
-          code = outcome.status
+        // `restart` is stop-then-start: stop through the manager, then bring the instance back under its
+        // unit. `startInstance` alone cannot stop the dsh, because `KillMode=none` deliberately leaves it be.
+        const stopped = action === 'restart' ? runServiceManager(await serviceArgsFor(entry, ['stop'])) : 0
+        if (stopped !== 0) {
+          code = stopped
         } else {
-          // The unit path is unavailable: say so once and keep the old launch instead of failing the start.
-          process.stdout.write(`note: ${outcome.note}\n`)
-          code = runServiceManager(await serviceArgsFor(entry, ['start']))
+          const outcome = detach.startInstance(entry, { run: runArgvInherit, env: process.env, detached: true })
+          if (outcome.mode === 'unit') {
+            if (outcome.status === 0) {
+              process.stdout.write(
+                `note: ${entry.project} runs under unit ${remembered.unit} (detached from this session)\n`,
+              )
+            }
+            code = outcome.status
+          } else {
+            // The unit path is unavailable: say so once and keep the old launch instead of failing the start.
+            process.stdout.write(`note: ${outcome.note}\n`)
+            code = runServiceManager(await serviceArgsFor(entry, ['start']))
+          }
         }
       }
     }

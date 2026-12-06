@@ -41,6 +41,7 @@ export const COMMANDS = [
   ['node', ['tests/test-spv-projects.mjs']],
   ['node', ['tests/test-preset.mjs']],
   ['node', ['tests/test-sys-prompt.mjs']],
+  ['node', ['tests/test-agent-sys-prompt.mjs']],
   ['node', ['tests/test-settings.mjs']],
   ['node', ['tests/test-guards.mjs']],
   ['node', ['tests/test-doctor-anchor.mjs']],

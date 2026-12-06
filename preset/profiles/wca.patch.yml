@@ -15,6 +15,17 @@
 - id: dsh-superagent
   config:
     stateDir: '@STATE_DIR@'
+# Append the worker's and the orchestrator's own prompt file (`INSTRUCTIONS/4_agent.md:107-108`).
+#
+# Both roles run inside this one deployment process, and the profile is shared by every deployment, so
+# the file cannot be baked in here: the role comes from the agent (its preset), the project kind from
+# `WHEELCHAIR_AGENT_PROJECT_KIND`, which the service manager exports from its `--project-kind` argument.
+# The plugin registers one section per matching agent scope; subagents (another preset, no ticket) get none.
+- insert:
+    - id: agent-sys-prompt
+      name: 'wheelchair-agent/agent-sys-prompt'
+      config:
+        projectKind: !!js process.env.WHEELCHAIR_AGENT_PROJECT_KIND
 # The orchestrator and worker Sessions need a model route. Without this row the profile falls back to
 # deepseek-official and every Eval fails with MISSING_CREDENTIAL (no DEEPSEEK_API_KEY on this machine).
 - id: agent-default-model

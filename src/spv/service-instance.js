@@ -15,6 +15,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { deploymentSlug, instancePath } from '../shared/deployments.js'
+import { projectKindOf } from '../shared/project-kind.js'
+import { loadPromptFile } from './sys-prompt.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -52,7 +54,48 @@ export function deploymentServiceArgs(entry, rest = [], { env = process.env } = 
     '--log', join(dshHomeOf(env), '.artifacts', `wca-${slug}.log`),
     '--url', deploymentUrl(entry),
     '--port', String(entry.port),
+    // The worker/orchestrator prompt file is chosen per deployment, not per profile: the manager turns
+    // this into WHEELCHAIR_AGENT_PROJECT_KIND for the dsh process it starts. An unknown project kind
+    // throws here, so a bad registry entry cannot boot a deployment with the wrong role prompt.
+    '--project-kind', projectKindOf(entry.project),
   ]
+}
+
+/**
+ * The installed `sys-prompts/` directory this launch must read.
+ *
+ * A dsh process mounts the plugin from the installed preset, so the directory next to this module is the
+ * installed one whenever this module runs from that preset. A checkout CLI (tests, `dispatch` before an
+ * install) has no `sys-prompts/` yet, so it validates the files it would install (`docs/sys_prompts/`),
+ * which keeps the check meaningful without inventing a second source of truth.
+ */
+export function deploymentPromptDir({ env = process.env, presetRoot } = {}) {
+  // An installed preset is authoritative even when it is stale: an existing `sys-prompts/` there must fail,
+  // not silently fall back to the checkout's docs. Only an absent preset (tests, checkout-only) falls back.
+  if (presetRoot !== undefined && existsSync(presetRoot)) return join(presetRoot, 'sys-prompts')
+  const base = join(HERE, '..', '..')
+  const own = join(base, 'sys-prompts')
+  if (existsSync(own)) return own
+  // A checkout CLI has no installed `sys-prompts/` yet, but the files it would install are right there.
+  const docs = join(base, 'docs', 'sys_prompts')
+  if (existsSync(docs)) return docs
+  return join(dshHomeOf(env), '.agent-presets', 'spv', 'sys-prompts')
+}
+
+/**
+ * Validate both role prompts of one deployment before anything is started.
+ *
+ * dsh only warns when a non-required plugin row fails, and the service manager redirects dsh's output to
+ * the artifact log, so a stale install would otherwise look like "started, native prompt only". The caller
+ * reports the thrown error instead of "started".
+ */
+export function preflightDeploymentPrompts(entry, { env = process.env, presetRoot } = {}) {
+  const kind = projectKindOf(entry.project)
+  const dir = deploymentPromptDir({ env, presetRoot })
+  // Only the worker file is loaded by this deployment today; the orchestrator file exists but is wired
+  // through dsh-superagent's `prompt.append` in a later change, so it cannot be a start precondition yet.
+  loadPromptFile(join(dir, `${kind}-worker-sys-prompts.md`))
+  return { kind, dir }
 }
 
 /** The deployment's own instance URL; never the global service URL. */
@@ -71,6 +114,7 @@ export function runDeploymentService(entry, rest = [], { env = process.env, stdi
         'from the wheelchair-agent checkout to install it.',
     )
   }
+  if (rest[0] === 'start') preflightDeploymentPrompts(entry, { env })
   const child = spawnSync('python3', [SERVICE_MANAGER, ...deploymentServiceArgs(entry, rest, { env })], {
     stdio,
     env,

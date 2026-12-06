@@ -89,6 +89,9 @@ async function sandbox() {
   const prompts = join(dsh, '.agent-presets', 'spv', 'sys-prompts')
   await mkdir(prompts, { recursive: true })
   await writeFile(join(prompts, 'spv-sys-prompts.md'), '# spv fixture\n')
+  for (const role of ['proj-dev-worker', 'proj-dev-orchestrator', 'research-task-worker', 'research-task-orchestrator']) {
+    await writeFile(join(prompts, `${role}-sys-prompts.md`), `# ${role} fixture\n`)
+  }
   // A fake /proc keeps the restart preflight entirely inside the sandbox: one dsh session carries the
   // sandbox preset patch, so the guard can name a chain instead of scanning the operator's real processes.
   const proc = join(base, 'proc')
@@ -818,7 +821,7 @@ async function testServiceStatusInfersFromCwd() {
   }, { cwd: box.base })
   assert.equal(rejected.status, 2)
   assert.match(rejected.stderr, /service does not take "--project"/)
-  assert.ok((await calls()).every(line => !line.includes('--project')), 'the manager never receives --project')
+  assert.ok((await calls()).every(line => !/(?:^| )--project(?: |$)/.test(line)), 'the manager never receives --project')
   pass('a bare service status inside a project checkout (even nested) targets that deployment')
 }
 

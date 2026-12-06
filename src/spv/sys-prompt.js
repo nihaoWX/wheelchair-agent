@@ -24,7 +24,7 @@ export const NAME = 'wheelchair-agent:sys-prompt'
 export const inject = ['systemPrompt']
 
 /** Where the appended block sits: after every native section, including the deployment suffix. */
-const SECTION_ORDER = 'DEPLOYMENT_PERSONA_SUFFIX'
+export const SECTION_ORDER = 'DEPLOYMENT_PERSONA_SUFFIX'
 
 /** Read and validate one appended prompt file, or throw an error that names the file and the fix. */
 export function loadPromptFile(file) {

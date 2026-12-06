@@ -272,6 +272,128 @@ export const CHECKS = [
     },
   },
   {
+    id: 'agent.sys-prompt',
+    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 108, anchor: 'worker根据不同任务类型由前到后加载' },
+    describe: 'the worker appends one installed prompt file chosen per project kind; the orchestrator waits for the dsh-superagent append field',
+    run(ctx) {
+      const profile = withoutComments(read(ctx, 'preset/profiles/wca.patch.yml'))
+      const rows = profile.match(/^\s*- id: agent-sys-prompt\s*$/gm) || []
+      if (rows.length !== 1) {
+        return fail(`the wca profile mounts the agent prompt ${rows.length} times, expected exactly one`)
+      }
+      const row = profile.slice(profile.indexOf('agent-sys-prompt'))
+      if (!row.includes("name: 'wheelchair-agent/agent-sys-prompt'")) {
+        return fail('the agent prompt row does not load the installed agent-sys-prompt plugin')
+      }
+      if (!row.includes('process.env.WHEELCHAIR_AGENT_PROJECT_KIND')) {
+        return fail('the agent prompt row does not read WHEELCHAIR_AGENT_PROJECT_KIND')
+      }
+      const plugin = read(ctx, 'src/spv/agent-sys-prompt.js')
+      if (plugin === '') return fail('src/spv/agent-sys-prompt.js is missing')
+      if (!plugin.includes("DELIVERED_ROLES = Object.freeze(['worker'])")) {
+        return fail('the agent prompt plugin no longer delivers exactly the worker role')
+      }
+      if ((plugin.match(/\.section\s*\(/g) || []).length !== 1) {
+        return fail('the agent prompt plugin must register exactly one systemPrompt section')
+      }
+      if (!plugin.includes('interpolate: false')) {
+        return fail('the agent prompt plugin does not keep the file text literal (interpolate: false)')
+      }
+      // The section must be registered in the agent's own scope: a root-level section would also follow
+      // subagents, which run another preset and have no role prompt of their own.
+      if (!plugin.includes('agent.ctx.inject')) {
+        return fail('the agent prompt plugin does not register its section in the agent scope')
+      }
+      const kinds = read(ctx, 'src/shared/project-kind.js')
+      if (!kinds.includes('PROJECT_KINDS') || !kinds.includes('projectKindOf')) {
+        return fail('src/shared/project-kind.js no longer classifies projects into PROJECT_KINDS')
+      }
+      for (const role of ['worker', 'orchestrator']) {
+        for (const kind of ['proj-dev', 'research-task']) {
+          const file = `${kind}-${role}-sys-prompts.md`
+          if (!ctx.exists(join(ctx.root, 'docs', 'sys_prompts', file))) {
+            return fail(`docs/sys_prompts/${file} is missing`)
+          }
+        }
+      }
+      // The prompt is per deployment while the profile is shared: the file selection must reach the dsh
+      // process through the launch, and every launch path must carry it.
+      const instance = read(ctx, 'src/spv/service-instance.js')
+      if (!instance.includes("'--project-kind'") || !instance.includes('projectKindOf(entry.project)')) {
+        return fail('src/spv/service-instance.js does not pass --project-kind to the service manager')
+      }
+      if (!instance.includes('preflightDeploymentPrompts')) {
+        return fail('src/spv/service-instance.js does not validate the role prompt before starting')
+      }
+      if (!instance.includes('worker-sys-prompts.md') || instance.includes('orchestrator-sys-prompts.md')) {
+        return fail('src/spv/service-instance.js must preflight the worker prompt only until the orchestrator is wired')
+      }
+      if (!read(ctx, 'src/cli/service.js').includes('preflightDeploymentPrompts')) {
+        return fail('service start/restart does not validate the role prompts before launching')
+      }
+      if (!read(ctx, 'src/spv/deployment-restart.js').includes("'--project-kind'")) {
+        return fail('deployment-restart does not pass --project-kind to the service manager')
+      }
+      const manager = read(ctx, 'commands/superagent-service.py')
+      if (!manager.includes("'--project-kind'") || !manager.includes('WHEELCHAIR_AGENT_PROJECT_KIND')) {
+        return fail('the service manager does not export WHEELCHAIR_AGENT_PROJECT_KIND into tmux')
+      }
+      if (!read(ctx, 'package.json').includes('"./agent-sys-prompt"')) {
+        return fail('package.json does not export ./agent-sys-prompt to the profile')
+      }
+      const installCheck = read(ctx, 'src/spv/check.js')
+      for (const file of [
+        'src/spv/agent-sys-prompt.js',
+        'sys-prompts/proj-dev-worker-sys-prompts.md',
+        'sys-prompts/proj-dev-orchestrator-sys-prompts.md',
+        'sys-prompts/research-task-worker-sys-prompts.md',
+        'sys-prompts/research-task-orchestrator-sys-prompts.md',
+      ]) {
+        if (!installCheck.includes(`'${file}'`)) {
+          return fail(`wheelchair-agent check does not require ${file}`)
+        }
+      }
+      const installed = join(ctx.dshHome, '.agent-presets', 'spv')
+      if (ctx.exists(installed)) {
+        let rendered = ''
+        try {
+          rendered = withoutComments(readFileSync(join(installed, 'profiles', 'wca.patch.yml'), 'utf8'))
+        } catch {
+          return fail(`the installed preset at ${installed} has no readable profiles/wca.patch.yml`)
+        }
+        const installedRows = rendered.match(/^\s*- id: agent-sys-prompt\s*$/gm) || []
+        if (installedRows.length !== 1) {
+          const state = installedRows.length === 0
+            ? 'predates this change (0 agent-sys-prompt rows)'
+            : `mounts the agent prompt ${installedRows.length} times, expected exactly one`
+          return fail(
+            `the installed preset at ${installed} ${state}; ` +
+              'this is the installed copy, not the checkout; fix: rerun install.sh --project <project>',
+          )
+        }
+        if (!ctx.exists(join(installed, 'src', 'spv', 'agent-sys-prompt.js'))) {
+          return fail(
+            `the installed preset at ${installed} predates this change (no src/spv/agent-sys-prompt.js); ` +
+              'this is the installed copy, not the checkout; fix: rerun install.sh --project <project>',
+          )
+        }
+        for (const role of ['worker', 'orchestrator']) {
+          for (const kind of ['proj-dev', 'research-task']) {
+            const file = `${kind}-${role}-sys-prompts.md`
+            if (!ctx.exists(join(installed, 'sys-prompts', file))) {
+              return fail(
+                `the installed preset at ${installed} predates this change (no sys-prompts/${file}); ` +
+                  'this is the installed copy, not the checkout; fix: rerun install.sh --project <project>',
+              )
+            }
+          }
+        }
+        return pass('worker and orchestrator prompt rows, launch wiring and the installed copies are in place')
+      }
+      return pass('worker prompt wiring is in place; the orchestrator waits for the dsh-superagent append field; the preset is not installed, so only sources were checked')
+    },
+  },
+  {
     id: 'spv.slash-commands',
     basis: { file: 'INSTRUCTIONS/4_agent.md', line: 44, anchor: '以下斜杠命令仅在spv会话内' },
     describe: '/spv-cron and /restart-wheelchair-agent exist and are mounted by the spv host only',

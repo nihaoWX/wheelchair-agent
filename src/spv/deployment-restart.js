@@ -31,6 +31,7 @@ import {
   listDeployments,
   missingDeploymentError,
 } from '../shared/deployments.js'
+import { projectKindOf } from '../shared/project-kind.js'
 import { ancestorPids, killTargets, readLoad, resolveRestartLog, servesProfile } from './restart.js'
 import { resolveSession, sessionHolders } from './session.js'
 
@@ -300,6 +301,7 @@ export async function runProjectRestart(context, options = {}) {
     '--log', log,
     '--url', url,
     '--port', String(entry.port),
+    '--project-kind', projectKindOf(entry.project),
   ]
   out.write(`restart-all --project ${entry.project}: stopping its service instance (other deployments stay up)\n`)
   const stopped = runManager(script, ['stop', ...common], env)

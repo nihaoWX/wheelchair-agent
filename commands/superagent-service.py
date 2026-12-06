@@ -590,6 +590,13 @@ def cmd_start(args):
         return fail(f'something answers at {args.url} but is not profile {args.profile}',
                     'check what owns that port: ss -lptn "sport = :<port>"')
 
+    # The worker and the orchestrator share the profile, so the prompt file is chosen per deployment. The
+    # CLI validates it too; this guard keeps a direct manager invocation from starting a deployment that
+    # would only fail later, inside dsh, with an empty role prompt.
+    if not is_instance(args) and not args.project_kind:
+        return fail('the deployment start did not carry --project-kind, so the worker/orchestrator prompt file cannot be chosen',
+                    'rerun through "wheelchair-agent service start" or "wheelchair-agent restart-all"')
+
     session = args.session
     log = args.log
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -614,6 +621,11 @@ def cmd_start(args):
                 identity += f'{name}={shlex.quote(value)} '
     elif args.queue_dir:
         identity += f'SPV_QUEUE_DIR={shlex.quote(str(args.queue_dir))} '
+    # The role prompt row reads this: both roles share the profile, so the project kind (not the role) is
+    # what the deployment has to supply. Only a deployment start carried the guard above; stop/status may
+    # also arrive with it, and exporting it is harmless there.
+    if args.project_kind:
+        identity += f'WHEELCHAIR_AGENT_PROJECT_KIND={shlex.quote(args.project_kind)} '
     if args.state_dir:
         identity += f'DSH_SUPERAGENT_STATE_DIR={shlex.quote(str(args.state_dir))} '
     command = f'umask 077; {identity}exec {dsh} --profile {args.profile}{patch} --no-open >> {log} 2>&1'
@@ -701,6 +713,9 @@ def main():
                         help='deployment queue to export to the instance (SPV_QUEUE_DIR)')
     parser.add_argument('--patch', default=None,
                         help='instance overlay loaded with --patch; selects one deployment of a shared profile')
+    parser.add_argument('--project-kind', choices=['proj-dev', 'research-task'], default=None,
+                        help='project kind of the deployment, exported as WHEELCHAIR_AGENT_PROJECT_KIND so the '
+                             'worker/orchestrator prompt file is chosen per deployment (required for a deployment)')
     parser.add_argument('--session', default=None,
                         help='tmux session name (default: dsh-<profile>)')
     parser.add_argument('--tmux-socket', default='',

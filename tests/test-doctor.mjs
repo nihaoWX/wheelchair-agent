@@ -81,7 +81,7 @@ try {
   assert.deepEqual(report.warnings.map(item => item.id).sort(), KNOWN_WARNINGS, 'no check warns about tool names any more')
   assert.equal(report.stale.length, 0, 'every basis sentence still exists in INSTRUCTIONS')
   assert.equal(report.ok, false)
-  assert.equal(report.checks.length, 40, 'the check inventory changed; update the golden test deliberately')
+  assert.equal(report.checks.length, 41, 'the check inventory changed; update the golden test deliberately')
 
   // Every row carries the sentence that authorised it, and its anchor points inside that sentence.
   for (const row of report.checks) {

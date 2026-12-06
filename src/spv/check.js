@@ -34,6 +34,7 @@ export const PRESET_FILES = [
   'commands/superagent-service.py',
   'src/shared/deployments.js',
   'src/shared/home.js',
+  'src/shared/project-kind.js',
   'src/shared/queue.js',
   'src/shared/schema.js',
   'src/shared/work.js',
@@ -47,10 +48,15 @@ export const PRESET_FILES = [
   'src/spv/outbox.js',
   'src/spv/paths.js',
   'src/spv/sys-prompt.js',
+  'src/spv/agent-sys-prompt.js',
   'src/spv/tools.js',
   'sys-prompts/spv-sys-prompts.md',
   'sys-prompts/proj-dev-subspv-sys-prompts.md',
   'sys-prompts/research-task-subspv-sys-prompts.md',
+  'sys-prompts/proj-dev-worker-sys-prompts.md',
+  'sys-prompts/proj-dev-orchestrator-sys-prompts.md',
+  'sys-prompts/research-task-worker-sys-prompts.md',
+  'sys-prompts/research-task-orchestrator-sys-prompts.md',
 ]
 
 /** 一条检查结果；`fix` 只在失败时有意义。 */

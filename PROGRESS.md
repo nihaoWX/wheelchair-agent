@@ -15,13 +15,16 @@
   仓库那一层叫 **subspv 项目**（`#99`）；内部键 `workers` 与 `--orchestrator` 别名保留。
 - **记忆**：自托管 Hindsight（docker `127.0.0.1:8888`）只给 spv 与 worker 挂——靠 `optInPaths` 划界，
   orchestrator 与面板天然在外（`docs/setup/hindsight.md`，`#95`）。
-- **系统提示词**：spv/subspv 用 dsh `systemPrompt.section` 追加 `docs/sys_prompts/` 对应文件（不替换原生、
-  只注入一次），subspv 按 `tools/*` / `research/*` 选文件；坏文件启动即报错（`ARCHITECTURE/sys-prompts.md`）。
+- **系统提示词**：四种角色都追加 `docs/sys_prompts/` 文件；subspv 按项目类型选文件，worker 经
+  `--project-kind` 按 agent preset 挂到自己的 scope，orchestrator 等 dsh-superagent 的 append 字段；
+  坏文件启动即报错（见同名文档）。
 - **HARNESS**：`ARCHITECTURE.md` 只留定义与索引，细节在 `ARCHITECTURE/*.md` 与 `decisions/<主题>.md`；
   `tests/test-guards.mjs` 把模块体量、单一真源、生成物、安装拷贝表、文档体量变成守卫。
 
 # Completed
 
+- worker 角色提示词（`#122`）：`agent-sys-prompt.js` 按 `agent/created` 给 `dsh-superagent-worker` 的 scope
+  注册 section；启动带 `--project-kind`，安装/check/doctor 同步；orchestrator 等上游 append 字段
 - `#113`/`#116` 结束不许静默：轮询多扫一遍「已结束但 worker 没回信」的工单，带上 `report.state` 与摘要；
   `records/end-notices.json` 游标 + 定 id 双道幂等、写成功才推进；spv 派走 outbox 注入，subspv 派写
   `subspv/inbox/` 由消费者盖 `deliveredAt`；升级首轮只播种；`src/spv/replies.js` 只记注入成功的回信（`cdb309c`）
