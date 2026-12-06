@@ -232,30 +232,45 @@ async function main() {
       const queue2 = join(base, 'recovery-queue')
       await mkdir(queue2, { recursive: true })
       const dataDir2 = join(base, 'recovery-data')
-      let verdict = { result: 'credit', reason: 'insufficient credits' }
-      const tools = defineSpvTools(queue2, {}, {
-        queueDir: queue2,
-        dataRoot: dataDir2,
-        preflight: async () => verdict,
+      // The tool checks that a deployment is running before it writes anything; point it at a fake
+      // service so the test does not depend on a real one (CI has none).
+      const hostedReply = createServer((request, response) => {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end('{"paused":false}')
       })
-      const dispatch = tools.find(tool => tool.name === 'dispatch_worker')
-      const first = await dispatch.execute({ project: 'tools/demo', task: '恢复后重复派活' }, {})
-      assert.equal(first.state, 'held')
-      verdict = { result: 'ok', reason: 'credits back' }
-      const second = await dispatch.execute({ project: 'tools/demo', task: '恢复后重复派活' }, {})
-      assert.equal(second.state, undefined)
-      const entries = (await readdir(join(queue2, 'pending'))).filter(name => name.endsWith('.json'))
-      assert.equal(entries.length, 1, 'the recovered dispatch queues exactly one task')
-      const record = Object.values((await readHeld(dataDir2)).tasks)[0]
-      assert.equal(record.state, 'released')
-      const lateTick = await tickHeld({
-        dataRoot: dataDir2,
-        now: iso(Date.parse(record.updatedAt) + 15 * MIN),
-        preflight: async () => ({ result: 'ok' }),
-        release: async () => ({ ok: true, id: 'duplicate' }),
-      })
-      assert.equal(lateTick.released, 0, 'the released record is not released again')
-      assert.equal((await readdir(join(queue2, 'pending'))).filter(name => name.endsWith('.json')).length, 1)
+      await new Promise(done => hostedReply.listen(0, '127.0.0.1', done))
+      const savedReplyUrl = process.env.DSH_SUPERAGENT_URL
+      process.env.DSH_SUPERAGENT_URL = `http://127.0.0.1:${hostedReply.address().port}`
+      try {
+        let verdict = { result: 'credit', reason: 'insufficient credits' }
+        const tools = defineSpvTools(queue2, {}, {
+          queueDir: queue2,
+          dataRoot: dataDir2,
+          preflight: async () => verdict,
+        })
+        const dispatch = tools.find(tool => tool.name === 'dispatch_worker')
+        const first = await dispatch.execute({ project: 'tools/demo', task: '恢复后重复派活' }, {})
+        assert.equal(first.state, 'held')
+        verdict = { result: 'ok', reason: 'credits back' }
+        const second = await dispatch.execute({ project: 'tools/demo', task: '恢复后重复派活' }, {})
+        assert.equal(second.state, undefined)
+        const entries = (await readdir(join(queue2, 'pending'))).filter(name => name.endsWith('.json'))
+        assert.equal(entries.length, 1, 'the recovered dispatch queues exactly one task')
+        const record = Object.values((await readHeld(dataDir2)).tasks)[0]
+        assert.equal(record.state, 'released')
+        const lateTick = await tickHeld({
+          dataRoot: dataDir2,
+          now: iso(Date.parse(record.updatedAt) + 15 * MIN),
+          preflight: async () => ({ result: 'ok' }),
+          release: async () => ({ ok: true, id: 'duplicate' }),
+        })
+        assert.equal(lateTick.released, 0, 'the released record is not released again')
+        assert.equal((await readdir(join(queue2, 'pending'))).filter(name => name.endsWith('.json')).length, 1)
+      } finally {
+        if (savedReplyUrl === undefined) delete process.env.DSH_SUPERAGENT_URL
+        else process.env.DSH_SUPERAGENT_URL = savedReplyUrl
+        await new Promise(done => hostedReply.close(done))
+      }
       ok('repeat dispatch: after recovery the held copy is released once, never queued twice')
     }
 
