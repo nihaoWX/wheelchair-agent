@@ -123,6 +123,13 @@ agent在开发wheelchair-agent的时候用户会叫agent帮忙修改一下系统
 
 以前会有类似`WHEN AGENT READ THIS, YOU ARE XXX`，现在这个没必要了，因为我们换成了系统提示词，开头会说身份的。
 
+### worker注入变量的遗留
+
+截至到`PR#125`，我看了一下目前的worker的系统提示词，会注入这些变量:
+- DSH_SUPERAGENT_GITHUB_REPOSITORY=`nihaowx/bioagentforge`: 这个历史遗留还没改，它应该就是一开始的时候单部署superagent留下的，正确做法就是worker在哪个subspv项目就是哪个仓，比如在wheelchair-agent，那么应该等于`nihaoWX/wheelchair-agent`。
+- DSH_SUPERAGENT_SPV_THREAD：历史遗留，已经没用了
+- DSH_SUPERAGENT_SPV_PROJECT：这个就是之前单部署的时候兼容留下的东西，现在应该没用了，为什么它会出现，因为一开始单部署superagent在整个spv项目，worker需要在各个小仓推PR，然而因为是superagent单部署，`DSH_SUPERAGENT_GITHUB_REPOSITORY`只能等于spv项目，所以如果不加这个变量worker就会错误推到spv项目，但是现在早已换成了多部署superagent，`DSH_SUPERAGENT_GITHUB_REPOSITORY`可以直接等于subspv项目，旧问题不复存在，这个变量应该删掉。
+
 ## 4种agent的记忆和上下文管理
 
 目前正在用的记忆就是hindsight，上下文管理用的是billion-context
