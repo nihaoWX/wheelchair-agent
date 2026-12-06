@@ -194,7 +194,11 @@ function fakeSystemPrompt() {
   assert.ok(install.includes('sys-prompts/spv-sys-prompts.md'), 'install.sh does not whitelist the spv prompt file')
   assert.ok(install.includes('spv/sys-prompt.js'), 'install.sh does not install src/spv/sys-prompt.js')
   assert.ok(
-    install.includes('for file in spv-sys-prompts.md proj-dev-subspv-sys-prompts.md research-task-subspv-sys-prompts.md'),
+    install.includes(
+      'for file in spv-sys-prompts.md proj-dev-subspv-sys-prompts.md research-task-subspv-sys-prompts.md ' +
+        'proj-dev-orchestrator-sys-prompts.md proj-dev-worker-sys-prompts.md research-task-orchestrator-sys-prompts.md ' +
+        'research-task-worker-sys-prompts.md',
+    ),
     'install.sh does not copy the subspv prompts',
   )
 }

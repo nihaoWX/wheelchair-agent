@@ -61,6 +61,30 @@
   `loadPromptFile` / launcher 的前置检查；如果本机已安装 preset，还检查安装目录里的那一行和三个
   `sys-prompts/*.md`，避免“源码改了但没重装”静默通过。
 
+## worker / orchestrator：dsh-superagent 的 `append`
+
+`INSTRUCTIONS/4_agent.md:107-108` 要求两者在原生提示词之后加载各自那份文件。dsh-superagent（`afaace9`，
+PR #4）的 prompt 配置支持 `append: {orchestrator, worker}`：该角色的提示词末尾多一个 `runtime/append/<role>`
+段，未配置时输出逐字节不变。
+
+- `wheelchair-agent deployment prompts [--project <p>] [--check] [--force]`（`src/spv/deployment-prompts.js`）
+  对每份注册部署 `GET/PUT /orchestrator/api/prompts`（loopback，`x-orchestrator-request: 1`，带 `revision`
+  乐观并发，409 重读一次再试一次），把 `<preset>/sys-prompts/<kind>-<role>-sys-prompts.md` 全文写进
+  `append.orchestrator` / `append.worker`。`tools/*` 用 `proj-dev-*`，`research/*` 用 `research-task-*`，
+  其它 project 报错。
+- 空/缺失 → 写；与文件相同 → 幂等跳过并打 `note:`；与记录 `records/prompts-append.json` 的 sha256 相同
+  （我们上次写的，但重装后文件变了）→ 重写；两边都不同 → 判定手改，保留并提示 `--force`。`--check`
+  只读，漂移 exit 1。
+- 启动前置：`src/cli/service.js` 的 start/restart 与 `dispatch` 的按需启动先经
+  `preflightDeploymentPrompts()` 校验该项目的两份文件存在，安装不全就失败，绝不带着旧 append 启动。
+- doctor `prompts.append.orchestrator` / `.worker`（basis `INSTRUCTIONS/4_agent.md:107-108`）经面板 API
+  比对每份部署的两个 append 与安装文件；部署未运行只 warn，不把“没启动”当失败。
+- `install.sh` 的拷贝/`check_preset` 白名单与 `src/spv/check.js` 的 `PRESET_FILES` 都包含
+  `src/spv/deployment-prompts.js`、`src/shared/doctor/checks/prompts.js` 与四份
+  `*-{orchestrator,worker}-sys-prompts.md`。
+- 验证：`tests/test-deployment-prompts.mjs`（假面板：缺失→写、幂等、手改保护、`--force`、409 重试、
+  `--check` 退出码、tools/research 选文件、doctor PASS/FAIL；手改用例断言没有 PUT，所以“改回覆盖”会让它变红）。
+
 ## 与 `INSTRUCTIONS/4_agent.md:28` 的关系
 
 `:28` 说的是“spv 的系统提示词**除了**追加文件外，不要另写关于 wheelchair-agent/spv 的角色提示词”，
