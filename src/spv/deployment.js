@@ -38,11 +38,12 @@ import {
   unbindWorkerFromSpvProjects,
 } from '../shared/spv-projects.js'
 import { checkProject } from './dispatch.js'
+import { runDeploymentGithub } from './deployment-github.js'
 import { runDeploymentPrompts } from './deployment-prompts.js'
 import { setupDeployment } from './deployment-setup.js'
 
 /** `deployment --help` 与参数错误的固定文案；命令本身不解释单个部署怎么安装。 */
-export const DEPLOYMENT_USAGE = `usage: wheelchair-agent deployment <list|add|remove|migrate|setup|prompts> [options]
+export const DEPLOYMENT_USAGE = `usage: wheelchair-agent deployment <list|add|remove|migrate|setup|prompts|github> [options]
 
 The registry (~/.wheelchair-agent/deployments.json, moved by WHEELCHAIR_AGENT_HOME) maps a project
 to the deployment that reads its tasks. It is the only source of truth: dispatch writes into the
@@ -69,6 +70,10 @@ commands:
                                write the installed role prompt files into each deployment's
                                dsh-superagent append field; --check only reports drift, --force
                                overwrites an append that was edited by hand
+  github [--project <p>] [--check]
+                               point each deployment's github source at the repository recorded
+                               here; only config.repository changes (a disabled source is left
+                               alone); --check only reports drift and exits 1
 
 A deployment is never created automatically: "add" records it and renders
 <data root>/deployments/<slug>.yml; starting its service is the explicit next step
@@ -563,5 +568,17 @@ export async function runDeploymentCommand(argv, { env = process.env, out = proc
       presetRoot,
     })
   }
-  throw usageError(`unknown "deployment" command ${JSON.stringify(verb)}; expected list, add, remove, migrate, setup or prompts`)
+  if (verb === 'github') {
+    const parsed = parse(rest, { booleans: ['--check'], values: { '--project': 'project' } })
+    if (parsed.help) {
+      out.write(`${DEPLOYMENT_USAGE}\n`)
+      return 0
+    }
+    noPositionals(parsed.positionals, 'github')
+    const given = parsed.flags['--project']
+    const project = given === undefined ? undefined : String(given).trim()
+    if (project === '') throw usageError('deployment github needs a project after --project, or no --project to cover every deployment')
+    return await runDeploymentGithub({ project, check: parsed.flags['--check'] === true, env, out })
+  }
+  throw usageError(`unknown "deployment" command ${JSON.stringify(verb)}; expected list, add, remove, migrate, setup, prompts or github`)
 }

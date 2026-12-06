@@ -17,6 +17,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 import { listDeployments, missingDeploymentError } from '../shared/deployments.js'
+import { ensureGithubRepository } from './deployment-github.js'
 import {
   DEFAULT_ACTOR,
   DEFAULT_ACTOR_NAME,
@@ -202,25 +203,23 @@ export async function setupDeployment(projectInput, { env = process.env, out = p
     )
   }
   const url = panelUrl(entry.port)
-  const settings = await panelRequest(entry.port, SETTINGS_PATH)
-  const { source, config } = githubSource(settings, entry.port)
-  if (sameRepository(config.repository, target)) {
+  // 与 `deployment github` 共用同一段对齐逻辑：只认 config.repository，其余字段原样带回；
+  // setup 额外负责解析可执行 cli 并等待实例重新 setup 完成。
+  const outcome = await ensureGithubRepository({
+    entry,
+    project: entry.project,
+    repository: target,
+    cliFor: async ({ config }) => resolveCli(registry, entry, config, env),
+  })
+  if (outcome.status === 'disabled') {
+    out.write(`note: ${entry.project}: github source is disabled; left it off and did not point it at ${target}\n`)
+    return 0
+  }
+  if (outcome.status === 'aligned') {
     await ensureDispatchSettings(entry, { out })
     out.write(`already configured: ${entry.project} targets ${target} (${url})\n`)
     return 0
   }
-  const cli = await resolveCli(registry, entry, config, env)
-  const value = {
-    enabled: source.value && typeof source.value === 'object' && typeof source.value.enabled === 'boolean'
-      ? source.value.enabled
-      : true,
-    config: { ...config, repository: target, cli },
-  }
-  await panelRequest(entry.port, `${SETTINGS_PATH}/source:github`, {
-    method: 'PUT',
-    body: { value, revision: source.revision },
-    timeoutMs: 15_000,
-  })
 
   const deadline = Date.now() + setupTimeoutMs(env)
   const interval = setupIntervalMs(env)

@@ -116,7 +116,10 @@ function alignedContext() {
 }
 
 const BASE_FAILURES = ['profiles.wca-spv-web']
-const KNOWN_WARNINGS = []
+// `deploy.github-repository` 的依据原句由操作者手改 INSTRUCTIONS/4_agent.md，可能晚于本分支落地；它不在时
+// 该检查仍审计注册表，但会明确报「依据已变更」。原句落地后这条 warning 自动消失。
+const GITHUB_RULE_ANCHOR = 'worker在哪个subspv项目就是哪个仓'
+const KNOWN_WARNINGS = READ('INSTRUCTIONS/4_agent.md').includes(GITHUB_RULE_ANCHOR) ? [] : ['deploy.github-repository']
 
 /** Whether the checkout registers every tool the operator's document lists for a role. */
 function hasTools(files, names) {
@@ -144,7 +147,7 @@ try {
   assert.deepEqual(report.warnings.map(item => item.id).sort(), KNOWN_WARNINGS, 'no check warns about tool names any more')
   assert.equal(report.stale.length, 0, 'every basis sentence still exists in INSTRUCTIONS')
   assert.equal(report.ok, false)
-  assert.equal(report.checks.length, 43, 'the check inventory changed; update the golden test deliberately')
+  assert.equal(report.checks.length, 44, 'the check inventory changed; update the golden test deliberately')
 
   // Every row carries the sentence that authorised it, and its anchor points inside that sentence.
   for (const row of report.checks) {

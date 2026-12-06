@@ -7,6 +7,7 @@
  */
 import { join } from 'node:path'
 
+import { auditDeploymentGithub } from '../../../spv/deployment-github.js'
 import { checkProfiles } from '../../../spv/profiles/check.js'
 
 /** Read a checkout file through the context, or '' when the context cannot see it. */
@@ -37,6 +38,24 @@ function pass(finding) {
 function warn(finding) {
   return { status: 'warn', finding }
 }
+
+/** The environment a check reads: tests pin `env`, otherwise a temp data root is enough. */
+function environmentOf(ctx) {
+  return ctx.env ?? (ctx.dataRoot ? { ...process.env, WHEELCHAIR_AGENT_HOME: ctx.dataRoot } : process.env)
+}
+
+/** `(unset)` is clearer than an empty repository in a finding. */
+function repositoryText(value) {
+  const text = String(value ?? '').trim()
+  return text === '' ? '(unset)' : text
+}
+
+/**
+ * `INSTRUCTIONS/4_agent.md` 里那句「worker在哪个subspv项目就是哪个仓」是操作者手改、可能晚于本分支落地的
+ * 依据（同 agents.js 里对待重命名工具名的做法）。它不在当前 checkout 时，检查仍按注册表审计，但会报
+ * 「依据已变更」，让人知道这条规则的原句还没进仓库。
+ */
+const GITHUB_RULE_ANCHOR = 'worker在哪个subspv项目就是哪个仓'
 
 export const CHECKS = [
   {
@@ -192,6 +211,37 @@ export const CHECKS = [
         return fail('deployment setup no longer selects one deployment by project name')
       }
       return pass('every subspv project has its own deployment; an spv root cannot be registered as one')
+    },
+  },
+  {
+    id: 'deploy.github-repository',
+    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 7, anchor: '它盯的这个仓库就叫`subspv项目`' },
+    describe: 'every registered deployment with an enabled github source watches its own repository',
+    async run(ctx) {
+      const audit = await auditDeploymentGithub({ env: environmentOf(ctx) })
+      const basisPending = !read(ctx, 'INSTRUCTIONS/4_agent.md').includes(GITHUB_RULE_ANCHOR)
+      const note = basisPending
+        ? `; 依据已变更: ${GITHUB_RULE_ANCHOR} 这句不在 INSTRUCTIONS/4_agent.md 中，请人工复核`
+        : ''
+      const missing = audit.rows.filter(row => row.status === 'no-repository')
+      const drift = audit.rows.filter(row => row.status === 'drift')
+      const unreadable = audit.rows.filter(row => row.status === 'unreadable')
+      if (missing.length) {
+        return fail(missing.map(row =>
+          `${row.project}: no repository recorded; run "wheelchair-agent deployment add ${row.project} --repo owner/name"`).join('; ') + note)
+      }
+      if (drift.length) {
+        return fail(drift.map(row =>
+          `${row.project}: github repository is ${repositoryText(row.current)}, this deployment is ${row.target}; run "wheelchair-agent deployment github"`).join('; ') + note)
+      }
+      if (unreadable.length) {
+        return warn(unreadable.map(row => `${row.project}: ${row.message}`).join('; ') + note)
+      }
+      if (basisPending) {
+        return warn(`依据已变更: ${GITHUB_RULE_ANCHOR} 这句不在 INSTRUCTIONS/4_agent.md 中，请人工复核这条检查的依据`)
+      }
+      const aligned = audit.rows.filter(row => row.status === 'aligned').length
+      return pass(`${aligned} deployment(s) with an enabled github source watch their own repository`)
     },
   },
   {
