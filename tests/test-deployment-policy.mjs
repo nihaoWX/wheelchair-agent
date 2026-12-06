@@ -11,7 +11,7 @@
  *   - 已经允许 operator：0 次 PUT；
  *   - 409：重新读取 revision 后再 PUT 一次；
  *   - 非 JSON / 500：throw，且真实 dispatch 路径不写任何 pending 文件；
- *   - 空 `executor.prepare`：补成 `wheelchair-agent prepare`，dispatch 因此写且只写一个任务文件；
+ *   - 空 `executor.prepare`：补成 `wheelchair-agent prepare --project tools/alpha`，dispatch 因此写且只写一个任务文件；
  *     executor PUT 失败则报错点名 prepare、不落盘；自定义值一律不动、不发 PUT。
  *
  * 用法：node tests/test-deployment-policy.mjs（任一断言失败则 exit 1）
@@ -28,8 +28,8 @@ import { execFileTracked } from './lib/hygiene.mjs'
 import {
   DEFAULT_ACTOR,
   DEFAULT_ACTOR_NAME,
-  DEFAULT_PREPARE,
   allowedIds,
+  defaultPrepare,
   ensureAllowed,
   ensureExecutorPrepare,
   readPolicy,
@@ -296,16 +296,18 @@ async function testNonJsonAnd500Throw() {
 }
 
 async function testPrepareIsFilledOnlyWhenEmpty() {
+  const project = 'tools/alpha'
+  const projected = defaultPrepare(project)
   const p = await panel({ prepare: '' })
   try {
-    const first = await ensureExecutorPrepare({ port: p.port })
-    assert.deepEqual(first, { changed: true, prepare: DEFAULT_PREPARE })
+    const first = await ensureExecutorPrepare({ port: p.port, project })
+    assert.deepEqual(first, { changed: true, prepare: projected, previous: '' })
     const puts = putCalls(p, '/settings/executor')
     assert.equal(puts.length, 1)
-    assert.deepEqual(puts[0].body, { revision: 7, value: { prepare: DEFAULT_PREPARE } })
+    assert.deepEqual(puts[0].body, { revision: 7, value: { prepare: projected } })
 
-    const second = await ensureExecutorPrepare({ port: p.port })
-    assert.deepEqual(second, { changed: false, prepare: DEFAULT_PREPARE })
+    const second = await ensureExecutorPrepare({ port: p.port, project })
+    assert.deepEqual(second, { changed: false, prepare: projected, previous: projected })
     assert.equal(putCalls(p, '/settings/executor').length, 1, 'the second ensure sends no PUT')
   } finally {
     await p.close()
@@ -313,11 +315,26 @@ async function testPrepareIsFilledOnlyWhenEmpty() {
 
   const custom = await panel({ prepare: 'my own prepare' })
   try {
-    const kept = await ensureExecutorPrepare({ port: custom.port })
-    assert.deepEqual(kept, { changed: false, prepare: 'my own prepare' })
+    const kept = await ensureExecutorPrepare({ port: custom.port, project })
+    assert.deepEqual(kept, { changed: false, prepare: 'my own prepare', previous: 'my own prepare' })
     assert.equal(putCalls(custom, '/settings/executor').length, 0)
   } finally {
     await custom.close()
+  }
+}
+
+async function testLegacyPrepareIsReplaced() {
+  const project = 'tools/alpha'
+  const projected = defaultPrepare(project)
+  const p = await panel({ prepare: 'wheelchair-agent prepare' })
+  try {
+    const replaced = await ensureExecutorPrepare({ port: p.port, project })
+    assert.deepEqual(replaced, { changed: true, prepare: projected, previous: 'wheelchair-agent prepare' })
+    const puts = putCalls(p, '/settings/executor')
+    assert.equal(puts.length, 1)
+    assert.deepEqual(puts[0].body, { revision: 7, value: { prepare: projected } })
+  } finally {
+    await p.close()
   }
 }
 
@@ -354,6 +371,7 @@ async function testFailedAdmissionWritesNoQueueFile() {
 
 async function testDispatchFillsPrepareBeforeWritingTheTask() {
   const box = await sandbox()
+  const projected = defaultPrepare('tools/alpha')
   // 已经允许 operator、只缺 prepare：dispatch 只需补 executor.prepare，然后写一个任务文件。
   const p = await panel({ policy: { rules: [], sources: { spv: { allowed: [{ id: 'operator', name: 'Ops' }] } } } })
   try {
@@ -367,8 +385,8 @@ async function testDispatchFillsPrepareBeforeWritingTheTask() {
     assert.match(sent.stdout, /note: filled the empty executor\.prepare/)
     const puts = putCalls(p, '/settings/executor')
     assert.equal(puts.length, 1, 'the dispatch fills the empty prepare exactly once')
-    assert.deepEqual(puts[0].body, { revision: 7, value: { prepare: DEFAULT_PREPARE } })
-    assert.equal(p.state.prepare, DEFAULT_PREPARE)
+    assert.deepEqual(puts[0].body, { revision: 7, value: { prepare: projected } })
+    assert.equal(p.state.prepare, projected)
     assert.equal(putCalls(p, '/settings/policy').length, 0, 'an already-allowed source needs no policy write')
     assert.deepEqual((await pendingFiles(box)).length, 1, 'exactly one task file is queued after admission')
   } finally {
@@ -377,6 +395,7 @@ async function testDispatchFillsPrepareBeforeWritingTheTask() {
 
   // spv_dispatch 工具走同一个 ensureDispatchAllowed：成功时同样先补 prepare 再落盘。
   const toolBox = await sandbox()
+  const toolProjected = defaultPrepare('tools/beta')
   const toolPanel = await panel({ policy: { rules: [], sources: { spv: { allowed: [{ id: 'operator', name: 'Ops' }] } } } })
   try {
     const added = await cli(toolBox, [
@@ -389,7 +408,7 @@ async function testDispatchFillsPrepareBeforeWritingTheTask() {
       const result = await dispatch.execute({ project: 'tools/beta', task: 'the tool fills prepare first' }, {})
       assert.match(result.note, /filled the empty executor\.prepare/)
       assert.equal(putCalls(toolPanel, '/settings/executor').length, 1)
-      assert.equal(toolPanel.state.prepare, DEFAULT_PREPARE)
+      assert.equal(toolPanel.state.prepare, toolProjected)
       assert.equal((await pendingFiles(toolBox)).length, 1)
     })
   } finally {
@@ -477,6 +496,7 @@ try {
   await testConflictReloadsRevisionAndRetriesOnce()
   await testNonJsonAnd500Throw()
   await testPrepareIsFilledOnlyWhenEmpty()
+  await testLegacyPrepareIsReplaced()
   await testFailedAdmissionWritesNoQueueFile()
   await testDispatchFillsPrepareBeforeWritingTheTask()
   await testDispatchKeepsCustomPrepare()

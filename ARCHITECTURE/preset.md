@@ -235,9 +235,10 @@ preset 声明里的 include 行不挂载子行，也不报错。
 | 模型路由 | `commandcode` / `deepseek/deepseek-v4-pro`（profile 的 `agent-default-model`） |
 | executor.directory | `/home/nihao/.dsh/state/superagent/work` |
 | executor.maxWorkers | 2 |
-| executor.prepare | `wheelchair-agent prepare`（**命令名，不是绝对路径**；见 `ARCHITECTURE/cli.md`） |
+| executor.prepare | `wheelchair-agent prepare --project tools/wheelchair-agent`（**命令名 + 部署自己的项目**，不是绝对路径；见 `ARCHITECTURE/cli.md`） |
 | 面板 | `http://127.0.0.1:3082/?token=<日志里的 token>` |
 
-`prepare` 项目选择：项目名随任务走（`dispatch_worker` 的 `project` 参数 → Trigger 的 `project` →
-`DSH_SUPERAGENT_SPV_PROJECT`）。`/home/nihao/bioagentforge/.superagent-project` 只作非 spv 任务的兜底；
-两者都没有时 Ticket 会在 prepare 阶段失败（设计如此）。
+`prepare` 项目选择：项目身份属于部署，面板值写 `--project <部署项目>`。`prepare.sh` 在参数缺失时按
+`DSH_SUPERAGENT_DIR` 所属的注册表条目（最长 `stateDir` 匹配）取项目；`DSH_SUPERAGENT_SPV_PROJECT`
+只在过渡期作为兼容兜底（读到时打 deprecation note），`/home/nihao/bioagentforge/.superagent-project`
+只作非 spv 任务的最后兜底；都没有时 Ticket 在 prepare 阶段失败（设计如此）。

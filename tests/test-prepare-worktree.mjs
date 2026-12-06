@@ -71,7 +71,6 @@ function prepare(options = {}) {
     SPV_PREPARE_LOG: join(DATA, 'logs', 'prepare.log'),
     DSH_SUPERAGENT_STATE_DIR: STATE,
     DSH_SUPERAGENT_DIR: options.target,
-    DSH_SUPERAGENT_SPV_PROJECT: options.project ?? 'research/demo',
   }
   if (options.mode !== undefined) env.WHEELCHAIR_PREPARE_MODE = options.mode
   if (options.name !== undefined) env.DSH_SUPERAGENT_NAME = options.name
@@ -81,8 +80,10 @@ function prepare(options = {}) {
   if (options.holdAfterAdd !== undefined) {
     env.WHEELCHAIR_PREPARE_TEST_HOLD_AFTER_ADD = options.holdAfterAdd
   }
+  const args = [PREPARE, ...(options.args ?? [])]
+  if (options.project !== null) args.push('--project', options.project ?? 'research/demo')
   return new Promise((resolve) => {
-    const child = spawnTracked('sh', [PREPARE, ...(options.args ?? [])], { env }, 'commands/prepare.sh')
+    const child = spawnTracked('sh', args, { env }, 'commands/prepare.sh')
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', (chunk) => { stdout += chunk })
@@ -624,7 +625,7 @@ assert.ok(existsSync(join(base, 'plain-dir')))
 
 // ---------------------------------------------------------------- help
 
-const help = await prepare({ target: join(WORK, 'unused'), args: ['--help'] })
+const help = await prepare({ target: join(WORK, 'unused'), args: ['--help'], project: null })
 assert.equal(help.status, 0, `--help failed:\n${help.stderr}`)
 assert.match(help.stdout, /WHEELCHAIR_PREPARE_MODE/)
 assert.match(help.stdout, /worktree/)

@@ -394,8 +394,8 @@ export const BUILTIN_ROWS = [
     events: ['ticket.started'],
     defaultLabel: 'superagent 的 executor.prepare',
     description:
-      'superagent 在启动 worker 前跑的 prepare 命令（面板里存的是 `wheelchair-agent prepare`）。它住在 superagent ' +
-      '自己的设置里，这里只是一行指针：不复制、不遮蔽、不在这里执行。',
+      'superagent 在启动 worker 前跑的 prepare 命令（面板里存的是 `wheelchair-agent prepare --project <项目>`，项目由部署携带）。' +
+      '它住在 superagent 自己的设置里，这里只是一行指针：不复制、不遮蔽、不在这里执行。',
     cancellable: false,
     editableText: false,
     pointer: 'executor.prepare',

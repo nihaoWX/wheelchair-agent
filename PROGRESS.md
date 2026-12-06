@@ -1,9 +1,13 @@
 # Current State
 
-冷安装后自检的两处小硬伤已修，PR #129 已开（CI 绿），等人工合并。
+PR #129（冷安装自检两处）已开、CI 绿，等人工合并。本工单删除两个遗留 `DSH_SUPERAGENT_SPV_*` 变量，
+项目身份改由部署携带，改动已实现并通过测试，等待合并。
 
 # Completed
 
+- 删除 `DSH_SUPERAGENT_SPV_THREAD`/`DSH_SUPERAGENT_SPV_PROJECT`：spv Source 不再注入任何变量；部署的
+  prepare 值带 `--project <项目>`，`deployment setup` 修空值/旧命令；prepare 按 `--project` > 部署注册表
+  （stateDir）> 旧变量（带 deprecation note）解析（本工单 PR）
 - 冷安装自检两处：`wheelchair-agent spv` 导出 `WHEELCHAIR_SPV_DEPLOYMENT` 并从 checkout 兜底识别本实例
   （不再每条 `queue_wca_status` 带 problem）；`doctor` 先定依据根（cwd/祖先的 `INSTRUCTIONS.md` 或
   `--basis-root`），找不到即 usage 错误 exit 2，不再在 /tmp 报 "43 stale bases"（`f5a24fd`/`9ed005a`；PR #129）

@@ -16,8 +16,12 @@ superagent 的原设计就是「一份部署 = 一个仓库」——`deployment.
 
 - **`deployment.repository` 不再需要占位仓**：每份部署填它自己的仓库，`observeIssues` 可以按需真正打开；
   `bioagentforge` 不再出现在任何部署里。
-- **`DSH_SUPERAGENT_SPV_PROJECT` 从「路由键」降级为「部署常量」**：变量本身保留（superagent 的 prepare 要它），
-  但在一份部署里它是常量，不再是「多项目共用一份部署」的唯一载体。
+- **两个 `DSH_SUPERAGENT_SPV_*` 变量都已删除**：`DSH_SUPERAGENT_SPV_THREAD` 早已无用；
+  `DSH_SUPERAGENT_SPV_PROJECT` 是单部署时代的兼容物（当时 `DSH_SUPERAGENT_GITHUB_REPOSITORY`
+  只能等于 spv 项目，所以需要它告诉 prepare clone 哪个项目）。现在一份部署 = 一个项目，项目身份由
+  注册表条目和该部署的 `executor.prepare`（`wheelchair-agent prepare --project <project>`）携带；
+  prepare 的解析顺序是 `--project` > 工单目录所属部署（按 stateDir 匹配）> 已弃用的环境变量
+  （仅过渡期，读到时打 note）。
 
 # Structure
 
