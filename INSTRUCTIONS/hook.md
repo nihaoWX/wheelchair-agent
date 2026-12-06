@@ -6,7 +6,7 @@
 - wheelchair-agent部分特殊功能基于hook但不可配置：意思就是某些功能需要在代码里体现这个功能就插在这个hook上，为什么这么搞，只是因为这样看起来很合理，很干净。不可配置的原因是因为这个是核心功能，改了就坏了。
 
 ## 插口事件
-- `spv.dispatch`spv派遣worker：在orchestrator接到`dispatch_worker`信息之前，spv调用了工具`spv_dispatch`后触发。
+- `spv.dispatch`spv派遣worker：在orchestrator接到`dispatch_worker`信息之前，spv调用了工具`dispatch_worker`后触发。
 - `spv.dispatchsubspv`spv派遣subspv：在subspv接到信息之前，spv调用了工具`dispatch_subspv`后触发。
 - `subspv.dispatch`subspv派遣worker：在orchestrator接到`dispatch_worker`信息之前，subspv调用了工具`dispatch_worker`后触发。
 - `ticket.started`worker启动: prepare成功后，worker这个会话准备启动之前触发
