@@ -944,9 +944,14 @@ async function testCommandModule() {
     }),
     'utf8',
   )
-  const savedEnv = { home: process.env.WHEELCHAIR_AGENT_HOME, queue: process.env.SPV_QUEUE_DIR }
+  const savedEnv = {
+    home: process.env.WHEELCHAIR_AGENT_HOME,
+    queue: process.env.SPV_QUEUE_DIR,
+    project: process.env.WHEELCHAIR_SPV_DEPLOYMENT,
+  }
   process.env.WHEELCHAIR_AGENT_HOME = box.root
   process.env.SPV_QUEUE_DIR = alphaQueue
+  delete process.env.WHEELCHAIR_SPV_DEPLOYMENT
   const argsFile = join(box.base, 'handler-args')
   const executable = join(box.base, 'fake-agent')
   await writeFile(
@@ -1026,6 +1031,8 @@ async function testCommandModule() {
   else process.env.WHEELCHAIR_AGENT_HOME = savedEnv.home
   if (savedEnv.queue === undefined) delete process.env.SPV_QUEUE_DIR
   else process.env.SPV_QUEUE_DIR = savedEnv.queue
+  if (savedEnv.project === undefined) delete process.env.WHEELCHAIR_SPV_DEPLOYMENT
+  else process.env.WHEELCHAIR_SPV_DEPLOYMENT = savedEnv.project
 }
 
 /**

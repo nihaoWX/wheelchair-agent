@@ -1,15 +1,15 @@
 import { existsSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
-import { DSH_HOME, ROOT, STATE_DIR, DATA_ROOT, PROJECTS_ROOT, PRESET_DIR, UsageError } from './io.js'
+import { DSH_HOME, STATE_DIR, DATA_ROOT, PROJECTS_ROOT, PRESET_DIR, UsageError } from './io.js'
 import { CHECKS, DoctorError, findCheck, runChecks } from '../shared/doctor.js'
 
 const USAGE = `wheelchair-agent doctor — verify that INSTRUCTIONS still tells the truth about this checkout
 
 Usage:
-  wheelchair-agent doctor [--json] [--project <project>]
+  wheelchair-agent doctor [--json] [--project <project>] [--basis-root <path>]
   wheelchair-agent doctor --list
-  wheelchair-agent doctor --explain <id>
+  wheelchair-agent doctor --explain <id> [--basis-root <path>]
   wheelchair-agent doctor -h
 
 Every check is anchored to one sentence in INSTRUCTIONS.md or INSTRUCTIONS/{4_agent,hook,reliability,webui}.md.
@@ -22,11 +22,13 @@ Commands:
   --explain <id>    print one check's basis sentence and its current result
   --json            machine-readable report (checks, failures, warnings, stale bases, uncovered claims)
   --project <name>  run the project-scoped checks for tools/<name> or research/<name>
+  --basis-root <p>  read INSTRUCTIONS from checkout <p> instead of the current directory
 
 Exit: 0 every check passed, 1 a check failed or a basis went stale, 2 the doctor itself is broken.
 
-The INSTRUCTIONS files are read from the checkout containing this CLI, or from the current directory when it
-holds INSTRUCTIONS.md (running the installed CLI from a repo checkout).`
+The INSTRUCTIONS files are read from the nearest checkout at or above the current directory; --basis-root
+names one explicitly. -h and --list need no checkout, and a checkout with INSTRUCTIONS.md present but a
+chapter missing is a stale basis, not a usage error.`
 
 /** Parse the doctor flags. Booleans and value options are mixed, so `options()` is not a fit. */
 function parse(argv) {
@@ -45,10 +47,10 @@ function parse(argv) {
       parsed.list = true
       continue
     }
-    if (word === '--explain' || word === '--project') {
+    if (word === '--explain' || word === '--project' || word === '--basis-root') {
       const value = argv[index + 1]
       if (value === undefined || value.startsWith('-')) throw new UsageError(`${word} needs a value`)
-      parsed[word.slice(2)] = value
+      parsed[word === '--basis-root' ? 'basisRoot' : word.slice(2)] = value
       index += 1
       continue
     }
@@ -61,17 +63,41 @@ function parse(argv) {
   return parsed
 }
 
-/** The checkout the INSTRUCTIONS files live in. */
-function doctorRoot() {
-  if (existsSync(join(ROOT, 'INSTRUCTIONS.md'))) return ROOT
+/**
+ * The checkout the INSTRUCTIONS files live in.
+ *
+ * An explicit `--basis-root` must hold INSTRUCTIONS.md: a typo otherwise turns every basis stale, which is
+ * exactly the silent "0 checks" report this replaces. Without one, walk up from the current directory so
+ * running the installed CLI from a subdirectory of the checkout still works. Outside every checkout there
+ * is no basis to read: that is a usage error, not a report full of stale rows.
+ */
+function basisRoot(parsed) {
+  if (parsed.basisRoot !== undefined) {
+    const root = resolve(parsed.basisRoot)
+    if (!existsSync(join(root, 'INSTRUCTIONS.md'))) {
+      throw new UsageError(
+        `no INSTRUCTIONS.md in ${root}: --basis-root must name the checkout that holds INSTRUCTIONS.md`,
+      )
+    }
+    return root
+  }
   const cwd = resolve(process.cwd())
-  if (existsSync(join(cwd, 'INSTRUCTIONS.md'))) return cwd
-  return ROOT
+  let dir = cwd
+  for (;;) {
+    if (existsSync(join(dir, 'INSTRUCTIONS.md'))) return dir
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  throw new UsageError(
+    `no INSTRUCTIONS.md in ${cwd} (or its parents): run doctor from the tool's checkout, or pass ` +
+      '--basis-root <path>',
+  )
 }
 
 /** Build the context every check receives. Only reads the checkout and the local dsh home. */
 function context(parsed) {
-  const root = doctorRoot()
+  const root = basisRoot(parsed)
   return {
     root,
     dshHome: DSH_HOME,
@@ -131,8 +157,8 @@ function printReport(report) {
   process.stdout.write(`${lines.join('\n')}\n`)
 }
 
-async function printExplanation(check) {
-  const report = await runChecks(context({ project: '' }))
+async function printExplanation(check, parsed) {
+  const report = await runChecks(context(parsed))
   const row = report.checks.find(item => item.id === check.id)
   const stale = report.stale.find(item => item.id === check.id)
   const lines = [
@@ -166,7 +192,7 @@ async function commandDoctor(argv) {
   if (parsed.explain !== undefined) {
     const check = findCheck(parsed.explain)
     if (check === undefined) throw new UsageError(`unknown check id: ${JSON.stringify(parsed.explain)}`)
-    process.exit(await printExplanation(check))
+    process.exit(await printExplanation(check, parsed))
   }
   const report = await runChecks(context(parsed))
   if (parsed.json) {

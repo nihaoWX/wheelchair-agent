@@ -103,6 +103,7 @@ function withEnv(box, extra = {}) {
     DSH_HOME: box.dsh,
     DSH_SUPERAGENT_STATE_DIR: box.stateA,
     SPV_QUEUE_DIR: join(box.stateA, 'spv'),
+    WHEELCHAIR_SPV_DEPLOYMENT: undefined,
     SPV_INBOX_DIR: box.inbox,
     SPV_PROJECTS_ROOT: box.projects,
     ...extra,
