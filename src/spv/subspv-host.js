@@ -113,6 +113,9 @@ export function subspvPaths(project, { env = process.env, home, stateDir, dshHom
     root,
     subspvRoot,
     statePath: join(subspvRoot, 'state.json'),
+    // The lifecycle record is the host's own file: the slot ledger normalizes (drops) fields it does not
+    // know on every write, so a record stored there would vanish as soon as a task was dispatched.
+    hostPath: join(subspvRoot, 'host.json'),
     overlay: join(root, 'deployments', `subspv-${slug}.yml`),
     log: join(dsh, '.artifacts', `${subspvSessionName(project)}.log`),
     session: `${SUBSPV_SESSION_PREFIX}-${slug}`,
@@ -241,21 +244,17 @@ function tokenUrlOf(log) {
 }
 
 /**
- * What `wheelchair-agent subspv status` prints, as data: port, pid, session id and the liveness answer.
+ * What `wheelchair-agent subspv status` prints, as facts: the port state and the liveness answer.
  *
- * "ours" needs positive evidence, exactly like `spvHostState`: the startup token in this project's log,
- * and either no listener pid (the log is proof enough) or a listener whose command line names this
- * profile and this project's overlay. A foreign process on the port is `occupied`, never `running`.
+ * There are three port states and one warning, and none of them is "running": a token in the log is
+ * evidence that the host *once* started, never that it still serves, so it only supplies the URL and
+ * only when that URL names this port. `running` needs two facts — a listener pid that is alive and an
+ * answer from the HTTP check — and the listener's command line must name this profile and overlay.
+ * A listener we cannot read is `occupied` with `holder: null` (say so, never guess); our own listener
+ * that does not answer is `stale` here, because the caller knows the record and can say which pid died.
  *
  * No configured port is `unconfigured`: the caller must not probe port 0, which an HTTP client treats
- * as port 80 and would report as somebody else's listener. Three port states, three answers:
- *
- *   - `unconfigured` — `configured: false`, no probe, no pid, no `fix:` line (nothing is wrong);
- *   - `free` — `configured: true`, `free: true`, nobody listens;
- *   - `occupied` — `configured: true`, `free: false`, `holder: { pid, cmdline }` so the operator can see
- *     what holds the port (`cmdline: null` when it cannot be read; never guessed).
- *
- * `running` is the configured-and-held-by-us state: same port, ours.
+ * as port 80 and would report as somebody else's listener.
  */
 export async function subspvHostState({
   project,
@@ -265,41 +264,39 @@ export async function subspvHostState({
   listenerPid = () => null,
   cmdline = () => '',
   sessionId = null,
+  configured,
 }) {
-  // Port 0 means "not chosen yet", not a port to probe. Passing it to the HTTP probe is especially
-  // wrong: Node's http client treats port 0 as port 80, so a machine with anything on :80 would make
-  // an unconfigured host look occupied by a foreign listener. Report the missing choice as its own
-  // state; `subspv start` picks a concrete port in the reserved block.
+  // A port can come from the record instead of the overlay: it is still probed, but it stays unconfigured.
   const knownPort = Number.isInteger(port) && port > 0 && port <= 65535
-  const base = {
-    project,
-    port: knownPort ? port : 0,
-    configured: knownPort,
-    path: paths?.statePath ?? null,
-    sessionId,
-    log: null,
+  const isConfigured = configured === undefined ? knownPort : configured === true && knownPort
+  const base = { project, port: knownPort ? port : 0, configured: isConfigured, path: paths?.statePath ?? null, sessionId, log: null }
+  if (!knownPort) {
+    return { ...base, state: 'unconfigured', free: false, holder: null, pid: null, url: null, check: null, mine: false }
   }
-  if (!knownPort) return { ...base, state: 'unconfigured', free: false, holder: null }
   const pid = listenerPid(port)
-  const log = tokenUrlOf(paths?.log)
+  const token = tokenUrlOf(paths?.log)
+  // A stale token from an earlier port must not be printed as this host's URL.
+  const url = token !== null && String(token).includes(`:${port}`) ? token : null
   const status = await probe(port)
-  base.log = log
-  if (log === null && pid === null && status === null) return { ...base, state: 'free', free: true, holder: null }
-  const words = Array.isArray(cmdline) ? cmdline : pid === null ? [] : cmdline(pid)
+  base.log = url
+  const words = pid === null ? [] : cmdline(pid)
   const line = Array.isArray(words) ? words.join(' ') : String(words ?? '')
-  if (log === null) {
-    return { ...base, state: 'occupied', free: false, pid, holder: { pid, cmdline: line === '' ? null : line } }
+  const overlay = paths?.overlay === undefined ? '' : String(paths.overlay)
+  const holder = pid === null ? null : { pid, cmdline: line === '' ? null : line }
+  const ours =
+    pid !== null &&
+    (line.includes(`--profile ${SUBSPV_PROFILE_ID}`) || line.includes(`--profile=${SUBSPV_PROFILE_ID}`)) &&
+    (overlay === '' || line.includes(overlay))
+  if (pid === null) {
+    // No listener pid is visible. An HTTP answer still means the port is held, but by whom we cannot say.
+    return status === null
+      ? { ...base, state: 'free', free: true, holder: null, pid: null, url: null, check: null, mine: false }
+      : { ...base, state: 'occupied', free: false, holder: null, pid: null, url, check: status, mine: false }
   }
-  if (pid !== null) {
-    const owns =
-      line.includes(`--profile ${SUBSPV_PROFILE_ID}`) || line.includes(`--profile=${SUBSPV_PROFILE_ID}`)
-    const overlay = paths?.overlay === undefined ? '' : String(paths.overlay)
-    const patch = overlay === '' ? true : line.includes(overlay)
-    if (!owns || !patch) {
-      return { ...base, state: 'occupied', free: false, pid, holder: { pid, cmdline: line === '' ? null : line } }
-    }
-  }
-  return { ...base, state: 'running', free: false, pid, url: log, check: status }
+  if (!ours) return { ...base, state: 'occupied', free: false, holder, pid, url, check: status, mine: false }
+  // Listening and ours: only an answer from the host makes it `running`; a silent listener is `stale`.
+  if (status === null) return { ...base, state: 'stale', free: false, holder, pid, url, check: null, mine: true }
+  return { ...base, state: 'running', free: false, holder, pid, url, check: status, mine: true }
 }
 
 /** Read the recorded session id; a missing or unreadable ledger simply has none. */

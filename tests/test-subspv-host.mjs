@@ -27,7 +27,8 @@ import * as writch from '../src/spv/subspv-watch.js'
 import * as host from '../src/spv/subspv-host.js'
 import { queueRootOf as consumerQueueRoot } from '../src/spv/subspv-consumer.js'
 import { subspvRootOf } from '../src/shared/subspv/state.js'
-import { overlayPort, parseSubspvArgv } from '../src/cli/subspv.js'
+import { overlayPort, parseSubspvArgv, subspvLifecycle } from '../src/cli/subspv.js'
+import { spawnTracked } from './lib/hygiene.mjs'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const CLI = join(ROOT, 'bin', 'wheelchair-agent.mjs')
@@ -533,8 +534,53 @@ async function testHostState() {
       JSON.stringify(unconfigured),
     )
 
+    // The startup token proves a host once ran, not that it runs: with no listener pid and an answer from
+    // somebody, the port belongs to an unverifiable process, and the token must not turn that into "running".
     const oursWithoutPid = await host.subspvHostState({ project: 'tools/alpha', paths, port: 3123, probe: () => 200 })
-    check('our token without a listener pid still reads as running', oursWithoutPid.state === 'running', JSON.stringify(oursWithoutPid))
+    check(
+      'a token with no listener pid is never running',
+      oursWithoutPid.state === 'occupied' && oursWithoutPid.mine === false && oursWithoutPid.holder === null,
+      JSON.stringify(oursWithoutPid),
+    )
+
+    // `configured` is decided by the caller: a port that comes from the host record is probed, not "chosen".
+    const fromRecord = await host.subspvHostState({ project: 'tools/alpha', paths, port: 3123, configured: false, probe: () => null, listenerPid: () => null })
+    check('a probed record port stays unconfigured', fromRecord.configured === false && fromRecord.state === 'free', JSON.stringify(fromRecord))
+
+    // The lifecycle is honest about what it cannot see. These call it directly, with no process at all.
+    const runningFacts = { state: 'running', configured: true, port: 3123, pid: 4242, url: 'http://127.0.0.1:3123/?token=t', check: 200, mine: true, holder: null }
+    check(
+      'a live pid and an answer are running',
+      subspvLifecycle({ project: 'tools/alpha', portState: runningFacts, record: { kind: 'record', record: { pid: 4242, port: 3123, startedAt: null } }, alive: () => true }).state === 'running',
+    )
+    check(
+      'a dead recorded pid is stale, never running',
+      subspvLifecycle({ project: 'tools/alpha', portState: { ...runningFacts, state: 'stale', check: null }, record: { kind: 'record', record: { pid: 4242, port: 3123, startedAt: null } }, alive: () => false }).state === 'stale',
+    )
+    check(
+      'a foreign holder with a dead record is stale, not occupied-running',
+      subspvLifecycle({ project: 'tools/alpha', portState: { ...runningFacts, state: 'occupied', pid: 777, mine: false, check: 200 }, record: { kind: 'record', record: { pid: 4242, port: 3123, startedAt: null } }, alive: () => true }).reason.includes('pid 777 holds port 3123'),
+    )
+    check(
+      'an unreadable ledger is unknown, never stopped',
+      subspvLifecycle({ project: 'tools/alpha', portState: runningFacts, record: { kind: 'unknown', record: null, reason: 'corrupt' } }).state === 'unknown',
+    )
+    check(
+      'a live pid that answers nothing is stale',
+      subspvLifecycle({ project: 'tools/alpha', portState: { ...runningFacts, state: 'free', pid: null, url: null, check: null, mine: false }, record: { kind: 'record', record: { pid: 4242, port: 3123, startedAt: null } }, alive: () => true }).state === 'stale',
+    )
+    check(
+      'a record for another port is stale',
+      subspvLifecycle({ project: 'tools/alpha', portState: { ...runningFacts, port: 3131 }, record: { kind: 'record', record: { pid: 4242, port: 3123, startedAt: null } }, alive: () => true }).reason.includes('port 3123'),
+    )
+    check(
+      'a pid-less record with an answer is running',
+      subspvLifecycle({ project: 'tools/alpha', portState: { ...runningFacts, pid: null, mine: false }, record: { kind: 'record', record: { pid: null, port: 3123, startedAt: null } }, alive: () => true }).state === 'running',
+    )
+    check(
+      'a pid-less record that answers nothing is stale, never unknown',
+      subspvLifecycle({ project: 'tools/alpha', portState: { ...runningFacts, state: 'free', pid: null, url: null, check: null, mine: false }, record: { kind: 'record', record: { pid: null, port: 3123, startedAt: null } }, alive: () => true }).state === 'stale',
+    )
   } finally {
     await rm(box.base, { recursive: true, force: true })
   }
@@ -604,6 +650,79 @@ function statusJsonOf(result) {
   return JSON.parse(text)
 }
 
+function stopCli(box, extra = {}, words = []) {
+  return spawnSync(process.execPath, [CLI, 'subspv', 'stop', '--project', 'tools/alpha', ...words], {
+    cwd: box.base,
+    env: { ...envFor(box), ...extra },
+    encoding: 'utf8',
+    timeout: 30_000,
+  })
+}
+
+function pathsOf(box) {
+  return host.subspvPaths('tools/alpha', { env: envFor(box), dshHome: box.dsh })
+}
+
+/** The ledger as the CLI writes it: the watcher's keys, or whatever a crashed host left behind. */
+async function writeLedger(paths, value) {
+  await mkdir(dirname(paths.statePath), { recursive: true })
+  await writeFile(paths.statePath, `${JSON.stringify(value)}\n`)
+}
+
+async function ledgerOf(paths) {
+  return JSON.parse(await readFile(paths.statePath, 'utf8'))
+}
+
+/** The lifecycle record lives beside the ledger, in its own file (the ledger drops unknown keys). */
+async function writeHost(paths, record) {
+  await mkdir(dirname(paths.hostPath), { recursive: true })
+  await writeFile(paths.hostPath, `${JSON.stringify(record)}\n`)
+}
+
+async function hostRecordOf(paths) {
+  return JSON.parse(await readFile(paths.hostPath, 'utf8'))
+}
+
+/**
+ * Spawn a real listener whose `/proc` command line names the subspv profile and this project's overlay,
+ * so `listenerPid` + `cmdlineOfProcess` recognize it as ours. Options after the script path are script
+ * arguments (node stops parsing its own options there), which is exactly how a real host's pid looks.
+ */
+async function startHolder(box, port, overlay) {
+  const file = join(box.base, 'holder.mjs')
+  await writeFile(
+    file,
+    [
+      "import http from 'node:http'",
+      'const port = Number(process.argv[2])',
+      "const server = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('ok') })",
+      "server.listen(port, '127.0.0.1')",
+      'setTimeout(() => process.exit(0), 120000)',
+      '',
+    ].join('\n'),
+  )
+  const child = spawnTracked(process.execPath, [file, String(port), '--profile', 'wca-subspv', '--patch', overlay], { stdio: 'ignore' }, 'subspv test holder')
+  await new Promise((done, fail) => {
+    child.once('spawn', done)
+    child.once('error', fail)
+  })
+  const { probePanelHttp } = await import('../src/spv/panel-instance.js')
+  const deadline = Date.now() + 5000
+  while (Date.now() < deadline) {
+    if ((await probePanelHttp(port, { timeoutMs: 200 })) !== null) return child
+    await new Promise(done => setTimeout(done, 50))
+  }
+  child.kill('SIGKILL')
+  throw new Error(`the test holder on port ${port} never answered`)
+}
+
+async function killAndWait(child) {
+  if (child === null || child === undefined || child.exitCode !== null) return
+  const exited = new Promise(done => child.once('exit', done))
+  child.kill('SIGKILL')
+  await exited
+}
+
 async function testStatusWithoutPort() {
   const box = await sandbox()
   try {
@@ -624,7 +743,7 @@ async function testStatusWithoutPort() {
     const autoJson = statusJsonOf(statusCli(box, holder, ['--json']))
     check(
       'unconfigured JSON says port.configured is false',
-      autoJson.port?.configured === false && autoJson.state === 'unconfigured',
+      autoJson.port?.configured === false && autoJson.state === 'stopped',
       JSON.stringify(autoJson),
     )
 
@@ -652,6 +771,148 @@ async function testStatusWithoutPort() {
       JSON.stringify(occupiedJson),
     )
   } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/* ---------------------------------------------------------------- lifecycle: stale records */
+
+/**
+ * The operator's bug: a record said running for a pid that was long gone, and status believed it. These
+ * run the real CLI against a sandbox ledger; nothing listens on 3131.
+ */
+async function testStaleRecordLifecycle() {
+  const box = await sandbox()
+  try {
+    await registryOf(box)
+    const paths = pathsOf(box)
+    await mkdir(dirname(paths.overlay), { recursive: true })
+    await writeFile(paths.overlay, '- id: webserver\n  config:\n    port: 3131\n')
+    const record = { state: 'running', pid: 99999999, port: 3131, startedAt: '2026-12-05T00:00:00.000Z' }
+    const ledger = { running: ['task-1'], waiting: [], tasks: {} }
+    await writeLedger(paths, ledger)
+    await writeHost(paths, record)
+
+    const dead = statusCli(box)
+    check('a dead recorded pid is reported as stale', dead.status === 1 && /port 3131 stale/.test(dead.stdout), `${dead.status}: ${dead.stdout}`)
+    check('the stale line names the missing pid', /the recorded pid 99999999 is gone/.test(dead.stdout), dead.stdout)
+    check('a stale host is never called running', !/ port 3131 running/.test(dead.stdout), dead.stdout)
+    check(
+      'the stale fix line names start and stop',
+      /fix: "subspv start --project tools\/alpha" restarts it, "subspv stop --project tools\/alpha" clears the stale record/.test(dead.stdout),
+      dead.stdout,
+    )
+    const json = statusJsonOf(statusCli(box, {}, ['--json']))
+    check('stale JSON says stale and keeps the record', json.state === 'stale' && json.record?.pid === 99999999, JSON.stringify(json))
+
+    const manager = await fakeManager(box)
+    const envPath = { PATH: `${manager.bin}:${process.env.PATH}` }
+    const stop = stopCli(box, envPath)
+    check('stop clears a stale record', stop.status === 0 && /OK: cleared a stale record \(pid 99999999\)/.test(stop.stdout), `${stop.status}: ${stop.stdout}`)
+    const cleared = await ledgerOf(paths)
+    check('clearing a stale record keeps the ledger keys', !existsSync(paths.hostPath) && cleared.running?.[0] === 'task-1', JSON.stringify(cleared))
+
+    // Start must accept the same stale record (the operator's repair path) and write a fresh one.
+    await writeHost(paths, record)
+    const started = startCli(box, envPath)
+    check('start accepts a stale record and says why', started.status === 0 && /the recorded pid 99999999 is gone/.test(started.stdout), `${started.status}: ${started.stdout}`)
+    const fresh = await hostRecordOf(paths)
+    check(
+      'start writes a fresh host record',
+      fresh.state === 'running' && fresh.port === 3131 && fresh.pid === null && fresh.startedAt !== record.startedAt,
+      JSON.stringify(fresh),
+    )
+    // The fake manager starts nothing, so the fresh record is honestly stale again: no listener, no running.
+    const after = statusCli(box)
+    check('a record without a listener is stale, not running', after.status === 1 && /port 3131 stale/.test(after.stdout), `${after.status}: ${after.stdout}`)
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/**
+ * The record names a live pid that is not the listener, and the port is genuinely held: status says stale
+ * (with both pids), and start moves to another port instead of launching onto the held one.
+ */
+async function testStartLeavesAHeldStalePort() {
+  const box = await sandbox()
+  let holder = null
+  let bystander = null
+  try {
+    await registryOf(box)
+    const paths = pathsOf(box)
+    await mkdir(dirname(paths.overlay), { recursive: true })
+    await writeFile(paths.overlay, '- id: webserver\n  config:\n    port: 3131\n')
+    holder = await startHolder(box, 3131, paths.overlay)
+    bystander = spawnTracked(process.execPath, ['-e', 'setTimeout(()=>{},120000)'], { stdio: 'ignore' }, 'subspv stale record bystander')
+    await new Promise((done, fail) => {
+      bystander.once('spawn', done)
+      bystander.once('error', fail)
+    })
+    await writeLedger(paths, { running: [] })
+    await writeHost(paths, { state: 'running', pid: bystander.pid, port: 3131, startedAt: null })
+
+    const stale = statusCli(box)
+    check('a live pid that is not the listener is stale', stale.status === 1 && /port 3131 stale/.test(stale.stdout), `${stale.status}: ${stale.stdout}`)
+    check(
+      'the stale line names both pids',
+      new RegExp(`pid ${bystander.pid} is alive, but pid ${holder.pid} holds port 3131`).test(stale.stdout),
+      stale.stdout,
+    )
+
+    const manager = await fakeManager(box)
+    const started = startCli(box, { PATH: `${manager.bin}:${process.env.PATH}` })
+    const picked = /picked port (\d+) \(3100-3199\)/.exec(started.stdout)
+    check('start leaves a still-held port', started.status === 0 && picked !== null && Number(picked[1]) !== 3131, `${started.status}: ${started.stdout}`)
+    const hostRecord = await hostRecordOf(paths)
+    check(
+      'the record moves to the port start picked',
+      picked !== null && hostRecord.port === Number(picked[1]) && overlayPort(paths.overlay) === Number(picked[1]),
+      `${JSON.stringify(hostRecord)} overlay=${overlayPort(paths.overlay)}`,
+    )
+  } finally {
+    await killAndWait(holder)
+    await killAndWait(bystander)
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/** A real listener that answers: status says running; after it is killed the same record says stale. */
+async function testRunningThenStale() {
+  const box = await sandbox()
+  let holder = null
+  try {
+    await registryOf(box)
+    const paths = pathsOf(box)
+    await mkdir(dirname(paths.log), { recursive: true })
+    await mkdir(dirname(paths.overlay), { recursive: true })
+    await writeFile(paths.overlay, '- id: webserver\n  config:\n    port: 3137\n')
+    holder = await startHolder(box, 3137, paths.overlay)
+    await writeFile(paths.log, 'ready: http://127.0.0.1:3137/?token=lifecycle\n')
+    await writeLedger(paths, { running: [] })
+    await writeHost(paths, { state: 'running', pid: holder.pid, port: 3137, startedAt: null })
+    const seam = { SPV_INSTALL_PANEL_HOLDER: String(holder.pid) }
+
+    const running = statusCli(box, seam)
+    check('a live recorded pid that answers is running', running.status === 0 && /port 3137 running \(pid \d+\)/.test(running.stdout), `${running.status}: ${running.stdout}`)
+    check('the running line reports the real check', /check: http 200/.test(running.stdout), running.stdout)
+    const runningJson = statusJsonOf(statusCli(box, seam, ['--json']))
+    check('running JSON says running', runningJson.state === 'running' && runningJson.check === 200 && runningJson.record?.pid === holder.pid, JSON.stringify(runningJson))
+
+    await killAndWait(holder)
+    holder = null
+    const stale = statusCli(box, seam)
+    check('killing the host turns the same record stale', stale.status === 1 && /port 3137 stale/.test(stale.stdout), `${stale.status}: ${stale.stdout}`)
+    check('the stale line says the pid is gone', /the recorded pid \d+ is gone/.test(stale.stdout), stale.stdout)
+    const staleJson = statusJsonOf(statusCli(box, seam, ['--json']))
+    check('stale JSON never says running', staleJson.state === 'stale', JSON.stringify(staleJson))
+
+    const manager = await fakeManager(box)
+    const stop = stopCli(box, { ...seam, PATH: `${manager.bin}:${process.env.PATH}` })
+    check('stop after a killed host clears the record', stop.status === 0 && /OK: cleared a stale record/.test(stop.stdout), `${stop.status}: ${stop.stdout}`)
+    check('no host record survives the stop', !existsSync(paths.hostPath))
+  } finally {
+    await killAndWait(holder)
     await rm(box.base, { recursive: true, force: true })
   }
 }
@@ -903,6 +1164,9 @@ async function main() {
   testParseArgv()
   await testOverlayPort()
   await testStatusWithoutPort()
+  await testStaleRecordLifecycle()
+  await testStartLeavesAHeldStalePort()
+  await testRunningThenStale()
   await testStatusFreeWithoutHolder()
   await testStartRecordsItsPort()
   await testStartPassesHostEnv()

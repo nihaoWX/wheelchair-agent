@@ -29,7 +29,7 @@ const SUBSPV_RENAMED = hasTools(['src/subspv/tools.js', 'src/shared/box-tools.js
   'dispatch_worker', 'message_spv', 'runtime_status', 'wca_box_list', 'wca_box_add', 'wca_box_resolve',
 ])
 const KNOWN_FAILURES = [
-  'hooks.event-set',
+  // `hooks.event-set` left this list when e6ce5d1 documented the two missing hook events.
   'profiles.wca-spv-web',
   ...(SPV_RENAMED ? [] : ['spv.tool-set']),
   ...(SUBSPV_RENAMED ? [] : ['subspv.tool-set']),

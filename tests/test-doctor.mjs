@@ -52,7 +52,9 @@ function mutated(file, transform) {
   return (relative) => (relative === file ? transform(READ(relative)) : READ(relative))
 }
 
-const BASE_FAILURES = ['hooks.event-set', 'profiles.wca-spv-web']
+// `hooks.event-set` was the other entry until e6ce5d1 documented the two missing hook events; the
+// profile basis is the one discrepancy the operator has not settled yet.
+const BASE_FAILURES = ['profiles.wca-spv-web']
 const KNOWN_WARNINGS = []
 
 /** Whether the checkout registers every tool the operator's document lists for a role. */
@@ -77,7 +79,7 @@ const ctx = makeContext()
 try {
   const report = runChecks(ctx)
 
-  assert.deepEqual(report.failures.map(item => item.id).sort(), KNOWN_FAILURES, 'the golden run reports exactly the two known discrepancies')
+  assert.deepEqual(report.failures.map(item => item.id).sort(), KNOWN_FAILURES, 'the golden run reports exactly the known discrepancies')
   assert.deepEqual(report.warnings.map(item => item.id).sort(), KNOWN_WARNINGS, 'no check warns about tool names any more')
   assert.equal(report.stale.length, 0, 'every basis sentence still exists in INSTRUCTIONS')
   assert.equal(report.ok, false)
