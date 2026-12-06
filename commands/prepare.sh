@@ -4,7 +4,8 @@
 # It runs once per new Ticket, before the Ticket's directory exists, with the execution environment's
 # variables. Two jobs, in this order:
 #
-#   1. clone the project named by DSH_SUPERAGENT_SPV_PROJECT into DSH_SUPERAGENT_DIR (or, with
+#   1. clone the project named by --project (or, for a deployment installed before --project, by the
+#      deployment that owns DSH_SUPERAGENT_DIR) into DSH_SUPERAGENT_DIR (or, with
 #      WHEELCHAIR_PREPARE_MODE=worktree, create a linked git worktree there for a research project);
 #   2. for tools/<name> only, make sure the project has a PRIVATE GitHub remote and point the Ticket's
 #      clone at it, so a worker's `git push` and `gh pr create` reach the project, not the panel's
@@ -20,7 +21,10 @@
 #   3. research/<name> is local-only: it never gets a remote and is never pushed.
 #
 # Environment:
-#   DSH_SUPERAGENT_SPV_PROJECT  tools/<name> or research/<name>; when empty, <root>/.superagent-project
+#   --project                   tools/<name> or research/<name>; the normal source, stored in the
+#                               deployment's prepare command. Explicit argument wins.
+#   DSH_SUPERAGENT_SPV_PROJECT  DEPRECATED, transitional only: the old way to pass the project. It is
+#                               read with a note when --project and the deployment registry name none.
 #   DSH_SUPERAGENT_DIR          the Ticket's directory (required)
 #   WHEELCHAIR_PREPARE_MODE     clone (default) | worktree | cleanup; see `prepare.sh --help`
 #   SPV_PROJECTS_ROOT           where the projects live; default $HOME/bioagentforge
@@ -39,9 +43,11 @@ dry_run() { [ "${SPV_PREPARE_DRY_RUN:-0}" = 1 ]; }
 
 usage() {
   cat <<'EOF'
-Usage: prepare.sh [--help]
+Usage: prepare.sh [--project tools/<name>|research/<name>] [--help]
 
-Runs once per Ticket, before the Ticket's directory exists, with the execution environment's variables.
+Runs once per Ticket, before the Ticket's directory exists. The project normally comes from --project,
+which the deployment stores in its prepare command; when it is omitted, the deployment registry entry
+that owns DSH_SUPERAGENT_DIR names it. DSH_SUPERAGENT_SPV_PROJECT is a deprecated transitional fallback.
 See the header of this file for the full contract.
 
 Modes (environment variable WHEELCHAIR_PREPARE_MODE):
@@ -61,8 +67,8 @@ Modes (environment variable WHEELCHAIR_PREPARE_MODE):
                     cleanup as a deployment's prepare mode.
 
 Examples:
-  WHEELCHAIR_PREPARE_MODE=worktree wheelchair-agent prepare
-  WHEELCHAIR_PREPARE_MODE=cleanup DSH_SUPERAGENT_DIR=/work/t-123 wheelchair-agent prepare
+  WHEELCHAIR_PREPARE_MODE=worktree wheelchair-agent prepare --project research/a-task
+  WHEELCHAIR_PREPARE_MODE=cleanup DSH_SUPERAGENT_DIR=/work/t-123 wheelchair-agent prepare --project tools/foo
 EOF
 }
 
@@ -151,6 +157,41 @@ fi
 log() {
   mkdir -p "$(dirname "$LOG")" 2>/dev/null || return 0
   printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG" 2>/dev/null || return 0
+}
+
+# The project of the deployment that owns this Ticket directory. The deployment registry (one JSON object
+# per flat entry, no nested objects) records project + stateDir; match the longest stateDir that is the
+# directory or its ancestor. DSH_SUPERAGENT_STATE_DIR, when set, is the deployment's own state directory
+# and wins; otherwise DSH_SUPERAGENT_DIR is a directory inside <stateDir>/work/. Print nothing on no match.
+deployment_project() {
+  registry=$DATA_ROOT/deployments.json
+  [ -f "$registry" ] || return 1
+  target=$DIR
+  case $target in
+    /*) ;;
+    *) target=$(CDPATH= cd -- "$(dirname -- "$target")" 2>/dev/null && pwd -P)/$(basename -- "$target") || return 1 ;;
+  esac
+  state=${DSH_SUPERAGENT_STATE_DIR:-}
+  awk -v state="$state" -v target="$target" '
+    function field(record, name,   pattern, value) {
+      pattern = "\"" name "\"[[:space:]]*:[[:space:]]*\"[^\"]*\""
+      if (!match(record, pattern)) return ""
+      value = substr(record, RSTART, RLENGTH)
+      sub(/^[^:]*:[[:space:]]*"/, "", value)
+      sub(/"$/, "", value)
+      return value
+    }
+    BEGIN { RS = "}"; best = ""; found = "" }
+    {
+      project = field($0, "project")
+      dir = field($0, "stateDir")
+      if (project == "" || dir == "") next
+      if (state != "" && dir == state) { print project; exit }
+      if (target != dir && index(target, dir "/") != 1) next
+      if (length(dir) > length(best)) { best = dir; found = project }
+    }
+    END { if (found != "") print found }
+  ' "$registry"
 }
 
 # Turn an ssh GitHub URL into its https form, so the Ticket's origin is the same shape everywhere.
@@ -405,13 +446,25 @@ worktree_source() {
 # ------------------------------------------------------------------ arguments
 
 STEP=arguments
+PROJECT_ARG=
+PROJECT_SET=0
 while [ $# -gt 0 ]; do
   case $1 in
     -h|--help) usage; exit 0 ;;
+    --project)
+      [ $# -ge 2 ] || die '--project needs a value'
+      shift
+      PROJECT_ARG=$1
+      PROJECT_SET=1
+      ;;
+    --project=*) PROJECT_ARG=${1#--project=}; PROJECT_SET=1 ;;
     *) die "unknown argument '$1' (try --help)" ;;
   esac
   shift
 done
+if [ "$PROJECT_SET" = 1 ] && { [ -z "$PROJECT_ARG" ] || [ "${PROJECT_ARG#-}" != "$PROJECT_ARG" ]; }; then
+  die "--project needs a value, got '$PROJECT_ARG'"
+fi
 MODE=${WHEELCHAIR_PREPARE_MODE:-clone}
 case $MODE in
   ''|clone) MODE=clone ;;
@@ -451,12 +504,22 @@ if [ "$MODE" = cleanup ]; then
   exit 0
 fi
 ROOT=${SPV_PROJECTS_ROOT:-$HOME/bioagentforge}
-PROJECT=${DSH_SUPERAGENT_SPV_PROJECT:-}
+PROJECT=${PROJECT_ARG:-}
+if [ -z "$PROJECT" ]; then
+  PROJECT=$(deployment_project || true)
+  if [ -n "$PROJECT" ]; then
+    step "note: project '$PROJECT' comes from the deployment that owns $DIR"
+  fi
+fi
+if [ -z "$PROJECT" ] && [ -n "${DSH_SUPERAGENT_SPV_PROJECT:-}" ]; then
+  PROJECT=$DSH_SUPERAGENT_SPV_PROJECT
+  step 'note: DSH_SUPERAGENT_SPV_PROJECT is deprecated; pass --project or store "wheelchair-agent prepare --project <name>" as the deployment prepare command'
+fi
 if [ -z "$PROJECT" ] && [ -f "$ROOT/.superagent-project" ]; then
   # The fallback the panel's previous prepare command used, for Tickets that did not come from the spv queue.
   PROJECT=$(tr -d '\r\n' < "$ROOT/.superagent-project")
 fi
-[ -n "$PROJECT" ] || die "no project for this Ticket: DSH_SUPERAGENT_SPV_PROJECT is empty and $ROOT/.superagent-project does not name one"
+[ -n "$PROJECT" ] || die "no project for this Ticket: pass --project tools/<name> or research/<name>, or store \"wheelchair-agent prepare --project <name>\" as the deployment prepare command"
 # Tolerate a trailing slash, which spv_dispatch already strips but a hand-written fallback file may not.
 while [ "${PROJECT%/}" != "$PROJECT" ]; do PROJECT=${PROJECT%/}; done
 case $PROJECT in
@@ -805,7 +868,7 @@ spool_ticket_started() {
     ticket=$(basename "$DIR" 2>/dev/null || echo ticket)
   fi
   name=${DSH_SUPERAGENT_NAME:-}
-  project=${DSH_SUPERAGENT_SPV_PROJECT:-$PROJECT}
+  project=$PROJECT
   at=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || return 1
   event_id="$ticket:$at:$$"
   payload="{\"version\":1,\"event\":\"ticket.started\",\"eventId\":\"$(json_escape "$event_id")\",\"at\":\"$(json_escape "$at")\",\"payload\":{\"ticketId\":\"$(json_escape "$ticket")\""

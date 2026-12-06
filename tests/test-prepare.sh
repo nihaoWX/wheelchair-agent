@@ -120,7 +120,8 @@ cat > "$SB/gitconfig" <<EOF
 	insteadOf = https://github.com/testowner/
 EOF
 
-# Run the prepare script for one case; extra arguments are VAR=value overrides.
+# Run the prepare script for one case; extra arguments are VAR=value overrides. An empty project omits
+# --project, so the deployment registry (or the deprecated environment fallback) has to name it.
 run() {
   project=$1
   name=$2
@@ -130,9 +131,13 @@ run() {
       FAKE_GH_LOG="$SB/gh-calls.log" FAKE_GH_REMOTES="$SB/remotes" \
       SPV_PROJECTS_ROOT="$SB/projects" SPV_PREPARE_LOG="$SB/prepare.log" \
       HOME="$SB/home" WHEELCHAIR_AGENT_HOME="$SB/data" \
-      DSH_SUPERAGENT_SPV_PROJECT="$project" DSH_SUPERAGENT_DIR="$SB/work/$name"
+      DSH_SUPERAGENT_DIR="$SB/work/$name"
     for assignment in "$@"; do export "$assignment"; done   # after the defaults, so a case can override them
-    sh "$PREPARE"
+    if [ -n "$project" ]; then
+      sh "$PREPARE" --project "$project"
+    else
+      sh "$PREPARE"
+    fi
   ) 2>"$SB/stderr"
 }
 
@@ -313,8 +318,8 @@ done
   export HOME="$SB/home" WHEELCHAIR_AGENT_HOME="$SB/data-n" \
     GIT_CONFIG_GLOBAL="$SB/gitconfig" SPV_PROJECTS_ROOT="$SB/projects" \
     SPV_PREPARE_LOG="$SB/prepare.log" \
-    DSH_SUPERAGENT_SPV_PROJECT=research/no-git-task DSH_SUPERAGENT_DIR="$SB/work/n"
-  sh "$PREPARE"
+    DSH_SUPERAGENT_DIR="$SB/work/n"
+  sh "$PREPARE" --project research/no-git-task
 ) 2>"$SB/stderr"
 check '(n) exit status without rsync' "$?" 0
 check '(n) the project was copied without rsync' "$(grep -c 'copied .*no-git-task' "$SB/stderr")" 1
@@ -381,14 +386,63 @@ check '(s1) exit status' "$?" 0
     FAKE_GH_LOG="$SB/gh-calls.log" FAKE_GH_REMOTES="$SB/remotes" \
     SPV_PROJECTS_ROOT="$SB/projects" SPV_PREPARE_LOG="$SB/prepare.log" \
     HOME="$SB/home" WHEELCHAIR_AGENT_HOME="$SB/data-s2" \
-    DSH_SUPERAGENT_SPV_PROJECT=tools/with-remote/ DSH_SUPERAGENT_DIR=relative-ticket
-  sh "$PREPARE"
+    DSH_SUPERAGENT_DIR=relative-ticket
+  sh "$PREPARE" --project tools/with-remote/
 ) 2>"$SB/stderr"
 check '(s2) a trailing slash is tolerated' "$?" 0
 check '(s2) the relative-ticket run writes its spool under the sandbox data root' \
   "$(find "$SB/data-s2/records/hook-events" -type f -name 'ticket.started-*.json' 2>/dev/null | wc -l | tr -d ' ')" 1
 check '(s2) a relative ticket directory resolves from the cwd' \
   "$(origin_of "$SB/work/relative-ticket")" https://github.com/testowner/with-remote.git
+
+# (v) the deprecated environment variable still works, with a note, during the transition.
+(
+  export PATH="$SB/bin:$PATH" GIT_CONFIG_GLOBAL="$SB/gitconfig" \
+    FAKE_GH_LOG="$SB/gh-calls.log" FAKE_GH_REMOTES="$SB/remotes" \
+    SPV_PROJECTS_ROOT="$SB/projects" SPV_PREPARE_LOG="$SB/prepare.log" \
+    HOME="$SB/home" WHEELCHAIR_AGENT_HOME="$SB/data-v" \
+    DSH_SUPERAGENT_SPV_PROJECT=research/a-task DSH_SUPERAGENT_DIR="$SB/work/v"
+  sh "$PREPARE"
+) 2>"$SB/stderr"
+check '(v) exit status' "$?" 0
+check '(v) the legacy environment fallback is still prepared' \
+  "$(cat "$SB/work/v/e.txt" 2>/dev/null)" e
+check '(v) the legacy fallback prints a deprecation note' \
+  "$(grep -c 'DSH_SUPERAGENT_SPV_PROJECT is deprecated' "$SB/stderr")" 1
+
+# (w) the CLI resolves the project from the deployment registry entry that owns the Ticket directory.
+mkdir -p "$SB/state-reg/work" "$SB/data-reg"
+cat > "$SB/data-reg/deployments.json" <<JSON
+{"version":1,"deployments":[{"project":"tools/with-remote","profile":"wca","stateDir":"$SB/state-reg","queueDir":"$SB/state-reg/spv","port":null,"installedSha":"test","repository":"testowner/with-remote"}]}
+JSON
+(
+  export PATH="$SB/bin:$PATH" GIT_CONFIG_GLOBAL="$SB/gitconfig" \
+    FAKE_GH_LOG="$SB/gh-calls.log" FAKE_GH_REMOTES="$SB/remotes" \
+    SPV_PROJECTS_ROOT="$SB/projects" SPV_PREPARE_LOG="$SB/prepare.log" \
+    HOME="$SB/home" WHEELCHAIR_AGENT_HOME="$SB/data-reg" \
+    DSH_SUPERAGENT_DIR="$SB/state-reg/work/w"
+  node "$REPO/bin/wheelchair-agent.mjs" prepare
+) 2>"$SB/stderr"
+check '(w) exit status' "$?" 0
+check '(w) the CLI clones the deployment project' \
+  "$(origin_of "$SB/state-reg/work/w")" https://github.com/testowner/with-remote.git
+check '(w) the CLI does not use the deprecated fallback' \
+  "$(grep -c 'DSH_SUPERAGENT_SPV_PROJECT is deprecated' "$SB/stderr")" 0
+
+# (w2) the shell resolves the same registry entry from DSH_SUPERAGENT_STATE_DIR, without --project.
+(
+  export PATH="$SB/bin:$PATH" GIT_CONFIG_GLOBAL="$SB/gitconfig" \
+    FAKE_GH_LOG="$SB/gh-calls.log" FAKE_GH_REMOTES="$SB/remotes" \
+    SPV_PROJECTS_ROOT="$SB/projects" SPV_PREPARE_LOG="$SB/prepare.log" \
+    HOME="$SB/home" WHEELCHAIR_AGENT_HOME="$SB/data-reg" \
+    DSH_SUPERAGENT_STATE_DIR="$SB/state-reg" DSH_SUPERAGENT_DIR="$SB/state-reg/work/w2"
+  sh "$PREPARE"
+) 2>"$SB/stderr"
+check '(w2) exit status' "$?" 0
+check '(w2) the shell clones the deployment project' \
+  "$(origin_of "$SB/state-reg/work/w2")" https://github.com/testowner/with-remote.git
+check '(w2) the shell reports where the project came from' \
+  "$(grep -c 'comes from the deployment' "$SB/stderr")" 1
 
 # (t) the default log is under the data root; the old log is moved there once and stays readable on failure.
 mkdir -p "$SB/state"

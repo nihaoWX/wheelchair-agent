@@ -21,7 +21,6 @@ import { ensureGithubRepository } from './deployment-github.js'
 import {
   DEFAULT_ACTOR,
   DEFAULT_ACTOR_NAME,
-  DEFAULT_PREPARE,
   DEFAULT_SOURCE,
   ensureAllowed,
   ensureExecutorPrepare,
@@ -168,9 +167,13 @@ async function ensureDispatchSettings(entry, { out = process.stdout } = {}) {
           `"${DEFAULT_SOURCE}"; added it so dispatches are accepted\n`,
       )
     }
-    const prepare = await ensureExecutorPrepare({ port: entry.port, command: DEFAULT_PREPARE })
+    const prepare = await ensureExecutorPrepare({ port: entry.port, project: entry.project })
     if (prepare.changed) {
-      out.write(`note: ${entry.project} had an empty executor.prepare; set it to "${DEFAULT_PREPARE}"\n`)
+      const before = String(prepare.previous ?? '').trim()
+      const what = before === ''
+        ? 'had an empty executor.prepare'
+        : `had the legacy executor.prepare "${before}" without --project`
+      out.write(`note: ${entry.project} ${what}; set it to "${prepare.prepare}"\n`)
     }
   } catch (error) {
     throw new Error(

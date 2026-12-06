@@ -72,7 +72,7 @@ const SERVICE_SETTINGS = JSON.stringify({
       revision: 1,
       value: { rules: [], sources: { spv: { allowed: [{ id: 'operator', name: 'local operator' }] } } },
     },
-    executor: { revision: 1, value: { prepare: 'wheelchair-agent prepare' } },
+    executor: { revision: 1, value: { prepare: 'wheelchair-agent prepare --project tools/alpha' } },
   },
   sources: [],
 })
@@ -159,7 +159,7 @@ const SETTINGS_BODY = JSON.stringify({
       revision: 3,
       value: { rules: [], sources: { spv: { allowed: [{ id: 'operator', name: 'local operator' }] } } },
     },
-    executor: { revision: 2, value: { prepare: 'wheelchair-agent prepare' } },
+    executor: { revision: 2, value: { prepare: 'wheelchair-agent prepare --project tools/alpha' } },
   },
   sources: [],
 })
@@ -735,7 +735,7 @@ async function setupServer(mode, {
       spv: { allowed: [{ id: 'operator', name: 'local operator' }] },
     },
   },
-  prepare = 'wheelchair-agent prepare',
+  prepare = 'wheelchair-agent prepare --project tools/alpha',
   failPolicyPut = false,
 } = {}) {
   // 面板请求走 keep-alive；close() 只停止 accept，不掐断空闲 socket，测试进程会因此挂住。
@@ -815,7 +815,7 @@ async function testDeploymentSetupFillsPolicyAndPrepare() {
   assert.equal(configured.status, 0, configured.stderr)
   assert.match(configured.stdout, /configured: tools\/alpha now targets nihaoWX\/alpha/)
   assert.match(configured.stdout, /was missing the "operator" allowed identity for source "spv"; added it/)
-  assert.match(configured.stdout, /had an empty executor\.prepare; set it to "wheelchair-agent prepare"/)
+  assert.match(configured.stdout, /had an empty executor\.prepare; set it to "wheelchair-agent prepare --project tools\/alpha"/)
 
   const policyPut = panel.calls.find(call => call.method === 'PUT' && call.url === '/orchestrator/api/settings/policy')
   assert.ok(policyPut, 'setup wrote the policy block')
@@ -831,7 +831,7 @@ async function testDeploymentSetupFillsPolicyAndPrepare() {
   })
   const executorPut = panel.calls.find(call => call.method === 'PUT' && call.url === '/orchestrator/api/settings/executor')
   assert.ok(executorPut, 'setup wrote the executor block')
-  assert.deepEqual(executorPut.body, { revision: 0, value: { prepare: 'wheelchair-agent prepare' } })
+  assert.deepEqual(executorPut.body, { revision: 0, value: { prepare: 'wheelchair-agent prepare --project tools/alpha' } })
   panel.close()
 
   // 自定义 prepare 是操作者的值：一律不动，也不发 executor PUT。

@@ -1772,5 +1772,5 @@ if [ -f "$PRESET_DIR/prepare.sh" ]; then
   # The command name, not an absolute path: the panel value must survive a changed DSH_HOME or user name,
   # and the service process's PATH is what resolves it (checked by --check).
   printf '\nPaste this into the panel (Settings -> Execution -> Prepare command):\n'
-  printf '  wheelchair-agent prepare\n'
+  printf '  wheelchair-agent prepare --project %s\n' "${PROJECT_NAME:-<project>}"
 fi

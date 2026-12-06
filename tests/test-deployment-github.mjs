@@ -355,7 +355,7 @@ async function setupPanel({ value = baseValue(), state = { setup: { accounts: { 
               },
             },
           },
-          executor: { revision: 0, value: { prepare: 'wheelchair-agent prepare' } },
+          executor: { revision: 0, value: { prepare: 'wheelchair-agent prepare --project tools/alpha' } },
         },
         sources: [{ id: 'github', revision: panel.revision, value: panel.value }],
       })

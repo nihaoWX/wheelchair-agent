@@ -27,6 +27,24 @@ export function githubRemote(url) {
   return match === null ? null : `${match[1]}/${match[2]}`
 }
 
+/**
+ * The deployment whose `stateDir` is `target` or an ancestor of it; the longest one when nested.
+ *
+ * A Ticket directory lives at `<stateDir>/work/<name>`, so this is how prepare turns "which Ticket
+ * directory" into "which project to clone" without the removed execution environment variable. The path
+ * need not exist (prepare runs before the Ticket directory is created).
+ */
+export function deploymentForPath(target, deployments) {
+  const wanted = resolve(String(target ?? '').trim() || '.')
+  let found
+  for (const entry of deployments) {
+    const own = entry.stateDir
+    if (wanted !== own && !wanted.startsWith(`${own}/`)) continue
+    if (found === undefined || own.length > found.stateDir.length) found = entry
+  }
+  return found
+}
+
 /** The project a repo belongs to, using the local checkout first and the repo-name leaf as fallback. */
 export function projectForRepo(repo, { projectsRoot, deployments } = {}) {
   const wanted = String(repo ?? '').trim().toLowerCase()

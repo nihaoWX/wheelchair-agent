@@ -24,8 +24,23 @@ export const DEFAULT_SOURCE = 'spv'
 export const DEFAULT_ACTOR = 'operator'
 /** 面板 Sources 页显示的默认名字。 */
 export const DEFAULT_ACTOR_NAME = 'local operator'
-/** 新部署缺 prepare 时补上的命令；与 preset 里 worker 的准备命令一致。 */
-export const DEFAULT_PREPARE = 'wheelchair-agent prepare'
+/** prepare 命令的命令名；部署自己的 prepare 值必须再带上 `--project <注册项目>`。 */
+export const PREPARE_COMMAND = 'wheelchair-agent prepare'
+
+/** 一条旧 prepare 命令：空串或只写命令名（靠已删除的 DSH_SUPERAGENT_SPV_PROJECT 决定项目）。 */
+export function isLegacyPrepare(command) {
+  const value = String(command ?? '').trim()
+  return value === '' || value === PREPARE_COMMAND
+}
+
+/** 一份部署的默认 prepare 命令：项目名由部署（注册表条目）携带，不再靠环境变量传入。 */
+export function defaultPrepare(project) {
+  const name = String(project ?? '').trim()
+  if (name === '') {
+    throw new Error('a prepare command needs a project: use "wheelchair-agent prepare --project tools/<name>"')
+  }
+  return `${PREPARE_COMMAND} --project ${name}`
+}
 
 const SETTINGS_PATH = '/orchestrator/api/settings'
 const POLICY_PATH = '/orchestrator/api/settings/policy'
@@ -216,20 +231,28 @@ export async function ensureAllowed({
 }
 
 /**
- * 只在 `executor.prepare` 为空时写入默认命令。非空的 prepare 是操作者的自定义值，一个字节都不改。
- * 409 的处理与 `ensureAllowed` 相同：重读一次，已经有人设置就不再写，否则用最新 revision 再试一次。
+ * 把一个空/旧 `executor.prepare` 改成携带本部署项目的命令；非旧值（操作者的自定义命令）一个字节都不改。
+ *
+ * 旧值指空串或只写 `wheelchair-agent prepare`：后者依赖已删除的 `DSH_SUPERAGENT_SPV_PROJECT`，升级后
+ * 会拿不到项目。409 的处理与 `ensureAllowed` 相同：重读一次，已经有人设置成非旧值就不再写，否则用最新
+ * revision 再试一次。
  */
 export async function ensureExecutorPrepare({
   port,
-  command = DEFAULT_PREPARE,
+  project,
+  command,
   fetch: fetchImpl = globalThis.fetch,
   timeoutMs = REQUEST_TIMEOUT_MS,
 } = {}) {
+  const desired = command ?? defaultPrepare(project)
+  if (isLegacyPrepare(desired)) {
+    throw new Error('refusing to write a prepare command without --project: project identity must come from the deployment')
+  }
   const first = await readExecutor({ port, fetch: fetchImpl, timeoutMs })
   const existing = String(first.value.prepare ?? '')
-  if (existing.trim() !== '') return { changed: false, prepare: existing }
+  if (!isLegacyPrepare(existing)) return { changed: false, prepare: existing, previous: existing }
 
-  const value = { ...first.value, prepare: command }
+  const value = { ...first.value, prepare: desired }
   try {
     await panelJson(port, EXECUTOR_PATH, {
       method: 'PUT',
@@ -241,10 +264,10 @@ export async function ensureExecutorPrepare({
     if (error.status !== 409) throw error
     const latest = await readExecutor({ port, fetch: fetchImpl, timeoutMs })
     const latestPrepare = String(latest.value.prepare ?? '')
-    if (latestPrepare.trim() !== '') return { changed: false, prepare: latestPrepare }
+    if (!isLegacyPrepare(latestPrepare)) return { changed: false, prepare: latestPrepare, previous: latestPrepare }
     await panelJson(port, EXECUTOR_PATH, {
       method: 'PUT',
-      body: { revision: latest.revision, value: { ...latest.value, prepare: command } },
+      body: { revision: latest.revision, value: { ...latest.value, prepare: desired } },
       fetch: fetchImpl,
       timeoutMs,
     })
@@ -252,12 +275,13 @@ export async function ensureExecutorPrepare({
 
   const saved = await readExecutor({ port, fetch: fetchImpl, timeoutMs })
   const savedPrepare = String(saved.value.prepare ?? '')
-  if (savedPrepare.trim() === '') {
+  if (isLegacyPrepare(savedPrepare)) {
     throw new Error(
-      `the deployment at ${panelUrl(port)} accepted the executor save but executor.prepare is still empty`,
+      `the deployment at ${panelUrl(port)} accepted the executor save but executor.prepare is still ` +
+        `${savedPrepare.trim() === '' ? 'empty' : 'the legacy command without --project'}`,
     )
   }
-  return { changed: true, prepare: savedPrepare }
+  return { changed: true, prepare: savedPrepare, previous: existing }
 }
 
 /**
@@ -287,8 +311,14 @@ export async function auditDeploymentPolicies({
             'silently ignored',
         )
       }
-      if (String(executor.value.prepare ?? '').trim() === '') {
-        missing.push('has an empty executor.prepare, so workers start without a clone')
+      const prepare = String(executor.value.prepare ?? '')
+      if (prepare.trim() === '') {
+        missing.push(`has an empty executor.prepare, so workers start without a clone of ${entry.project}`)
+      } else if (isLegacyPrepare(prepare)) {
+        missing.push(
+          `has the legacy executor.prepare "${prepare.trim()}" without --project, so it depends on the removed ` +
+            `DSH_SUPERAGENT_SPV_PROJECT and cannot name ${entry.project}`,
+        )
       }
       if (missing.length === 0) return null
       return `${where}: ${missing.join('; and ')}; run "wheelchair-agent deployment setup --project ${entry.project}"`

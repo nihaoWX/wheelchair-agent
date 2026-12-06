@@ -121,7 +121,7 @@ async function makeResearchProject(box) {
 
 /** Run prepare to completion against that project; extra env wins over the sandbox defaults. */
 function prepareOk(box, extra = {}) {
-  return spawnSync('sh', [PREPARE], {
+  return spawnSync('sh', [PREPARE, '--project', 'research/demo'], {
     cwd: box.base,
     encoding: 'utf8',
     env: {
@@ -130,7 +130,6 @@ function prepareOk(box, extra = {}) {
       WHEELCHAIR_AGENT_HOME: box.root,
       DSH_SUPERAGENT_STATE_DIR: box.state,
       SPV_PROJECTS_ROOT: join(box.base, 'projects'),
-      DSH_SUPERAGENT_SPV_PROJECT: 'research/demo',
       DSH_SUPERAGENT_DIR: join(box.base, 'ticket'),
       ...extra,
     },

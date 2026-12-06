@@ -3,8 +3,9 @@
  *
  * 记录形状就是 `src/superagent/spv.js:triggerOf` 读的那个；`spv_dispatch` 工具与 `wheelchair-agent dispatch` 都走这里，
  * 所以队列格式只有一份实现。
- * `project` 会进入 Trigger 的 meta，最终以 `$DSH_SUPERAGENT_SPV_PROJECT` 交给 executor 的 prepare 命令，用来决定 clone
- * 哪个项目。可选的 `preset` 同样随 spread 进入 meta（`trigger.meta.preset`），由 superagent 决定 worker 跑哪个 dsh
+ * `project` 会进入 Trigger 的 meta，并在派发前用来把该部署的 `executor.prepare` 补成
+ * `wheelchair-agent prepare --project <project>`；prepare 的项目身份来自部署，不再经过执行环境变量。
+ * 可选的 `preset` 同样随 spread 进入 meta（`trigger.meta.preset`），由 superagent 决定 worker 跑哪个 dsh
  * agent preset；省略时 superagent 用自己的默认值。
  */
 import { randomUUID } from 'node:crypto'
@@ -287,11 +288,15 @@ export async function ensureDispatchAllowed(target, {
       )
     }
     phase = 'prepare'
-    const prepare = await ensureExecutorPrepare({ port: entry.port, timeoutMs })
+    const prepare = await ensureExecutorPrepare({ port: entry.port, project: entry.project, timeoutMs })
     if (prepare.changed) {
+      const before = String(prepare.previous ?? '').trim()
+      const filled = before === ''
+        ? 'filled the empty executor.prepare'
+        : `replaced the legacy executor.prepare "${before}"`
       notes.push(
-        `filled the empty executor.prepare of the deployment for ${entry.project} (port ${entry.port}) ` +
-          `with "${prepare.prepare}", so the worker clones the project before it starts`,
+        `${filled} of the deployment for ${entry.project} (port ${entry.port}) ` +
+          `with "${prepare.prepare}", so the worker clones ${entry.project} before it starts`,
       )
     }
     return {

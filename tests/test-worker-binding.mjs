@@ -35,7 +35,7 @@ const SETTINGS = JSON.stringify({
       revision: 1,
       value: { rules: [], sources: { spv: { allowed: [{ id: 'operator', name: 'local operator' }] } } },
     },
-    executor: { revision: 1, value: { prepare: 'wheelchair-agent prepare' } },
+    executor: { revision: 1, value: { prepare: 'wheelchair-agent prepare --project tools/alpha' } },
   },
   sources: [],
 })

@@ -64,14 +64,17 @@
 
 ## `prepare` 怎么拿到项目路径
 
-面板里存的是 `wheelchair-agent prepare`（**命令名，不是绝对路径**）。superagent 执行它时：
+面板里存的是 `wheelchair-agent prepare --project <项目>`（**命令名，不是绝对路径**；`<项目>` 是该部署的
+`tools/<name>` 或 `research/<name>`）。superagent 执行它时：
 
 - cwd = 工单目录的父目录（`~/.dsh/state/superagent/work`）
-- env = 工单执行环境变量，其中 `DSH_SUPERAGENT_DIR`（工单目录）与 `DSH_SUPERAGENT_SPV_PROJECT`
-  （`tools/<name>` 或 `research/<name>`）就是项目路径的来源
+- env = 工单执行环境变量，其中 `DSH_SUPERAGENT_DIR` 是工单目录；`DSH_SUPERAGENT_SPV_PROJECT` 已删除，
+  不再由 Source 注入
 - `PATH` 从服务进程继承，`~/.local/bin` 在其中（已核对 `/proc/<pid>/environ`）
 
-所以 `prepare` **不需要**位置参数。同时接受显式覆盖，供手动调试与测试：
+项目解析顺序：显式 `--project` > 工单目录所属的部署（注册表 `deployments.json` 按 `stateDir` 最长匹配）>
+`DSH_SUPERAGENT_SPV_PROJECT`（仅过渡期的兼容兜底，读到时打 deprecation note）。所以部署自己名字的项目
+写在面板值里；手动调试与测试可以用显式覆盖：
 
 ```
 wheelchair-agent prepare --project tools/foo --dir /tmp/ticket-1
@@ -105,7 +108,7 @@ superagent 的 sqlite**，而 `install.sh` 管不到它——它只 `printf` 一
 |---|---|
 | 服务在跑 | `superagent-service status` exit 0 |
 | preset 能被 dsh 加载 | `~/.dsh/.agent-presets/spv/` 里 `PRESET_FILES` 列出的文件齐全且 `agent.cordis.yml` 的 `file://` URL 指向存在的文件 |
-| 面板 prepare 值正确 | 读 `orchestrator.sqlite` 的 `settings-version:<N>`，`executor.prepare` 应为 `wheelchair-agent prepare` |
+| 面板 prepare 值正确 | 读 `orchestrator.sqlite` 的 `settings-version:<N>`，`executor.prepare` 应为 `wheelchair-agent prepare --project <该部署项目>` |
 | `prepare` 能跑 | `SPV_PREPARE_DRY_RUN=1` 跑一次，exit 0 |
 
 最后一项是**只读**的：`SPV_PREPARE_DRY_RUN=1` 不建仓库、不改远端、不写日志。

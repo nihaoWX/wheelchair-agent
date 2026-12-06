@@ -13,6 +13,7 @@ import { join } from 'node:path'
 
 import { ownDeployment } from '../src/spv/ownership.js'
 import { defineSpvTools } from '../src/spv/tools.js'
+import { spvKind } from '../src/superagent/spv.js'
 
 const PASS = []
 function ok(name) {
@@ -294,7 +295,21 @@ async function testStatusHasNoProblem() {
   }
 }
 
+function testSourceInjectsNoIdentity() {
+  const kind = spvKind(null)
+  assert.deepEqual(kind.environment.variables, [], 'the spv Source must inject no environment variables')
+  assert.deepEqual(
+    kind.environment.values({
+      trigger: { source: 'spv', meta: { project: 'tools/alpha', thread: 't' } },
+    }),
+    {},
+    'the spv Source must not turn a trigger project or thread into environment values',
+  )
+  ok('the spv Source injects no project or thread environment variables')
+}
+
 async function main() {
+  testSourceInjectsNoIdentity()
   testDeploymentVariable()
   testQueueVariable()
   testCheckoutCwd()

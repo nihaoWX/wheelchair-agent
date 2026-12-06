@@ -13,8 +13,9 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 
-/** 面板里 prepare 命令应有的值：命令名，不是绝对路径（`ARCHITECTURE/cli.md`）。 */
-export const PANEL_PREPARE = 'wheelchair-agent prepare'
+import { listDeployments } from '../shared/deployments.js'
+import { defaultPrepare } from './deployment-policy.js'
+import { deploymentForPath } from './ownership.js'
 
 /**
  * preset 能被 dsh 挂载所需的文件（相对 preset 根）。
@@ -40,12 +41,14 @@ export const PRESET_FILES = [
   'src/spv/check.js',
   'src/spv/cron-plugin.js',
   'src/spv/cron.js',
+  'src/spv/deployment-policy.js',
   'src/spv/deployment-prompts.js',
   'src/spv/dispatch.js',
   'src/spv/health.js',
   'src/spv/inbox.js',
   'src/spv/injector.js',
   'src/spv/outbox.js',
+  'src/spv/ownership.js',
   'src/spv/paths.js',
   'src/spv/sys-prompt.js',
   'src/spv/tools.js',
@@ -119,8 +122,28 @@ export function checkPreset({ presetDir }) {
 }
 
 /** 面板的 prepare 值正确吗：读 `orchestrator.sqlite` 里最新的 `settings-version:<N>`。 */
-export function checkPanel({ stateDir }) {
+export function checkPanel({ stateDir, env = process.env }) {
   const name = 'panel prepare value'
+  let entry
+  try {
+    entry = deploymentForPath(stateDir, listDeployments({ env }).deployments)
+  } catch (error) {
+    return result(
+      name,
+      false,
+      `cannot read the deployment registry: ${error.message}`,
+      'fix the JSON in the deployment registry (WHEELCHAIR_AGENT_HOME/deployments.json)',
+    )
+  }
+  if (entry === undefined) {
+    return result(
+      name,
+      false,
+      `no deployment in the registry owns ${stateDir}`,
+      'register it: wheelchair-agent deployment migrate (or deployment add tools/<name>)',
+    )
+  }
+  const expected = defaultPrepare(entry.project)
   const file = join(stateDir, 'orchestrator.sqlite')
   if (!existsSync(file)) {
     return result(name, false, `no orchestrator database at ${file}`, 'start the service once so it creates its database')
@@ -147,12 +170,12 @@ export function checkPanel({ stateDir }) {
       return result(name, false, `settings-version:${latest.key} is not valid JSON: ${error.message}`, 'save the executor settings again in the panel')
     }
     const prepare = String(settings.executor?.prepare ?? '')
-    if (prepare === PANEL_PREPARE) return result(name, true, `executor.prepare = ${PANEL_PREPARE}`)
+    if (prepare === expected) return result(name, true, `executor.prepare = ${expected}`)
     return result(
       name,
       false,
-      `executor.prepare is ${JSON.stringify(prepare)}, expected ${JSON.stringify(PANEL_PREPARE)}`,
-      `set Settings -> Execution -> Prepare command to: ${PANEL_PREPARE}`,
+      `executor.prepare is ${JSON.stringify(prepare)}, expected ${JSON.stringify(expected)} for ${entry.project}`,
+      `set Settings -> Execution -> Prepare command to: ${expected}`,
     )
   } finally {
     database.close()
@@ -191,7 +214,7 @@ export function checkPrepare({ prepareScript, projectsRoot }) {
   }
   const sandbox = mkdtempSync(join(tmpdir(), 'wheelchair-agent-check-'))
   try {
-    execFileSync('sh', [prepareScript], {
+    execFileSync('sh', [prepareScript, '--project', project], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 120_000,
@@ -201,7 +224,6 @@ export function checkPrepare({ prepareScript, projectsRoot }) {
         SPV_PREPARE_LOG: join(sandbox, 'prepare.log'),
         SPV_PROJECTS_ROOT: projectsRoot,
         DSH_SUPERAGENT_DIR: join(sandbox, 'ticket'),
-        DSH_SUPERAGENT_SPV_PROJECT: project,
       },
     })
     return result(name, true, `dry run exited 0 (project ${project})`)

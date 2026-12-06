@@ -222,29 +222,13 @@ export function spvKind(queue) {
         en: 'Every task file counts as an explicit request from a listed identity, so it is routed without an assessment.',
       },
     },
+    // A deployment serves exactly one project, and its prepare command names that project. The Source must
+    // not inject a project or thread into the execution environment: both used to travel as
+    // DSH_SUPERAGENT_SPV_PROJECT / DSH_SUPERAGENT_SPV_THREAD, and both are retired. Keeping this block
+    // empty is the guard that no project identity leaks back in through the Source.
     environment: {
-      variables: [
-        {
-          key: 'DSH_SUPERAGENT_SPV_THREAD',
-          description: {
-            zh: '接下工单的队列线程；工单不是从本机队列来的时为空',
-            en: 'The queue thread that started the ticket; empty when the ticket did not start on the local queue',
-          },
-        },
-        {
-          key: 'DSH_SUPERAGENT_SPV_PROJECT',
-          description: {
-            zh: '本工单要操作的项目，取自任务文件的 project 字段（通常是 tools/<name> 或 research/<name>）；' +
-              '执行器的 prepare 命令用它决定把哪个项目 clone 进 worker 目录',
-            en: 'The project this ticket works on, from the task file\'s project field (usually tools/<name> or ' +
-              'research/<name>); the executor prepare command uses it to choose which project to clone into the worker directory',
-          },
-        },
-      ],
-      values: ({ trigger }) => ({
-        DSH_SUPERAGENT_SPV_THREAD: trigger?.source === SOURCE ? String(trigger.meta?.thread ?? trigger.channel?.thread ?? '') : '',
-        DSH_SUPERAGENT_SPV_PROJECT: trigger?.source === SOURCE ? String(trigger.meta?.project ?? '') : '',
-      }),
+      variables: [],
+      values: () => ({}),
     },
   }
 }
