@@ -4,11 +4,8 @@ The single entry point for the SPV session and the superagent service.
 
 commands:
   spv [dsh-tui args...]
-                               start the one global SPV session: the terminal wca-spv-tui session,
-                               or the wca-spv-web browser host when settings spv.surface is "web"
-                               (both profiles are always installed; no deployment selector;
-                               extra args go to dsh-tui). It starts no backend: a deployment's
-                               instance starts on demand when a task is dispatched
+                               start the global SPV session (terminal or browser per settings
+                               spv.surface); it starts no backend, deployments start on dispatch
   prepare                      the panel's prepare command: clone the project and give tools/<name>
                                a private GitHub remote (it does not touch AGENTS.md)
   service <start|stop|restart|status|open|detach> [--all]
@@ -61,6 +58,9 @@ commands:
   where [--json]               where this install put everything (data root, preset, wrappers, queue, logs)
   wca-box <add|list|search|get|resolve|reopen|remind|stats>
                                the spv/subspv mailbox of open items and anomaly records
+  preflight [--json]           probe commandcode slots (0 ok / 1 credit / 2 rate / 3 network)
+  retry [--status|--stop <t>|--stop-all|--force <id>]
+                               supervisor retry ladder (1m/5m/15m then 15m) and held dispatch
   check                        runtime health: service, preset, panel prepare value, prepare dry run
   doctor [--json] [--project <p>]
   doctor --list | --explain <id>

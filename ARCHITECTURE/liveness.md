@@ -1,0 +1,127 @@
+# 中断可见性与「永不放弃」
+
+## 为什么需要这一层
+
+`#107` 让失败 report 不静默，`#113` 让每张结束的 assignment 回一句话，但两者都要求**有人写 report**。
+宿主机（部署进程）整个死掉时没有任何 report；而部署内的 inbox watcher 恰恰住在死掉的进程里，无法报告
+自己的宿主死亡。另一条断法是 worker 的 LLM 请求被 provider 拒掉（最常见：余额用尽、限流），会话直接
+结束：ticket 级重试的首次间隔只有 30 秒，等下一次需要人再问一句，长任务就卡在那里。
+
+这一层补三个东西：
+
+1. 部署内 patrol：四个平面 + stale assignment 检测，把「worker 掉了」写成 wca-box anomaly 并注入派单方；
+2. SPV 父进程的外部 watchdog：探测每个部署的宿主，宿主从 running 变 down 时发一条消息；
+3. 两条重试：supervisor 侧 ticket 级梯子（宿主可死可重启），以及会话内 `agent/request-error` 重发
+   （worker 会话不因一次 provider 报错结束）。
+
+## 四个平面（`src/spv/liveness/planes.js`）
+
+每一轮 inbox watcher 在失败/结束扫描之后调用 `scanLiveness()`；平面各自给出 `running|stale|unknown`：
+
+| 平面 | 证据 | stale 判定 |
+|---|---|---|
+| service | 部署 HTTP（`src/spv/health.js`）+ `portListenerPid` | HTTP 无响应；或 HTTP 说活着但监听 pid 已死 |
+| spv session | 最新 `~/.dsh/.artifacts/*.log` | 0 字节或超过 24h 没更新；缺失算 unknown |
+| orchestrator | `probe()`/`deploymentState()` + pid | 与 service 相同：HTTP 与 pid 必须同时成立 |
+| subspv | `<SPV stateDir>/subspv/host.json` + `subspvLifecycle()` | 消费 `#122` 的四态结论，不重写状态机 |
+
+stale assignment：`state === 'running'`、最后活动（`startedAt|deliveredAt|report.at|updatedAt` 取最大）
+早于 `SPV_LIVENESS_STALE_MS`（默认 30m），且**所属平面**的 orchestrator 不是 running（按 mandate 区分
+spv / subspv）。只读宿主事实：不探测非部署端口，`/proc` 只读。
+
+## 一次中断一条 anomaly（三种结局）
+
+游标 `<dataRoot>/records/liveness.json`，键 `ticketId:assignmentId:liveness`。先写 wca-box、再写游标、
+再注入派单方；同一 assignment 恢复后不重报，同一工单后续新 assignment 会重新报。anomaly 标题
+`worker 掉了（<cause>）：<脱敏后的 ticket 标题> / <assignment 短 id>`，正文写出最后活动、派单方、平面与
+原因、处置命令。
+
+`src/spv/liveness/interrupt.js` 管理这张卡的生命周期，**一次中断只增删这一条**：
+
+- 仍在重试（未解决）：第 1–3 次重试静默，从第 4 次起标题改成「（重试中，下次 HH:MM）」（本地时间），
+  并只注入派单方一次；之后每次尝试只向同一条追加一行（`src/spv/liveness/box-update.js`，按 Rust
+  `box.lock` 协议重写 title/detail，不新建条目）。
+- 重试成功（已解决）：同一个 id 自动 resolved，追加 `recovered after N attempts, <耗时>`，不再注入。
+- 确定性失败（不解决）：保持 open，标题加「（不会自动重试）」，追加失败原因（密钥无效/上下文超长/
+  请求体畸形/`notRetryable`/操作者 stop），正文说明不会自动重试。
+
+`cause.js` 在 credit/rate/network/interrupt/other 之外增加 `auth`（401/403、invalid key/credential、
+unauthorized），`auth` 不进入可重试集合：ticket 级梯子直接写 must-fail，preflight 只有**全部**槽位
+都 401/403 时才标 `auth:true` 并停在 held 的 auth 原因上。重启后从 `retries.json`/`llm-retries.json`
+继续同一条中断，不重复注入。
+
+## 原因分类与处置
+
+`src/spv/liveness/cause.js`：`provider-credit`（insufficient credits/额度）、`provider-rate`（429/限流）、
+`provider-network`（timeout/ECONN*/5xx）、`interrupt`（宿主重启/中断）、`other`。前三类各带一句可执行
+处置（换 `COMMANDCODE_API_KEY_2/_3`、充值后 `wheelchair-agent retry`、检查网络后重试）；标题带类别，
+摘要经 `safeSummary()` 脱敏截断。
+
+## 派单预检与 held
+
+`wheelchair-agent preflight` 对**全部** commandcode 槽位各发一次 `max_tokens:1` 请求，结果
+`ok|credit|rate|network`，退出码 0/1/2/3。`dispatch_worker` / `dispatch_subspv` 在 `ok` 或 `network`
+时照常派单，`credit|rate` 时把完整任务写入 `<dataRoot>/records/held.json` 并返回
+`state:'held'` + 原因，**不静默排队**；`--force` 释放同任务并立即派单。held 每 15m 重新预检，恢复后
+自动释放；连续 24h 挂起提醒一次；`retry --stop`/`--stop-all` 停止时把卡改成
+「已停止（operator stop）」并追加 `不会自动重试：operator stop`，不再承诺自动释放；若 stop 落在
+一次正在进行的释放上而释放随后失败，也按 stop 收尾（`stopRequested`），不会退回 15m 探测。释放成功
+时同一张卡改成「已释放（<新 id>）」，不留在「已挂起」状态。预检抛错/无凭据时沿用已挂起记录（`已挂起
+（provider 无法确认）`），不会重复派单。没有可用凭据时判 `network`：无法判断就不能扣住派单。
+
+## 重试梯子（supervisor 侧）
+
+`records/retries.json` 按 `ticketId:assignmentId` 保存：梯子固定 `1m/5m/15m`，之后每 15m 一次，**永不
+放弃**（可用 `SPV_RETRY_LADDER`/`SPV_RETRY_TAIL` 覆盖）。`attempts` 数已发生的尝试（含 credit/rate
+等待），`rungs` 只数真正消耗梯级的尝试，所以 credit/rate 等 tail 不会把下一次变成 15m。
+每次尝试前先 preflight：credit/rate 只等 tail、不消耗梯级；network 消耗梯级。只有
+`POST /orchestrator/api/tickets/:id/retry` 返回 `notRetryable`（记录服务端给出的具体条件）或操作者
+`retry --stop <ticket>` 才停止；停止时把该卡改成「（不会自动重试）」并追回 `operator stop`，不留下
+「重试中」的假承诺。每 24h 在同一个 anomaly 里写一行「仍在重试中」。进程重启后按 `nextAt` 继续。
+
+**stale assignment 不 POST retry**：宿主还活着时 assignment 仍是 running，上游 `canRetry` 会拒绝；
+这种记录进入 `host-resume` 观察模式，等宿主重启后自己 `executor.resume()` 接管（新 assignment 出现或
+活动时间前进即视为 recovered）。宿主真死了的恢复责任在宿主，不在 SPV。
+
+## 外部 service watchdog
+
+部署内的 watcher 报告不了自己的死亡，所以 `wheelchair-agent spv` 启动时在 SPV 父进程里运行
+`startServiceWatch()`（`src/spv/liveness/service-watch.js`）：读 `listDeployments()` 的每个部署，每 60s
+探测一次，服务连续 down 超过 `SPV_SERVICE_WATCH_DOWN_MS`（默认 60s）才告警，每个 outage 一条
+「服务掉了」、恢复一条「服务恢复」，状态存 `<dataRoot>/records/service-watch.json`（重启不重报）。
+`SPV_SERVICE_WATCH=0` 关闭；注册表坏了只记一行并继续启动 SPV 会话。局限：SPV 会话本身也死了就没有
+外部观察者，真正 always-on 的监控（launchd/systemd）不在本层范围。
+
+## 会话内无限重试插件
+
+`src/spv/llm-retry-always.js`，插件名 `wheelchair-agent/llm-retry-always`，挂在 dsh 公开水位线
+`agent/request-error`：先 `await next()`，其他 handler（如 `dsh-llm-retry`）已有决定就返回它；否则对
+credit/rate/5xx/429/timeout/transport 返回 `{kind:'retry'}`，同一会话重发本次请求，assistant 消息不落盘。
+梯子同样是 `1m/5m/15m` 后 15m 无限；`failure.providerRetryAfterMs` 不超过 15m 时优先用它。等待可被
+`payload.signal` 取消（不泄漏 timer），超过 setTimeout 上限的等待分段重挂。插件也维护「一次中断一条
+anomaly」：第 1–3 次静默，第 4 次起改标题并只注入一次；`agent/turn-stopping` 是**成功**信号，resolve
+同一 session/turn 的卡（`attempts>0`）并写 `recovered after N attempts`，取消的 turn 写
+`中断结束（会话已取消）`；`next()` 返回任何决定都不算成功（卡保持 open 等 turn-stopping）；
+must-fail 会 reopen。账本 `<dataRoot>/records/llm-retries.json` 按中断键（`session:turn:step`；无
+session 的 fallback 用 `provider/model:<首次失败时间>`）各存一条，字段含 `attempt`、
+`displayAttempts`、`injected`、`cardId`、`baseTitle`、`firstRetryAt`；并发中断各占一条、互不继承梯级。
+解决/确定性失败（含 1–3 次静默恢复）时删除该中断的条目，因此**下一次中断从 1m 重新开始**，而同一
+中断的进程重启仍从已用尝试数继续且不重复注入；写入前重新读一次账本再改，避免两个会话并发时丢掉
+对方的槽位；超过 7 天没更新的槽在写入时清理（被 kill、没等到 turn-stopping 的会话最终会消失）。每次
+重试一行日志，连续 24h 一行 `still retrying`。开关：插件配置 `retryForever`（缺省读
+`WHEELCHAIR_LLM_RETRY_FOREVER`）、`wheelchair-agent retry --stop-all`（写
+`<dataRoot>/records/llm-retry-always.stop`，运行中的会话在等待结束后停止；`--resume-all` 只删除该
+标记）与 `WHEELCHAIR_LLM_RETRY_FOREVER=0`。不重试 401/上下文/413/请求结构错误，只记一条 warning。
+`wheelchair-agent doctor` 有一条锚在 `INSTRUCTIONS/reliability.md` 的**静态**检查（只确认接线与导出
+存在，不能发现 preset/install 配错；那由 install 测试覆盖）。
+
+## 文件与变量
+
+- 代码：`src/spv/liveness/{planes,patrol,retry,held,gate,release,preflight,cause,tickets,box-update,service-watch,round,interrupt}.js`、
+  `src/cli/{preflight,retry}.js`、`src/spv/llm-retry-always.js`、`src/shared/{llm-retry-stop,subspv/lifecycle}.js`；
+  inbox 接入在 `src/spv/inbox/watcher.js`。
+- 记录：`records/{liveness,retries,held,service-watch,llm-retries}.json`。
+- 环境变量：`SPV_LIVENESS_STALE_MS`、`SPV_LIVENESS_SESSION_IDLE_MS`、`SPV_RETRY_LADDER`、`SPV_RETRY_TAIL`、
+  `SPV_SERVICE_WATCH{,_INTERVAL_MS,_DOWN_MS}`、`WHEELCHAIR_LLM_RETRY_FOREVER`。
+- 已知边界：重试/held 账本是单宿主读改写（无锁）；patrol 只评估 open 工单，7 天未变的快照会被清掉；
+  preflight 每次真实派单最多增加 8s。

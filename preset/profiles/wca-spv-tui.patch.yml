@@ -44,3 +44,10 @@
   name: "@deepseek-ai/dsh-client-ui-theme"
   config:
     preference: dark
+
+# Keep the SPV session alive across provider credit/quota exhaustion and transient failures: the
+# request is retried after 1m/5m/15m and then every 15m until it succeeds or `--stop`/an operator
+# message ends it. The profile links the `wheelchair-agent` package so this specifier resolves.
+- insert:
+    - id: llm-retry-always
+      name: 'wheelchair-agent/llm-retry-always'

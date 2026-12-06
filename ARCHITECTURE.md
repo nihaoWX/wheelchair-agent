@@ -55,6 +55,7 @@
 | 会话归档：dsh 原生归档是什么、为什么移动目录不行、`ticket.delivered`→`ticket.ended` 的缺口 | `docs/dsh/session-archive.md` |
 | subspv 这一层：profile、宿主进程、账本与会话、与 spv Source 的区别、已知缺口 | `ARCHITECTURE/subspv.md` |
 | `wca-box`：信箱落盘、两条状态、提醒游标、四个表面 | `ARCHITECTURE/wca-box.md` |
+| 中断可见性：四平面 stale 检测、外部 service watchdog、派单预检/held、ticket 梯子与会话内无限重试 | `ARCHITECTURE/liveness.md` |
 | superagent 源码 | `~/opt/dsh-plugins/dsh-superagent/`（独立仓库，在 bioagentforge 工作区之外） |
 
 ## 目录布局（压缩版）

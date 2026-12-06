@@ -50,6 +50,7 @@ import {
   submitTask,
 } from './dispatch.js'
 import { probe, serviceDown, deploymentState } from './health.js'
+import { providerGate } from './liveness/gate.js'
 import { startResultInjector } from './injector.js'
 import { ownDeployment } from './ownership.js'
 import { RESULT_KINDS, archiveNonDeliverable, pendingTasks, unreadMessages } from './outbox.js'
@@ -123,6 +124,36 @@ async function runningOf(root) {
   } catch {
     return 0
   }
+}
+
+/**
+ * Release a held record through `tickHeld`, so the ledger and the queue agree and the task is
+ * dispatched exactly once. `resolveEntry` supplies the deployment for the release (the tool already
+ * resolved it); a failure returns the record still held with the reason in its history.
+ */
+async function releaseHeldNow({ record, dataRoot, resolveEntry, force = false }) {
+  const { releaseHeld, tickHeld, readHeld } = await import('./liveness/held.js')
+  const { releaseHeldTask } = await import('./liveness/release.js')
+  // `holdTask` schedules the first probe 15m out; marking it due is what makes the release happen now.
+  const released = await releaseHeld({
+    dataRoot,
+    id: record.id,
+    by: force ? 'operator --force' : 'provider recovery',
+  })
+  if (!released.released) throw new Error(`held task ${record.id} could not be marked for release`)
+  await tickHeld({
+    dataRoot,
+    now: new Date().toISOString(),
+    only: record.id,
+    preflight: () => ({ result: 'ok', reason: 'dispatch 放行已挂起的任务' }),
+    release: item => releaseHeldTask(item, { resolveEntry }),
+  })
+  const after = (await readHeld(dataRoot)).tasks[record.id]
+  if (after?.state !== 'released') {
+    const last = [...(after?.history ?? [])].reverse().find(item => item.event === 'error')
+    throw new Error(`held task ${record.id} could not be released: ${last?.reason ?? 'unknown'}`)
+  }
+  return after
 }
 
 /** 读一条队列并整理成 status 的形状：pending 任务条目 + 未读结果条目。 */
@@ -257,6 +288,10 @@ export function defineSpvTools(root, state, config = {}) {
             type: 'string',
             description: 'dsh agent preset the worker runs, e.g. "cordis" (creator mode, for dsh plugin or web UI work), "ptc", "standard". Omit to use superagent\'s default worker preset.',
           },
+          force: {
+            type: 'boolean',
+            description: 'Skip the provider preflight and release a held copy of the same task immediately (dispatched exactly once) or dispatch normally when no copy is held.',
+          },
         },
       },
       output: {
@@ -268,15 +303,18 @@ export function defineSpvTools(root, state, config = {}) {
             id: { type: 'string' },
             thread: { type: 'string' },
             project: { type: 'string' },
-            note: { type: 'string', description: 'Set when this dispatch had to add the sender to the deployment policy.' },
+            state: { type: 'string', description: '"held" when the provider preflight held the task; it is persisted and released automatically.' },
+            note: { type: 'string', description: 'Set when this dispatch had to add the sender to the deployment policy, or explains a held task.' },
           },
         },
         render: (_args, value) => [{
           type: 'text',
-          text: `Dispatched ${value.id} on thread "${value.thread}" for project ${value.project}. ` +
-            (value.note === undefined ? '' : `Note: ${value.note}. `) +
-            `The result will arrive later by itself as a new message on thread "${value.thread}"; ` +
-            'keep the conversation going and do not wait for it.',
+          text: value.state === 'held'
+            ? `${value.note ?? `Task ${value.id} is held`}. Do not wait for it; it is released automatically once the provider recovers.`
+            : `Dispatched ${value.id} on thread "${value.thread}" for project ${value.project}. ` +
+              (value.note === undefined ? '' : `Note: ${value.note}. `) +
+              `The result will arrive later by itself as a new message on thread "${value.thread}"; ` +
+              'keep the conversation going and do not wait for it.',
         }],
       },
       async execute(args, exec) {
@@ -295,6 +333,35 @@ export function defineSpvTools(root, state, config = {}) {
         // 策略检查必须在写队列之前：allowlist 没配上时，写进去的任务会被 Source 以 not_a_member 丢掉，
         // 而工具却报成功。ensureDispatchAllowed() 失败就不写、不报成功。
         const admitted = await ensureDispatchAllowed(target)
+        // A provider that is out of credit or rate limited must not lose the task: hold it (persisted,
+        // auto-released on recovery) instead of queueing it behind a dead worker. This runs after the
+        // routing/admission checks so a bad project or a policy miss still fails with its own reason.
+        const gate = await providerGate({
+          config,
+          force: args.force === true,
+          kind: 'worker',
+          project,
+          thread,
+          payload: { task, preset },
+        })
+        if (gate.held) return { id: gate.id, thread, project, state: 'held', note: gate.note }
+        if (gate.release !== undefined) {
+          const released = await releaseHeldNow({
+            record: gate.release,
+            dataRoot: gate.dataRoot,
+            force: args.force === true,
+            resolveEntry: () => target.entry ?? { project, queueDir: targetRoot, stateDir: dirname(targetRoot) },
+          })
+          // The release is a real dispatch too: remember the session's agent so its result can be
+          // injected even when this was the first dispatch of the session.
+          if (exec?.agent) state.agent = exec.agent
+          return {
+            id: released.releasedId,
+            thread,
+            project,
+            note: `released the held task on thread "${thread}"; it was queued exactly once`,
+          }
+        }
         try {
           const record = await submitTask(dirsOf(targetRoot), { project, task, thread, preset })
           // 记下会话的 agent：后台注入器靠它决定把结果投给谁。第一次派活之前没有会话可投。
@@ -332,6 +399,7 @@ export function defineSpvTools(root, state, config = {}) {
           allowMerge: { type: 'boolean', description: 'Whether subspv may merge its own PR; defaults to false.' },
           timeoutMs: { type: 'integer', description: 'Task budget in ms; defaults to 24h.' },
           preset: { type: 'string', description: 'dsh agent preset id for subspv (optional).' },
+          force: { type: 'boolean', description: 'Skip the provider preflight and dispatch anyway; also marks a held copy of the same task for immediate release.' },
         },
       },
       output: {
@@ -350,7 +418,9 @@ export function defineSpvTools(root, state, config = {}) {
         },
         render: (_args, value) => [{
           type: 'text',
-          text: value.state === 'waiting-slot'
+          text: value.state === 'held'
+            ? `${value.note ?? `Subspv task ${value.id} is held`}. Do not wait for it; it is released automatically once the provider recovers.`
+            : value.state === 'waiting-slot'
             ? `Subspv task ${value.id} for "${value.project}" is recorded but waiting: ` +
               '排队中：当前 2 个 subspv 在跑. It will be promoted when one of them reports; do not wait for it.'
             : `Dispatched subspv task ${value.id} to "${value.project}" on thread "${value.thread}". ` +
@@ -376,6 +446,32 @@ export function defineSpvTools(root, state, config = {}) {
           id: `subspv:${deploymentSlug(project)}`,
           name: 'subspv',
         })
+        // Same rule as dispatch_worker: hold instead of losing the task, but only after the deployment,
+        // host and policy checks passed.
+        const gate = await providerGate({
+          config,
+          force: args.force === true,
+          kind: 'subspv',
+          project,
+          thread,
+          payload: { goal, acceptance, allowMerge: args.allowMerge === true, timeoutMs: args.timeoutMs, preset },
+        })
+        if (gate.held) return { id: gate.id, project, thread, queued: false, state: 'held', note: gate.note }
+        if (gate.release !== undefined) {
+          const released = await releaseHeldNow({
+            record: gate.release,
+            dataRoot: gate.dataRoot,
+            force: args.force === true,
+            resolveEntry: () => entry,
+          })
+          return {
+            id: released.releasedId,
+            project,
+            thread,
+            queued: true,
+            note: `released the held task for ${project}; it was queued exactly once`,
+          }
+        }
         const queueRoot = subspvRootOf({ project, entry })
         // The two-slot budget belongs to the SPV project, not to this deployment. `queueRoot` is
         // this subspv project's queue; the ledger is the sibling `subspv/` directory under the SPV

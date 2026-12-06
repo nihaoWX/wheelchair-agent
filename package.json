@@ -14,6 +14,7 @@
     "./subspv-tools": "./src/spv/subspv-tools.js",
     "./queue": "./src/shared/queue.js",
     "./spv": "./src/superagent/spv.js",
+    "./llm-retry-always": "./src/spv/llm-retry-always.js",
     "./package.json": "./package.json"
   },
   "files": [

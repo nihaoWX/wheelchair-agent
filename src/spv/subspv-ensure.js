@@ -17,7 +17,7 @@ import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { overlayPort, readHostRecord, subspvLifecycle } from '../cli/subspv.js'
+import { overlayPort, readHostRecord, subspvLifecycle } from '../shared/subspv/lifecycle.js'
 import { listDeployments } from '../shared/deployments.js'
 import { subspvHostState, subspvPaths, subspvSessionIdOf } from './subspv-host.js'
 
