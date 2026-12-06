@@ -697,7 +697,7 @@ async function startHolder(box, port, overlay) {
       'const port = Number(process.argv[2])',
       "const server = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('ok') })",
       "server.listen(port, '127.0.0.1')",
-      'setTimeout(() => process.exit(0), 120000)',
+      'setTimeout(() => process.exit(0), 120000) // intentional delay: holder lifetime',
       '',
     ].join('\n'),
   )
@@ -844,7 +844,7 @@ async function testStartLeavesAHeldStalePort() {
     await mkdir(dirname(paths.overlay), { recursive: true })
     await writeFile(paths.overlay, '- id: webserver\n  config:\n    port: 3131\n')
     holder = await startHolder(box, 3131, paths.overlay)
-    bystander = spawnTracked(process.execPath, ['-e', 'setTimeout(()=>{},120000)'], { stdio: 'ignore' }, 'subspv stale record bystander')
+    bystander = spawnTracked(process.execPath, ['-e', 'setTimeout(()=>{},120000) // intentional delay: bystander lifetime'], { stdio: 'ignore' }, 'subspv stale record bystander')
     await new Promise((done, fail) => {
       bystander.once('spawn', done)
       bystander.once('error', fail)

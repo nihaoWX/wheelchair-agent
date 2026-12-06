@@ -53,6 +53,7 @@ import { appendReview, readItem, resolveInboxIntervalSeconds, startInboxWatcher,
 import { reclaimAtMount } from '../src/superagent/watch.js'
 import { runCore } from '../src/shared/queue.js'
 import { reclaimWork } from '../src/shared/work.js'
+import { waitFor as waitUntil } from './lib/wait.mjs'
 
 const CLI = fileURLToPath(new URL('../bin/wheelchair-agent.mjs', import.meta.url))
 const SANDBOXES = []
@@ -66,14 +67,8 @@ const DEFAULT_SETTINGS = Object.freeze({ home: join(ISOLATED_STATE, 'defaults'),
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-async function waitFor(predicate, label, timeoutMs = 6000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (await predicate()) return
-    await sleep(5)
-  }
-  throw new Error(`timed out after ${timeoutMs}ms waiting for ${label}`)
-}
+const waitFor = (predicate, label, timeoutMs = 6000) =>
+  waitUntil(predicate, { timeoutMs, intervalMs: 5, label })
 
 function restoreEnv(saved) {
   for (const key of Object.keys(process.env)) {
@@ -1660,17 +1655,18 @@ async function testPollerDynamicInterval() {
       unref: true,
     })
     try {
-      // 0 = 暂停：第一轮都不会跑 gh。
-      await sleep(300)
+      // 0 = 暂停：第一轮都不会跑 gh。 This bounded observation is intentional: the absence of a
+      // call can only be shown by letting the scheduler run once.
+      await sleep(300) // intentional delay
       assert.equal((await readFile(box.ghLog, 'utf8')).trim(), '', 'a paused poller runs no gh call')
 
       settable.seconds = 0.02
       await waitFor(async () => (await readItem(box.inbox, 'acme-demo-1'))?.title === 'first', 'the resumed poll', 5000)
 
       settable.seconds = 0
-      await sleep(1300) // let the in-flight poll finish and the paused re-check happen
+      await sleep(1300) // intentional delay: let the in-flight poll finish and the paused re-check happen
       const pausedCalls = (await readFile(box.ghLog, 'utf8')).split('\n').filter(Boolean).length
-      await sleep(700)
+      await sleep(700) // intentional delay: observe that the paused poller makes no further call
       const laterCalls = (await readFile(box.ghLog, 'utf8')).split('\n').filter(Boolean).length
       assert.equal(laterCalls, pausedCalls, 'a paused poller stops polling without a restart')
     } finally {

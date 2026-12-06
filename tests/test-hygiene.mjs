@@ -17,10 +17,12 @@
  *      survived, with the pid, command line, cwd and `WCA_TEST_FILE` that names the leaking test;
  *   4. refuses bare `spawn()` / `execFile()` imports or calls under `tests/` (the tracked wrappers in
  *      `tests/lib/hygiene.mjs` are the only place allowed to call them directly);
- *   5. checks that every `tests/test-*.mjs` / `*.sh` file is listed in `run-suite.mjs` COMMANDS.
+ *   5. checks that every `tests/test-*.mjs` / `*.sh` file is listed in `run-suite.mjs` COMMANDS;
+ *   6. checks that a fixed wait over 500 ms in `tests/` is marked `// intentional delay` or replaced
+ *      with `waitFor` (the same rule as `tests/test-guards.mjs` G6, repeated here for `npm test`).
  *
- * Run with `node tests/test-hygiene.mjs`; exit 1 when the reaper, either scan or either inventory
- * check fails. On platforms without `/proc` the process scan is reported as skipped, never as passed.
+ * Run with `node tests/test-hygiene.mjs`; exit 1 when the reaper, either scan or any inventory check
+ * fails. On platforms without `/proc` the process scan is reported as skipped, never as passed.
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -195,6 +197,44 @@ function testTrackedSpawnOnly() {
   )
 }
 
+/** Fixed waits over 500 ms need a marker; otherwise the wait is load-sensitive by construction. */
+function testFixedWaitInventory() {
+  const MAX_MS = 500
+  const offenders = []
+  const walk = dir => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(full)
+        continue
+      }
+      if (!entry.name.endsWith('.mjs')) continue
+      const relative = full.slice(TESTS_DIR.length)
+      const lines = readFileSync(full, 'utf8').split('\n')
+      for (let index = 0; index < lines.length; index += 1) {
+        const line = lines[index]
+        const trimmed = line.trimStart()
+        if (trimmed.startsWith('*') || trimmed.startsWith('//')) continue
+        if (line.includes('// intentional delay')) continue
+        const sleepMatch = /\bsleep\(\s*(\d[\d_]*)\s*\)/.exec(line)
+        const timerMatch = /\bsetTimeout\([^,]+,\s*(\d[\d_]*)\s*\)/.exec(line)
+        const ms = sleepMatch === null
+          ? timerMatch === null ? null : Number(timerMatch[1].replaceAll('_', ''))
+          : Number(sleepMatch[1].replaceAll('_', ''))
+        if (ms !== null && ms > MAX_MS) {
+          offenders.push(`${relative}:${index + 1}: fixed wait of ${ms}ms`)
+        }
+      }
+    }
+  }
+  walk(TESTS_DIR)
+  check(
+    'tests never wait a fixed time over 500ms without an intentional-delay marker',
+    offenders.length === 0,
+    offenders.join(' | '),
+  )
+}
+
 function testSuiteCoverage() {
   const files = readdirSync(TESTS_DIR)
     .filter(name => /^test-.+\.(?:mjs|sh)$/.test(name))
@@ -261,6 +301,7 @@ testReaper()
 testReapVerdict()
 testTempDirs()
 testTrackedSpawnOnly()
+testFixedWaitInventory()
 testSuiteCoverage()
 await testProcessScan()
 

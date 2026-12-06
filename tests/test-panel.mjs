@@ -351,7 +351,7 @@ async function testRunningPanel(box) {
     const { child } = started
     await new Promise(resolve => {
       if (child.exitCode !== null) return resolve()
-      const timer = setTimeout(resolve, 15_000)
+      const timer = setTimeout(resolve, 15_000) // intentional delay: upper bound for the child exit event
       child.once('exit', () => { clearTimeout(timer); resolve() })
     })
     const closed = await waitFor(

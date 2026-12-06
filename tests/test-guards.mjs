@@ -23,6 +23,11 @@
  * Everything is read-only. Mutations that must turn a guard red are listed in the PR description;
  * this file only checks the committed tree.
  *
+ * G6 fixed waits: a `sleep(...)` / awaited `setTimeout(...)` longer than 500 ms in `tests/*.mjs` must be a
+ *    deliberate simulation, marked with a trailing `// intentional delay`; anything longer that waits for
+ *    an event must use `waitFor` from `tests/lib/wait.mjs`, because a fixed sleep is both too short under
+ *    load and wasted time when the condition is already true.
+ *
  * Usage: node tests/test-guards.mjs
  * Exit status: 0 when every guard passes, 1 otherwise.
  */
@@ -435,6 +440,51 @@ check('G5 PROGRESS, ARCHITECTURE and the decisions books stay inside their byte 
   const errors = docBudgetErrors()
   if (errors.length > 0) throw new Error(`\n${errors.join('\n')}`)
 })
+
+/* ------------------------------------------------------------------ G6 */
+
+const FIXED_WAIT_MAX_MS = 500
+
+/**
+ * Numeric argument of a fixed wait, or null. Handles the shapes tests actually use: `sleep(2000)`,
+ * `setTimeout(resolve, 2000)` and `new Promise(resolve => setTimeout(resolve, 2000))`.
+ * A delay variable is not statically known and is therefore not flagged.
+ */
+function fixedWaitMs(line) {
+  const sleepMatch = /\bsleep\(\s*(\d[\d_]*)\s*\)/.exec(line)
+  if (sleepMatch !== null) return Number(sleepMatch[1].replaceAll('_', ''))
+  const timerMatch = /\bsetTimeout\([^,]+,\s*(\d[\d_]*)\s*\)/.exec(line)
+  if (timerMatch !== null) return Number(timerMatch[1].replaceAll('_', ''))
+  return null
+}
+
+function g6NoUnmarkedFixedWaits() {
+  const files = readdirSync('tests', { withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name.endsWith('.mjs'))
+    .map(entry => posix.join('tests', entry.name))
+    .sort()
+  const offenders = []
+  for (const file of files) {
+    const lines = readFileSync(file, 'utf8').split('\n')
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i]
+      const trimmed = line.trimStart()
+      if (trimmed.startsWith('*') || trimmed.startsWith('//')) continue
+      const ms = fixedWaitMs(line)
+      if (ms === null || ms <= FIXED_WAIT_MAX_MS) continue
+      if (line.includes('// intentional delay')) continue
+      offenders.push(
+        `${file}:${i + 1}: fixed wait of ${ms}ms; use waitFor() from tests/lib/wait.mjs ` +
+          'or mark it // intentional delay',
+      )
+    }
+  }
+  if (offenders.length > 0) {
+    throw new Error(`unmarked fixed waits over ${FIXED_WAIT_MAX_MS}ms:\n  ${offenders.join('\n  ')}`)
+  }
+}
+
+check('G6 fixed waits over 500ms are condition waits or marked intentional', g6NoUnmarkedFixedWaits)
 
 console.log(`\n${pass} passed, ${fail} failed`)
 process.exit(fail === 0 ? 0 : 1)
