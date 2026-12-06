@@ -36,10 +36,12 @@ const KNOWN_FAILURES = [
 ].sort()
 const HOME = mkdtempSync(join(tmpdir(), 'wheelchair-agent-doctor-cli-'))
 for (const name of ['wca', 'wca-spv-tui', 'wca-subspv']) mkdirSync(join(HOME, 'profiles', name), { recursive: true })
+const OUTSIDE = join(HOME, 'outside')
+mkdirSync(OUTSIDE, { recursive: true })
 
-function doctor(args) {
+function doctor(args, cwd = ROOT) {
   return spawnSync(process.execPath, [join(ROOT, 'bin', 'wheelchair-agent.mjs'), 'doctor', ...args], {
-    cwd: ROOT,
+    cwd,
     encoding: 'utf8',
     env: {
       ...process.env,
@@ -51,6 +53,22 @@ function doctor(args) {
 }
 
 try {
+  const noCheckout = doctor([], OUTSIDE)
+  assert.equal(noCheckout.status, 2, 'outside every checkout doctor is a usage error')
+  assert.match(
+    noCheckout.stderr,
+    /no INSTRUCTIONS\.md in .* \(or its parents\): run doctor from the tool's checkout, or pass --basis-root <path>/,
+  )
+  assert.equal(noCheckout.stdout, '', 'no stale-bases report is printed without a basis root')
+
+  const listOutside = doctor(['--list'], OUTSIDE)
+  assert.equal(listOutside.status, 0, '--list needs no basis files')
+  assert.match(listOutside.stdout, /spv\.tool-set/)
+
+  const helpOutside = doctor(['-h'], OUTSIDE)
+  assert.equal(helpOutside.status, 0, '-h needs no basis files')
+  assert.match(helpOutside.stdout, /doctor — verify that INSTRUCTIONS still tells the truth/)
+
   const list = doctor(['--list'])
   assert.equal(list.status, 0, list.stderr)
   assert.match(list.stdout, /spv\.tool-set/, '--list names every check')
@@ -69,11 +87,25 @@ try {
   assert.match(human.stdout, /^FAIL profiles\.wca-spv-web /m, 'one line per check: status, id, finding, anchor')
   assert.match(human.stdout, /← INSTRUCTIONS\/hook\.md:9/, 'the anchor is part of the line')
   assert.match(human.stdout, /in INSTRUCTIONS but not checked:/, 'the uncovered summary is not optional')
+  assert.match(human.stdout, /\b43 checks:/, 'the default report covers every check')
+
+  const fromBasis = doctor(['--basis-root', ROOT], OUTSIDE)
+  assert.equal(fromBasis.status, human.status, '--basis-root reproduces the checkout run')
+  assert.equal(fromBasis.stdout, human.stdout, '--basis-root reads the same basis files from outside')
+
+  const empty = join(HOME, 'empty-basis')
+  mkdirSync(empty, { recursive: true })
+  const emptyBasis = doctor(['--basis-root', empty], OUTSIDE)
+  assert.equal(emptyBasis.status, 2, 'a --basis-root without INSTRUCTIONS.md is a usage error')
+  assert.match(emptyBasis.stderr, /no INSTRUCTIONS\.md in .*--basis-root must name the checkout/)
 
   const explain = doctor(['--explain', 'spv.tool-set'])
   assert.equal(explain.status, SPV_RENAMED ? 0 : 1)
   assert.match(explain.stdout, /basis: INSTRUCTIONS\/4_agent\.md:32/)
   assert.match(explain.stdout, new RegExp(`current: ${SPV_RENAMED ? 'PASS' : 'FAIL'} `))
+  const explainOutside = doctor(['--explain', 'spv.tool-set', '--basis-root', ROOT], OUTSIDE)
+  assert.equal(explainOutside.status, explain.status, '--explain accepts --basis-root')
+  assert.equal(explainOutside.stdout, explain.stdout)
   const help = doctor(['-h'])
   assert.equal(help.status, 0)
   assert.match(help.stdout, /doctor — verify that INSTRUCTIONS still tells the truth/)
@@ -88,6 +120,10 @@ try {
   const project = doctor(['--project', 'tools/demo'])
   assert.equal(project.status, 0, project.stdout + project.stderr)
   assert.match(project.stdout, /PASS project\.mode tools\/demo is a clone/)
+
+  const projectOutside = doctor(['--project', 'tools/demo', '--basis-root', ROOT], OUTSIDE)
+  assert.equal(projectOutside.status, 0, projectOutside.stdout + projectOutside.stderr)
+  assert.match(projectOutside.stdout, /PASS project\.mode tools\/demo is a clone/)
 
   const badProject = doctor(['--project', 'somewhere/else'])
   assert.equal(badProject.status, 1, 'a project outside tools/ and research/ fails the project check')
