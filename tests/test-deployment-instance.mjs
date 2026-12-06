@@ -16,6 +16,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 
 import { execFileTracked, mkdtempTracked, spawnTracked } from './lib/hygiene.mjs'
+import { existsSync } from 'node:fs'
 import { chmod, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -44,6 +45,10 @@ import { resolveRoots } from '../src/spv/paths.js'
 
 const CLI = fileURLToPath(new URL('../bin/wheelchair-agent.mjs', import.meta.url))
 const PYTHON = spawnSync('sh', ['-c', 'command -v python3'], { encoding: 'utf8' }).stdout.trim()
+// The registry schema is validated by the Rust core, so the restricted PATH below still needs it.
+const CORE_FALLBACK = fileURLToPath(new URL('../build/artifacts/wheelchair-agent-core-linux-x64', import.meta.url))
+const CORE = spawnSync('sh', ['-c', 'command -v wheelchair-agent-core'], { encoding: 'utf8' }).stdout.trim() ||
+  (existsSync(CORE_FALLBACK) ? CORE_FALLBACK : '')
 const SANDBOXES = []
 const RACE_PREFIX = /^wheelchair-agent-race-/
 const STARTED_AT = Date.now()
@@ -118,9 +123,9 @@ async function sandbox() {
 function envFor(box, extra = {}) {
   const env = { ...process.env }
   for (const key of [
-    'SPV_QUEUE_DIR', 'SPV_SUPERAGENT_URL', 'SPV_SUPERAGENT_PORT', 'DSH_SUPERAGENT_PORT',
-    'SPV_SERVICE_PORT', 'DSH_SUPERAGENT_PROFILE', 'SPV_INSTALL_REPO', 'SPV_INBOX_DIR',
-    'SPV_PREPARE_LOG', 'SPV_PROJECTS_ROOT',
+    'SPV_QUEUE_DIR', 'WHEELCHAIR_SPV_DEPLOYMENT', 'SPV_SUPERAGENT_URL', 'SPV_SUPERAGENT_PORT',
+    'DSH_SUPERAGENT_PORT', 'SPV_SERVICE_PORT', 'DSH_SUPERAGENT_PROFILE', 'SPV_INSTALL_REPO',
+    'SPV_INBOX_DIR', 'SPV_PREPARE_LOG', 'SPV_PROJECTS_ROOT',
   ]) {
     delete env[key]
   }
@@ -698,6 +703,8 @@ async function testServiceTargetsOwnDeployment() {
 
 async function testSpvHasNoDeploymentSelectorAndAggregatesEveryQueue() {
   const box = await sandbox()
+  const checkout = join(box.home, 'bioagentforge', 'tools', 'alpha')
+  await mkdir(checkout, { recursive: true })
   assert.equal(cli(box, ['deployment', 'add', 'tools/alpha', '--repo', 'test/alpha']).status, 0)
   assert.equal(cli(box, ['deployment', 'add', 'tools/beta', '--repo', 'test/beta']).status, 0)
 
@@ -717,11 +724,14 @@ async function testSpvHasNoDeploymentSelectorAndAggregatesEveryQueue() {
   await mkdir(bin, { recursive: true })
   await symlink(PYTHON, join(bin, 'python3'))
   await symlink('/bin/sh', join(bin, 'sh'))
+  assert.notEqual(CORE, '', 'deployment identity needs wheelchair-agent-core (or build/artifacts) on PATH')
+  await symlink(CORE, join(bin, 'wheelchair-agent-core'))
   const launcher = join(box.base, 'fake-launcher.sh')
   const recorded = join(box.base, 'launcher-env.txt')
   await writeFile(
     launcher,
     '#!/bin/sh\n{\n  printf "SPV_QUEUE_DIR=%s\\n" "${SPV_QUEUE_DIR-}"\n' +
+      '  printf "WHEELCHAIR_SPV_DEPLOYMENT=%s\\n" "${WHEELCHAIR_SPV_DEPLOYMENT-}"\n' +
       '  printf "DSH_SUPERAGENT_STATE_DIR=%s\\n" "${DSH_SUPERAGENT_STATE_DIR-}"\n' +
       '  printf "ARGV=%s\\n" "$*"\n} > "$FAKE_LAUNCHER_ENV"\nexit 0\n',
   )
@@ -732,13 +742,14 @@ async function testSpvHasNoDeploymentSelectorAndAggregatesEveryQueue() {
     SPV_QUEUE_DIR: join(box.state, 'alpha', 'spv'),
     DSH_SUPERAGENT_STATE_DIR: join(box.state, 'alpha'),
     PATH: bin,
-  })
+  }, { cwd: checkout })
   assert.equal(run.status, 0, `${run.stdout}${run.stderr}`)
   const notes = run.stdout.split('\n').filter(line => line.startsWith('note: backends start on demand:'))
   assert.equal(notes.length, 1, `spv prints exactly one on-demand note: ${run.stdout}`)
   assert.match(notes[0], /the deployment a task targets is started when the task is dispatched/)
   const seen = await readFile(recorded, 'utf8')
   assert.match(seen, /^SPV_QUEUE_DIR=$/m, `spv must not export a queue identity:\n${seen}`)
+  assert.match(seen, /^WHEELCHAIR_SPV_DEPLOYMENT=tools\/alpha$/m, `spv must export the checkout identity:\n${seen}`)
   assert.match(seen, /^DSH_SUPERAGENT_STATE_DIR=$/m, `spv must not export a deployment state dir:\n${seen}`)
 
   // With no override the same registry must aggregate every deployment into the injector/status roots.
@@ -758,7 +769,7 @@ async function testSpvHasNoDeploymentSelectorAndAggregatesEveryQueue() {
     if (saved.state === undefined) delete process.env.DSH_SUPERAGENT_STATE_DIR; else process.env.DSH_SUPERAGENT_STATE_DIR = saved.state
     if (saved.queue === undefined) delete process.env.SPV_QUEUE_DIR; else process.env.SPV_QUEUE_DIR = saved.queue
   }
-  pass('spv takes no deployment selector, exports no queue/state identity, and aggregation still sees both queues')
+  pass('spv takes no deployment selector, exports the checkout identity and no queue/state override, and aggregation sees both queues')
 }
 
 async function testStaleSingleDeploymentTextIsGone() {

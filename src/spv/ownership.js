@@ -50,14 +50,18 @@ export function projectForRepo(repo, { projectsRoot, deployments } = {}) {
 }
 
 /**
- * The registered deployment whose canonical checkout is `cwd` or one of its ancestors, or null.
+ * The registered deployment whose checkout is `cwd` or one of its ancestors, or null.
  *
  * `wheelchair-agent spv` exports `WHEELCHAIR_SPV_DEPLOYMENT=<project>` from the checkout it was started
- * in, because the session deletes `SPV_QUEUE_DIR` and would otherwise have no identity. The same path
- * inference is the last fallback of `ownDeployment()`: a process run from a project checkout knows which
- * deployment it is even when the launcher did not set a queue. The longest checkout wins, so a registered
- * project nested under another one does not shadow the deeper identity; a path claimed by two entries is
- * ambiguous and returns null.
+ * in, because the session deletes `SPV_QUEUE_DIR` and would otherwise have no identity. The same inference
+ * is the last fallback of `ownDeployment()`: a process run from a project checkout knows which deployment
+ * it is even when the launcher did not set a queue.
+ *
+ * Path matching uses the canonical checkout (`<projectsRoot>/<project>`), longest first, so a registered
+ * project nested under another one keeps the deeper identity. A path claimed by two entries is ambiguous
+ * and returns null. When no path matches, the checkout's `origin` is compared with each registered
+ * checkout's origin, exactly like `install.sh --project`; only a unique match identifies the deployment.
+ * A non-GitHub or missing origin, a non-git cwd and an ambiguous origin all return null, never an error.
  *
  * A missing or unreadable registry is not an error here (the caller reports it): identity is optional.
  */
@@ -84,11 +88,39 @@ export function deploymentAtCheckout({ cwd = process.cwd(), env = process.env, r
     if (here !== checkout && !here.startsWith(checkout.endsWith(sep) ? checkout : `${checkout}${sep}`)) continue
     matches.push({ entry, length: checkout.length })
   }
-  if (matches.length === 0) return null
-  matches.sort((a, b) => b.length - a.length)
-  // Two entries aliasing the same checkout cannot be told apart; do not pick one by accident.
-  if (matches.length > 1 && matches[0].length === matches[1].length) return null
-  return matches[0].entry
+  if (matches.length > 0) {
+    matches.sort((a, b) => b.length - a.length)
+    // Two entries aliasing the same checkout cannot be told apart; do not pick one by accident.
+    if (matches.length > 1 && matches[0].length === matches[1].length) return null
+    return matches[0].entry
+  }
+  // No path matched: this may be another clone of a registered project. The origin is the second identity,
+  // because the checkout need not live under `<projectsRoot>/<project>` (install.sh accepts the same).
+  let origin
+  try {
+    origin = execFileSync('git', ['-C', here, 'config', '--get', 'remote.origin.url'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+  } catch {
+    return null
+  }
+  const wanted = githubRemote(origin)
+  if (wanted === null) return null
+  const byOrigin = []
+  for (const entry of deployments) {
+    let remote
+    try {
+      remote = execFileSync('git', ['-C', canonicalProjectPath(entry.project, { env }), 'config', '--get', 'remote.origin.url'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      })
+    } catch {
+      continue
+    }
+    if (githubRemote(remote)?.toLowerCase() === wanted.toLowerCase()) byOrigin.push(entry)
+  }
+  return byOrigin.length === 1 ? byOrigin[0] : null
 }
 
 /**
@@ -96,10 +128,11 @@ export function deploymentAtCheckout({ cwd = process.cwd(), env = process.env, r
  *
  * Lookup order: an explicit `queue`, then `$WHEELCHAIR_SPV_DEPLOYMENT` (the project identity
  * `wheelchair-agent spv` exports), then `$SPV_QUEUE_DIR` (the queue `service start` sets from the project
- * checkout), then the cwd (inside a registered checkout). A set-but-unregistered queue keeps the old
- * `no registered deployment reads <dir>` message. `{entry: null, reason}` is not a fallback: the watcher
- * polls nothing and logs the reason, `queue_wca_status` reports it as a problem, and
- * `/restart-wheelchair-agent` refuses to guess.
+ * checkout), then the cwd (inside a registered checkout, or a clone of one). An explicit queue or project
+ * is terminal: a set-but-unregistered value keeps the old `no registered deployment reads <dir>` message
+ * (plus the `deployment list` remedy) or names `deployment add`, instead of silently falling through to a
+ * different deployment. `{entry: null, reason}` is not a fallback: the watcher polls nothing and logs the
+ * reason, `queue_wca_status` reports it as a problem, and `/restart-wheelchair-agent` refuses to guess.
  */
 export function ownDeployment({ env = process.env, queue } = {}) {
   let registry
@@ -116,13 +149,24 @@ export function ownDeployment({ env = process.env, queue } = {}) {
       entry,
       registry,
       queue: explicit,
-      reason: entry === null ? `no registered deployment reads ${explicit}` : undefined,
+      reason:
+        entry === null
+          ? `no registered deployment reads ${explicit}; run "wheelchair-agent deployment list" to see the registered queues`
+          : undefined,
     }
   }
   const project = String(env.WHEELCHAIR_SPV_DEPLOYMENT ?? '').trim()
   if (project !== '') {
     const entry = registry.deployments.find(item => item.project === project) ?? null
-    if (entry !== null) return { entry, registry, queue: entry.queueDir }
+    return {
+      entry,
+      registry,
+      queue: entry === null ? null : entry.queueDir,
+      reason:
+        entry === null
+          ? `no registered deployment serves ${project}; run "wheelchair-agent deployment add ${project}" to register it`
+          : undefined,
+    }
   }
   const fromEnv = String(env.SPV_QUEUE_DIR ?? '').trim()
   if (fromEnv !== '') {
@@ -131,7 +175,10 @@ export function ownDeployment({ env = process.env, queue } = {}) {
       entry,
       registry,
       queue: fromEnv,
-      reason: entry === null ? `no registered deployment reads ${fromEnv}` : undefined,
+      reason:
+        entry === null
+          ? `no registered deployment reads ${fromEnv}; run "wheelchair-agent deployment list" to see the registered queues`
+          : undefined,
     }
   }
   const atCheckout = deploymentAtCheckout({ env, registry })

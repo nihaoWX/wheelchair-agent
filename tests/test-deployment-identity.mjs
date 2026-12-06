@@ -6,6 +6,7 @@
  * runs in. Every case uses temp directories; no real registry, checkout or queue is touched.
  */
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -93,6 +94,13 @@ function prepare(box) {
   registry(box, [entry('tools/alpha', box.state)])
 }
 
+/** A checkout with a GitHub origin, without a commit: `git remote get-url` only needs the config. */
+function gitCheckout(dir, origin) {
+  mkdirSync(dir, { recursive: true })
+  execFileSync('git', ['init', '-q', dir])
+  execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', origin])
+}
+
 function testDeploymentVariable() {
   const box = makeBox()
   const savedCwd = process.cwd()
@@ -152,6 +160,95 @@ function testCheckoutCwd() {
   }
 }
 
+function testCheckoutOrigin() {
+  const box = makeBox()
+  const savedCwd = process.cwd()
+  const restore = withEnv(box)
+  try {
+    prepare(box)
+    const origin = 'https://github.com/acme/alpha.git'
+    gitCheckout(box.checkout, origin)
+    gitCheckout(box.outside, origin)
+    process.chdir(box.outside)
+    const own = ownDeployment()
+    assert.equal(own.entry?.project, 'tools/alpha')
+    assert.equal(own.queue, box.queue)
+    assert.equal(own.reason, undefined)
+    ok('a same-origin checkout outside the projects root identifies the deployment')
+  } finally {
+    process.chdir(savedCwd)
+    restore()
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
+function testAmbiguousOrigin() {
+  const box = makeBox()
+  const savedCwd = process.cwd()
+  const restore = withEnv(box)
+  try {
+    prepare(box)
+    const origin = 'https://github.com/acme/alpha.git'
+    gitCheckout(box.checkout, origin)
+    gitCheckout(box.outside, origin)
+    gitCheckout(join(box.projects, 'tools', 'beta'), origin)
+    registry(box, [entry('tools/alpha', box.state), entry('tools/beta', join(box.base, 'state-beta'))])
+    process.chdir(box.outside)
+    const own = ownDeployment()
+    assert.equal(own.entry, null, 'two deployments with the same origin cannot be told apart')
+    assert.match(own.reason, /no SPV_QUEUE_DIR/)
+    ok('two deployments sharing an origin do not guess which one owns the checkout')
+  } finally {
+    process.chdir(savedCwd)
+    restore()
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
+function testExplicitUnregistered() {
+  const box = makeBox()
+  const savedCwd = process.cwd()
+  const restore = withEnv(box, { WHEELCHAIR_SPV_DEPLOYMENT: 'tools/typo', SPV_QUEUE_DIR: box.queue })
+  try {
+    prepare(box)
+    const beta = join(box.projects, 'tools', 'beta')
+    mkdirSync(beta, { recursive: true })
+    registry(box, [entry('tools/alpha', box.state), entry('tools/beta', join(box.base, 'state-beta'))])
+    process.chdir(beta)
+    const own = ownDeployment()
+    assert.equal(own.entry, null, 'an explicit unregistered project must not fall through to the queue or cwd')
+    assert.equal(own.queue, null)
+    assert.match(own.reason, /no registered deployment serves tools\/typo/)
+    assert.match(own.reason, /deployment add tools\/typo/)
+    ok('an explicit unregistered project is terminal instead of silently picking another deployment')
+  } finally {
+    process.chdir(savedCwd)
+    restore()
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
+function testUnknownQueueRemedy() {
+  const box = makeBox()
+  const savedCwd = process.cwd()
+  const stale = join(box.base, 'nowhere', 'spv')
+  const restore = withEnv(box, { SPV_QUEUE_DIR: stale })
+  try {
+    prepare(box)
+    process.chdir(box.outside)
+    for (const own of [ownDeployment(), ownDeployment({ queue: stale })]) {
+      assert.equal(own.entry, null)
+      assert.ok(own.reason.includes(`no registered deployment reads ${stale}`))
+      assert.match(own.reason, /deployment list/)
+    }
+    ok('an unknown queue keeps its reason and names deployment list as the remedy')
+  } finally {
+    process.chdir(savedCwd)
+    restore()
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
 function testUnidentified() {
   const box = makeBox()
   const savedCwd = process.cwd()
@@ -197,6 +294,10 @@ async function main() {
   testDeploymentVariable()
   testQueueVariable()
   testCheckoutCwd()
+  testCheckoutOrigin()
+  testAmbiguousOrigin()
+  testExplicitUnregistered()
+  testUnknownQueueRemedy()
   testUnidentified()
   await testStatusHasNoProblem()
   console.log(`ok (${PASS.length} passed)`)
