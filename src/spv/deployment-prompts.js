@@ -29,6 +29,7 @@ import { dirname, join } from 'node:path'
 
 import { listDeployments } from '../shared/deployments.js'
 import { dataPaths } from '../shared/home.js'
+import { panelJson, panelUrl } from './panel-json.js'
 
 /** dsh-superagent 的两个角色；顺序稳定，输出按此顺序。 */
 export const PROMPT_ROLES = Object.freeze(['orchestrator', 'worker'])
@@ -121,50 +122,6 @@ export function planAppend({ append, fileText, recorded, force = false } = {}) {
     return { action: 'write', state: 'stale' }
   }
   return { action: force ? 'write' : 'skip', state: 'hand-edited' }
-}
-
-function panelUrl(port) {
-  return `http://127.0.0.1:${port}`
-}
-
-/** 一次面板 JSON 请求；非 2xx 抛错并带 `status`，供 409 重试。 */
-async function panelJson(port, path, { method = 'GET', body, fetch: fetchImpl = globalThis.fetch, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
-  if (typeof fetchImpl !== 'function') throw new Error('cannot talk to the deployment: no fetch implementation')
-  const url = `${panelUrl(port)}${path}`
-  const headers = { accept: 'application/json', 'x-orchestrator-request': '1', Host: `127.0.0.1:${port}` }
-  if (body !== undefined) headers['content-type'] = 'application/json'
-  let response
-  try {
-    response = await fetchImpl(url, {
-      method,
-      headers,
-      cache: 'no-store',
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(timeoutMs),
-    })
-  } catch (error) {
-    throw new Error(`cannot reach the deployment at ${url} (${messageOf(error)})`)
-  }
-  let text
-  try {
-    text = await response.text()
-  } catch (error) {
-    throw new Error(`cannot read the reply from the deployment at ${url} (${messageOf(error)})`)
-  }
-  const status = Number(response.status)
-  let value
-  try {
-    value = text.trim() === '' ? null : JSON.parse(text)
-  } catch {
-    throw new Error(`the deployment at ${url} returned non-JSON for ${method} ${path} (HTTP ${status}): ${text.slice(0, 200)}`)
-  }
-  if (!Number.isInteger(status) || status < 200 || status >= 300) {
-    const detail = typeof value?.error === 'string' ? value.error : text.slice(0, 200)
-    const error = new Error(`the deployment at ${url} answered ${method} ${path} with HTTP ${status}${detail === '' ? '' : `: ${detail}`}`)
-    error.status = status
-    throw error
-  }
-  return value
 }
 
 /** 读一个部署的提示词设置：`{revision, config}`；没有 prompts 路由时给出升级提示。 */
