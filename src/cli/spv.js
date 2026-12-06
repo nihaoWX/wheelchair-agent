@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { UsageError, load, LAUNCHER, DSH_HOME, PRESET_DIR, STATE_DIR } from './io.js'
+import { UsageError, load, LAUNCHER, DATA_ROOT, DSH_HOME, PRESET_DIR, STATE_DIR } from './io.js'
 import { SPV_USAGE } from './usage.js'
 
 /*
@@ -17,6 +17,25 @@ import { SPV_USAGE } from './usage.js'
  * Because the session carries no queue/state override, a stale `SPV_QUEUE_DIR` inherited from the launching
  * shell is removed too; otherwise the injector and `spv_status` would silently watch one queue.
  */
+/**
+ * Start the SPV-parent service watchdog. Tests drive the module directly and set the usual test
+ * markers, so they never spawn a timer next to a fake clock; `SPV_SERVICE_WATCH=0` is the operator's
+ * kill switch.
+ */
+async function startServiceWatch() {
+  if (process.env.SPV_SERVICE_WATCH === '0') return null
+  if (String(process.env.WCA_TEST_RUN_ID ?? '') !== '' || String(process.env.NODE_TEST_CONTEXT ?? '') !== '') return null
+  const { startServiceWatch: start } = await load('src', 'spv', 'liveness', 'service-watch.js')
+  const { listDeployments } = await load('src', 'shared', 'deployments.js')
+  const registry = listDeployments()
+  const roots = (registry.deployments ?? []).map(entry => ({ project: entry.project, entry }))
+  return start({
+    roots,
+    dataRoot: DATA_ROOT,
+    log: message => process.stderr.write(`wheelchair-agent: ${message}\n`),
+  })
+}
+
 async function commandSpv(argv, { probe } = {}) {
   if (argv.includes('-h') || argv.includes('--help')) {
     process.stdout.write(`${SPV_USAGE}\n`)
@@ -123,15 +142,28 @@ async function commandSpv(argv, { probe } = {}) {
   const env = { ...spvEnv }
   delete env.SPV_QUEUE_DIR
   delete env.DSH_SUPERAGENT_STATE_DIR
-  process.exitCode = await runSpvSession({
-    launcher,
-    launcherArgv: rest,
-    stateDir: STATE_DIR,
-    sessionDir: session?.dir,
-    presetPatch: join(PRESET_DIR, 'preset-default.patch.yml'),
-    cwd: process.cwd(),
-    env,
-  })
+  // The in-deployment watcher cannot report its own host dying, so the SPV parent probes every
+  // deployment while the session is up. A broken registry must not keep the operator out of the
+  // session: log and continue without the watchdog.
+  let watchdog = null
+  try {
+    watchdog = await startServiceWatch()
+  } catch (error) {
+    process.stderr.write(`note: service watchdog not started: ${error?.message ?? error}\n`)
+  }
+  try {
+    process.exitCode = await runSpvSession({
+      launcher,
+      launcherArgv: rest,
+      stateDir: STATE_DIR,
+      sessionDir: session?.dir,
+      presetPatch: join(PRESET_DIR, 'preset-default.patch.yml'),
+      cwd: process.cwd(),
+      env,
+    })
+  } finally {
+    watchdog?.stop()
+  }
 }
 
 export { commandSpv }

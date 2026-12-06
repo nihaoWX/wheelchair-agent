@@ -33,6 +33,9 @@ const ROOT = INSTALLED ? SELF_DIR : join(SELF_DIR, '..')
 const cli = await import(pathToFileURL(join(ROOT, 'src', 'cli', 'index.js')).href)
 // `doctor` is loaded on its own so the CLI facade (src/cli/index.js) keeps its reviewed export budget.
 const doctor = await import(pathToFileURL(join(ROOT, 'src', 'cli', 'doctor.js')).href)
+// `preflight` and `retry` are loaded the same way, for the same budget reason.
+const preflight = await import(pathToFileURL(join(ROOT, 'src', 'cli', 'preflight.js')).href)
+const retry = await import(pathToFileURL(join(ROOT, 'src', 'cli', 'retry.js')).href)
 
 cli.configureCli(SELF_FILE)
 
@@ -107,6 +110,12 @@ try {
       break
     case 'check':
       await cli.commandCheck()
+      break
+    case 'preflight':
+      process.exitCode = await preflight.commandPreflight(rest)
+      break
+    case 'retry':
+      process.exitCode = await retry.commandRetry(rest)
       break
     case 'doctor':
       await doctor.commandDoctor(rest)

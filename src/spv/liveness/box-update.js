@@ -1,0 +1,122 @@
+/**
+ * Append one line to an existing mailbox entry's body.
+ *
+ * The mailbox itself lives in Rust (`crates/wca-core/src/mailbox.rs`) and its operation set has no
+ * "update" verb — `add`/`resolve`/`reopen`/`remind` cannot rewrite `detail`. The retry ladder needs
+ * exactly that: every attempt and every 24h reminder is appended to the *same* ticket+assignment
+ * anomaly, not a new entry per attempt. So this module performs the one write the core cannot:
+ * read-modify-write `box.jsonl` under the same `box.lock` the core uses, with the same stale-reap
+ * and timeout rules, and the same 1 KB clamp/truncation note.
+ *
+ * It is deliberately tiny and only appends; resolve/reopen/search stay in `src/shared/box.js`.
+ */
+import { open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+
+import { resolveBoxRoot } from '../../shared/box.js'
+
+const LOCK_FILE = 'box.lock'
+const BOX_FILE = 'box.jsonl'
+const LOCK_STALE_MS = 30_000
+const LOCK_TIMEOUT_MS = 10_000
+const LOCK_RETRY_MS = 10
+/** Same byte cap the Rust side enforces; the appended line must not silently push it over. */
+export const DETAIL_LIMIT = 1024
+
+/**
+ * Append `line` to entry `id`'s detail. Returns `false` when the entry is gone (the caller may then
+ * re-create it); a lock that cannot be taken within the timeout throws with `code: 'busy'`.
+ */
+export async function appendEntryDetail(root, { id, line, now = new Date().toISOString() } = {}) {
+  const box = typeof root === 'string' && root !== '' ? resolveBoxRoot({ home: root }) : resolveBoxRoot({})
+  const dir = box.dir
+  const file = join(dir, BOX_FILE)
+  const text = String(line ?? '').trim()
+  if (id === undefined || id === null || String(id) === '' || text === '') return false
+  return withBoxLock(dir, async () => {
+    let raw
+    try {
+      raw = await readFile(file, 'utf8')
+    } catch (error) {
+      if (error?.code === 'ENOENT') return false
+      throw error
+    }
+    const lines = raw.split('\n')
+    let found = false
+    const changedAt = now
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      const body = lines[index].trim()
+      if (body === '') continue
+      let entry
+      try {
+        entry = JSON.parse(body)
+      } catch {
+        continue
+      }
+      if (String(entry?.id ?? '') !== String(id)) continue
+      const before = typeof entry.detail === 'string' ? entry.detail : ''
+      entry.detail = clampDetail(before === '' ? text : `${before}\n${text}`)
+      entry.updatedAt = changedAt
+      lines[index] = JSON.stringify(entry)
+      found = true
+      break
+    }
+    if (!found) return false
+    const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
+    await writeFile(temporary, `${lines.filter(item => item.trim() !== '').join('\n')}\n`, { mode: 0o644 })
+    await rename(temporary, file)
+    return true
+  })
+}
+
+/** Same truncation contract as `clamp_detail()` in the Rust core. */
+export function clampDetail(detail) {
+  const value = String(detail ?? '')
+  if (Buffer.byteLength(value, 'utf8') <= DETAIL_LIMIT) return value
+  let end = value.length
+  while (end > 0 && Buffer.byteLength(value.slice(0, end), 'utf8') > DETAIL_LIMIT) end -= 1
+  const dropped = Buffer.byteLength(value.slice(end), 'utf8')
+  return `${value.slice(0, end)}\n…[truncated ${dropped} bytes of ${Buffer.byteLength(value, 'utf8')}]`
+}
+
+async function withBoxLock(dir, work) {
+  const path = join(dir, LOCK_FILE)
+  const started = Date.now()
+  for (;;) {
+    let handle
+    try {
+      handle = await openLock(path)
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error
+      await reapStale(path)
+      if (Date.now() - started >= LOCK_TIMEOUT_MS) {
+        const busy = new Error(`timed out after ${LOCK_TIMEOUT_MS}ms waiting for the wca-box lock ${path}`)
+        busy.code = 'busy'
+        throw busy
+      }
+      await new Promise(resolve => setTimeout(resolve, LOCK_RETRY_MS))
+      continue
+    }
+    try {
+      return await work()
+    } finally {
+      await handle.close().catch(() => {})
+      await unlink(path).catch(() => {})
+    }
+  }
+}
+
+async function openLock(path) {
+  const handle = await open(path, 'wx', 0o644)
+  await handle.write(`${process.pid}\n`)
+  return handle
+}
+
+async function reapStale(path) {
+  try {
+    const info = await stat(path)
+    if (Date.now() - info.mtimeMs >= LOCK_STALE_MS) await unlink(path)
+  } catch {
+    // A lock that vanished between EEXIST and stat is already free.
+  }
+}

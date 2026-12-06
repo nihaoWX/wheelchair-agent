@@ -38,6 +38,8 @@
 | `wheelchair-agent status [--thread <n>]` | 非阻塞看队列 | `import src/spv/outbox.js` |
 | `wheelchair-agent inbox` | 打印收件箱在哪里与面板 URL（独立面板 `127.0.0.1:3080/`）；不起任何页面 | — |
 | `wheelchair-agent inbox watch [--once] [--interval <秒>]` | 轮询 `tools/*` 的 `gh pr list`，把 PR 写进收件箱 | `import src/spv/inbox.js` |
+| `wheelchair-agent preflight [--json] [--model <id>] [--api-base <url>] [--timeout <ms>]` | 对全部 commandcode 槽位各发一次 `max_tokens:1` 请求，判 `ok\|credit\|rate\|network`，退出码 0/1/2/3；派单前也走同一函数，credit/rate 扣住为 held | `import src/cli/preflight.js` → `src/spv/liveness/preflight.js` |
+| `wheelchair-agent retry [--status] [--stop <ticket>] [--stop-all] [--resume-all] [--force <id>]` | 看/停 ticket 梯子（1m/5m/15m 后 15m 无限）、释放 held 任务、停/恢复会话内无限重试 | `import src/cli/retry.js` → `src/spv/liveness/{retry,held}.js` |
 | `wheelchair-agent work <gc\|restored>` | 回收可重建的票目录；`restored <ticket>` 打印重建命令 | `import src/shared/work.js` |
 | `wheelchair-agent restart-all --project <p> \| --all [--dry-run] [--force] [--no-install] [--detach]` | `--project`：只停/起那一份实例并 resume 它的会话，**不装**（`/restart-wheelchair-agent` 的实现）；`--all`：逐份停 → 等会话租约 → 装一次 → 逐份起 → 同终端 `--resume` 拉回会话（`/restart-wheelchair-agent --all`） | `import src/spv/deployment-restart.js` / `src/spv/restart.js` |
 | `wheelchair-agent deployment <list\|add\|remove\|migrate\|setup>` | 项目 → 部署注册表：路由、实例 overlay、端口分配、可选 `repository`（`--repo` 或从项目 checkout 的 GitHub origin 推断）；`--spv <root>` 同时把 worker 绑进那个 spv 项目（省略时只在唯一祖先可推断时自动）；`setup --project <p>` 走该实例的面板 API 把 `source:github` 指到自己的仓库；`add` 拒绝另一个项目名认领同一份 checkout（`realpath` 判等，报现有 slug 与端口；同一项目重复 add 幂等）；`remove` 删最后一条要 `--force`，并同步解绑 spv 项目；`migrate` 认领旧安装 | `import src/spv/deployment.js` / `deployment-setup.js` |

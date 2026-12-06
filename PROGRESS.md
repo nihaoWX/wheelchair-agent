@@ -1,29 +1,3 @@
-# Current State
-
-- **一个入口**：`bin/wheelchair-agent.mjs`（路径解析 + 子命令表）→ `src/cli/` 分册；`src/{shared,spv}` 是纯
-  函数库，Rust 核心独立进程（`build/artifacts/…-linux-x64`），无 JS 兜底。
-- **一仓一部署**：`deployment`/`spv-project` 注册表；派单前必须写对 `policy.sources.spv.allowed` 与
-  `executor.prepare`（`#64`），项目路径唯一归属、判等用 `realpath`（`#66`）。
-- **四份 profile**：`wca`（部署 + 面板）/ `wca-spv-tui` / `wca-spv-web` / `wca-subspv`；
-  四份始终安装，`profiles sync|check` 渲染与校验；`spv.surface` 只选 `spv` 宿主，`spv.webPort` 定
-  web 端口（默认 3081）；数据根按 `--home` 隔离（默认 `~/.wheelchair-agent`）。
-- **面板**是 Rust 进程 `wheelchair-agent-panel`（axum + maud + vendored htmx，SSR，默认 3086，只绑本机，
-  token/cookie + CSRF + gzip）；dsh 侧只剩 103 行 `webui/lib/client.js` 用 iframe 嵌它。
-- **流程**：SPV preset 纯增量（普通 dsh 会话 + 7 个工具）；hooks 三事件 + 一个 `ticket.delivered` 内建效果
-  （归档）；合并由 spv/subspv 审核后手动执行；inbox 轮询部署上的 PR；重启链五步。
-- **4 种 agent**：spv / **subspv**（自建、一项目一个会话、完全权限、只能被 `dispatch_subspv` 唤醒，
-  `question`(1h)/`report` 两级消息，自己审查合并 PR）/ orchestrator（superagent 原生，薄）/ worker。
-  仓库那一层叫 **subspv 项目**（`#99`）；内部键 `workers` 与 `--orchestrator` 别名保留。
-- **记忆**：Hindsight（docker `127.0.0.1:8888`）只挂 spv 与 worker（`optInPaths`）；
-  orchestrator 与面板在外（`docs/setup/hindsight.md`）。
-- **系统提示词**：spv/subspv 经 dsh `systemPrompt.section` 追加，worker/orchestrator 由
-  `deployment prompts` 写进 dsh-superagent 的 `append`（按项目类型选文件）；
-  坏文件启动即报错（`ARCHITECTURE/sys-prompts.md`）。
-- **HARNESS**：`ARCHITECTURE.md` 只留定义与索引，细节在 `ARCHITECTURE/*.md` 与 `decisions/<主题>.md`；
-  `tests/test-guards.mjs` 把模块体量、单一真源、生成物、安装拷贝表、文档体量变成守卫。
-
-# Completed
-
 - `wca-spv-web` 始终安装，doctor 硬校验四份 profile、两份 overlay
 - `#113`/`#116` 结束不许静默：轮询多扫「已结束但 worker 没回信」的工单；`records/end-notices.json`
   游标 + 定 id 双道幂等；spv 派走 outbox，subspv 写 `subspv/inbox/`
@@ -32,6 +6,7 @@
   spv 7 / subspv 6 工具常量（`f360748`）；spv/subspv 系统提示词按 preset 注入一次（`6732184`）；
   `subspv status` 按事实报状态；`stop` 清记录（`8a249b6`）
 - `#109`/`#110` 测试卫生：子进程/临时目录入台账，末尾收尸且**收过尸仍判红**、
+- 中断可见性 + 永不放弃重试：`ARCHITECTURE/liveness.md`（四平面、preflight/held、梯子）。
   裸 `spawn` 与漏登记的测试文件都红；CI 改为一条 `node tests/run-suite.mjs`（`7562048`）
 - `#107`/`#108` 失败不许静默 + prepare worktree：失败 report/中断结束先写 `wca-box` anomaly 再投递，
   双道幂等；worktree 模式只对 `research/*`，拒绝歧义、`mkdir` 原子占位（`38a140f`/`cbcb358`）

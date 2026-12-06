@@ -14,6 +14,7 @@ import { mergeDecision } from './gates.js'
 import { handleMergedPull } from './merge.js'
 import { scanFailures } from './failures.js'
 import { recordEndNotices } from './ends.js'
+import { livenessRound } from '../liveness/round.js'
 import { readReplies } from '../replies.js'
 import { deliverReviewEntry, fireHook, readPanelSettings } from './notices.js'
 import {
@@ -354,7 +355,7 @@ function startInboxWatcher({
  * 单仓库失败只记 `warning:` 并继续——一个仓库的 PR 拉不到，不该让其他仓库的收件箱也空着。
  * `log` 同时用于告警与「created/updated <id>」，CLI 的 watch 靠它打印一行一个变化。
  */
-async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProjectsRoot(), gh, log = () => {}, dataRoot } = {}) {
+async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProjectsRoot(), gh, log = () => {}, dataRoot, livenessDeps } = {}) {
   const binary = String(gh ?? '').trim() || String(process.env.SPV_GH ?? '').trim() || 'gh'
   // 每轮读一次：面板把 `merge.installRepo` 改掉后，下一次轮询就用新值，不需要重启服务。
   const settings = readPanelSettings()
@@ -504,6 +505,23 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
     log,
   })
   counts.ends = ends.notified
+  // Four-plane liveness, then the retry ladder and held dispatch, in the same round: the patrol reuses
+  // the ticket details this poll already fetched, and a single failure here never stops the PR loop.
+  try {
+    const liveness = await livenessRound({
+      entry: own.entry,
+      dataRoot,
+      inboxRoot: root,
+      tickets: failures.tickets,
+      deps: livenessDeps ?? {},
+      log,
+    })
+    counts.liveness = liveness.stale
+    counts.retried = liveness.retries?.retried ?? 0
+    counts.released = liveness.held?.released ?? 0
+  } catch (error) {
+    log(`warning: liveness/retry round failed: ${messageOf(error)}; retried next poll`)
+  }
   return counts
 }
 

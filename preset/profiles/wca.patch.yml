@@ -30,6 +30,10 @@
 - insert:
     - id: wheelchair-spv
       name: 'wheelchair-agent/spv-watch'
+    # Retry provider credit/quota and transient failures forever at the request layer, so a long
+    # outage does not fail the turn that happens to hit it.
+    - id: llm-retry-always
+      name: 'wheelchair-agent/llm-retry-always'
 - id: web
   name: "@deepseek-ai/dsh-web"
   config:

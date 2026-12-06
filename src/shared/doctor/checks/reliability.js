@@ -185,4 +185,32 @@ export const CHECKS = [
       return pass('deployment add/start refuses a project already bound to a different spv root')
     },
   },
+  {
+    id: 'liveness.interrupted-worker',
+    basis: { file: 'INSTRUCTIONS/reliability.md', line: 17, anchor: 'worker因上游commandcode provider中断但是spv不知道' },
+    describe: 'an interrupted or stale worker is detected and reported',
+    run(ctx) {
+      const watcher = read(ctx, 'src/spv/inbox/watcher.js')
+      if (!watcher.includes('livenessRound(')) {
+        return fail('src/spv/inbox/watcher.js no longer runs the liveness round, so an interrupted provider stops silently')
+      }
+      const required = [
+        ['src/spv/liveness/patrol.js', 'scanLiveness'],
+        ['src/spv/liveness/preflight.js', 'runPreflight'],
+        ['src/spv/liveness/retry.js', 'tickRetries'],
+        ['src/spv/liveness/service-watch.js', 'startServiceWatch'],
+        ['src/spv/llm-retry-always.js', 'apply'],
+      ]
+      const missing = []
+      for (const [file, name] of required) {
+        const text = read(ctx, file)
+        if (text === '') missing.push(`${file} is missing`)
+        else if (!new RegExp(`export\\s+(?:async\\s+)?(?:function|const)\\s+${name}\\b`).test(text)) {
+          missing.push(`${file} does not export ${name}`)
+        }
+      }
+      if (missing.length) return fail(`the interrupted-worker mechanism is incomplete: ${missing.join('; ')}`)
+      return pass('the four-plane patrol, preflight, retry ladder and in-process retry plugin are wired into the inbox round')
+    },
+  },
 ]

@@ -79,3 +79,5 @@
       name: '@SPV_CRON_PLUGIN@'
     - id: restart-command
       name: '@SPV_RESTART_COMMAND@'
+    - id: llm-retry-always
+      name: 'wheelchair-agent/llm-retry-always'
