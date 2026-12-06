@@ -791,6 +791,8 @@ async function testSpvSurfaceSelectsHost() {
         `printf '%s\\n' "$@" > "${join(fakeDshDir, 'argv')}"\n` +
         `printf '%s\\n' "\${WHEELCHAIR_SPV_WEB_PORT:-}" > "${join(fakeDshDir, 'port')}"\n` +
         `printf '%s\\n' "\${DSH_SUPERAGENT_STATE_DIR:-}" > "${join(fakeDshDir, 'state')}"\n` +
+        `printf '%s\\n' "\${SPV_QUEUE_DIR:-}" > "${join(fakeDshDir, 'queue')}"\n` +
+        `printf '%s\\n' "\${WHEELCHAIR_SPV_DEPLOYMENT:-}" > "${join(fakeDshDir, 'deployment')}"\n` +
         'exit 0\n',
     )
     chmodSync(fakeDsh, 0o755)
@@ -802,6 +804,8 @@ async function testSpvSurfaceSelectsHost() {
       '#!/bin/sh\n' +
         `printf '%s\\n' "$@" > "${join(fakeLauncherDir, 'argv')}"\n` +
         `printf '%s\\n' "\${WHEELCHAIR_AGENT_SUPERVISED:-}" > "${join(fakeLauncherDir, 'supervised')}"\n` +
+        `printf '%s\\n' "\${SPV_QUEUE_DIR:-}" > "${join(fakeLauncherDir, 'queue')}"\n` +
+        `printf '%s\\n' "\${WHEELCHAIR_SPV_DEPLOYMENT:-}" > "${join(fakeLauncherDir, 'deployment')}"\n` +
         'exit 0\n',
     )
     chmodSync(fakeLauncher, 0o755)
@@ -813,6 +817,8 @@ async function testSpvSurfaceSelectsHost() {
       DSH_SUPERAGENT_STATE_DIR: join(data, 'spv'),
       DSH_BIN: fakeDsh,
       WHEELCHAIR_AGENT_LAUNCHER: fakeLauncher,
+      WHEELCHAIR_SPV_DEPLOYMENT: 'tools/alpha',
+      SPV_QUEUE_DIR: join(base, 'beta', 'spv'),
     }
     delete env.WHEELCHAIR_AGENT_SPV_SURFACE
     for (const key of Object.keys(env)) {
@@ -868,6 +874,16 @@ async function testSpvSurfaceSelectsHost() {
       readFileSync(join(fakeDshDir, 'state'), 'utf8').trim() === join(data, 'spv'),
       readFileSync(join(fakeDshDir, 'state'), 'utf8'),
     )
+    check(
+      'web surface clears the inherited queue override',
+      readFileSync(join(fakeDshDir, 'queue'), 'utf8').trim() === '',
+      readFileSync(join(fakeDshDir, 'queue'), 'utf8'),
+    )
+    check(
+      'web surface keeps the deployment identity',
+      readFileSync(join(fakeDshDir, 'deployment'), 'utf8').trim() === 'tools/alpha',
+      readFileSync(join(fakeDshDir, 'deployment'), 'utf8'),
+    )
 
     rmSync(fakeDshDir, { recursive: true, force: true })
     writeSettings(settings, { 'spv.surface': 'tui' })
@@ -882,6 +898,16 @@ async function testSpvSurfaceSelectsHost() {
       'tui surface tells the operator backends start on demand',
       tui.stdout.split('\n').filter(line => line.startsWith('note: backends start on demand:')).length === 1,
       tui.stdout,
+    )
+    check(
+      'tui surface clears the inherited queue override',
+      readFileSync(join(fakeLauncherDir, 'queue'), 'utf8').trim() === '',
+      readFileSync(join(fakeLauncherDir, 'queue'), 'utf8'),
+    )
+    check(
+      'tui surface keeps the deployment identity',
+      readFileSync(join(fakeLauncherDir, 'deployment'), 'utf8').trim() === 'tools/alpha',
+      readFileSync(join(fakeLauncherDir, 'deployment'), 'utf8'),
     )
 
     const help = spawnSync(process.execPath, [join(ROOT, 'bin', 'wheelchair-agent.mjs'), 'spv', '--help'], {

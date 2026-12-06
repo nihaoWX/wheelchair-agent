@@ -197,6 +197,10 @@ function testAmbiguousOrigin() {
     const own = ownDeployment()
     assert.equal(own.entry, null, 'two deployments with the same origin cannot be told apart')
     assert.match(own.reason, /no SPV_QUEUE_DIR/)
+    process.chdir(box.checkout)
+    const atPath = ownDeployment()
+    assert.equal(atPath.entry, null, 'a path match plus a shared-origin sibling cannot be told apart')
+    assert.match(atPath.reason, /no SPV_QUEUE_DIR/)
     ok('two deployments sharing an origin do not guess which one owns the checkout')
   } finally {
     process.chdir(savedCwd)

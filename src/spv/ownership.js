@@ -50,18 +50,18 @@ export function projectForRepo(repo, { projectsRoot, deployments } = {}) {
 }
 
 /**
- * The registered deployment whose checkout is `cwd` or one of its ancestors, or null.
+ * The unique registered deployment whose canonical checkout contains `cwd`, or whose origin matches, or null.
  *
  * `wheelchair-agent spv` exports `WHEELCHAIR_SPV_DEPLOYMENT=<project>` from the checkout it was started
  * in, because the session deletes `SPV_QUEUE_DIR` and would otherwise have no identity. The same inference
  * is the last fallback of `ownDeployment()`: a process run from a project checkout knows which deployment
  * it is even when the launcher did not set a queue.
  *
- * Path matching uses the canonical checkout (`<projectsRoot>/<project>`), longest first, so a registered
- * project nested under another one keeps the deeper identity. A path claimed by two entries is ambiguous
- * and returns null. When no path matches, the checkout's `origin` is compared with each registered
- * checkout's origin, exactly like `install.sh --project`; only a unique match identifies the deployment.
- * A non-GitHub or missing origin, a non-git cwd and an ambiguous origin all return null, never an error.
+ * Path and origin are one identity, exactly like `install.sh --project`: every entry matching by canonical
+ * checkout ancestor OR by the same GitHub origin is collected, deduped by project, and returned only when
+ * exactly one entry matches. A path match plus a sibling sharing the origin is ambiguous, as are nested
+ * registered checkouts; 0 or more than 1 match returns null. A non-GitHub or missing origin and a non-git
+ * cwd simply contribute no origin matches. The helper never throws.
  *
  * A missing or unreadable registry is not an error here (the caller reports it): identity is optional.
  */
@@ -82,45 +82,40 @@ export function deploymentAtCheckout({ cwd = process.cwd(), env = process.env, r
   } catch {
     here = resolve(cwd)
   }
-  const matches = []
-  for (const entry of deployments) {
-    const checkout = canonicalProjectPath(entry.project, { env })
-    if (here !== checkout && !here.startsWith(checkout.endsWith(sep) ? checkout : `${checkout}${sep}`)) continue
-    matches.push({ entry, length: checkout.length })
-  }
-  if (matches.length > 0) {
-    matches.sort((a, b) => b.length - a.length)
-    // Two entries aliasing the same checkout cannot be told apart; do not pick one by accident.
-    if (matches.length > 1 && matches[0].length === matches[1].length) return null
-    return matches[0].entry
-  }
-  // No path matched: this may be another clone of a registered project. The origin is the second identity,
-  // because the checkout need not live under `<projectsRoot>/<project>` (install.sh accepts the same).
-  let origin
+  // The cwd's origin is read once; a non-git directory simply contributes no origin matches.
+  let wanted = null
   try {
-    origin = execFileSync('git', ['-C', here, 'config', '--get', 'remote.origin.url'], {
+    const remote = execFileSync('git', ['-C', here, 'config', '--get', 'remote.origin.url'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     })
+    wanted = githubRemote(remote)?.toLowerCase() ?? null
   } catch {
-    return null
+    // not a git checkout, or no origin configured
   }
-  const wanted = githubRemote(origin)
-  if (wanted === null) return null
-  const byOrigin = []
+  const matches = new Map()
   for (const entry of deployments) {
-    let remote
+    let checkout
     try {
-      remote = execFileSync('git', ['-C', canonicalProjectPath(entry.project, { env }), 'config', '--get', 'remote.origin.url'], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      })
+      checkout = canonicalProjectPath(entry.project, { env })
     } catch {
       continue
     }
-    if (githubRemote(remote)?.toLowerCase() === wanted.toLowerCase()) byOrigin.push(entry)
+    let matched = here === checkout || here.startsWith(checkout.endsWith(sep) ? checkout : `${checkout}${sep}`)
+    if (!matched && wanted !== null) {
+      try {
+        const remote = execFileSync('git', ['-C', checkout, 'config', '--get', 'remote.origin.url'], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        })
+        matched = githubRemote(remote)?.toLowerCase() === wanted
+      } catch {
+        // a registered checkout without git (or without origin) only matches by path
+      }
+    }
+    if (matched) matches.set(entry.project, entry)
   }
-  return byOrigin.length === 1 ? byOrigin[0] : null
+  return matches.size === 1 ? [...matches.values()][0] : null
 }
 
 /**
@@ -164,7 +159,8 @@ export function ownDeployment({ env = process.env, queue } = {}) {
       queue: entry === null ? null : entry.queueDir,
       reason:
         entry === null
-          ? `no registered deployment serves ${project}; run "wheelchair-agent deployment add ${project}" to register it`
+          ? `no registered deployment serves ${project}; run "wheelchair-agent deployment list" to see the registered projects, ` +
+            `or "wheelchair-agent deployment add ${project} --repo <git-url>" to register it`
           : undefined,
     }
   }
