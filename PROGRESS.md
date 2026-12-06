@@ -22,9 +22,12 @@
 
 # Completed
 
-- `#113`/`#116` 结束不许静默：轮询多扫一遍「已结束但 worker 没回信」的工单，带上 `report.state` 与摘要；
-  `records/end-notices.json` 游标 + 定 id 双道幂等、写成功才推进；spv 派走 outbox 注入，subspv 派写
-  `subspv/inbox/` 由消费者盖 `deliveredAt`；升级首轮只播种；`src/spv/replies.js` 只记注入成功的回信（`cdb309c`）
+- `#113`/`#116` 结束不许静默：轮询多扫一遍「已结束但 worker 没回信」的工单；`records/end-notices.json`
+  游标 + 定 id 双道幂等、写成功才推进；spv 派走 outbox，subspv 派写 `subspv/inbox/`；首轮只播种（`cdb309c`）
+- `#118`/`#120`–`#122` 工具改名与三处收口：`dispatch_worker`/`dispatch_subspv`/`message_subspv`/
+  `message_spv`/`runtime_status`/`queue_wca_status`/`wca_box_*`，旧名再出现即红（`3640ff8`）；doctor 钉死
+  spv 7 / subspv 6 工具常量（`f360748`）；spv/subspv 系统提示词按 preset 注入一次（`6732184`）；
+  `subspv status` 按事实报 running/stale/stopped/unknown、`stop` 清记录（`8a249b6`）
 - `#109`/`#110` 测试卫生：子进程/临时目录入台账，末尾收尸且**收过尸仍判红**、非 `/proc` 明说跳过、
   裸 `spawn` 与漏登记的测试文件都红；CI 改为一条 `node tests/run-suite.mjs`（`7562048`）
 - `#107`/`#108` 失败不许静默 + prepare worktree：失败 report/中断结束先写 `wca-box` anomaly 再投递，
@@ -43,12 +46,11 @@
   `sync` 写回模板行 + extras 并保留用户加的字段（`7aa92ad`）
 - `#95` 自托管 Hindsight：`install-hindsight.sh` + `docs/setup/hindsight.md`——镜像钉 `1.3.0`、
   `.env` 600、插件只进 `wca`/`wca-spv-tui`、`coding-agent.json` 由部署注册表推导并带反向闸（`b271534`）
-- `#93`/`#94` Rust 面板入装并回落原版：panel 与 core 同目录、`core-stamp.json` 管两个二进制；`webui/src/`
-  与生成链全删（+322/−15,392）；外壳 `head → nav`、iframe 补 `allow-popups`、文案进 `copy.rs` + `?lang=`
-  （`44d1cf3`/`51c7670`）
+- `#93`/`#94` Rust 面板入装：panel 与 core 同目录、`core-stamp.json` 管两个二进制；`webui/src/` 与生成链
+  全删；外壳 `head → nav`、iframe 补 `allow-popups`、文案进 `copy.rs` + `?lang=`（`44d1cf3`/`51c7670`）
 - `#90`–`#92` Rust 面板三步：骨架（token/cookie + CSRF + gzip）→ 四页与两件写操作（`wca-core` specs/revision、
-  409、只写差值）→ 接进 dsh（iframe、审阅决定经 `records/review-notices/<id>-<index>-<kind>.json` 幂等交回、
-  `panel.uiPort` 与 `panel ui`）（`87efdcd`/`61e1077`/`b644b19`）
+  409、只写差值）→ 接进 dsh（iframe、审阅决定经 `records/review-notices/` 幂等交回、`panel ui`）
+  （`87efdcd`/`61e1077`/`b644b19`）
 - `#83`–`#89` 可维护性批次：`webui/src/` 18 模块 + 生成器、P4 四条守卫 + 21 条预算
   （`66c078f`）、决策册拆六册 + `PROGRESS.md` 压快照 + G5（`a5074d9`）、restart 五步 golden（`08dc4fd`）、
   产物 233,863 → 184,179 B（`660b667`）、`service detach` 与重启链末步 `service open`（`444e98f`）
@@ -82,7 +84,7 @@
 
 # Next Steps
 
-1. **冷安装**（`#94`–`#104` 一次装上：面板外壳/卡片、Hindsight、subspv 队列与宿主、四份 profile）：
+1. **冷安装**（`#94`–`#122` 一次装上：面板外壳/卡片、Hindsight、subspv 队列与宿主、四份 profile）：
    `wheelchair-agent service stop --all` → 退出 SPV → `bash install.sh --project tools/wheelchair-agent` →
    `service start --all` → `wheelchair-agent spv`。装后核 `install.sh --check`、`profiles check`（应出现
    `wca-subspv`）、`panel status`（`drift: none`）、`panel ui status`（3086）、`deployment list`，并在 `/tmp`
