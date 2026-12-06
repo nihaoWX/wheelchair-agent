@@ -385,7 +385,7 @@ function cli(box, args, { env = {}, cwd } = {}) {
     }, `wheelchair-agent ${args[0]}`)
     let stdout = ''
     let stderr = ''
-    const timer = setTimeout(() => child.kill('SIGKILL'), 20_000)
+    const timer = setTimeout(() => child.kill('SIGKILL'), 20_000) // intentional delay: CLI watchdog
     child.stdout.on('data', chunk => {
       stdout += chunk
     })
@@ -565,7 +565,7 @@ async function testReadLoadTruncated() {
       const started = Date.now()
       const load = await Promise.race([
         readLoad({ url, timeoutMs: 500 }),
-        sleep(2000).then(() => {
+        sleep(2000).then(() => { // intentional delay: the assertion proves readLoad settles well before this
           throw new Error('readLoad did not settle within 2s on a truncated body')
         }),
       ])

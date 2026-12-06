@@ -63,6 +63,7 @@ import {
 } from '../src/shared/hooks.js'
 import { appendReview, writeItem } from '../src/spv/inbox.js'
 import { EFFECT_MAX_RETRIES, startHookRunner } from '../src/spv/hook-runner.js'
+import { waitFor as reach } from './lib/wait.mjs'
 import { createArchiveSessionEffect, workerSessionIdOf } from '../src/spv/archive-effect.js'
 import { submitTask } from '../src/spv/dispatch.js'
 import { dirsOf, writeMessage } from '../src/shared/queue.js'
@@ -1348,14 +1349,8 @@ async function testQueueRootCloneGuard() {
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-async function waitFor(predicate, label, timeoutMs = 8000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (await predicate()) return
-    await sleep(10)
-  }
-  throw new Error(`timed out after ${timeoutMs}ms waiting for ${label}`)
-}
+const waitFor = (predicate, label, timeoutMs = 8000) =>
+  reach(predicate, { timeoutMs, intervalMs: 10, label })
 
 async function waitForText(file, label, timeoutMs = 8000) {
   await waitFor(async () => {
@@ -1614,7 +1609,9 @@ async function testStage2RunnerAndSpool() {
     at: '2026-11-16T00:00:05.000Z',
   })
   const paused = startTestRunner(pausedBox, { intervalSecondsOf: () => 0 })
-  await sleep(1200)
+  // This wait is intentionally for absence: a paused runner produces no drain signal, so the only way
+  // to prove "nothing ran" is to let the paused runner's ~1s re-check pass and then assert the marker.
+  await sleep(1200) // intentional delay: prove the paused re-check ran nothing
   await assert.rejects(() => stat(pausedMarker), 'interval 0 runs nothing')
   paused.stop()
   await paused.done

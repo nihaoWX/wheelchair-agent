@@ -27,6 +27,7 @@ import { basename, join } from 'node:path'
 import { dirsOf, ensureDirs, writeMessage } from '../src/shared/queue.js'
 import { consumeMessage, unreadMessages } from '../src/spv/outbox.js'
 import { MAX_BODY_CHARS, formatResult, startResultInjector } from '../src/spv/injector.js'
+import { waitFor } from './lib/wait.mjs'
 
 /** 测试用的 tick 间隔：足够快，又能让「多跑几轮」的等待保持在毫秒级。 */
 const INTERVAL_MS = 20
@@ -112,37 +113,25 @@ function outboxMessage(name, kind, text, extra = {}) {
   return { id: name.replace(/\.json$/, ''), file: join('/fake/spv/outbox', name), kind, text, thread: 't1', ...extra }
 }
 
-/** 轮询等待一个条件成立；超时即断言失败。 */
-async function waitFor(predicate, label, timeoutMs = TIMEOUT_MS) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return
-    await new Promise(resolve => setTimeout(resolve, 5))
-  }
-  throw new Error(`timed out after ${timeoutMs}ms waiting for ${label}`)
-}
+/** Poll with the last observed value in the timeout; see tests/lib/wait.mjs. */
+const poll = (predicate, label, describe, timeoutMs = TIMEOUT_MS) =>
+  waitFor(predicate, { timeoutMs, intervalMs: 5, label, describe })
 
 /** 等注入器真的又跑过 n 个 tick（没有 agent 时唯一可观察的「tick 发生过」信号）。 */
 async function waitForTicks(state, count) {
   const target = state.agentChecks + count
-  await waitFor(() => state.agentChecks >= target, `${count} more injector tick(s)`)
+  await poll(() => state.agentChecks >= target, `${count} more injector tick(s)`, checks => `${checks} check(s)`)
 }
 
 /** 等注入器真的又多读了 n 次 outbox（有 agent 时用来证明「又跑了一轮，仍什么都没发生」）。 */
 async function waitForReads(state, count) {
   const target = state.reads + count
-  await waitFor(() => state.reads >= target, `${count} more outbox read(s)`)
+  await poll(() => state.reads >= target, `${count} more outbox read(s)`, reads => `${reads} read(s)`)
 }
 
-/** 同 `waitFor`，但谓词可以 await（例如要 readdir 一次真实目录）。 */
-async function waitForAsync(predicate, label, timeoutMs = TIMEOUT_MS) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (await predicate()) return
-    await new Promise(resolve => setTimeout(resolve, 5))
-  }
-  throw new Error(`timed out after ${timeoutMs}ms waiting for ${label}`)
-}
+/** Async predicates share the same poller (e.g. a real directory read). */
+const waitForAsync = (predicate, label, timeoutMs = TIMEOUT_MS) =>
+  waitFor(predicate, { timeoutMs, intervalMs: 5, label })
 
 /** 给「停止后不再发生任何事」用：停掉的注入器按设计不再产生可观察信号，只能等一小段时间。 */
 const settle = (ms = 80) => new Promise(resolve => setTimeout(resolve, ms))
@@ -167,7 +156,7 @@ async function testBaselineAndNoAgent() {
     assert.ok(q.state.messages.some(item => item.file === existing.file), 'the pre-existing result stays in the outbox')
 
     q.state.agent = { id: 'fake-agent' }
-    await waitFor(() => q.state.injected.length === 1, 'the post-mount reply to be injected once')
+    await poll(() => q.state.injected.length === 1, 'the post-mount reply to be injected once', n => `${n} injected`)
     assert.deepEqual(q.state.consumed, [early.file], 'only the message newer than the baseline is consumed')
     assert.equal(q.state.injected[0].agent, q.state.agent, 'the result is handed to the session agent')
     assert.match(
@@ -201,7 +190,7 @@ async function testNoticeAndAcknowledgement() {
 
     const notice = outboxMessage('n-notice.json', 'notice', '需要操作者决定用哪个端口', { ticketId: 'tk-2' })
     q.state.messages = [notice]
-    await waitFor(() => q.state.injected.length === 1, 'the notice to be injected')
+    await poll(() => q.state.injected.length === 1, 'the notice to be injected')
     assert.match(
       q.state.injected[0].text,
       /^\[spv\] notice on thread "t1" \(ticket tk-2\):$/m,
@@ -239,7 +228,7 @@ async function testTwoResultsInOneTick() {
     await waitForReads(q.state, 1) // 这一轮已经进入 unread 并卡在 gate 上
     release()
 
-    await waitFor(() => q.state.injected.length === 2, 'both results from one tick')
+    await poll(() => q.state.injected.length === 2, 'both results from one tick')
     assert.deepEqual(q.state.consumed.sort(), [notice.file, reply.file].sort(), 'both results are consumed')
     assert.equal(q.state.injected.length, 2, 'both results are injected')
   } finally {
@@ -257,7 +246,7 @@ async function testConsumeBeforeInject() {
     await waitForTicks(q.state, 1)
     const reply = outboxMessage('o-order.json', 'reply', '顺序')
     q.state.messages = [reply]
-    await waitFor(() => q.state.injected.length === 1, 'the ordered reply')
+    await poll(() => q.state.injected.length === 1, 'the ordered reply')
     assert.deepEqual(
       q.state.events,
       [`consume:${reply.file}`, `inject:${reply.file}`],
@@ -288,7 +277,7 @@ async function testConsumeFailureRecovers() {
     const later = outboxMessage('g-later.json', 'reply', '后面的结果不能被前面卡死')
     q.state.messages = [reply, later]
 
-    await waitFor(() => q.state.injected.length === 2, 'both results after a transient consume failure')
+    await poll(() => q.state.injected.length === 2, 'both results after a transient consume failure', n => `${n} injected of 2; warnings ${JSON.stringify(q.state.warnings)}`)
     assert.ok(
       q.state.warnings.some(line => line.includes(`could not consume ${basename(reply.file)}`)),
       'the consume failure is logged with the message name',
@@ -344,12 +333,12 @@ async function testTwoConsumers() {
     stopSecond = startWith(second)
     // 两个基线都在挂载时取过（列表为空）；再放两条结果让两个注入器去抢。
     // 两个注入器各自排定时器；机器忙时 2s 不够，等宽一点再断言（这里证明的是互斥，不是速度）。
-    await waitFor(() => q.state.agentChecks >= 2, 'both injectors to have ticked once', TIMEOUT_MS * 5)
+    await poll(() => q.state.agentChecks >= 2, 'both injectors to have ticked once', checks => `${checks} check(s)`, TIMEOUT_MS * 5)
     const reply = outboxMessage('m-reply.json', 'reply', '只能投递一次的答复')
     const notice = outboxMessage('n-notice.json', 'notice', '只能投递一次的通知')
     q.state.messages = [reply, notice]
 
-    await waitFor(() => first.length + second.length === 2, 'the two results to be injected exactly once in total')
+    await poll(() => first.length + second.length === 2, 'the two results to be injected exactly once in total')
     await waitForReads(q.state, 2)
     assert.equal(first.length + second.length, 2, 'each result is injected once in total, not once per consumer')
     assert.deepEqual(
@@ -388,14 +377,14 @@ async function testRealFilesystem() {
     })
     // 等第一个 tick 真的跑过：能走到 getAgent，说明挂载时的真实 readdir 基线已经读完。
     // 用 tick 计数而不是固定 sleep，顺序才是可证明的。
-    await waitFor(() => state.ticks >= 1, 'the injector to take its baseline')
+    await poll(() => state.ticks >= 1, 'the injector to take its baseline')
     assert.deepEqual(await readdir(dirs.read).catch(() => []), [], 'the baseline consumes nothing')
     assert.deepEqual((await readdir(dirs.outbox)).sort(), ['acknowledged', 'old-reply.json'], 'the acknowledgement is archived, the reply stays')
     assert.deepEqual(await readdir(join(dirs.outbox, 'acknowledged')), ['old-ack.json'], 'the acknowledgement moved to outbox/acknowledged/')
 
     await writeMessage(dirs, { id: 'fresh-reply', thread: 't1', kind: 'reply', text: '新结果正文', ticketId: 'tk-1' })
 
-    await waitFor(() => injected.length === 1, 'the fresh reply to be injected')
+    await poll(() => injected.length === 1, 'the fresh reply to be injected')
     const outboxNames = await readdir(dirs.outbox)
     assert.ok(outboxNames.includes('old-reply.json'), 'the pre-mount reply stays in outbox/')
     assert.ok(!outboxNames.includes('old-ack.json'), 'the acknowledgement no longer counts as unread in outbox/')
@@ -437,11 +426,11 @@ async function testDuplicateRedelivery() {
       logger: { warn: () => {} },
       intervalMs: INTERVAL_MS,
     })
-    await waitFor(() => state.ticks >= 1, 'the injector to take its baseline')
+    await poll(() => state.ticks >= 1, 'the injector to take its baseline')
 
     const result = { id: 'repeat-reply', thread: 't1', kind: 'reply', text: '第一次投递', ticketId: 'tk-1' }
     await writeMessage(dirs, result)
-    await waitFor(() => injected.length === 1, 'the first delivery')
+    await poll(() => injected.length === 1, 'the first delivery')
     assert.deepEqual(await readdir(dirs.read), ['repeat-reply.json'], 'the first delivery is consumed')
 
     // 服务重发同一个 id：outbox/repeat-reply.json 又出现，outbox/read/ 里已经有上次投递的副本。

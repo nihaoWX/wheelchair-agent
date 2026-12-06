@@ -5,6 +5,9 @@ PR #129（冷安装自检两处）已开、CI 绿，等人工合并。本工单�
 
 # Completed
 
+- **测试不再等固定时长**：`tests/lib/wait.mjs` 的 `waitFor`/`waitForFile` 轮询条件并在超时报出最后观察到的值；
+  injector 与 hooks 的事件等待改成条件等待；`tests/test-guards.mjs` 的 G6 让 `tests/` 里 >500 ms 的裸
+  `sleep`/`setTimeout` 变红，确需等待的写 `// intentional delay`（本工单 PR）。
 - 删除 `DSH_SUPERAGENT_SPV_THREAD`/`DSH_SUPERAGENT_SPV_PROJECT`：spv Source 不再注入任何变量；部署的
   prepare 值带 `--project <项目>`，`deployment setup` 修空值/旧命令；prepare 按 `--project` > 部署注册表
   （stateDir）> 旧变量（带 deprecation note）解析（本工单 PR）
@@ -71,8 +74,6 @@ PR #129（冷安装自检两处）已开、CI 绿，等人工合并。本工单�
 - **HARNESS 仍有约 55 处规则重述**：单一出处清单与第一批清理记录在 `#55`/`#56` 的 PR 描述里。
 - **prepare 的 padded 变体按字节数还原**：exclude 原本无结尾换行时我们用 `(padded)` 标注；若用户之后又往
   exclude 追加内容，cleanup 会多吃一个末尾换行（内容不变、git 仍能解析，低危）。
-- **两个 2 s 死等会偶发红**：`tests/test-injector.mjs:291`（`both results after a transient consume failure`）与
-  `tests/test-hooks.mjs:435`（`the timeout bounds the run`）都是"等固定时长"而不是"等条件"，重跑即绿；待改成可注入时钟。
 - **`tests/test-inbox-refresh.mjs` 偶发 `.git/index.lock` 残留**：沙箱仓 git 没退干净，重跑即过，不是产品缺陷。
 
 # Next Steps
