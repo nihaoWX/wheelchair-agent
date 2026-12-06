@@ -38,10 +38,11 @@ import {
   unbindWorkerFromSpvProjects,
 } from '../shared/spv-projects.js'
 import { checkProject } from './dispatch.js'
+import { runDeploymentPrompts } from './deployment-prompts.js'
 import { setupDeployment } from './deployment-setup.js'
 
 /** `deployment --help` 与参数错误的固定文案；命令本身不解释单个部署怎么安装。 */
-export const DEPLOYMENT_USAGE = `usage: wheelchair-agent deployment <list|add|remove|migrate|setup> [options]
+export const DEPLOYMENT_USAGE = `usage: wheelchair-agent deployment <list|add|remove|migrate|setup|prompts> [options]
 
 The registry (~/.wheelchair-agent/deployments.json, moved by WHEELCHAIR_AGENT_HOME) maps a project
 to the deployment that reads its tasks. It is the only source of truth: dispatch writes into the
@@ -64,6 +65,10 @@ commands:
   remove <project> [--force]   delete one deployment record (the deployment itself is not stopped);
                                removing the last one needs --force and prints a warning
   migrate                      adopt this machine's existing single deployment as tools/wheelchair-agent
+  prompts [--project <p>] [--check] [--force]
+                               write the installed role prompt files into each deployment's
+                               dsh-superagent append field; --check only reports drift, --force
+                               overwrites an append that was edited by hand
 
 A deployment is never created automatically: "add" records it and renders
 <data root>/deployments/<slug>.yml; starting its service is the explicit next step
@@ -479,7 +484,7 @@ function migrate(positionals, { env, out }) {
  * 执行一个 `deployment` 子命令。`argv` 是 `deployment` 之后的参数；`--help` 打印本命令用法并返回 0。
  * 所有输出走 `out`（默认 stdout），便于测试替换。
  */
-export async function runDeploymentCommand(argv, { env = process.env, out = process.stdout } = {}) {
+export async function runDeploymentCommand(argv, { env = process.env, out = process.stdout, presetRoot } = {}) {
   const [verb, ...rest] = argv
   if (verb === undefined || verb === '--help' || verb === '-h' || verb === 'help') {
     out.write(`${DEPLOYMENT_USAGE}\n`)
@@ -539,5 +544,24 @@ export async function runDeploymentCommand(argv, { env = process.env, out = proc
     }
     return migrate(parsed.positionals, { env, out })
   }
-  throw usageError(`unknown "deployment" command ${JSON.stringify(verb)}; expected list, add, remove or migrate`)
+  if (verb === 'prompts') {
+    const parsed = parse(rest, { booleans: ['--check', '--force'], values: { '--project': 'project' } })
+    if (parsed.help) {
+      out.write(`${DEPLOYMENT_USAGE}\n`)
+      return 0
+    }
+    noPositionals(parsed.positionals, 'prompts')
+    const given = parsed.flags['--project']
+    const project = given === undefined ? undefined : String(given).trim()
+    if (project === '') throw usageError('deployment prompts needs a project after --project, or no --project to cover every deployment')
+    return await runDeploymentPrompts({
+      project,
+      check: parsed.flags['--check'] === true,
+      force: parsed.flags['--force'] === true,
+      env,
+      out,
+      presetRoot,
+    })
+  }
+  throw usageError(`unknown "deployment" command ${JSON.stringify(verb)}; expected list, add, remove, migrate, setup or prompts`)
 }

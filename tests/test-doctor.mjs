@@ -39,10 +39,10 @@ function makeContext(overrides = {}) {
 }
 
 /** Run `fn(context)` and remove the throwaway home even when an assertion fails. */
-function withContext(overrides, fn) {
+async function withContext(overrides, fn) {
   const context = makeContext(overrides)
   try {
-    return fn(context)
+    return await fn(context)
   } finally {
     context.cleanup()
   }
@@ -138,13 +138,13 @@ const KNOWN_FAILURES = [
 ].sort()
 const ctx = makeContext()
 try {
-  const report = runChecks(ctx)
+  const report = await runChecks(ctx)
 
   assert.deepEqual(report.failures.map(item => item.id).sort(), KNOWN_FAILURES, 'the golden run reports exactly the known discrepancies')
   assert.deepEqual(report.warnings.map(item => item.id).sort(), KNOWN_WARNINGS, 'no check warns about tool names any more')
   assert.equal(report.stale.length, 0, 'every basis sentence still exists in INSTRUCTIONS')
   assert.equal(report.ok, false)
-  assert.equal(report.checks.length, 40, 'the check inventory changed; update the golden test deliberately')
+  assert.equal(report.checks.length, 42, 'the check inventory changed; update the golden test deliberately')
 
   // Every row carries the sentence that authorised it, and its anchor points inside that sentence.
   for (const row of report.checks) {
@@ -162,14 +162,14 @@ try {
 
   // --- mutation 1: remove a documented event -> the set check names the missing id, by id (not by count) ---
   const hookDoc = READ('INSTRUCTIONS/hook.md').split('\n').filter(line => !line.startsWith('- `inbox.merged`')).join('\n')
-  const noMerged = withContext({ read: mutated('INSTRUCTIONS/hook.md', () => hookDoc) }, runChecks)
+  const noMerged = await withContext({ read: mutated('INSTRUCTIONS/hook.md', () => hookDoc) }, runChecks)
   const mergedRow = noMerged.failures.find(item => item.id === 'hooks.event-set')
   assert.ok(mergedRow, 'deleting a documented event must turn hooks.event-set red')
   assert.match(mergedRow.finding, /inbox\.merged/, 'the finding names the drifted id')
 
   // --- mutation 2: stop registering queue_wca_status -> the tool set check names it, by id ---
   const tools = READ('src/spv/tools.js').split('\n').filter(line => !line.includes("name: 'queue_wca_status'")).join('\n')
-  const noStatus = withContext({ read: mutated('src/spv/tools.js', () => tools) }, runChecks)
+  const noStatus = await withContext({ read: mutated('src/spv/tools.js', () => tools) }, runChecks)
   const statusRow = noStatus.failures.find(item => item.id === 'spv.tool-set')
   assert.ok(statusRow, 'a tool removed from the code must turn spv.tool-set red')
   assert.match(statusRow.finding, /queue_wca_status/, 'the finding names the missing tool')
@@ -178,7 +178,7 @@ try {
   const empty = makeContext()
   try {
     mkdirSync(join(empty.dshHome, 'profiles', 'wca-spv-web'), { recursive: true })
-    const emptyRun = runChecks(empty)
+    const emptyRun = await runChecks(empty)
     assert.ok(
       emptyRun.failures.some(item => item.id === 'profiles.wca-spv-web'),
       'an empty wca-spv-web directory must not satisfy the hard requirement',
@@ -195,7 +195,7 @@ try {
   // --- the profile is installed and aligned -> the hard requirement passes ---
   const aligned = alignedContext()
   try {
-    const clean = runChecks(aligned)
+    const clean = await runChecks(aligned)
     const row = clean.checks.find(item => item.id === 'profiles.wca-spv-web')
     assert.equal(
       clean.failures.some(item => item.id === 'profiles.wca-spv-web'),
@@ -208,14 +208,14 @@ try {
     const overlay = join(aligned.dataRoot, 'deployments', 'spv.yml')
     const overlayText = readFileSync(overlay, 'utf8')
     rmSync(overlay)
-    const noOverlay = runChecks(aligned)
+    const noOverlay = await runChecks(aligned)
     const overlayRow = noOverlay.checks.find(item => item.id === 'profiles.wca-spv-web')
     assert.equal(overlayRow.status, 'fail', 'a missing SPV browser overlay must fail the hard requirement')
     assert.match(overlayRow.finding, /SPV browser overlay/, overlayRow.finding)
     writeFileSync(overlay, overlayText)
 
     rmSync(join(aligned.preset, 'src', 'spv', 'sys-prompt.js'))
-    const dangling = runChecks(aligned)
+    const dangling = await runChecks(aligned)
     const danglingRow = dangling.checks.find(item => item.id === 'profiles.wca-spv-web')
     assert.equal(danglingRow.status, 'fail', 'a preset plugin file the profile references must not be ignored')
     assert.match(danglingRow.finding, /plugin files referenced by .* are missing under/, danglingRow.finding)
@@ -226,21 +226,21 @@ try {
 
   // --- mutation 4: drop the reminder gate -> wca_box_list would always (or never) repeat ---
   const noGate = READ('src/shared/box.js').replace('if (!report || !report.new) return', 'if (false) return')
-  const repeat = withContext({ read: mutated('src/shared/box.js', () => noGate) }, runChecks)
+  const repeat = await withContext({ read: mutated('src/shared/box.js', () => noGate) }, runChecks)
   assert.ok(repeat.failures.find(item => item.id === 'box.reminder-on-next-call'), 'the reminder gate is checked behaviour, not a comment')
 
   // --- mutation 5: delete the spv tool basis sentence -> stale, and the check is not run ---
   const spvSentence = '`dispatch_worker`: spv直接派遣worker，派遣信息发送给orchestrator，orchestrator真正派遣worker。'
   const noSpvBasis = READ('INSTRUCTIONS/4_agent.md').replace(spvSentence, '')
   assert.notEqual(noSpvBasis, READ('INSTRUCTIONS/4_agent.md'), 'the spv anchor is still the operator sentence')
-  const staleTool = withContext({ read: mutated('INSTRUCTIONS/4_agent.md', () => noSpvBasis) }, runChecks)
+  const staleTool = await withContext({ read: mutated('INSTRUCTIONS/4_agent.md', () => noSpvBasis) }, runChecks)
   assert.ok(staleTool.stale.find(item => item.id === 'spv.tool-set'), 'a re-worded paragraph is reported as a stale basis')
   assert.equal(staleTool.checks.some(item => item.id === 'spv.tool-set'), false, 'a stale tool-set check is not run')
 
   // --- mutation 6: delete a basis sentence -> stale, and the check is not run ---
   const deleted = READ('INSTRUCTIONS.md').replace('数据根在：Linux是`~/.wheelchair-agent/`', '')
   assert.notEqual(deleted, READ('INSTRUCTIONS.md'))
-  const stale = withContext({ read: mutated('INSTRUCTIONS.md', () => deleted) }, runChecks)
+  const stale = await withContext({ read: mutated('INSTRUCTIONS.md', () => deleted) }, runChecks)
   assert.ok(stale.stale.find(item => item.id === 'state.data-root'), 'a deleted sentence is reported as a stale basis')
   assert.equal(stale.checks.some(item => item.id === 'state.data-root'), false, 'a stale check is not run')
   assert.equal(stale.ok, false, 'stale bases make the run unhappy')
@@ -251,7 +251,7 @@ try {
     .filter(line => !line.includes("'WHEELCHAIR_SUBSPV_SYS_PROMPT', 'WHEELCHAIR_SPV_SYS_PROMPT'"))
     .join('\n')
   assert.notEqual(noEnv, READ('commands/superagent-service.py'))
-  const noForward = withContext({ read: mutated('commands/superagent-service.py', () => noEnv) }, runChecks)
+  const noForward = await withContext({ read: mutated('commands/superagent-service.py', () => noEnv) }, runChecks)
   const envRow = noForward.failures.find(item => item.id === 'spv.sys-prompt')
   assert.ok(envRow, 'dropping the prompt env from the service manager must turn spv.sys-prompt red')
   assert.match(envRow.finding, /service manager does not forward/, 'the finding names the manager, not a count')
@@ -262,18 +262,18 @@ try {
     mkdirSync(join(projectHome.projectsRoot, 'tools/demo/.git'), { recursive: true })
     mkdirSync(join(projectHome.projectsRoot, 'research/demo'), { recursive: true })
     writeFileSync(join(projectHome.projectsRoot, 'research/demo/.git'), 'gitdir: elsewhere\n')
-    const tool = runChecks({ ...projectHome, project: 'tools/demo' })
+    const tool = await runChecks({ ...projectHome, project: 'tools/demo' })
     assert.equal(tool.checks.length, 1, 'a project run executes the project checks only')
     assert.equal(tool.checks[0].id, 'project.mode')
     assert.equal(tool.checks[0].status, 'pass')
     assert.equal(tool.uncovered.length, 0, 'coverage belongs to the full run')
 
-    const research = runChecks({ ...projectHome, project: 'research/demo' })
+    const research = await runChecks({ ...projectHome, project: 'research/demo' })
     assert.equal(research.checks[0].status, 'pass', 'a linked worktree satisfies research/')
 
     rmSync(join(projectHome.projectsRoot, 'tools/demo/.git'), { recursive: true, force: true })
     writeFileSync(join(projectHome.projectsRoot, 'tools/demo/.git'), 'gitdir: elsewhere\n')
-    const wrong = runChecks({ ...projectHome, project: 'tools/demo' })
+    const wrong = await runChecks({ ...projectHome, project: 'tools/demo' })
     assert.equal(wrong.checks[0].status, 'fail', 'a worktree under tools/ is a real failure')
     assert.match(wrong.checks[0].finding, /tools/)
   } finally {

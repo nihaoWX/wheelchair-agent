@@ -14,6 +14,7 @@ import { CHECKS as AGENT_CHECKS } from './checks/agents.js'
 import { CHECKS as HOOK_CHECKS } from './checks/hooks.js'
 import { CHECKS as INSTRUCTION_CHECKS } from './checks/instructions.js'
 import { CHECKS as PROJECT_CHECKS } from './checks/project.js'
+import { CHECKS as PROMPT_CHECKS } from './checks/prompts.js'
 import { CHECKS as RELIABILITY_CHECKS } from './checks/reliability.js'
 import { CHECKS as WEBUI_CHECKS } from './checks/webui.js'
 
@@ -30,7 +31,15 @@ export const INSTRUCTION_FILES = [
 export class DoctorError extends Error {}
 
 /** All checks, in a stable order: CLI commands, then the role/hook/reliability/webui families. */
-export const CHECKS = [...INSTRUCTION_CHECKS, ...AGENT_CHECKS, ...HOOK_CHECKS, ...RELIABILITY_CHECKS, ...WEBUI_CHECKS, ...PROJECT_CHECKS]
+export const CHECKS = [
+  ...INSTRUCTION_CHECKS,
+  ...AGENT_CHECKS,
+  ...PROMPT_CHECKS,
+  ...HOOK_CHECKS,
+  ...RELIABILITY_CHECKS,
+  ...WEBUI_CHECKS,
+  ...PROJECT_CHECKS,
+]
 
 /** One check by id, or `undefined`. */
 export function findCheck(id) {
@@ -153,7 +162,7 @@ function uncoveredClaims(file, text, located) {
  * Returns `{ ok, checks, failures, warnings, stale, uncovered }`. `ok` is false when a check failed or a basis
  * is stale; warnings are findings that do not, by themselves, mean the claim is broken.
  */
-export function runChecks(rawContext) {
+export async function runChecks(rawContext) {
   const ctx = normalizeContext(rawContext)
   const seen = new Set()
   const checks = []
@@ -200,7 +209,7 @@ export function runChecks(rawContext) {
 
     let outcome
     try {
-      outcome = check.run(ctx)
+      outcome = await check.run(ctx)
     } catch (error) {
       throw new DoctorError(`check ${check.id} crashed: ${error?.message ?? error}`)
     }

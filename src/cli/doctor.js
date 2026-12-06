@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
-import { DSH_HOME, ROOT, STATE_DIR, DATA_ROOT, PROJECTS_ROOT, UsageError } from './io.js'
+import { DSH_HOME, ROOT, STATE_DIR, DATA_ROOT, PROJECTS_ROOT, PRESET_DIR, UsageError } from './io.js'
 import { CHECKS, DoctorError, findCheck, runChecks } from '../shared/doctor.js'
 
 const USAGE = `wheelchair-agent doctor — verify that INSTRUCTIONS still tells the truth about this checkout
@@ -80,6 +80,8 @@ function context(parsed) {
     stateDir: STATE_DIR,
     project: parsed.project ?? '',
     projectsRoot: PROJECTS_ROOT,
+    env: process.env,
+    presetRoot: PRESET_DIR,
   }
 }
 
@@ -129,8 +131,8 @@ function printReport(report) {
   process.stdout.write(`${lines.join('\n')}\n`)
 }
 
-function printExplanation(check) {
-  const report = runChecks(context({ project: '' }))
+async function printExplanation(check) {
+  const report = await runChecks(context({ project: '' }))
   const row = report.checks.find(item => item.id === check.id)
   const stale = report.stale.find(item => item.id === check.id)
   const lines = [
@@ -164,9 +166,9 @@ async function commandDoctor(argv) {
   if (parsed.explain !== undefined) {
     const check = findCheck(parsed.explain)
     if (check === undefined) throw new UsageError(`unknown check id: ${JSON.stringify(parsed.explain)}`)
-    process.exit(printExplanation(check))
+    process.exit(await printExplanation(check))
   }
-  const report = runChecks(context(parsed))
+  const report = await runChecks(context(parsed))
   if (parsed.json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
   } else {
