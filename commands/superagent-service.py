@@ -98,6 +98,40 @@ def cmdline_of(pid):
     return [part.decode('utf-8', 'replace') for part in parts if part]
 
 
+def environ_of(pid):
+    """Return the environment `pid` was started with, or None when /proc/<pid>/environ is unreadable."""
+    try:
+        raw = Path(f'/proc/{pid}/environ').read_bytes()
+    except OSError:
+        return None
+    env = {}
+    for item in raw.split(b'\0'):
+        name, sep, value = item.partition(b'=')
+        if not sep:
+            continue
+        env[name.decode('utf-8', 'replace')] = value.decode('utf-8', 'replace')
+    return env
+
+
+def install_home_of(pid):
+    """Return the (data root, DSH_HOME) of the install `pid` belongs to, or None when unknowable.
+
+    `install.sh` writes to `$WHEELCHAIR_AGENT_HOME` (default `~/.wheelchair-agent`) and `$DSH_HOME`
+    (default `~/.dsh`), so those two variables in a service's environment name the install that started
+    it. A service started by an older install exports neither; `HOME` supplies both defaults there. Only
+    /proc is consulted - the same source as the cmdline scan - and None means "do not guess".
+    """
+    env = environ_of(pid)
+    if env is None:
+        return None
+    home = env.get('HOME') or ''
+    data_root = env.get('WHEELCHAIR_AGENT_HOME') or (os.path.join(home, '.wheelchair-agent') if home else '')
+    dsh_home = env.get('DSH_HOME') or (os.path.join(home, '.dsh') if home else '')
+    if not data_root or not dsh_home:
+        return None
+    return data_root, dsh_home
+
+
 def serves(argv, profile, patch=None):
     """Return whether these argv belong to the main DSH service process for `profile` and `patch`.
 
@@ -527,11 +561,21 @@ def cmd_probe(args):
     `install.sh` runs this before it writes anything: the superagent service holds the webui package and
     the preset path is loaded in-process by a live SPV session, so a rewrite under either would half-apply
     while they run. One space-separated PID list per key; an empty value means "none found".
+
+    Each service PID also gets `service_home=<pid> <data root>` and `service_dsh_home=<pid> <DSH_HOME>`,
+    the two homes it was started with (see install_home_of). install.sh compares them with its own target
+    so a refusal can name another install's service instead of telling an agent to stop it. `unknown` is
+    printed when /proc/<pid>/environ cannot be read; install.sh never treats that as its own service.
     """
     pids = service_pids(args.profile, args.port, ANY_PATCH)
     spv = pids_with_preset(args.preset_patch)
     print(f'service_pids={" ".join(str(pid) for pid in pids)}')
     print(f'service_port={args.port}')
+    for pid in pids:
+        identity = install_home_of(pid)
+        data_root, dsh_home = identity if identity is not None else ('unknown', 'unknown')
+        print(f'service_home={pid} {data_root}')
+        print(f'service_dsh_home={pid} {dsh_home}')
     print(f'spv_pids={" ".join(str(pid) for pid in spv)}')
     print(f'preset_patch={os.path.realpath(args.preset_patch) if args.preset_patch else ""}')
     return 0
