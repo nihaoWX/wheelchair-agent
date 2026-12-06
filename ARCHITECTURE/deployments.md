@@ -39,9 +39,12 @@ superagent 的原设计就是「一份部署 = 一个仓库」——`deployment.
   legacy 回退已经删除，`$SPV_QUEUE_DIR` 只剩测试与单次调试的逃生口语义。
 - **SPV 会话的身份**：`wheelchair-agent spv` 启动时从 cwd 的 checkout 反推已注册项目，导出
   `WHEELCHAIR_SPV_DEPLOYMENT=<project>`；`SPV_QUEUE_DIR` 仍按「会话不带运行期覆盖」清掉，身份因此不依赖它，
-  TUI 与 web 两套宿主都继承。`ownDeployment()` 的取值顺序：显式 `queue` → `WHEELCHAIR_SPV_DEPLOYMENT`
-  （查注册表拿 `queueDir`）→ `$SPV_QUEUE_DIR` → cwd 落在已注册 checkout（最长匹配；同一路径被两个名字认领时
-  不猜）→ 报 problem。认不出时的 problem 带修法（从 checkout 运行，或显式设置该变量）；认出来就不打 problem。
+  TUI 与 web 两套宿主都继承。推断与 `install.sh --project` 同一套：先按路径（`<projectsRoot>/<project>` 的
+  canonical path）匹配，路径不中再按同一个 git origin 匹配；只取唯一匹配，认领不止一份就不猜。
+  `ownDeployment()` 的取值顺序：显式 `queue` → `WHEELCHAIR_SPV_DEPLOYMENT`（查注册表拿 `queueDir`）→
+  `$SPV_QUEUE_DIR` → cwd 推断（路径或 origin，最长路径优先）→ 报 problem。显式设置的 queue/项目是**终结的**：
+  指向未注册的队列或项目就报 problem 并指路 `deployment list`/`deployment add`，不再退回 cwd 认成别的部署；
+  认不出时的 problem 带修法（从 checkout 运行，或显式设置该变量），认出来就不打 problem。
 - 迁移：`wheelchair-agent deployment migrate` 是**升级路径**，不是可选开关——它把一台旧机器（`superagent` profile +
   `~/.dsh/state/superagent` + 旧队列 `<stateDir>/spv`）认领成一条部署（项目取 `merge.installRepo` 所在的仓，
   即 `tools/wheelchair-agent`），之后这条机器上的服务/派单/重启才有部署可依。
