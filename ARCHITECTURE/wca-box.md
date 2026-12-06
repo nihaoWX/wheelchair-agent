@@ -78,6 +78,21 @@
 - **首轮只播种**：游标里没有 `seededAt` 时只把当前可见的结束记下、不投递，升级不会把历史工单全补发一遍。
 - **`records/spv-replies.json`**（`src/spv/replies.js`）只记**真正注入成功**的回信；注入失败不记，所以下一轮仍会通知。
 
+## running 空 waiting → anomaly → 回信派单方（`src/spv/inbox/silent.js`）
+
+assignment 仍是 `running`（结束归 `ends.js`），`report.state === 'waiting'`，摘要为空或恰好是
+`No response requested.`；带 `?`/`？` 或超过 120 字算实质内容（问句走原有 `attention`）。工单上
+`ticket.attention` 不存在、`ticket.follows` 为空，才算「空回复」。
+
+- **先** `addEntry(KIND_ANOMALY)`：标题 `worker 空回复：<ticket 标题> (<assignment 短 id>)`，正文含
+  `ticketId`/`assignmentId`/原始摘要与「worker 没有交付任何东西（没有分支、没有 PR、没有询问）」；
+  **再**投递普通 `kind: reply`。spv 派走 outbox（`source: spv`），subspv 派写 subspv `inbox/`
+  （`source: silent-waiting:subspv`，并带 `dispatcher: subspv`）。
+- **幂等**：`records/silent-notices.json` 游标 + 定 id `silent-<ticket>-<assignment>`（复用
+  `alreadyDelivered()` 查派单方目录；anomaly 也按 `ticket`+`assignment`+`source` 去重）。写成功才推进，
+  失败下轮重试。`report.at` 之后已有回信（`records/spv-replies.json`）不发。
+- **首轮只播种**：没有 `seededAt` 时只把当前可见的 waiting 记成 handled，升级不补历史。
+
 ## 不做什么
 
 - **不做部署隔离**：信箱在数据根下，一个数据根一个信箱。

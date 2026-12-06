@@ -14,6 +14,7 @@ import { mergeDecision } from './gates.js'
 import { handleMergedPull } from './merge.js'
 import { scanFailures } from './failures.js'
 import { recordEndNotices } from './ends.js'
+import { recordSilentNotices } from './silent.js'
 import { livenessRound } from '../liveness/round.js'
 import { readReplies } from '../replies.js'
 import { deliverReviewEntry, fireHook, readPanelSettings } from './notices.js'
@@ -505,6 +506,23 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
     log,
   })
   counts.ends = ends.notified
+  // waiting 不许静默：running 的 assignment 报了 waiting、摘要为空（或恰是 "No response requested."）、
+  // 工单上又没有任何产出，就当作「空回复」像失败一样入库并回信。与结束扫描共用同一份详情和回信记录；
+  // 出问题只记日志，绝不让收件箱轮询停掉。
+  try {
+    const silent = await recordSilentNotices({
+      tickets: failures.tickets,
+      dataRoot,
+      spvQueueDir: own.entry.queueDir,
+      subspvQueueDir: join(own.entry.stateDir, 'subspv'),
+      replies,
+      log,
+    })
+    counts.silent = silent.notified
+  } catch (error) {
+    counts.silent = 0
+    log(`warning: silent-waiting scan failed: ${messageOf(error)}; retried next poll`)
+  }
   // Four-plane liveness, then the retry ladder and held dispatch, in the same round: the patrol reuses
   // the ticket details this poll already fetched, and a single failure here never stops the PR loop.
   try {
