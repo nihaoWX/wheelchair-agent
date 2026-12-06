@@ -5,10 +5,11 @@
  * 用户先起进程，否则"派了活"和"活能被谁接走"之间就有一条隐性依赖。形状照 `#59`/`#60` 的
  * `ensureDeploymentStarted()`：
  *
- *   探活（`subspvHostState(...).state === 'running'`）→ 在跑就什么都不做（重启会丢掉活着的会话）
+ *   探活（`subspvLifecycle(...).state === 'running'`）→ 在跑就什么都不做（重启会丢掉活着的会话）
  *   → 不在就跑 `wheelchair-agent subspv start --project <p>` → 起不来抛错，调用方因此**不写任务文件**
  *
- * 探活与 CLI `subspv status` 用同一套证据（日志里的 token URL + 监听进程 cmdline），判定只在一处。
+ * 探活与 CLI `subspv status` 用同一套事实（ledger 里的 `host` 记录 + 监听进程的 pid/check），判定只在
+ * 一处：CLI 的 `subspvLifecycle()`。日志里的 token 只能证明宿主曾经启动过，不能证明它还活着。
  * `start` 那一步在测试里可以整体替换，生产路径永远是同一个 CLI。
  */
 import { spawnSync } from 'node:child_process'
@@ -16,7 +17,7 @@ import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { overlayPort } from '../cli/subspv.js'
+import { overlayPort, readHostRecord, subspvLifecycle } from '../cli/subspv.js'
 import { listDeployments } from '../shared/deployments.js'
 import { subspvHostState, subspvPaths, subspvSessionIdOf } from './subspv-host.js'
 
@@ -45,41 +46,34 @@ function safeSessionId(paths) {
 /**
  * 一个项目现在的宿主状态：`running` 才算活。
  *
- * 返回 `{project, paths, port, state}`；`state` 就是 `subspvHostState()` 的结果，`state.state` 是
- * `unconfigured|free|occupied|running`。证据不全（日志还没写、监听进程已经不在）一律按"没在跑"处理，
- * 交给 start 去修。没有 overlay 的宿主从未启动过，按"未配置"处理（不是"空闲端口被占"）。
+ * 返回 `{project, paths, port, state}`；`state` 是 `subspvLifecycle()` 的结果，`state.state` 是
+ * `running|stale|stopped|unknown`（端口另有 `unconfigured|free|occupied|stale` 的事实）。没有记录、
+ * 记录里的 pid 已经不在、或者端口没人应答，都交给 `subspv start` 去修；只有"别人的进程占着端口"
+ * 才抛错。`unknown` 不阻断 start：manager 自己会判断是否已有实例，而这里猜"在跑"会丢掉活会话。
  * 探活三件套可以在 `deps` 里整体替换，测试因此不需要真的起进程。
  */
 export async function subspvHostNow(project, { dshHome, env = process.env, deps = {} } = {}) {
   const paths = subspvPaths(project, { dshHome })
-  // No rendered overlay means this host was never started: nothing to probe, and port 0 would make every
-  // probe look like a foreign listener.
-  if (!existsSync(paths.overlay)) {
-    return {
-      project,
-      paths,
-      port: 0,
-      state: {
-        project,
-        port: 0,
-        configured: false,
-        free: false,
-        holder: null,
-        path: paths.statePath,
-        state: 'unconfigured',
-        sessionId: safeSessionId(paths),
-        log: null,
-      },
-    }
-  }
   const panel = deps.panel ?? (await import('./panel-instance.js'))
   const listenerPid = deps.listenerPid ?? (candidate => panel.portListenerPid(candidate, env))
   const probeHttp = deps.probe ?? (candidate => panel.probePanelHttp(candidate, { timeoutMs: 800 }))
   const cmdline = deps.cmdline ?? (pid => panel.cmdlineOfProcess(pid))
   const sessionId = deps.sessionId ?? (() => safeSessionId(paths))
-  const port = deps.port ?? overlayPort(paths.overlay) ?? 0
-  const state = await subspvHostState({ project, paths, port, probe: probeHttp, listenerPid, cmdline, sessionId })
-  return { project, paths, port, state }
+  // The `host` record is the lifecycle evidence; the startup token only supplies the URL.
+  const record = deps.record ?? (await readHostRecord(paths))
+  const configured = deps.port === undefined ? overlayPort(paths.overlay) : deps.port
+  const port = configured ?? record.record?.port ?? 0
+  const portState = await subspvHostState({
+    project,
+    paths,
+    port,
+    configured: configured !== null,
+    probe: probeHttp,
+    listenerPid,
+    cmdline,
+    sessionId,
+  })
+  return { project, paths, port, state: subspvLifecycle({ project, portState, record, alive: deps.alive }) }
 }
 
 /** 起不来的统一文案：给手动命令和日志位置，并说明没有写任务。 */
@@ -153,7 +147,9 @@ export async function ensureSubspvHostStarted(project, {
   if (before.state.state === 'running') {
     return { project: wanted.project, started: false, url: before.state.url, port: before.port, paths: before.paths }
   }
-  if (before.state.state === 'occupied') {
+  // `stale` and `stopped` both mean "not running": start repairs the record. Only a foreign holder of the
+  // port is fatal here, because starting would collide with a process we must not stop.
+  if (before.state.portState === 'occupied') {
     throw new Error(
       `the subspv port ${before.port} for ${JSON.stringify(wanted.project)} belongs to another process; ` +
       `run "wheelchair-agent subspv status --project ${wanted.project}" and free that port. Nothing was queued.`,

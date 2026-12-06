@@ -401,14 +401,11 @@ async function testEnsureStartsHostWhenAbsent() {
   const box = await sandbox()
   const starts = []
   let running = false
+  // A running host is pid + answer, not a token: the fake start writes the `host` record and makes the
+  // panel seams agree, so `subspvLifecycle` can call it running for the right reason.
   const deps = {
     panel: { probePanelHttp: () => null, portListenerPid: () => null, cmdlineOfProcess: () => [] },
-    start: async ({ project }) => {
-      starts.push(project)
-      running = true
-      return { ok: true }
-    },
-    // Once `start` ran, the fake host answers: a log with a token and no listener is "running".
+    alive: () => true,
   }
   // The overlay has to exist for the probe to consult it; the start step is what would render it in production.
   const saved = { data: process.env.WHEELCHAIR_AGENT_HOME, state: process.env.DSH_SUPERAGENT_STATE_DIR, home: process.env.DSH_HOME, spvProjects: process.env.SPV_PROJECTS_ROOT }
@@ -423,6 +420,9 @@ async function testEnsureStartsHostWhenAbsent() {
     deps.start = async ({ project }) => {
       starts.push(project)
       await writeFile(paths.log, 'wca: http://127.0.0.1:3123/?token=abcdef\n', 'utf8')
+      await mkdir(paths.hostPath.replace(/\/[^/]+$/, ''), { recursive: true })
+      await writeFile(paths.hostPath, `${JSON.stringify({ state: 'running', pid: 4242, port: 3123, startedAt: null })}\n`, 'utf8')
+      deps.panel = { probePanelHttp: () => 200, portListenerPid: () => 4242, cmdlineOfProcess: () => `node dsh --profile wca-subspv --patch ${paths.overlay}` }
       running = true
       return { ok: true }
     }
