@@ -5,6 +5,9 @@
  * Every check is tied to one operator sentence by `basis`; `run` only looks at the checkout and the local
  * state the sentence describes. A claim that exists only in ARCHITECTURE/docs/PROGRESS is never checked here.
  */
+import { join } from 'node:path'
+
+import { checkProfiles } from '../../../spv/profiles/check.js'
 
 /** Read a checkout file through the context, or '' when the context cannot see it. */
 function read(ctx, relative) {
@@ -33,11 +36,6 @@ function pass(finding) {
 /** The claim cannot be decided from the checkout. */
 function warn(finding) {
   return { status: 'warn', finding }
-}
-
-/** `install.sh` copies a profile template file. */
-function installsProfile(installSh, id) {
-  return installSh.includes(`${id}.package.json`) || installSh.includes(`${id}.patch.yml`)
 }
 
 export const CHECKS = [
@@ -224,19 +222,30 @@ export const CHECKS = [
   {
     id: 'profiles.wca-spv-web',
     basis: { file: 'INSTRUCTIONS.md', line: 54, anchor: '`wca-spv-web`: base + web + dsh-commandcode-provider' },
-    describe: 'the wca-spv-web profile is either installed or no longer shipped by install.sh',
+    describe: 'the wca-spv-web profile and its SPV browser overlay are installed and "wheelchair-agent profiles check" reports them aligned',
     run(ctx) {
-      const installSh = read(ctx, 'install.sh')
-      const profileDir = ctx.profileDir
-      const installed = profileDir !== undefined && ctx.exists(`${profileDir}/wca-spv-web`)
-      const shipped = installSh !== '' && installsProfile(installSh, 'wca-spv-web')
-      if (installed) {
-        return pass('wca-spv-web is installed under the dsh profiles directory')
+      const profileDir = ctx.profileDir ?? join(ctx.dshHome, 'profiles')
+      const dir = join(profileDir, 'wca-spv-web')
+      if (!ctx.exists(dir)) {
+        return fail(
+          `the wca-spv-web profile is not installed at ${dir}; INSTRUCTIONS declares it and install.sh ` +
+            'always ships it. fix: run "bash install.sh" from the wheelchair-agent checkout',
+        )
       }
-      if (shipped) {
-        return fail('INSTRUCTIONS declares wca-spv-web and install.sh still copies its templates, but the profile is not installed')
+      let report
+      try {
+        report = checkProfiles({ dshHome: ctx.dshHome, dataRoot: ctx.dataRoot, stateDir: ctx.stateDir })
+      } catch (error) {
+        return fail(`"wheelchair-agent profiles check" could not run: ${error?.message ?? error}`)
       }
-      return pass('wca-spv-web is neither installed nor shipped by install.sh')
+      const drift = report.problems.filter(problem => /profile "wca-spv-web"|SPV browser overlay/.test(problem.problem))
+      if (drift.length > 0) {
+        return fail(
+          `the wca-spv-web profile is installed but "wheelchair-agent profiles check" reports drift: ` +
+            `${drift.map(problem => problem.problem).join('; ')} (fix: ${drift[0].fix})`,
+        )
+      }
+      return pass('wca-spv-web and its SPV browser overlay are installed and aligned')
     },
   },
 ]

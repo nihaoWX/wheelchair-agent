@@ -22,7 +22,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const WCA_PROFILE_ID = 'wca'
 /** The terminal-surface profile used by the `spv` session. */
 const WCA_SPV_TUI_PROFILE_ID = 'wca-spv-tui'
-/** The browser-shaped SPV host, rendered only while `spv.surface` is `web`. */
+/** The browser-shaped SPV host, installed always and started while `spv.surface` is `web`. */
 const WCA_SPV_WEB_PROFILE_ID = 'wca-spv-web'
 const WCA_SUBSPV_PROFILE_ID = 'wca-subspv'
 /** The self-built profiles, in migration/sync order. */
@@ -34,6 +34,12 @@ const SUBSPV_PROFILE_IDS = [WCA_SUBSPV_PROFILE_ID]
 const SPV_SURFACE_SETTING = 'spv.surface'
 /** Environment seam for `spv.surface`, used by install.sh and tests to avoid reading settings. */
 const SPV_SURFACE_ENV = 'WHEELCHAIR_AGENT_SPV_SURFACE'
+/** Settings key that owns the SPV browser port; it is the one source for the web patch's service port. */
+const SPV_WEB_PORT_SETTING = 'spv.webPort'
+/** Environment seam for `spv.webPort`, used by tests and by a one-off install to avoid reading settings. */
+const SPV_WEB_PORT_ENV = 'WHEELCHAIR_SPV_WEB_PORT'
+/** The schema default for `spv.webPort`. */
+const DEFAULT_SPV_WEB_PORT = 3081
 /** The single-deployment profile that `wca` replaces. */
 const LEGACY_SUPERAGENT_PROFILE_ID = 'superagent'
 /** The terminal profile's former name, moved to `wca-spv-tui` in one piece. */
@@ -119,6 +125,52 @@ function resolveSpvSurface({ dataRoot, env = process.env, surface } = {}) {
     return 'tui'
   }
   return settings?.values?.[SPV_SURFACE_SETTING] === 'web' ? 'web' : 'tui'
+}
+
+/** Parse one `spv.webPort` value (option, env or settings.json); `source` names where it came from. */
+function parseSpvWebPort(value, source) {
+  const text = typeof value === 'number' ? String(value) : String(value).trim()
+  const port = Number(text)
+  if (!/^[0-9]+$/.test(text) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(
+      `invalid ${SPV_WEB_PORT_SETTING} ${JSON.stringify(value)} ${source}: expected an integer between 1 and 65535`,
+    )
+  }
+  return port
+}
+
+/**
+ * The port the `wca-spv-web` patch renders: an explicit option, then `$WHEELCHAIR_SPV_WEB_PORT`, then
+ * `<data root>/settings.json` values['spv.webPort'], then the schema default 3081.
+ *
+ * `spv.webPort` is owned by the Rust settings schema; this module reads the JSON file directly so
+ * `profiles check` stays read-only and does not need the native core. A broken or missing file is the
+ * default (a fresh install has no settings yet); an invalid option or env value is a loud error. The
+ * file value is parsed defensively too: the schema already constrains it, and a hand-edited bad value
+ * must not stop an install from rendering the other three profiles.
+ */
+function resolveSpvWebPort({ dataRoot, env = process.env, webPort } = {}) {
+  const explicit = webPort ?? env[SPV_WEB_PORT_ENV]
+  if (explicit !== undefined && explicit !== null && String(explicit).trim() !== '') {
+    const source = webPort !== undefined && webPort !== null ? '(webPort)' : `(${SPV_WEB_PORT_ENV})`
+    return parseSpvWebPort(explicit, source)
+  }
+  const root = resolveDataRoot({ dataRoot, env })
+  const file = join(root, 'settings.json')
+  if (!existsSync(file)) return DEFAULT_SPV_WEB_PORT
+  let settings
+  try {
+    settings = readJson(file)
+  } catch {
+    return DEFAULT_SPV_WEB_PORT
+  }
+  const value = settings?.values?.[SPV_WEB_PORT_SETTING]
+  if (value === undefined || value === null) return DEFAULT_SPV_WEB_PORT
+  try {
+    return parseSpvWebPort(value, `in ${file}`)
+  } catch {
+    return DEFAULT_SPV_WEB_PORT
+  }
 }
 
 function readText(file) {
@@ -230,19 +282,25 @@ function readProfileTemplates({ templateDir } = {}) {
   return { dir, profiles }
 }
 
-function pluginUrl(...parts) {
-  return pathToFileURL(join(PACKAGE_ROOT, ...parts)).href
+function pluginUrl(root, ...parts) {
+  return pathToFileURL(join(root, ...parts)).href
 }
 
-function renderPatch(text, { stateDir, port }) {
+/**
+ * Render the `@...@` placeholders of one patch. `presetDir` is the installed preset that will own the
+ * plugin files (install.sh passes it); without it the plugin URLs point at this package root, which is
+ * what a checkout-only `profiles sync|check` needs.
+ */
+function renderPatch(text, { stateDir, port, presetDir }) {
+  const root = presetDir ? resolve(String(presetDir)) : PACKAGE_ROOT
   return text
     .replaceAll('@STATE_DIR@', () => stateDir)
     .replaceAll('@SERVICE_PORT@', () => String(port))
-    .replaceAll('@SPV_PLUGIN@', () => pluginUrl('src', 'spv', 'tools.js'))
-    .replaceAll('@SPV_CRON_PLUGIN@', () => pluginUrl('src', 'spv', 'cron-plugin.js'))
-    .replaceAll('@SPV_RESTART_COMMAND@', () => pluginUrl('src', 'spv', 'restart-command.js'))
+    .replaceAll('@SPV_PLUGIN@', () => pluginUrl(root, 'src', 'spv', 'tools.js'))
+    .replaceAll('@SPV_CRON_PLUGIN@', () => pluginUrl(root, 'src', 'spv', 'cron-plugin.js'))
+    .replaceAll('@SPV_RESTART_COMMAND@', () => pluginUrl(root, 'src', 'spv', 'restart-command.js'))
     // The appended system prompt plugin (spv preset and the wca-spv-web whole-process profile).
-    .replaceAll('@SPV_SYS_PROMPT_PLUGIN@', () => pluginUrl('src', 'spv', 'sys-prompt.js'))
+    .replaceAll('@SPV_SYS_PROMPT_PLUGIN@', () => pluginUrl(root, 'src', 'spv', 'sys-prompt.js'))
 }
 
 /**
@@ -357,6 +415,7 @@ export {
   resolveDshHome,
   resolveDataRoot,
   resolveSpvSurface,
+  resolveSpvWebPort,
   resolveTemplateDir,
   resolvePanelOverlayTemplate,
   resolveSpvWebOverlayTemplate,

@@ -90,9 +90,12 @@ JOBCTL=$BIN_DIR/jobctl
 TARGET_PLUGIN_URL="file://$PRESET_DIR/src/spv/tools.js"
 TARGET_CRON_URL="file://$PRESET_DIR/src/spv/cron-plugin.js"
 TARGET_RESTART_URL="file://$PRESET_DIR/src/spv/restart-command.js"
-# Two self-built profiles, rendered from preset/profiles/ by src/spv/profiles.js:
-#   wca      the browser surface: every deployment and the panel (dsh-web-app + dsh-superagent)
-#   wca-spv-tui  the terminal surface: the SPV session (dsh-tui), no deployments
+# Four self-built profiles, always installed and rendered from preset/profiles/ by
+# src/spv/profiles.js:
+#   wca          the browser surface: every deployment and the panel (dsh-web-app + dsh-superagent)
+#   wca-spv-tui  the terminal SPV host: the SPV session (dsh-tui), no deployments
+#   wca-spv-web  the browser SPV host: the SPV session in the dsh Web UI (settings spv.webPort)
+#   wca-subspv   a subspv host for one project
 # A legacy "superagent" profile is moved to "wca" whole (src/spv/profiles.js migrateLegacySuperagent).
 PROFILE_ID=wca
 PROFILE_DIR=$DSH_HOME_DIR/profiles/$PROFILE_ID
@@ -800,14 +803,15 @@ check_webui() {
   fi
 }
 
-# Both self-built profiles, the deployment registry and the panel overlay are owned by
+# All four self-built profiles, the deployment registry and both overlays are owned by
 # src/spv/profiles.js. Its `check` is read-only: it names drift, reports legacy directories (never
 # deletes them) and prints the copy-paste fix, exactly like the sync a real install runs.
 check_profiles() {
   local report
   if report=$(node "$SELF_DIR/src/spv/profiles.js" check \
     --dsh-home "$DSH_HOME_DIR" --data-root "$DATA_ROOT" \
-    --state-dir "$LEGACY_STATE_DIR" --port "$SERVICE_PORT" 2>&1); then
+    --state-dir "$LEGACY_STATE_DIR" --preset-dir "$PRESET_DIR" \
+    --port "$SERVICE_PORT" 2>&1); then
     printf '%s\n' "$report" | while IFS= read -r line; do
       case $line in
         ok:*) ok "${line#ok: }" ;;
@@ -816,7 +820,7 @@ check_profiles() {
     done
     return
   fi
-  fail 'the wca/wca-spv-tui profiles, the deployment registry or the overlays do not match this checkout'
+  fail 'the wca/wca-spv-tui/wca-spv-web/wca-subspv profiles, the deployment registry or the overlays do not match this checkout'
   printf '%s\n' "$report" | sed 's/^/     /'
   fix 'run: bash install.sh from the wheelchair-agent checkout (after install: wheelchair-agent profiles sync)'
 }
@@ -1316,15 +1320,16 @@ register_deployment() {
   return 1
 }
 
-# Create, migrate or refresh both self-built dsh profiles from preset/profiles/. The same module
-# implements "wheelchair-agent profiles sync": a legacy profiles/superagent is moved whole, both
-# package.json/patch/node_modules links are aligned, deployments are pointed at wca, and the panel
-# overlay is installed. A profile directory is never deleted; leftovers are only reported.
+# Create, migrate or refresh all four self-built dsh profiles from preset/profiles/. The same module
+# implements "wheelchair-agent profiles sync": a legacy profiles/superagent is moved whole, every
+# package.json/patch/node_modules link is aligned, deployments are pointed at wca, and both overlays
+# are installed. A profile directory is never deleted; leftovers are only reported.
 sync_profiles() {
   local report status line
   if report=$(node "$SELF_DIR/src/spv/profiles.js" sync \
     --dsh-home "$DSH_HOME_DIR" --data-root "$DATA_ROOT" \
-    --state-dir "$LEGACY_STATE_DIR" --port "$SERVICE_PORT" \
+    --state-dir "$LEGACY_STATE_DIR" --preset-dir "$PRESET_DIR" \
+    --port "$SERVICE_PORT" \
     --template-dir "$SELF_DIR/preset/profiles" \
     --panel-overlay "$SELF_DIR/preset/panel.patch.yml" \
     --spv-overlay "$SELF_DIR/preset/spv-web.patch.yml" 2>&1); then
@@ -1342,7 +1347,7 @@ sync_profiles() {
     esac
   done <<< "$report"
   if [ "$status" -ne 0 ]; then
-    fail 'the wca/wca-spv-tui profiles could not be aligned with the installed preset'
+    fail 'the wca/wca-spv-tui/wca-spv-web/wca-subspv profiles could not be aligned with the installed preset'
     fix 'fix the problem(s) above, then rerun: bash install.sh'
     return 1
   fi

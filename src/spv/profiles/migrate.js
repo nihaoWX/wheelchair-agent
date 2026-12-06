@@ -10,6 +10,7 @@ import {
   SPV_WEB_OVERLAY_FILE,
   WCA_PROFILE_ID,
   WCA_SPV_TUI_PROFILE_ID,
+  WCA_SPV_WEB_PROFILE_ID,
   WCA_SUBSPV_PROFILE_ID,
   jsonText,
   readJson,
@@ -23,6 +24,7 @@ import {
   resolvePanelOverlayTemplate,
   resolveSpvSurface,
   resolveSpvWebOverlayTemplate,
+  resolveSpvWebPort,
   templateDependencies,
   writeIfChanged,
 } from './render.js'
@@ -51,7 +53,7 @@ function preserveUserFields(rendered, current) {
   }
 }
 
-function syncOneProfile({ id, dshHome, env, template, stateDir, port, notes, problems }) {
+function syncOneProfile({ id, dshHome, env, template, stateDir, port, presetDir, notes, problems }) {
   const dir = join(dshHome, 'profiles', id)
   const existed = existsSync(dir)
   const current = existed ? readPackageOrNull(join(dir, 'package.json')) : null
@@ -87,7 +89,7 @@ function syncOneProfile({ id, dshHome, env, template, stateDir, port, notes, pro
   )
   const patchChanged = writeIfChanged(
     join(dir, PROFILE_PATCH_FILE),
-    renderPatch(template.patch, { stateDir, port }),
+    renderPatch(template.patch, { stateDir, port, presetDir }),
   )
   if (!existsSync(join(dir, 'cordis.yml'))) writeIfChanged(join(dir, 'cordis.yml'), '[]\n')
 
@@ -159,8 +161,9 @@ function migrateLegacyWcaTui({ dshHome, report }) {
 
 /**
  * Align the self-built profiles, the deployment registry and the overlays with the templates.
- * `wca-spv-web` is written only while `spv.surface` is `web`; `wca`, `wca-spv-tui` and `wca-subspv` are
- * always written (a subspv host does not depend on how the operator drives the SPV).
+ * All four profiles are always written: `spv.surface` only selects which host `wheelchair-agent spv`
+ * starts (the terminal `wca-spv-tui` or the browser `wca-spv-web`), never what is installed. The
+ * `wca-spv-web` patch takes its port from `spv.webPort`; the other profiles keep the service port.
  * Always writes; the CLI and install.sh are the only callers.
  */
 function syncProfiles(options = {}) {
@@ -173,16 +176,15 @@ function syncProfiles(options = {}) {
   const port = Number(options.port ?? env.DSH_SUPERAGENT_PORT ?? 3082)
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`invalid service port ${JSON.stringify(port)}`)
   const surface = resolveSpvSurface({ dataRoot, env, surface: options.surface })
+  const webPort = resolveSpvWebPort({ dataRoot, env, webPort: options.webPort })
   const templates = readProfileTemplates({ templateDir: options.templateDir })
-  const ids =
-    surface === 'web'
-      ? PROFILE_IDS
-      : [WCA_PROFILE_ID, WCA_SPV_TUI_PROFILE_ID, WCA_SUBSPV_PROFILE_ID]
+  const ids = PROFILE_IDS
   const report = {
     dshHome,
     dataRoot,
     stateDir,
     port,
+    webPort,
     surface,
     migratedFrom: null,
     tuiMigrated: false,
@@ -203,7 +205,8 @@ function syncProfiles(options = {}) {
       env,
       template: templates.profiles[id],
       stateDir,
-      port,
+      presetDir: options.presetDir,
+      port: id === WCA_SPV_WEB_PROFILE_ID ? webPort : port,
       notes: report.notes,
       problems: report.problems,
     })
@@ -212,17 +215,15 @@ function syncProfiles(options = {}) {
   report.problems.push(...report.registry.problems)
   const panelSource = resolvePanelOverlayTemplate({ panelOverlay: options.panelOverlay, templateDir: templates.dir })
   report.panelOverlay = writePanelOverlay({ dataRoot, source: panelSource })
-  if (surface === 'web') {
-    const spvSource = resolveSpvWebOverlayTemplate({ spvWebOverlay: options.spvWebOverlay, templateDir: templates.dir })
-    report.spvWebOverlay = writeSpvWebOverlay({ dataRoot, source: spvSource })
-  }
+  const spvSource = resolveSpvWebOverlayTemplate({ spvWebOverlay: options.spvWebOverlay, templateDir: templates.dir })
+  report.spvWebOverlay = writeSpvWebOverlay({ dataRoot, source: spvSource })
   const touched = Object.values(report.profiles)
   report.changed =
     report.migratedFrom !== null ||
     report.tuiMigrated ||
     report.registry.changed ||
     report.panelOverlay.changed ||
-    report.spvWebOverlay?.changed === true ||
+    report.spvWebOverlay.changed ||
     touched.some(
       profile =>
         profile.created ||

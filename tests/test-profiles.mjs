@@ -1,16 +1,19 @@
 /**
- * Two self-built profiles, one shared implementation.
+ * Four self-built profiles, one shared implementation.
  *
- * `src/spv/profiles.js` owns both profiles (`wca` for the browser surface, `wca-spv-tui` for the SPV
- * session), the one-time move of `profiles/superagent`, the deployment registry profile field and the
- * panel overlay. This test runs it against throwaway DSH_HOME/data-root pairs only: it never reads or
- * writes the machine's real `~/.dsh`, never starts dsh, and never deletes a profile.
+ * `src/spv/profiles.js` owns all four profiles (`wca` for the browser surface, `wca-spv-tui` for the
+ * terminal SPV session, `wca-spv-web` for the browser SPV host, `wca-subspv` for a subspv host), the
+ * one-time move of `profiles/superagent`, the deployment registry profile field and the two overlays.
+ * `spv.surface` only selects which SPV host starts; it never decides what is installed. This test runs
+ * it against throwaway DSH_HOME/data-root pairs only: it never reads or writes the machine's real
+ * `~/.dsh`, never starts dsh, and never deletes a profile.
  *
  * Run with `node tests/test-profiles.mjs`.
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import {
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -24,7 +27,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as profiles from '../src/spv/profiles.js'
 import * as spvHost from '../src/spv/spv-host.js'
 
@@ -538,16 +541,23 @@ function testTerminalProfileRename() {
 function testSpvWebSurface() {
   const tui = makeBox()
   try {
-    sync(tui)
+    const text = profiles.formatSyncReport(sync(tui))
     check(
-      'tui surface does not render the browser SPV profile',
-      !existsSync(join(tui.dsh, 'profiles', 'wca-spv-web')),
+      'tui surface still renders the browser SPV profile',
+      existsSync(join(tui.dsh, 'profiles', 'wca-spv-web')),
+      text,
     )
     check(
-      'tui surface does not write the SPV browser overlay',
-      !existsSync(join(tui.data, 'deployments', 'spv.yml')),
+      'tui surface still writes the SPV browser overlay',
+      existsSync(join(tui.data, 'deployments', 'spv.yml')),
+      text,
     )
-    check('tui check says so', /spv.surface=tui/.test(profiles.formatCheckReport(checkProfiles(tui))))
+    const status = checkProfiles(tui)
+    check(
+      'tui check is clean and still says which surface starts',
+      status.ok && /spv.surface=tui/.test(profiles.formatCheckReport(status)),
+      profiles.formatCheckReport(status),
+    )
   } finally {
     rmSync(tui.base, { recursive: true, force: true })
   }
@@ -601,6 +611,295 @@ function testSpvWebSurface() {
     )
   } finally {
     rmSync(web.base, { recursive: true, force: true })
+  }
+}
+
+function testSpvWebInstalledByDefault() {
+  const box = makeBox()
+  try {
+    const text = profiles.formatSyncReport(sync(box))
+    const dir = join(box.dsh, 'profiles', 'wca-spv-web')
+    check('a default install renders wca-spv-web', existsSync(dir), text)
+    check(
+      'a default install writes the SPV browser overlay',
+      existsSync(join(box.data, 'deployments', 'spv.yml')),
+      text,
+    )
+    const patch = readFileSync(join(dir, 'cordis.patch.yml'), 'utf8')
+    check('the default web profile takes the 3081 default web port', /port:\s*3081\b/.test(patch), patch)
+    const status = checkProfiles(box)
+    const report = profiles.formatCheckReport(status)
+    check('the default check is clean', status.ok, report)
+    check('the default check names wca-spv-web', /wca-spv-web/.test(report), report)
+    check('the default check still reports the surface', /spv\.surface=tui/.test(report), report)
+
+    // install.sh renders the plugin file: URLs against the installed preset, while this checkout's
+    // check runs from the source tree. The check must follow the profile's own plugin root when it is
+    // intact, so an install does not look drifted to `doctor` run from the checkout.
+    const preset = join(box.base, 'preset-stub')
+    for (const name of ['tools.js', 'cron-plugin.js', 'restart-command.js', 'sys-prompt.js']) {
+      mkdirSync(join(preset, 'src', 'spv'), { recursive: true })
+      writeFileSync(join(preset, 'src', 'spv', name), '')
+    }
+    sync(box, { presetDir: preset })
+    check(
+      'a preset-rendered profile still checks clean from the checkout',
+      checkProfiles(box).ok,
+      profiles.formatCheckReport(checkProfiles(box)),
+    )
+    check(
+      'its plugin rows point at the installed preset',
+      readFileSync(join(dir, 'cordis.patch.yml'), 'utf8').includes(`file://${preset}/src/spv/tools.js`),
+      readFileSync(join(dir, 'cordis.patch.yml'), 'utf8'),
+    )
+    const presetCheck = spawnSync(
+      process.execPath,
+      [join(ROOT, 'bin', 'wheelchair-agent.mjs'), 'profiles', 'check', '--preset-dir', preset],
+      { env: envFor(box), encoding: 'utf8' },
+    )
+    check('profiles check accepts --preset-dir', presetCheck.status === 0, presetCheck.stderr + presetCheck.stdout)
+
+    rmSync(join(preset, 'src', 'spv', 'sys-prompt.js'))
+    const dangling = checkProfiles(box)
+    const danglingProblem = dangling.problems.find(problem => /profile "wca-spv-web"/.test(problem.problem))
+    check('a missing preset plugin file makes the profile drift', dangling.ok === false, JSON.stringify(dangling.problems))
+    check(
+      'the drift names the dangling plugin files',
+      danglingProblem !== undefined && /plugin files referenced by .* are missing under/.test(danglingProblem.problem),
+      danglingProblem?.problem ?? 'no problem',
+    )
+    check(
+      'the drift names the deleted file',
+      danglingProblem !== undefined && /sys-prompt\.js/.test(danglingProblem.problem),
+      danglingProblem?.problem ?? 'no problem',
+    )
+  } finally {
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
+function testSpvWebPortFollowsSetting() {
+  const box = makeBox()
+  const envBox = makeBox()
+  try {
+    const settings = join(box.data, 'settings.json')
+    writeSettings(settings, { 'spv.webPort': 3999 })
+    const text = profiles.formatSyncReport(sync(box))
+    const webPatch = join(box.dsh, 'profiles', 'wca-spv-web', 'cordis.patch.yml')
+    const wcaPatch = join(box.dsh, 'profiles', 'wca', 'cordis.patch.yml')
+    check(
+      'sync renders wca-spv-web with spv.webPort',
+      /port:\s*3999\b/.test(readFileSync(webPatch, 'utf8')),
+      text,
+    )
+    check(
+      'the service profile keeps the service port',
+      /port:\s*3082\b/.test(readFileSync(wcaPatch, 'utf8')),
+      readFileSync(wcaPatch, 'utf8'),
+    )
+    check('check accepts the rendered web port', checkProfiles(box).ok, profiles.formatCheckReport(checkProfiles(box)))
+
+    writeSettings(settings, { 'spv.webPort': 4000 })
+    const changed = checkProfiles(box)
+    check(
+      'check reports drift when spv.webPort changes',
+      !changed.ok && changed.problems.some(problem => /profile "wca-spv-web"/.test(problem.problem)),
+      profiles.formatCheckReport(changed),
+    )
+
+    sync(box)
+    writeFileSync(webPatch, readFileSync(webPatch, 'utf8').replace(/port:\s*4000\b/, 'port: 4001'))
+    const tampered = checkProfiles(box)
+    check(
+      'check reports drift when the web patch is tampered',
+      !tampered.ok && tampered.problems.some(problem => /profile "wca-spv-web"/.test(problem.problem)),
+      profiles.formatCheckReport(tampered),
+    )
+
+    writeSettings(join(envBox.data, 'settings.json'), { 'spv.webPort': 3999 })
+    sync(envBox, { env: { ...envFor(envBox), WHEELCHAIR_SPV_WEB_PORT: '4555' } })
+    check(
+      'WHEELCHAIR_SPV_WEB_PORT overrides the setting',
+      /port:\s*4555\b/.test(readFileSync(join(envBox.dsh, 'profiles', 'wca-spv-web', 'cordis.patch.yml'), 'utf8')),
+      'env must beat settings.json',
+    )
+    sync(envBox, { env: { ...envFor(envBox), WHEELCHAIR_SPV_WEB_PORT: '4555' }, webPort: 4666 })
+    check(
+      'an explicit webPort option beats the environment',
+      /port:\s*4666\b/.test(readFileSync(join(envBox.dsh, 'profiles', 'wca-spv-web', 'cordis.patch.yml'), 'utf8')),
+      'the option must beat the environment',
+    )
+    assert.throws(
+      () => sync(envBox, { env: { ...envFor(envBox), WHEELCHAIR_SPV_WEB_PORT: 'abc' } }),
+      /invalid spv\.webPort "abc"/,
+    )
+
+    writeSettings(settings, { 'spv.webPort': 70000 })
+    sync(box)
+    check(
+      'an invalid setting falls back to the default port',
+      /port:\s*3081\b/.test(readFileSync(webPatch, 'utf8')),
+      readFileSync(webPatch, 'utf8'),
+    )
+    const invalid = profiles.formatCheckReport(checkProfiles(box))
+    check('check discloses the invalid setting', /spv\.webPort 70000 is invalid/.test(invalid), invalid)
+    check('the invalid-setting note is not double-prefixed', !/note: note:/.test(invalid), invalid)
+
+    writeSettings(settings, { 'spv.webPort': '3999' })
+    sync(box)
+    check(
+      'a numeric-string setting renders its port',
+      /port:\s*3999\b/.test(readFileSync(webPatch, 'utf8')),
+      readFileSync(webPatch, 'utf8'),
+    )
+    const numericString = profiles.formatCheckReport(checkProfiles(box))
+    check(
+      'a numeric-string setting is not called invalid',
+      !/spv\.webPort "3999" is invalid/.test(numericString),
+      numericString,
+    )
+  } finally {
+    rmSync(box.base, { recursive: true, force: true })
+    rmSync(envBox.base, { recursive: true, force: true })
+  }
+}
+
+function writeSettings(file, values) {
+  writeJson(file, { version: 1, revision: 0, values, templates: {} })
+}
+
+async function testSpvSurfaceSelectsHost() {
+  const base = mkdtempSync(join(tmpdir(), 'wca-spv-surface-'))
+  const savedEnv = {}
+  const savedWebui = process.env.WHEELCHAIR_AGENT_WEBUI
+  try {
+    const dsh = join(base, 'dsh')
+    const data = join(base, 'data')
+    const prompt = join(dsh, '.agent-presets', 'spv', 'sys-prompts', 'spv-sys-prompts.md')
+    mkdirSync(dirname(prompt), { recursive: true })
+    writeFileSync(prompt, '# Test SPV prompt\n')
+    mkdirSync(join(data, 'deployments'), { recursive: true })
+    const overlay = join(data, 'deployments', 'spv.yml')
+    writeFileSync(overlay, 'overlay: test\n')
+    const settings = join(data, 'settings.json')
+    const fakeDshDir = join(base, 'fake-dsh')
+    mkdirSync(fakeDshDir, { recursive: true })
+    const fakeDsh = join(base, 'fake-dsh.sh')
+    writeFileSync(
+      fakeDsh,
+      '#!/bin/sh\n' +
+        `printf '%s\\n' "$@" > "${join(fakeDshDir, 'argv')}"\n` +
+        `printf '%s\\n' "\${WHEELCHAIR_SPV_WEB_PORT:-}" > "${join(fakeDshDir, 'port')}"\n` +
+        `printf '%s\\n' "\${DSH_SUPERAGENT_STATE_DIR:-}" > "${join(fakeDshDir, 'state')}"\n` +
+        'exit 0\n',
+    )
+    chmodSync(fakeDsh, 0o755)
+    const fakeLauncherDir = join(base, 'fake-launcher')
+    mkdirSync(fakeLauncherDir, { recursive: true })
+    const fakeLauncher = join(base, 'fake-launcher.sh')
+    writeFileSync(
+      fakeLauncher,
+      '#!/bin/sh\n' +
+        `printf '%s\\n' "$@" > "${join(fakeLauncherDir, 'argv')}"\n` +
+        `printf '%s\\n' "\${WHEELCHAIR_AGENT_SUPERVISED:-}" > "${join(fakeLauncherDir, 'supervised')}"\n` +
+        'exit 0\n',
+    )
+    chmodSync(fakeLauncher, 0o755)
+    const env = {
+      ...process.env,
+      HOME: base,
+      DSH_HOME: dsh,
+      WHEELCHAIR_AGENT_HOME: data,
+      DSH_SUPERAGENT_STATE_DIR: join(data, 'spv'),
+      DSH_BIN: fakeDsh,
+      WHEELCHAIR_AGENT_LAUNCHER: fakeLauncher,
+    }
+    delete env.WHEELCHAIR_AGENT_SPV_SURFACE
+    for (const key of Object.keys(env)) {
+      savedEnv[key] = process.env[key]
+      process.env[key] = env[key]
+    }
+    delete process.env.WHEELCHAIR_AGENT_SPV_SURFACE
+    const io = await import(pathToFileURL(join(ROOT, 'src', 'cli', 'io.js')).href)
+    io.configureCli(join(ROOT, 'bin', 'wheelchair-agent.mjs'))
+    const { commandSpv } = await import(pathToFileURL(join(ROOT, 'src', 'cli', 'spv.js')).href)
+
+    const capture = async (...args) => {
+      const stdout = []
+      const stderr = []
+      const writeOut = process.stdout.write
+      const writeErr = process.stderr.write
+      process.stdout.write = chunk => {
+        stdout.push(String(chunk))
+        return true
+      }
+      process.stderr.write = chunk => {
+        stderr.push(String(chunk))
+        return true
+      }
+      try {
+        process.exitCode = 0
+        await commandSpv(...args)
+        return { code: process.exitCode ?? 0, stdout: stdout.join(''), stderr: stderr.join('') }
+      } finally {
+        process.stdout.write = writeOut
+        process.stderr.write = writeErr
+      }
+    }
+
+    // The web path never probes a real socket: the test injects the port state it wants.
+    const port = 3999
+    writeSettings(settings, { 'spv.surface': 'web', 'spv.webPort': port })
+    const web = await capture(['spv'], { probe: async () => null })
+    check('web surface starts the host and exits 0', web.code === 0, web.stderr)
+    const argv = readFileSync(join(fakeDshDir, 'argv'), 'utf8').trim().split('\n')
+    check(
+      'web surface starts the wca-spv-web host with the SPV overlay',
+      argv.join(' ') === `--profile wca-spv-web --patch ${overlay} --no-open`,
+      JSON.stringify(argv),
+    )
+    check(
+      'web surface exports the configured spv.webPort',
+      readFileSync(join(fakeDshDir, 'port'), 'utf8').trim() === String(port),
+      readFileSync(join(fakeDshDir, 'port'), 'utf8'),
+    )
+    check(
+      'web surface exports the SPV state directory',
+      readFileSync(join(fakeDshDir, 'state'), 'utf8').trim() === join(data, 'spv'),
+      readFileSync(join(fakeDshDir, 'state'), 'utf8'),
+    )
+
+    rmSync(fakeDshDir, { recursive: true, force: true })
+    writeSettings(settings, { 'spv.surface': 'tui' })
+    const tui = await capture(['spv'], { probe: async () => null })
+    check('tui surface exits 0', tui.code === 0, tui.stderr)
+    check(
+      'tui surface starts the terminal launcher, not the web host',
+      existsSync(join(fakeLauncherDir, 'argv')) && !existsSync(fakeDshDir),
+      tui.stdout,
+    )
+    check(
+      'tui surface tells the operator backends start on demand',
+      tui.stdout.split('\n').filter(line => line.startsWith('note: backends start on demand:')).length === 1,
+      tui.stdout,
+    )
+
+    const help = spawnSync(process.execPath, [join(ROOT, 'bin', 'wheelchair-agent.mjs'), 'spv', '--help'], {
+      env,
+      encoding: 'utf8',
+    })
+    check('spv --help exits 0', help.status === 0, help.stderr)
+    check('spv --help explains the surface setting', /spv\.surface=web/.test(help.stdout), help.stdout)
+    check('spv --help names both installed hosts', /wca-spv-tui/.test(help.stdout) && /wca-spv-web/.test(help.stdout), help.stdout)
+    check('spv --help names the default web port', /3081/.test(help.stdout), help.stdout)
+  } finally {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    if (savedWebui === undefined) delete process.env.WHEELCHAIR_AGENT_WEBUI
+    else process.env.WHEELCHAIR_AGENT_WEBUI = savedWebui
+    rmSync(base, { recursive: true, force: true })
   }
 }
 
@@ -784,7 +1083,10 @@ async function main() {
   testLinkRecordAndPrune()
   testMissingDshTuiDonor()
   testTerminalProfileRename()
+  testSpvWebInstalledByDefault()
+  testSpvWebPortFollowsSetting()
   testSpvWebSurface()
+  await testSpvSurfaceSelectsHost()
   await testSpvHostState()
   testSpvServiceArgs()
   testLauncherProfile()

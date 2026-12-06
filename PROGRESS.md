@@ -4,8 +4,9 @@
   函数库，Rust 核心独立进程（`build/artifacts/…-linux-x64`），无 JS 兜底。
 - **一仓一部署**：`deployment`/`spv-project` 注册表；派单前必须写对 `policy.sources.spv.allowed` 与
   `executor.prepare`（`#64`），项目路径唯一归属、判等用 `realpath`（`#66`）。
-- **四份自建 dsh profile**：`wca`（部署 + 面板）/ `wca-spv-tui` / `wca-spv-web` / `wca-subspv`；
-  `profiles sync|check` 渲染与校验，数据根按 `--home` 隔离（默认 `~/.wheelchair-agent`）。
+- **四份 profile**：`wca`（部署 + 面板）/ `wca-spv-tui` / `wca-spv-web` / `wca-subspv`；
+  四份始终安装，`profiles sync|check` 渲染与校验；`spv.surface` 只选 `spv` 宿主，`spv.webPort` 定
+  web 端口（默认 3081）；数据根按 `--home` 隔离（默认 `~/.wheelchair-agent`）。
 - **面板**是 Rust 进程 `wheelchair-agent-panel`（axum + maud + vendored htmx，SSR，默认 3086，只绑本机，
   token/cookie + CSRF + gzip）；dsh 侧只剩 103 行 `webui/lib/client.js` 用 iframe 嵌它。
 - **流程**：SPV preset 纯增量（普通 dsh 会话 + 7 个工具）；hooks 三事件 + 一个 `ticket.delivered` 内建效果
@@ -22,16 +23,16 @@
 
 # Completed
 
+- `wca-spv-web` 始终安装，doctor 硬校验四份 profile、两份 overlay
 - `#113`/`#116` 结束不许静默：轮询多扫一遍「已结束但 worker 没回信」的工单；`records/end-notices.json`
-  游标 + 定 id 双道幂等、写成功才推进；spv 派走 outbox，subspv 派写 `subspv/inbox/`；首轮只播种（`cdb309c`）
-- `#118`/`#120`–`#122` 工具改名与三处收口：`dispatch_worker`/`dispatch_subspv`/`message_subspv`/
-  `message_spv`/`runtime_status`/`queue_wca_status`/`wca_box_*`，旧名再出现即红（`3640ff8`）；doctor 钉死
+  游标 + 定 id 双道幂等、写成功才推进；spv 派走 outbox，subspv 派写 `subspv/inbox/`
+- `#118`/`#120`–`#122` 工具改名与三处收口：`dispatch_*`/`message_*`/`runtime_status`/`wca_box_*`，旧名再出现即红（`3640ff8`）；doctor 钉死
   spv 7 / subspv 6 工具常量（`f360748`）；spv/subspv 系统提示词按 preset 注入一次（`6732184`）；
-  `subspv status` 按事实报 running/stale/stopped/unknown、`stop` 清记录（`8a249b6`）
-- `#109`/`#110` 测试卫生：子进程/临时目录入台账，末尾收尸且**收过尸仍判红**、非 `/proc` 明说跳过、
+  `subspv status` 按事实报 running/stale/stopped/unknown；`stop` 清记录（`8a249b6`）
+- `#109`/`#110` 测试卫生：子进程/临时目录入台账，末尾收尸且**收过尸仍判红**、
   裸 `spawn` 与漏登记的测试文件都红；CI 改为一条 `node tests/run-suite.mjs`（`7562048`）
 - `#107`/`#108` 失败不许静默 + prepare worktree：失败 report/中断结束先写 `wca-box` anomaly 再投递，
-  双道幂等；worktree 模式只对 `research/*`，拒绝歧义、`mkdir` 原子占位、不 prune（`38a140f`/`cbcb358`）
+  双道幂等；worktree 模式只对 `research/*`，拒绝歧义、`mkdir` 原子占位（`38a140f`/`cbcb358`）
 - 自动合并下线：删 effect、`builtin:autoMerge`、`merge.autoMerge`；旧文件兼容，合并由 spv/subspv 审核后手动。
 - `#117` prepare 不再管 `AGENTS.md`：模板选择、`skip-worktree`、`SPV_PREPARE_TEMPLATES` 全删，只在 dry-run 里
   报告旧标记且永不新增（`e3a4577`）

@@ -1,3 +1,5 @@
+import { isAbsolute } from 'node:path'
+
 import { UsageError, load, DSH_HOME, STATE_DIR, DATA_ROOT } from './io.js'
 import { PROFILES_USAGE } from './usage.js'
 
@@ -9,10 +11,20 @@ async function commandProfiles(argv) {
   const profiles = await load('src', 'spv', 'profiles.js')
   let action = 'sync'
   let port
+  let presetDir
   const words = []
   for (let index = 0; index < argv.length; index += 1) {
     const word = argv[index]
-    if (word === '--port') {
+    if (word === '--preset-dir') {
+      const value = argv[index + 1]
+      if (value === undefined || value.startsWith('-')) throw new UsageError('profiles --preset-dir needs a directory')
+      index += 1
+      if (!isAbsolute(value)) throw new UsageError(`invalid --preset-dir ${JSON.stringify(value)}: expected an absolute path`)
+      presetDir = value
+    } else if (word.startsWith('--preset-dir=')) {
+      presetDir = word.slice('--preset-dir='.length)
+      if (!isAbsolute(presetDir)) throw new UsageError(`invalid --preset-dir ${JSON.stringify(presetDir)}: expected an absolute path`)
+    } else if (word === '--port') {
       const value = argv[index + 1]
       if (value === undefined) throw new UsageError('profiles --port needs a number')
       index += 1
@@ -34,6 +46,7 @@ async function commandProfiles(argv) {
 
   const options = { dshHome: DSH_HOME, dataRoot: DATA_ROOT, stateDir: STATE_DIR }
   if (port !== undefined) options.port = port
+  if (presetDir !== undefined) options.presetDir = presetDir
   const report = action === 'sync' ? profiles.syncProfiles(options) : profiles.checkProfiles(options)
   const text = action === 'sync' ? profiles.formatSyncReport(report) : profiles.formatCheckReport(report)
   process.stdout.write(`${text}\n`)

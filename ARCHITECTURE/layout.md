@@ -196,7 +196,7 @@ wheelchair-agent/
 superagent 侧的 `src/superagent/` **从不进 preset 目录**：那个 profile 用自己的 `node_modules` 软链加载它。
 `webui/` 是**第四种安装目标**：`install.sh` 把包拷进 `~/.dsh/profiles/wca/node_modules/wheelchair-agent-webui/`（`#74` 前叫 `superagent`），
 并往该 profile 的 `cordis.patch.yml` 追加一行 loader（见下）。`#74` 改成**每份 profile 都从模板渲染**：`preset/profiles/<id>.{package.json,patch.yml}` →
-`~/.dsh/profiles/<id>/`（`wheelchair-agent profiles sync`，`install.sh` 也做），三份 profile 与各自的 overlay 见
+`~/.dsh/profiles/<id>/`（`wheelchair-agent profiles sync`，`install.sh` 也做），四份 profile 与各自的 overlay 见
 `ARCHITECTURE/profiles.md`；`profile-links.json` 记下我们建过的 `node_modules` 软链，回收只看这些。
 面板不再是「镜像来源 profile」的独立目录：它跑的是 `wca` + `deployments/panel.yml`（关四行）。
 

@@ -1,4 +1,4 @@
-# 三份自建 dsh profile：`wca` / `wca-spv-tui` / `wca-spv-web`
+# 四份自建 dsh profile：`wca` / `wca-spv-tui` / `wca-spv-web` / `wca-subspv`
 
 > 索引见 `ARCHITECTURE.md`。决策记录（为什么不是别的形状）见 `ARCHITECTURE/decisions.md` 的
 > 「两个 profile 对应两种交互形状」（`#74`）与「`wca-spv-web` 用自建 profile 而不是原生 preset」（`#76`）。
@@ -8,14 +8,15 @@
 - 一个 dsh profile = **一套完整的 dsh**：`package.json` 的 `dsh.profile.bundles` 是一张平表
   （`@deepseek-ai/dsh-base` + **一个** surface bundle + 若干插件 bundle），没有父子继承，
   `dsh --patch` 只是**运行期** overlay，不产生新 profile。
-- 所以"一个 web 底座 + 两种前门"拼不出来；能切的粒度就是 profile = 进程。三份 profile 因此三份目录
-  `~/.dsh/profiles/{wca,wca-spv-tui,wca-spv-web}`。
+- 所以"一个 web 底座 + 两种前门"拼不出来；能切的粒度就是 profile = 进程。四份 profile 因此四个目录
+  `~/.dsh/profiles/{wca,wca-spv-tui,wca-spv-web,wca-subspv}`；**四份都始终安装**，`spv.surface` 只决定
+  `wheelchair-agent spv` 启哪一个 SPV 宿主（见 §3）。
 
 | profile | 谁在跑 | 谁起它 | 启动 overlay | stateDir | 端口 |
 |---|---|---|---|---|---|
 | `wca` | 面板 + 每份 orchestrator 实例（浏览器面） | `wheelchair-agent service start`、`panel start` | 实例 `deployments/<slug>.yml`；面板 `deployments/panel.yml` | 实例 `<stateDir>`；面板 `<data root>/panel` | 实例 `deployments.json` 的 `port`；面板 `panel.port`（3080） |
 | `wca-spv-tui` | spv 会话（终端面，`spv.surface=tui` 默认） | `wheelchair-agent spv` → `spv-launcher.sh` | `~/.dsh/.agent-presets/spv/preset-default.patch.yml` + `DSH_TUI_PRESET=spv` | dsh-tui 自己的 `~/.dsh-tui` | 无 |
-| `wca-spv-web` | spv 会话（浏览器面，`spv.surface=web`） | `wheelchair-agent spv`、`service start --all` | `deployments/spv.yml`（只带端口） | `<data root>/spv` | `spv.webPort`（3081） |
+| `wca-spv-web` | spv 会话（浏览器面；profile 始终安装，仅 `spv.surface=web` 时启动） | `wheelchair-agent spv`、`service start --all` | `deployments/spv.yml`（只带端口） | `<data root>/spv` | `spv.webPort`（3081） |
 
 `wca` 的 bundles：`dsh-base` + `dsh-web-app` + `dsh-superagent` + `@mars-sea/dsh-commandcode-provider` +
 `dsh-context` + `billion-context` + `wheelchair-agent`（`link:`）。`wca-spv-tui`：`dsh-base` + `dsh-tui` +
@@ -55,8 +56,13 @@ commandcode + bili（**不带** `dsh-superagent`/`dsh-context`/我们的 webui�
 
 - 两个键都在 Rust schema（`crates/wca-core/src/settings.rs`）：`spv.surface` ∈ `{"tui","web"}`（默认 `tui`）、
   `spv.webPort` 1–65535（默认 `3081`）。非法值有专门报错：`spv.surface must be one of "tui", "web", got "browser".`
+- **安装/同步不看 `spv.surface`**：`install.sh` 与 `profiles sync|check` 始终写/校验四份 profile 和两份
+  overlay；`spv.surface` 只在启动时选宿主。`spv --help` 会说明这一点。
 - `wheelchair-agent spv` 读设置选形状：`tui` ⇒ 走 `preset/spv-launcher.sh`（设 `DSH_TUI_PROFILE`，
   `wca-spv-tui` 缺失时回落 dsh 自带的 `dsh-tui` 并打一行 note，绝不因此起不来）；`web` ⇒ 走 `spv-host.js`。
+- `wca-spv-web` 的 `@SERVICE_PORT@` 渲染自 `spv.webPort`（settings 是唯一真源；env `WHEELCHAIR_SPV_WEB_PORT`
+  与显式 `webPort` 只作测试/安装缝）。改了 `spv.webPort` 后要跑一次 `profiles sync`；否则 `check`/`doctor`
+  会报 `wca-spv-web` 漂移。端口冲突只在真正启动 web SPV 时才有意义（见下一条的三态）。
 - web 形态的三态（`spvHostState()`）：`free` ⇒ 前台起 host；`running` ⇒ **不再抢占端口**，打印日志里最后一条
   token URL 后 exit 0；`occupied` ⇒ 报 pid 与 `kill -INT`，不自己杀。
 - `service start --all` 只在 `spv.surface=web` 时把 spv host 算进那一圈（部署先、spv 后、面板最后）；
@@ -75,10 +81,11 @@ dsh web 在 `/` 上**没有会话 cookie 时回 401**（`@deepseek-ai/dsh-client
 `#76` 第一版写的是 `response.status === 200`，结果 host 真在跑时反而被判成"端口被占"、
 `spv.running` 永远 false。改这种代码前先 curl 一次现场。
 
-## 5. 手抄的三行与 parity 闸门
+## 5. 手抄的插件行与 parity 闸门
 
-`preset/profiles/wca-spv-web.patch.yml` 里的 `spv-tools` / `spv-cron` / `restart-command` 三行是
-`preset/agent.cordis.yml` 的**镜像**（这份 profile 不挂原生 preset，靠进程级插件行给 spv 那套工具）。
+`preset/profiles/wca-spv-web.patch.yml` 里的 `spv-sys-prompt` / `spv-tools` / `spv-cron` /
+`restart-command` 四行是 `preset/agent.cordis.yml` 的**镜像**（这份 profile 不挂原生 preset，靠进程级插件行给
+spv 那套工具）。
 `tests/test-profiles.mjs` 有一条 parity 断言逐字比对 `name:`，失败信息会指明"`preset/agent.cordis.yml` 是真源"。
 **新增 SPV 插件行时两处都要改。**
 
@@ -91,12 +98,14 @@ worker 结果能进 web 形态的 spv 会话，靠的是 `src/spv/tools.js` 挂�
 
 ## 6. 命令与常见 problem
 
-- `wheelchair-agent profiles sync`：渲染/更新三份 profile（`panel sync` 是它的别名）；`profiles check`
-  只读，有漂移 exit 1。
+- `wheelchair-agent profiles sync`：渲染/更新四份 profile（`panel sync` 是它的别名）；`profiles check`
+  只读，有漂移 exit 1。两者都可用 `--preset-dir <绝对路径>` 指定已安装 preset 作为插件 `file:` URL 的根
+  （`install.sh` 会传；默认用 checkout 自身）。
 - 常见 problem：`profile "wca" is missing; the old "superagent" profile is still installed`；
   `deployments.json still points at a legacy profile: …`；`the panel overlay is missing at
-  <data root>/deployments/panel.yml`；`profile "wca-spv-web" is missing (spv.surface is "web")`。
-  这些都指向"跑一次 `install.sh`"或"跑一次 `profiles sync`"。
+  <data root>/deployments/panel.yml`；`profile "wca-spv-web" is missing`；`profile "wca-spv-web": the plugin
+  files referenced by …/cordis.patch.yml are missing under …`；`the SPV browser overlay is missing at
+  <data root>/deployments/spv.yml`。这些都指向"跑一次 `install.sh`"或"跑一次 `profiles sync`"。
 - 并存态（新旧目录都在）一律是 **note** 而不是 problem：`profiles sync` 在目标已存在时故意不搬，
   把"并存"写成 problem 会让 `--check` 永远红。
 - **模板不是 `bundles` 的全集**（`#96`）：装第三方 dsh 插件就是往 profile 的 `dsh.profile.bundles` 加一行，
