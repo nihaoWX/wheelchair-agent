@@ -46,18 +46,25 @@ bash tools/wheelchair-agent/install.sh --check  # 只读自检，任一不满足
 占用时：
 
 - **不写任何安装目标**（preset 目录、`~/.local/bin`、profile 的 `node_modules` 都不创建、不替换）；
-- 打印占用者（服务 pid/端口、SPV 会话 pid）以及停止 / 安装 / 重启的**可照抄命令**；
+- 打印占用者（服务 pid/端口、SPV 会话 pid）以及停止 / 安装 / 重启的**可照抄命令**（服务属于另一个 home 时换成自己的空闲端口，不打印停止）；
 - 退出码 **3**（`1` 是安装失败，`2` 是 `--check` 失败）；
 - 往 SPV 的 `outbox/` 写**一条** `kind: "notice"`（id 由阻断者派生：同一组阻断者重跑只留一条，换了阻断者才是
   新通知），让 SPV 会话知道需要冷安装、被什么挡住、下一步跑什么。队列目录不存在（服务从没跑过）时跳过通知、
   只打印一行，退出码仍是 3。
 
-所以改 preset / CLI 的流程变成：**先停服务、退出 SPV 会话，再 `install.sh`，最后重新启动**。服务运行时硬装一个
+服务监听的是**全机共享的默认端口 3082**，所以探测到服务时还会读 `/proc/<pid>/environ`，把它的
+`WHEELCHAIR_AGENT_HOME` / `DSH_HOME` 与本次安装的目标比较。属于**另一个 home 的安装**（或读不出身份）时，
+拒绝文案会点名那个 home / `unknown home`，明确写出“不要停那个服务”，并把 `service stop --all` 换成
+`DSH_SUPERAGENT_URL=http://127.0.0.1:<free port> bash install.sh --port <free port> --project <project>`；
+`--check` 打印同一句 note。因此隔离 home 的安装应换一个空闲端口（`--port`），而不是停掉共享服务。
+
+所以改 preset / CLI 的流程变成：**先停本安装的服务、退出 SPV 会话，再 `install.sh`，最后重新启动**。服务运行时硬装一个
 半新不旧的 CLI 比拒绝更糟：2026-11-15 服务在跑时 `install.sh` 报 “up to date”，但装着的
 `~/.dsh/.agent-presets/spv/cli.js` 是旧的 14943 字节、没有 `inbox` 子命令，第二次运行才修好。
 
-`--check` 始终只读、始终允许；它把占用者作为 `note:` 报出，不拒绝，也不创建任何东西。它和安装共用同一个探测，
-所以 `python3` 缺失时按检查失败处理（exit 2），与 `wheelchair-agent service` 的前置一致。
+`--check` 始终只读、始终允许；它把占用者作为 `note:` 报出（另一个 home 的服务同样点名、同样不建议停止），
+不拒绝，也不创建任何东西。它和安装共用同一个探测，所以 `python3` 缺失时按检查失败处理（exit 2），与
+`wheelchair-agent service` 的前置一致。
 
 装完会打印面板要用的 prepare 命令：
 

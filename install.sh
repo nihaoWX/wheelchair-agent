@@ -120,7 +120,31 @@ CORE_STAMP=${SPV_INSTALL_CORE_STAMP:-$SELF_DIR/build/artifacts/core-stamp.json}
 CORE_BIN=$BIN_DIR/wheelchair-agent-core
 PANEL_BIN=$BIN_DIR/wheelchair-agent-panel
 
+# --port: the port this install registers and its profiles point at. Needed for an isolated-home install
+# on a machine where 3082 is already used by the operator's real install: the default port is
+# machine-wide, and refusing to share it is the whole reason a sandbox install must pick a free one.
+# DSH_SUPERAGENT_URL still wins for the probe, exactly as it does for the service manager.
+set_service_port() {
+  case $1 in
+    ''|*[!0-9]*)
+      printf 'FAIL: --port must be a TCP port number, got %s\n' "$1" >&2
+      printf 'fix: pass a free port, e.g. --port 3092\n' >&2
+      exit 2 ;;
+  esac
+  if [ "$1" -lt 1 ] || [ "$1" -gt 65535 ]; then
+    printf 'FAIL: --port must be between 1 and 65535, got %s\n' "$1" >&2
+    printf 'fix: pass a free port, e.g. --port 3092\n' >&2
+    exit 2
+  fi
+  SERVICE_PORT=$1
+  SERVICE_URL=${DSH_SUPERAGENT_URL:-http://127.0.0.1:$SERVICE_PORT}
+  PORT_EXPLICIT=1
+}
+
 CHECK=0
+# Whether --port was given. An explicit port is authoritative: the probe (whose --url derives from
+# DSH_SUPERAGENT_URL, not from --port) must not silently put the install back on the default port.
+PORT_EXPLICIT=0
 FINGERPRINT=0
 ALLOW_STALE_CORE=0
 PRESET_DIR_OVERRIDE=''
@@ -163,14 +187,25 @@ while [ "$#" -gt 0 ]; do
         printf 'fix: pass an absolute path, e.g. --preset-dir /home/you/.dsh/.agent-presets/spv\n' >&2
         exit 2
       fi ;;
+    --port)
+      shift
+      if [ "$#" -eq 0 ]; then
+        printf 'FAIL: --port needs a value\n' >&2
+        printf 'fix: pass a free port, e.g. --port 3092\n' >&2
+        exit 2
+      fi
+      set_service_port "$1" ;;
+    --port=*) set_service_port "${arg#--port=}" ;;
     -h|--help)
-      printf 'usage: bash install.sh [--check] [--preset-dir ABS] [--project tools/<name>] [--allow-stale-core]\n'
+      printf 'usage: bash install.sh [--check] [--preset-dir ABS] [--project tools/<name>] [--port N] [--allow-stale-core]\n'
       printf '       bash install.sh --fingerprint [--preset-dir ABS]\n'
       printf '  --check        read-only self-check; exit 2 when anything is not installed as expected\n'
       printf '  --fingerprint  internal, read-only: print the install fingerprint as JSON on stdout\n'
       printf '  --preset-dir   compare against (or fingerprint for) this preset directory instead of the default\n'
       printf '  --project      required unless this checkout uniquely matches a registered deployment; records\n'
       printf '                 that project as the deployment in the registry after a successful install\n'
+      printf '  --port         TCP port to register and start this install on (default 3082, machine-wide);\n'
+      printf '                 an isolated-home install on a shared machine must pick a free one\n'
       printf '  --allow-stale-core  install even when the Rust core artifact predates the Rust sources (warns)\n'
       printf 'exit 0 installed or checks pass; 1 install failed; 2 check failed or bad argument;\n'
       printf '     3 refused because the install targets are in use (cold installs only)\n'
@@ -290,6 +325,12 @@ fi
 # The runtime holders found by the pre-flight; each is a space-separated PID list, empty when none.
 SERVICE_PIDS=''
 SPV_PIDS=''
+# The raw probe output, kept so the refusal and --check can read each service PID's own install homes.
+PROBE_OUT=''
+# Service PIDs that do not belong to this install, and the home that identifies the first of them.
+# Empty when every service holder was started by the install this run writes to.
+FOREIGN_SERVICE_PIDS=''
+FOREIGN_SERVICE_HOME=''
 
 # Run the runtime probe: leave SERVICE_PIDS and SPV_PIDS set, both empty when nothing holds the targets.
 #
@@ -331,12 +372,53 @@ probe_in_use() {
   esac
   SERVICE_PIDS=$(printf '%s\n' "$out" | sed -n 's/^service_pids=//p' | head -1)
   SPV_PIDS=$(printf '%s\n' "$out" | sed -n 's/^spv_pids=//p' | head -1)
+  PROBE_OUT=$out
   # The probe resolves the port from --url; keep the human-readable port in step with it.
   probe_port=$(printf '%s\n' "$out" | sed -n 's/^service_port=//p' | head -1)
-  if [ -n "$probe_port" ]; then
+  if [ -n "$probe_port" ] && [ "$PORT_EXPLICIT" -eq 0 ]; then
     SERVICE_PORT=$probe_port
   fi
+  classify_service_holders
   return 0
+}
+
+# The home a service PID reports for itself, as printed by `commands/superagent-service.py probe`.
+# Empty when the probe printed no line for that PID (an older probe, or a process that vanished).
+service_home_of() {
+  printf '%s\n' "$PROBE_OUT" | sed -n "s/^service_home=$1 //p" | head -1
+}
+
+# The DSH_HOME a service PID reports for itself; same shape and same "empty means unknown" contract.
+service_dsh_home_of() {
+  printf '%s\n' "$PROBE_OUT" | sed -n "s/^service_dsh_home=$1 //p" | head -1
+}
+
+# Decide whether each service holder belongs to this install. A holder is ours only when both homes it
+# was started with equal the homes this run writes to; anything else - including an unreadable /proc, or
+# a probe that printed no homes - is not proven ours. The refusal still exits 3 either way: this only
+# decides whether the advice may say "stop the service", which must never point at another install's.
+classify_service_holders() {
+  local pid home dsh_home
+  FOREIGN_SERVICE_PIDS=''
+  FOREIGN_SERVICE_HOME=''
+  for pid in $SERVICE_PIDS; do
+    home=$(service_home_of "$pid")
+    dsh_home=$(service_dsh_home_of "$pid")
+    if [ "${home:-unknown}" = "$DATA_ROOT" ] && [ "${dsh_home:-unknown}" = "$DSH_HOME_DIR" ]; then
+      continue
+    fi
+    FOREIGN_SERVICE_PIDS="${FOREIGN_SERVICE_PIDS:+$FOREIGN_SERVICE_PIDS }$pid"
+    if [ -n "$FOREIGN_SERVICE_HOME" ]; then
+      continue
+    fi
+    if [ -n "$home" ] && [ "$home" != unknown ] && [ "$home" != "$DATA_ROOT" ]; then
+      FOREIGN_SERVICE_HOME=$home
+    elif [ -n "$dsh_home" ] && [ "$dsh_home" != unknown ] && [ "$dsh_home" != "$DSH_HOME_DIR" ]; then
+      FOREIGN_SERVICE_HOME=$dsh_home
+    else
+      FOREIGN_SERVICE_HOME='unknown home'
+    fi
+  done
 }
 
 # ---------------------------------------------------------------- prerequisites
@@ -1097,18 +1179,36 @@ in_use_lines() {
   fi
 }
 
+# The one-line warning for a service holder that is not this install's. Printed by the refusal and by
+# --check so both say the same thing; empty when every service holder belongs to this install.
+#
+# It exists because "service stop --all" is a working command on this machine that stops the operator's
+# real service: an agent reading a refusal must be told, in the refusal itself, that this holder is not
+# the thing it may stop. The remedy for an isolated-home install is its own port, not a stopped service.
+foreign_service_note() {
+  if [ -z "$FOREIGN_SERVICE_PIDS" ]; then
+    return 0
+  fi
+  printf 'note: that service belongs to another install (%s) on the shared default port 3082; do not stop it. For a sandbox install, set DSH_SUPERAGENT_URL=http://127.0.0.1:<free port> and pass --port <free port>, or point SPV_INSTALL_PROBE at a fake probe in tests.\n' "$FOREIGN_SERVICE_HOME"
+}
+
 # The exact commands that clear the refusal, install and start everything again.
 #
 # Absolute paths (shell-quoted with %q) so the lines still work when BIN_DIR is not on PATH or the
-# checkout path contains spaces, and only the holders actually present are told to stop.
+# checkout path contains spaces, and only the holders actually present are told to stop. A service
+# belonging to another install is never one of them: the install goes to its own port instead.
 refusal_commands() {
-  if [ -n "$SERVICE_PIDS" ]; then
+  if [ -n "$SERVICE_PIDS" ] && [ -z "$FOREIGN_SERVICE_PIDS" ]; then
     printf '  %q service stop --all\n' "$CLI"
   fi
   if [ -n "$SPV_PIDS" ]; then
     printf '  # exit the SPV session (Ctrl-D); it cannot be stopped from here\n'
   fi
-  printf '  bash %q --project %s\n' "$SELF_DIR/install.sh" "${PROJECT_NAME:-<project>}"
+  if [ -n "$FOREIGN_SERVICE_PIDS" ]; then
+    printf '  DSH_SUPERAGENT_URL=http://127.0.0.1:<free port> bash %q --port <free port> --project %s\n' "$SELF_DIR/install.sh" "${PROJECT_NAME:-<project>}"
+  else
+    printf '  bash %q --project %s\n' "$SELF_DIR/install.sh" "${PROJECT_NAME:-<project>}"
+  fi
   if [ -n "$SERVICE_PIDS" ]; then
     printf '  %q service start --all\n' "$CLI"
   fi
@@ -1120,10 +1220,19 @@ refusal_text() {
   printf 'Cold install refused: the wheelchair-agent install targets are in use.\n\n'
   printf 'In use:\n'
   in_use_lines
+  foreign_service_note
   printf '\ninstall.sh performs cold installs only, so nothing was installed or changed.\n\n'
-  printf 'Stop what is in use, install, then start it again:\n'
+  if [ -n "$FOREIGN_SERVICE_PIDS" ]; then
+    printf 'Keep that service running. Install this one on its own port:\n'
+  else
+    printf 'Stop what is in use, install, then start it again:\n'
+  fi
   refusal_commands
-  printf '\nTell the operator that the install is waiting on this restart.\n'
+  if [ -n "$FOREIGN_SERVICE_PIDS" ]; then
+    printf '\nDo not stop that service: it belongs to another install. Run this install in its own sandbox home on a free port (above), or report that the shared default port is occupied.\n'
+  else
+    printf '\nTell the operator that the install is waiting on this restart.\n'
+  fi
 }
 
 # A deterministic id for this refusal: identical blockers replace one outbox file (two runs do not stack
@@ -1549,6 +1658,8 @@ if [ "$CHECK" -eq 1 ]; then
     if probe_in_use; then
       if [ -n "$SERVICE_PIDS" ]; then
         note "the superagent service is running (pid $(service_pid), port $SERVICE_PORT); --check is read-only and does not refuse"
+        # Same sentence as the refusal: a foreign service is named, never suggested for stopping.
+        foreign_service_note
       fi
       if [ -n "$SPV_PIDS" ]; then
         note "a live SPV session holds the preset (pids $SPV_PIDS); a real install would refuse with exit 3 until it exits"

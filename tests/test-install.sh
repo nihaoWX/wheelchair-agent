@@ -17,7 +17,9 @@
 #   - a missing queue is reported in one line, is not created, and still exits 3;
 #   - the cold path installs, a second run is the idempotent "up to date", and --check then exits 0;
 #   - --check is read-only while it reports an in-use holder, and the refused install leaves the
-#     installed tree byte-identical.
+#     installed tree byte-identical;
+#   - a service owned by another install's home is named as such, is never handed a `service stop`
+#     command, and the refusal points at an isolated-home install on a free port (`--port`).
 #
 # Usage: sh tests/test-install.sh [--keep]
 #   --keep   leave the sandbox in place and print its path
@@ -79,20 +81,30 @@ FAKE
 chmod +x "$SB/tools/dsh-tui"
 
 # The probe seam: same output shape as `superagent-service.py probe`, driven by marker files so one test
-# run can be cold, hot, or hot for only one of the two holders.
+# run can be cold, hot, or hot for only one of the two holders. The homes each service PID reports for
+# itself default to this run's own target (so the service counts as this install's); FAKE_PROBE_HOME /
+# FAKE_PROBE_DSH_HOME fake another install's service, and `unknown` fakes an unreadable /proc.
 cat > "$SB/tools/fake-probe" <<'FAKE'
 #!/bin/sh
 if [ -f "$FAKE_PROBE_SERVICE" ]; then
-  printf 'service_pids=99999999\n'
+  service_pids='99999999'
 else
-  printf 'service_pids=\n'
+  service_pids=''
 fi
+printf 'service_pids=%s\n' "$service_pids"
+service_home=${FAKE_PROBE_HOME:-${WHEELCHAIR_AGENT_HOME:-$HOME/.wheelchair-agent}}
+service_dsh_home=${FAKE_PROBE_DSH_HOME:-${DSH_HOME:-$HOME/.dsh}}
+for pid in $service_pids; do
+  printf 'service_home=%s %s\n' "$pid" "$service_home"
+  printf 'service_dsh_home=%s %s\n' "$pid" "$service_dsh_home"
+done
+printf 'service_port=%s\n' "${FAKE_PROBE_PORT:-3082}"
 if [ -f "$FAKE_PROBE_SPV" ]; then
   printf 'spv_pids=99999998 99999997\n'
 else
   printf 'spv_pids=\n'
 fi
-printf 'service_port=3082\npreset_patch=/fake/preset-default.patch.yml\n'
+printf 'preset_patch=/fake/preset-default.patch.yml\n'
 FAKE
 chmod +x "$SB/tools/fake-probe"
 
@@ -297,6 +309,59 @@ if [ "$(id -u)" -ne 0 ]; then
   check '(7) the failed notice changed nothing' "$(install_snapshot)" "$before"
 fi
 
+# (7a) A service started by ANOTHER install must never be reported as something to stop. The same port is
+# machine-wide, so an isolated-home install keeps its exit code and names that install, then points the
+# install at its own port instead of at `service stop --all`. Without this, an agent follows the printed
+# command and interrupts the operator's real service on 3082.
+set_state service
+export FAKE_PROBE_HOME="$SB/other-install/home"
+before=$(install_snapshot)
+run_install
+check '(7a) a foreign service still refuses with 3' "$?" 3
+check '(7a) the refusal names the other install home' \
+  "$(grep -c 'note: that service belongs to another install ('"$SB"'/other-install/home) on the shared default port 3082; do not stop it' "$SB/stderr")" 1
+check '(7a) the refusal never tells the agent to stop the service' "$(grep -c 'service stop' "$SB/stderr")" 0
+check '(7a) the refusal does not say to stop what is in use' \
+  "$(grep -c 'Stop what is in use' "$SB/stderr")" 0
+check '(7a) the refusal keeps the other service running' \
+  "$(grep -c 'Keep that service running' "$SB/stderr")" 1
+check '(7a) the refusal gives a sandbox install command' \
+  "$(grep -c '^  DSH_SUPERAGENT_URL=http://127.0.0.1:<free port> bash ' "$SB/stderr")" 1
+check '(7a) the refusal passes the sandbox port to install.sh' \
+  "$(grep -c -- '--port <free port> --project tools/wheelchair-agent' "$SB/stderr")" 1
+check '(7a) the refusal does not claim the real service must restart' \
+  "$(grep -c 'waiting on this restart' "$SB/stderr")" 0
+check '(7a) the queued notice carries the same warning' \
+  "$(find "$SB/queue/outbox" -maxdepth 1 -name 'install-cold-refusal-*.json' -exec grep -l 'belongs to another install' {} + | wc -l | tr -d ' ')" 1
+check '(7a) the foreign refusal changed nothing' "$(install_snapshot)" "$before"
+
+# (7b) An unreadable /proc is not proof the service is this install's: the note says "unknown home" and
+# still refuses to suggest stopping it.
+set_state service
+export FAKE_PROBE_HOME=unknown FAKE_PROBE_DSH_HOME=unknown
+run_install
+check '(7b) an unreadable service identity still refuses with 3' "$?" 3
+check '(7b) the note names the home as unknown' \
+  "$(grep -c 'note: that service belongs to another install (unknown home) on the shared default port 3082; do not stop it' "$SB/stderr")" 1
+check '(7b) an unknown home is still never suggested for stopping' "$(grep -c 'service stop' "$SB/stderr")" 0
+check '(7b) an unknown home keeps the service running' \
+  "$(grep -c 'Keep that service running' "$SB/stderr")" 1
+check '(7b) an unknown home points at an isolated port' \
+  "$(grep -c '^  DSH_SUPERAGENT_URL=http://127.0.0.1:<free port> bash ' "$SB/stderr")" 1
+unset FAKE_PROBE_HOME FAKE_PROBE_DSH_HOME
+
+# (7c) --check reports the same sentence, read-only, and adds no stop advice of its own.
+set_state service
+export FAKE_PROBE_HOME="$SB/other-install/home"
+before=$(install_snapshot)
+run_install --check
+check '(7c) --check still passes with a foreign service' "$?" 0
+check '(7c) --check prints the warning once' \
+  "$(grep -c 'note: that service belongs to another install ('"$SB"'/other-install/home) on the shared default port 3082; do not stop it' "$SB/stdout")" 1
+check '(7c) --check prints no stop advice' "$(grep -c 'service stop' "$SB/stdout")" 0
+check '(7c) --check changed nothing' "$(install_snapshot)" "$before"
+unset FAKE_PROBE_HOME
+
 # (8) The real probe (no test seam) must not count itself as the service. It is invoked with `--profile`
 # on its own command line, so without the self-PID skip a genuinely cold machine looks occupied. The
 # unused profile and port make the expected answer empty regardless of what runs on this machine.
@@ -309,6 +374,27 @@ check '(8) the real probe does not count itself as an SPV session' \
   "$(printf '%s\n' "$real_probe" | sed -n 's/^spv_pids=//p')" ''
 check '(8) the real probe reports the port from the URL' \
   "$(printf '%s\n' "$real_probe" | sed -n 's/^service_port=//p')" 0
+
+# (8a) ... and it names the install each service PID belongs to from /proc/<pid>/environ: the two homes
+# install.sh writes to. HOME supplies both defaults, which is what an older service that exported neither
+# reports; /proc/self/environ makes the check exercise the real reading path rather than a fixture.
+probe_homes() {
+  env "$@" python3 - "$REPO/commands/superagent-service.py" <<'PY'
+import importlib.util
+import os
+import sys
+
+spec = importlib.util.spec_from_file_location('superagent_service_probe', sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+identity = module.install_home_of(os.getpid())
+print(' '.join(identity) if identity else 'unknown')
+PY
+}
+check '(8a) the probe reads the homes a service was started with' \
+  "$(probe_homes WHEELCHAIR_AGENT_HOME=/sandbox/home DSH_HOME=/sandbox/dsh)" '/sandbox/home /sandbox/dsh'
+check '(8a) the probe falls back to HOME for an older service' \
+  "$(probe_homes -u WHEELCHAIR_AGENT_HOME -u DSH_HOME HOME=/home/operator)" '/home/operator/.wheelchair-agent /home/operator/.dsh'
 
 # (9) --check reports the old layout and a pending migration, and stays read-only. Removing the data
 # root also removed the installed panel overlay, so the profile check is red for that one fact: the
@@ -842,6 +928,56 @@ run_install_raw --check --project tools/wheelchair-agent
 check '(24) --check is clean after restoring the panel' "$?" 0
 check '(24) the restored panel reports no difference' \
   "$(grep -c 'the Rust panel binary at .* differs from this checkout' "$SB/stdout")" 0
+
+# ---- case 25: --port is the way out of a shared machine. It is validated before any work, it shows up
+# in --help, and it is authoritative: the probe still reports 3082 here, but an explicit --port must
+# reach both the registry entry and the rendered instance overlay. This is the command the foreign-service
+# refusal tells an agent to run, so it has to actually install on that port.
+set_state
+run_install_raw --check --port
+check '(25) --port without a value is a usage error' "$?" 2
+check '(25) the missing value says what to pass' \
+  "$(grep -c -- 'FAIL: --port needs a value' "$SB/stderr")" 1
+run_install_raw --port not-a-port --check
+check '(25) a non-numeric --port is a usage error' "$?" 2
+check '(25) the non-numeric error names the bad value' \
+  "$(grep -c -- 'FAIL: --port must be a TCP port number, got not-a-port' "$SB/stderr")" 1
+run_install_raw --port=70000 --check
+check '(25) an out-of-range --port is a usage error' "$?" 2
+check '(25) the out-of-range error names the range' \
+  "$(grep -c -- 'FAIL: --port must be between 1 and 65535, got 70000' "$SB/stderr")" 1
+bash "$INSTALL" --help >"$SB/stdout" 2>"$SB/stderr"
+check '(25) --help documents --port as the shared-machine remedy' \
+  "$(grep -c -- '--port         TCP port to register and start this install on (default 3082, machine-wide)' "$SB/stdout")" 1
+
+PORT_HOME=$SB/port-home
+PORT_STATE=$SB/port-dsh
+# Same hermetic fixtures the main sandbox uses: install.sh resolves the plugin checkout and the dsh-tui
+# donor packages relative to HOME / DSH_HOME, so a fresh pair of homes needs its own markers.
+mkdir -p "$PORT_HOME/opt/dsh-plugins/dsh-superagent" \
+  "$PORT_STATE/profiles/dsh-tui/node_modules/@deepseek-harness-tui/dsh-tui" \
+  "$PORT_STATE/profiles/dsh-tui/node_modules/@mars-sea/dsh-commandcode-provider" \
+  "$PORT_STATE/profiles/dsh-tui/node_modules/billion-context" \
+  "$PORT_STATE/profiles/superagent"
+printf '{"name":"dsh-superagent","version":"0.0.0-test"}\n' > "$PORT_HOME/opt/dsh-plugins/dsh-superagent/package.json"
+printf '{"name":"dsh-profile-dsh-tui","private":true,"dependencies":{}}\n' > "$PORT_STATE/profiles/dsh-tui/package.json"
+(
+  export HOME="$PORT_HOME" DSH_HOME="$PORT_STATE" SPV_BIN_DIR="$SB/local-bin" \
+    SPV_QUEUE_DIR="$SB/port-queue" SPV_INSTALL_PROBE="$SB/tools/fake-probe" \
+    FAKE_PROBE_SERVICE="$SERVICE_MARKER" FAKE_PROBE_SPV="$SPV_MARKER" \
+    SPV_SERVICE_PORT=3082 PATH="$SB/tools:$PATH" SPV_PROJECTS_ROOT="$PORT_HOME/bioagentforge" \
+    WHEELCHAIR_AGENT_HOME="$PORT_HOME/.wheelchair-agent" \
+    DSH_SUPERAGENT_STATE_DIR="$PORT_STATE/state/superagent"
+  unset SPV_INBOX_DIR SPV_PREPARE_LOG FAKE_PROBE_HOME FAKE_PROBE_DSH_HOME
+  bash "$INSTALL" --port 3092 --project tools/wheelchair-agent
+) >"$SB/stdout" 2>"$SB/stderr"
+check '(25) a cold install accepts --port' "$?" 0
+PORT_DEPLOYMENTS="$PORT_HOME/.wheelchair-agent/deployments.json"
+check '(25) the registry entry records the explicit port' \
+  "$(node -e 'const fs=require("fs"); const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8")).deployments; const e=d.find(x=>x.project===process.argv[2])||{}; process.stdout.write(String(e.port ?? ""))' \
+    "$PORT_DEPLOYMENTS" tools/wheelchair-agent 2>/dev/null)" 3092
+check '(25) the instance overlay carries the explicit port' \
+  "$(grep -c '^    port: 3092$' "$PORT_HOME/.wheelchair-agent/deployments/wheelchair-agent.yml")" 1
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
