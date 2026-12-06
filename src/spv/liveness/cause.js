@@ -8,8 +8,11 @@
  */
 import { safeSummary } from '../inbox/failures.js'
 
-/** The closed classification vocabulary. `provider-credit`/`provider-rate`/`provider-network` are the retryable provider families. */
-export const CAUSES = ['provider-credit', 'provider-rate', 'provider-network', 'interrupt', 'other']
+/**
+ * The closed classification vocabulary. `provider-credit`/`provider-rate`/`provider-network` are the
+ * retryable provider families; `auth` is the 100%-fail class (a dead key cannot heal by waiting).
+ */
+export const CAUSES = ['provider-credit', 'provider-rate', 'provider-network', 'interrupt', 'auth', 'other']
 
 /** Causes that enter the retry ladder (the three provider families plus a host interrupt). */
 export const RETRYABLE_CAUSES = new Set(['provider-credit', 'provider-rate', 'provider-network', 'interrupt'])
@@ -18,6 +21,12 @@ export const RETRYABLE_CAUSES = new Set(['provider-credit', 'provider-rate', 'pr
 export const INTERRUPTED = /restart|interrupt|shutdown|crash|host|killed|abort/i
 
 const RULES = [
+  {
+    // A dead key / no permission is a configuration error: retrying it just burns the ladder forever,
+    // so it is checked before the credit words (a 401 body often says "insufficient credits" too).
+    cause: 'auth',
+    re: /\b401\b|\b403\b|invalid api key|invalid (?:credential|token)|unauthori[sz]ed|authentication|forbidden/i,
+  },
   {
     cause: 'provider-credit',
     re: /insufficient credit|credit balance|out of credit|credits? (?:are|is)? ?(?:exhausted|exceeded|used up)|exceeded (?:its|the|your)? ?(?:credit|quota)|quota exceeded|payment required|billing|402/i,
@@ -42,6 +51,7 @@ export const CAUSE_ACTIONS = Object.freeze({
   'provider-rate': '等 provider 限流窗口过去，或切到 COMMANDCODE_API_KEY_2 / _3，再运行 wheelchair-agent retry <ticket>。',
   'provider-network': '检查到 provider 的网络后运行 wheelchair-agent retry <ticket>。',
   interrupt: '主机重启/更新打断的 worker 不会自己回来：运行 wheelchair-agent retry <ticket> 重派。',
+  auth: '密钥无效或没有权限：换 COMMANDCODE_API_KEY_2 / _3（或重新登录 commandcode）后重新派单；不会自动重试。',
   other: '查看任务摘要与日志，必要时运行 wheelchair-agent retry <ticket>。',
 })
 
@@ -51,6 +61,7 @@ export const CAUSE_LABELS = Object.freeze({
   'provider-rate': 'provider 限流',
   'provider-network': 'provider 网络不通',
   interrupt: '主机中断',
+  auth: '密钥无效',
   other: '其他原因',
 })
 

@@ -30,7 +30,8 @@ worker; "unknown" means the check could not be made (missing file, no pid, unrea
    `x-orchestrator-request: 1` client), combined with the owning host pid:
    - HTTP alive **and** `portListenerPid`/`processAlive` say the pid is gone → **stale**
      (`HTTP 说 running，但 pid 4242 已死`). This is the "HTTP says running but pid dead" case.
-   - HTTP alive and the pid is ours → running; HTTP alive, pid unverifiable → unknown.
+   - HTTP alive and the pid is ours → running; HTTP alive with no listener pid → stale; a pid the
+     kernel refuses to report (EPERM) → unknown.
    - No HTTP answer → stale (`探活无应答`).
    It never scans `/proc` beyond the owning process's cmdline via the existing helpers, and never
    probes a non-deployment port.
@@ -62,11 +63,17 @@ The cursor also caches a snapshot of every open ticket's assignments
 (`tickets[id] = {title, ended, updatedAt, mandate, assignments, seenAt}`, pruned after 7 days).
 The failure/end scanners only refetch a ticket whose `updatedAt` moved, but staleness grows with
 time, so every poll re-evaluates the cached assignments without a second listing or detail request;
-a fresh detail from this round replaces its snapshot. The cursor is written
-*before* the inbox item is injected: a crash between the two loses one inbox notice rather than
-duplicating it, which matches the failure scanner's trade-off.
+a fresh detail from this round replaces its snapshot.
 
-Each notice also creates a `wca-box` anomaly — title `worker 掉了：<ticket> / <assignment8>`,
+The anomaly and the notice have different guarantees. The box entry is **exactly-once**: the loop
+adopts an entry already on record for the assignment (`findCard`, e.g. the `#107` failure anomaly)
+and otherwise creates one; it then persists `{boxId, injected: false}` immediately, *before*
+injecting. A crash between the box write and the cursor write therefore leaves one entry that the
+next poll injects, never a second entry. The notice is **at-least-once**: after injection the cursor
+is updated to `injected: true`; a crash between the inbox write and that update repeats the notice
+once on the next poll (it does not add a second box entry).
+
+Each notice also creates a `wca-box` anomaly — title `worker 掉了（<cause>）：<ticket> / <assignment8>`,
 `source: liveness`, the ticket/assignment ids, and a detail body with the last activity, the owning
 plane and its reason, the project/thread, the cause class, and the actionable line. After recovery
 the same assignment produces nothing: the ledger entry stays, the predicate no longer matches.
@@ -87,7 +94,13 @@ before matching, so secrets never reach a title. First match wins:
 | `provider-rate` | 429 / rate limit / too many requests / 限流 | wait or switch `COMMANDCODE_API_KEY_2`/`_3` |
 | `provider-network` | `ECONN*`, `ETIMEDOUT`, `ENOTFOUND`, `EAI_AGAIN`, timeout, 网络/连接 | check network, retry |
 | `interrupt` | the existing interrupt regex (`restart|interrupt|shutdown|crash|host|killed|abort`) | retry |
+| `auth` | `401`/`403`, invalid api key/credential/token, unauthorized, authentication | switch `COMMANDCODE_API_KEY_2`/`_3` (or re-login), re-dispatch; **never retried** |
 | `other` | everything else | inspect the log |
+
+`auth` is checked before the credit words on purpose: a 401 body often also says
+"insufficient credits", and waiting the 15m tail forever would never fix a dead key. It is the only
+non-retryable provider class here (`RETRYABLE_CAUSES` excludes it); context-too-long, 413 and
+malformed-body causes remain `other` and are also non-retryable at the ladder level.
 
 A failed assignment classifies from its report summary; an ended assignment without a report uses
 the interrupt regex; a stale assignment without either uses the session-log tail and falls back to
@@ -98,14 +111,22 @@ the interrupt regex; a stale assignment without either uses the session-log tail
 `wheelchair-agent preflight` (and every gate) sends one cheap request — `max_tokens: 1`, one `ping`
 message — to the currently effective commandcode slot(s), then to the fallbacks, and reports whether
 *any* slot can send. It uses the same wire shape as the provider's OpenAI transport
-(`POST <apiBase>/provider/v1/chat/completions`, `Authorization: Bearer`, `x-command-code-version`,
-`x-cli-environment`), because importing the installed provider bundle is not possible outside cordis.
+(`POST <apiBase>/provider/v1/chat/completions` with `authorization: Bearer`, `content-type`,
+`accept` and a small `user-agent`), because importing the installed provider bundle is not possible
+outside cordis. It deliberately does not pretend to be the CLI: the preflight asks only whether a
+slot can send one token.
 
 Slots come from `~/.dsh/.credentials.yaml` `refs:` entries matching `COMMANDCODE` (merged with
 `COMMANDCODE_API_KEY` from the environment, which wins, plus `~/.commandcode/auth.json` as
-`default`), de-duplicated by key. A 402, 429 whose body mentions credits/quota/balance, or a 401 is
-`credit` (the slot cannot pay); a plain 429 is `rate`; a thrown fetch/network error or 5xx is
+`default`), de-duplicated by key. A 402, 429 whose body mentions credits/quota/balance, or a 401/403 is
+`credit` (the slot cannot send); a plain 429 is `rate`; a thrown fetch/network error or 5xx is
 `network`. A 400 counts as "the endpoint answered, so the credential is sendable" (`ok`).
+
+The verdict carries `auth: true` when **every** probed slot answered 401/403 (or an auth word):
+that is a key problem, not a balance problem, so the reason says `密钥无效` and the supervisor
+ladder stops with the must-fail note instead of waiting the tail forever. The dispatch verdict stays
+`credit` (the slot still cannot send), so dispatch still holds, with a key-switch note. One 401 plus
+one 402 is a balance wait, not an auth stop.
 
 `preflight` returns `ok` on the first working slot and otherwise the worst aggregate
 (credit > rate > network); no slots at all is `network` with "no configured slots" — a machine with
@@ -136,10 +157,25 @@ duplicate task, the dispatch tool's `force` only decides which `releasedBy` the 
 An anomaly `已挂起（provider-credit）：<task>` is created once (`source: held`, `boxId` remembered),
 and every 24h of waiting appends exactly one `仍在挂起` line to it.
 
-`tickHeld` runs on each round: due records (`nextAt`, 15m) are probed with preflight. Recovery calls
+`tickHeld` runs once per liveness round when the deployment identity is known (the round is skipped
+without one). It works in three phases so an 8s provider probe never blocks `retry --force` or a
+second tick: (1) under `records/held.lock` (`mkdir` lock with stale reap) it classifies `releasing`
+records and collects the due ones; (2) outside the lock it probes them with preflight, each probe
+wrapped so one provider throw cannot abort the other records; (3) under the lock again it settles
+each record — but only if it is still `held` with the `nextAt` observed in phase one, so a
+concurrent tick that already moved it is left alone. A record is then moved to `releasing`
+*before* `releaseHeldTask` is called, so the watcher and a concurrent `retry --force` in another
+process cannot both dispatch it.
+A crash after the claim leaves `releasing`: past a five-minute grace it is recorded once as
+`释放中断` and never re-dispatched (at-most-once on crash, never twice). Recovery calls
 `releaseHeldTask`, which re-validates the deployment and re-submits through the same `submitTask` /
 `dispatchSubspvTask` primitives as a normal dispatch, marking the record `released` with the new
-task id. A failed release keeps it held and retries in 15m. `wheelchair-agent retry --force <id>`
+task id, and closes the same card with `已释放（<new id>）` plus a `已释放：<id>` line so it cannot
+stay open promising an auto-release. A failed release keeps it held and retries in 15m; if an operator
+stop arrived while that release was in flight (`stopRequested`), the failed settle honours the stop
+instead (record `stopped`, card `已停止（operator stop）`) and it is never probed again. A successful
+release after such a stop is still recorded as released, with `operator stop 请求时已释放` in the line.
+`wheelchair-agent retry --force <id>`
 sets `nextAt = now` and `force = true`, then runs the release synchronously (it reports `released`
 or `release failed` before returning, rather than waiting for the next watcher tick); `retry --stop-all`
 stops held records too.
@@ -147,29 +183,93 @@ stops held records too.
 ## Retry ladder (`retry.js`, `tickets.js`)
 
 `records/retries.json` maps `<ticketId>:<assignmentId>` to
-`{ticketId, assignmentId, attempts, nextAt, lastCause, state, history[]}` and is written atomically
-on every change, so a restart resumes the schedule. Entries are created by `enqueueRetries` for the
-latest assignment of an open ticket that either failed with a retryable cause (credit/rate/network/
-interrupt) or was reported stale; the first rung is `ladder[0]` (1m).
+`{ticketId, assignmentId, attempts, rungs, nextAt, lastCause, mode, cardId, cardInjected, history[]}`
+and is written atomically on every change, so a restart resumes the schedule. `attempts` counts
+**every fired attempt**, including the credit/rate waits, so titles and notes stay honest; `rungs`
+advances only when a rung is consumed (credit/rate waits do not). Entries are created by
+`enqueueRetries` for the latest assignment of an open ticket that either failed with a retryable
+cause (credit/rate/network/interrupt) or was reported stale; the first rung is `ladder[0]` (1m).
+Closed tickets (`ticket.ended`) and tickets the upstream predicate already rejects are not enqueued
+(the stale ones get `mode: 'host-resume'` instead, see below).
 
 Each due tick:
 
 1. re-reads the ticket through `tickets.js`; a vanished ticket stops the entry;
 2. applies the same predicate the orchestrator's `canRetry` applies (`retryBlocker`), and records
    the exact unmet condition as `stopReason` if it fails (no silent skip);
-3. runs preflight. `credit`/`rate` do **not** increment `attempts` and do not consume a rung: the
+3. runs preflight. `credit`/`rate` do **not** advance `rungs` but do count as a fired attempt: the
    entry stays waiting and is re-probed on the tail (15m). `network` uses the ladder and is recorded
    like any attempt. A rung is the wait *before* the next attempt, so after attempt 1 the entry
    waits `ladder[1]` (5m), after attempt 2 `ladder[2]` (15m), and beyond that the tail forever;
 4. only then `POST /orchestrator/api/tickets/:id/retry` with the same-origin headers. `2xx` →
-   `retried`, `attempts++`; `400 notRetryable` → stopped with the server's text (this is how a
-   running/stale assignment ends: the upstream primitive only retries `failed`/`blocked` with no
-   newer human message, or a failed delivery); other statuses → next tail attempt.
+   `retried`; `400 notRetryable` → stopped with the server's text (this is how a running/stale
+   assignment would end, but such assignments stay in `host-resume` instead); other statuses → next
+   tail attempt.
 
-Visibility is append-only to the same anomaly (`find or create` by `assignmentId`+`ticketId`, else a
-new `causeTitle` entry), with one `仍在重试中：第 N 次…` line per consecutive 24h, never per poll.
-`wheelchair-agent retry --stop <ticket>`, `--stop-all`, and the default status listing
-(`attempts=… cause=… next=… reason=…` plus a held section) are the only ways to stop an entry.
+## One interruption, three outcomes (`interrupt.js`)
+
+Every interruption owns exactly **one** box entry, keyed by ticket+assignment. `findCard` adopts the
+`#107` failure anomaly or a liveness entry already on record; only when none exists is one created,
+so a retry never adds a second entry and a crash between box and cursor cannot duplicate it.
+
+- **First three retries are silent**: the entry exists and stays open, no line, no extra injection;
+  the initial failure anomaly/notice from `#107` is the only signal.
+- **From attempt 4**: the title carries the next retry time (`（重试中，下次 HH:MM）`, HH:MM in the
+  operator's local timezone — never UTC), one line
+  `第 N 次尝试：<cause>（<reason>）；下次 <iso>。` is appended, and the dispatcher is injected
+  **once** (a persisted `cardInjected` flag; later attempts only update in place). A crash between
+  the injection and that flag repeats the notice on the next start (at-least-once notice), never
+  creates a second entry.
+- **Success**: the same entry is resolved with `recovered after N attempts, <elapsed>` — also on the
+  `host-resume` recovery path. Resolving strips the retry suffix from the title, so a resolved card
+  never still promises a next attempt. It is never left open silently.
+- **Must-fail** (`notRetryable`, invalid key, context too long, 413, 400-class): the entry stays open
+  with `不会自动重试：<reason>`, and its title loses the retry suffix and gains `（不会自动重试）`.
+  If the assignment never had a failure anomaly, exactly one is created at that point. There is no
+  infinite loop for a request that can never succeed.
+
+The in-session plugin mirrors the same three outcomes per request, keyed by
+`sessionId:turnId:step` (fallback `provider/model:firstRetryAt` when the payload carries no session).
+It creates the entry on the first retryable failure, stays quiet for attempts 1–3, updates the title
+and injects once from attempt 4. A downstream `next()` decision is returned untouched but **does not**
+resolve the card: only a real turn boundary is a success signal.
+
+A real recovery has **no** request-error at all, so the plugin also listens to
+`agent/turn-stopping` (payload `{agent, turn, signal}`): once the turn reaches its stop boundary, an
+open card for that session/turn that actually scheduled a retry (`attempts > 0`, not `mustFail`) is
+resolved with `recovered after N attempt(s), <elapsed>`. A cancelled/aborted turn resolves neutrally
+with `中断结束（会话已取消）` rather than claiming a recovery, and a must-fail card stays open (if a
+card had already been resolved, `mustFailCard` reopens it). A session killed before the turn boundary
+still has no signal — that is the documented limitation rather than an invented hook; every
+box/inbox call is wrapped so an unwritable data root cannot fail the session.
+
+The plugin ledger is keyed by the interruption (`session:turn:step`; a no-session payload keeps a
+`provider/model:<timestamp>` key and is adopted by its provider/model prefix), so two concurrent
+interruptions for the same provider/model own two slots and two ladders instead of overwriting each
+other. The handler re-reads the ledger immediately before writing it (the box/inbox work in between is
+awaited), so a slow handler cannot drop a slot another session wrote meanwhile; slots untouched for over
+seven days are pruned on the next write, since a session killed before its turn boundary never asks us to
+forget its entry. It is per interruption, not per provider/model forever: resolving or
+must-failing an interruption deletes its ledger entry, so the next interruption starts again at 1m
+(restart-resume of the *same* interruption still reads its attempt). The ledger entry stores
+`{cardId, displayAttempts, injected, baseTitle, firstAt}` inside `interruption`; a restart hydrates
+those into the in-memory state, so the quiet-1–3 counter, the one-shot injection and the title's
+next-time stay honest across process restarts. Resolved entries are pruned from the in-memory map.
+
+`retry --stop`/`--stop-all` and a held stop are terminal visible states, not silent ones: the card
+title loses `（重试中，下次 …）` / the `已挂起…自动释放` promise (it becomes
+`…（不会自动重试）` for retries, `已停止（operator stop）：…` for held work) and the detail gets
+`不会自动重试：operator stop`. `retry --force` during an in-flight release prints that a release is
+already running and exits 0 instead of throwing (the claim in `held.json` is authoritative).
+
+## Operations notes
+
+- The doctor check `liveness.interrupted-worker` is **static**: it asserts that the watcher wires
+  `livenessRound(` and that the modules/exports exist. It does not probe a deployment, so a green
+  doctor means "the patrol is installed and wired", not "every plane is alive right now".
+- `wheelchair-agent retry --resume-all` only deletes
+  `<dataRoot>/records/llm-retry-always.stop`; it re-enables live plugin retries and does not restart
+  supervisor ladder records or release held dispatches (use `--force`/the next tick for those).
 
 ## Configuration
 
@@ -188,12 +288,16 @@ there is no maximum attempt count.
 - `tests/test-liveness.mjs` — cause matrix, four planes (including HTTP-running-but-pid-dead),
   staleness predicate, config, and the once-only report + recovery behaviour through `pollOnce`'s
   seams.
-- `tests/test-preflight.mjs` — classification matrix, wire shape, slot discovery/aggregation.
+- `tests/test-preflight.mjs` — classification matrix, wire shape, slot discovery/aggregation, and
+  the `auth` flag for an all-401/403 candidate set.
 - `tests/test-retry.mjs` — credit wait without burning a rung then one POST after recovery, network
   consuming rungs, running-assignment refusal, endpoint `notRetryable`, restart/future `nextAt`,
-  24h reminder, operator stop, status text.
+  24h reminder, operator stop, status text, the closed-ticket skip, and the one-entry three-outcome
+  lifecycle (silent 1–3, one injection at 4, next-time title, success resolve without a retry
+  suffix, must-fail note incl. the late `notRetryable` title flip, dead-key enqueue, auth preflight
+  stop).
 - `tests/test-held.mjs` — idempotent hold, 15m reprobe, release on recovery, `--force` (tool and
-  synchronous `retry --force`), failed
+  synchronous `retry --force`), the auth note, failed
   release, 24h reminder, stop, id + status, and the real `dispatch_worker` execute path (credit
   verdict → `state: 'held'` + no queue file; `--force` → one pending file).
 - `tests/test-service-watch.mjs` — the SPV-parent watchdog: first observation is silent, a running
@@ -202,10 +306,11 @@ there is no maximum attempt count.
 - `tests/test-retry.mjs` also covers host-resume: a down host (running assignment, throwing POST)
   waits and pages at most once per 24h, a new assignment id marks `recovered`, and an
   ended/failed ticket then uses the normal ladder.
-- `tests/test-llm-retry-always.mjs` — the request-layer plugin (part C): credit retries after 1m,
+- `tests/test-llm-retry-always.mjs` — the request-layer plugin (part C): credit/QUOTA-402 retries after 1m,
   401 does not, a downstream decision is never overridden, abort/dispose clear timers, the
   ladder/tail/provider hint, the ledger across a restart, one 24h summary, the kill switch, the
-  classification matrix, and the three preset rows/package export/install lists.
+  classification matrix, the three-outcome card, `agent/turn-stopping` resolution (recovered vs
+  cancelled vs must-fail), and the three preset rows/package export/install lists.
 
 All are in `tests/run-suite.mjs`; nothing binds a real port or calls commandcode.
 

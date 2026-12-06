@@ -6,7 +6,7 @@
  * summary per consecutive 24h, the kill switch, and the preset/install wiring.
  */
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -21,6 +21,7 @@ import {
   retryForeverEnabled,
   waitDelay,
 } from '../src/spv/llm-retry-always.js'
+import { listEntries } from '../src/shared/box.js'
 import { clearStopMarker, readStopMarker, writeStopMarker } from '../src/shared/llm-retry-stop.js'
 
 const MIN = 60 * 1000
@@ -33,6 +34,13 @@ const ok = name => {
   process.stdout.write(`PASS ${name}\n`)
 }
 const tick = () => new Promise(done => setImmediate(done))
+
+/** Wait until the handler has armed its wait (real mailbox I/O precedes the timer; bounded). */
+async function settle(timers) {
+  const deadline = Date.now() + 10_000
+  while (timers.size === 0 && Date.now() < deadline) await new Promise(done => setTimeout(done, 1))
+  assert.ok(timers.size > 0, 'the handler armed its wait')
+}
 
 /** Fake timers: inspect the armed delays and fire them on demand (`size` detects leaks). */
 function fakeTimers() {
@@ -89,6 +97,11 @@ function harness({ timers = fakeTimers(), ...config } = {}) {
       assert.ok(handler, 'the plugin registers agent/request-error')
       return handler(payload, next)
     },
+    emitTurnStopping(payload) {
+      const handler = handlers.get('agent/turn-stopping')
+      assert.ok(handler, 'the plugin registers agent/turn-stopping')
+      return handler(payload)
+    },
   }
 }
 
@@ -96,13 +109,17 @@ const creditFailure = { code: 'PROVIDER_HTTP_402', status: 402, message: 'insuff
 
 async function main() {
   const base = await mkdtemp(join(tmpdir(), 'wheelchair-agent-llm-retry-'))
+  process.env.WHEELCHAIR_AGENT_HOME = join(base, 'home')
+  process.env.SPV_INBOX_DIR = join(base, 'inbox')
+  process.env.SPV_QUEUE_DIR = join(base, 'spv')
+  process.env.DSH_SUPERAGENT_STATE_DIR = join(base, 'state')
   try {
     // 1. credit exhaustion waits the first rung, logs one attempt, and retries the same request.
     {
       const file = join(base, 'a', 'records', 'llm-retries.json')
       const h = harness({ dataRoot: join(base, 'a'), ledgerFile: file })
       const pending = h.emit({ provider: 'commandcode', model: 'deepseek-v4-pro', failure: creditFailure }, async () => undefined)
-      await tick()
+      await settle(h.timers)
       assert.deepEqual(h.timers.delays, [MIN], 'attempt 1 waits 1m by default')
       assert.equal(h.timers.size, 1)
       h.timers.fireAll()
@@ -110,8 +127,9 @@ async function main() {
       assert.match(h.log.info.join('\n'), /attempt 1 for commandcode\/deepseek-v4-pro after 1m/)
       assert.match(h.log.info.join('\n'), /insufficient credits/)
       const ledger = JSON.parse(await readFile(file, 'utf8'))
-      assert.equal(ledger.retries['commandcode/deepseek-v4-pro'].attempt, 1)
-      assert.equal(ledger.retries['commandcode/deepseek-v4-pro'].lastDelayMs, MIN)
+      const entry = Object.values(ledger.retries).find(item => item.model === 'deepseek-v4-pro')
+      assert.equal(entry.attempt, 1)
+      assert.equal(entry.lastDelayMs, MIN)
       ok('credit: waits 1m, logs attempt 1, returns a retry decision and records it')
     }
 
@@ -147,7 +165,7 @@ async function main() {
       const pending = h.emit({
         provider: 'p', model: 'm', signal: controller.signal, failure: creditFailure,
       }, async () => undefined)
-      await tick()
+      await settle(h.timers)
       assert.equal(h.timers.size, 1)
       controller.abort()
       assert.equal(await pending, undefined)
@@ -180,17 +198,17 @@ async function main() {
       const file = join(dir, 'records', 'llm-retries.json')
       const first = harness({ dataRoot: dir, ledgerFile: file })
       const one = first.emit({ provider: 'p', model: 'm', failure: creditFailure }, async () => undefined)
-      await tick()
+      await settle(first.timers)
       first.timers.fireAll()
       assert.deepEqual(await one, { kind: 'retry' })
       const second = harness({ dataRoot: dir, ledgerFile: file })
       const two = second.emit({ provider: 'p', model: 'm', failure: creditFailure }, async () => undefined)
-      await tick()
+      await settle(second.timers)
       assert.deepEqual(second.timers.delays, [5 * MIN], 'the second attempt waits 5m after a restart')
       second.timers.fireAll()
       assert.deepEqual(await two, { kind: 'retry' })
       const ledger = JSON.parse(await readFile(file, 'utf8'))
-      assert.equal(ledger.retries['p/m'].attempt, 2)
+      assert.equal(Object.values(ledger.retries).find(item => item.model === 'm').attempt, 2)
       ok('restart: the ledger re-reads attempt 2 and arms the 5m rung')
     }
 
@@ -200,7 +218,7 @@ async function main() {
       const h = harness({ dataRoot: join(base, 'f'), now: () => now })
       const run = async () => {
         const pending = h.emit({ provider: 'p', model: 'm', failure: creditFailure }, async () => undefined)
-        await tick()
+        await settle(h.timers)
         h.timers.fireAll()
         return pending
       }
@@ -238,7 +256,7 @@ async function main() {
     {
       const h = harness({ dataRoot: join(base, 'i') })
       const pending = h.emit({ provider: 'p', model: 'm', failure: creditFailure }, async () => undefined)
-      await tick()
+      await settle(h.timers)
       assert.equal(h.timers.size, 1)
       h.dispose()
       assert.equal(await pending, undefined)
@@ -260,6 +278,11 @@ async function main() {
       assert.match(classifyFailure({ status: 400, message: 'invalid tool schema' }).reason, /400-class/)
       assert.match(classifyFailure({ message: 'model gpt-x not found' }).reason, /model|400-class/)
       assert.equal(classifyFailure({ message: 'plan not allowed for this account' }).retry, false)
+      // dsh maps an exhausted account quota to QUOTA/402: the credit class, not a must-fail.
+      const quota = classifyFailure({ code: 'QUOTA', status: 402, message: 'Payment Required' })
+      assert.equal(quota.retry, true)
+      assert.equal(quota.cause, 'credit')
+      assert.equal(classifyFailure({ code: 'ACCOUNT_QUOTA', message: 'account quota exhausted' }).cause, 'credit')
       assert.equal(classifyFailure({ message: 'something odd' }).retry, false)
       assert.equal(waitDelay(0, undefined, fakeTimers()) instanceof Promise, true)
       assert.equal(MAX_TIMER_MS, 2 ** 31 - 1, 'the timer clamps at setTimeout’s ceiling')
@@ -282,7 +305,7 @@ async function main() {
       assert.equal(clearStopMarker({ dataRoot }), true)
       assert.equal(readStopMarker({ dataRoot }), null)
       const resumed = h.emit({ provider: 'p', model: 'm', failure: creditFailure }, async () => undefined)
-      await tick()
+      await settle(h.timers)
       assert.equal(h.timers.size, 1, 'removing the marker resumes retries')
       h.timers.fireAll()
       assert.deepEqual(await resumed, { kind: 'retry' })
@@ -294,15 +317,477 @@ async function main() {
       const dataRoot = join(base, 'stop-wait')
       const h = harness({ dataRoot })
       const pending = h.emit({ provider: 'p', model: 'm', failure: creditFailure }, async () => undefined)
-      await tick()
+      await settle(h.timers)
       assert.equal(h.timers.size, 1, 'the retry waits on the first rung')
       writeStopMarker({ dataRoot, by: 'retry --stop-all' })
       h.timers.fireAll()
       assert.equal(await pending, undefined, 'a stop during the wait cancels the retry')
       const ledger = JSON.parse(await readFile(join(dataRoot, 'records', 'llm-retries.json'), 'utf8'))
-      assert.equal(ledger.retries['p/m'].attempt, 1)
+      assert.equal(Object.values(ledger.retries).find(item => item.model === 'm').attempt, 1)
       assert.match(h.log.info.join('\n'), /stopped by retry --stop-all/)
       ok('stop marker: a stop during the wait clears the pending retry')
+    }
+
+    // 10d. One interruption, three outcomes: a card per (session, request), silent 1-3, the title
+    // carries the next time from attempt 4, one injection, success resolves, must-fail stays open.
+    {
+      const dataRoot = join(base, 'part2')
+      // Earlier sections share the sandbox inbox; isolate this block so its injection count is exact.
+      process.env.SPV_INBOX_DIR = join(base, 'inbox-part2')
+      const h = harness({ dataRoot })
+      const inboxCount = async () => {
+        try {
+          return (await readdir(process.env.SPV_INBOX_DIR)).filter(name => name.endsWith('.json')).length
+        } catch (error) {
+          if (error?.code === 'ENOENT') return 0
+          throw error
+        }
+      }
+      const payload = {
+        agent: { session: { id: 'sess-1' } },
+        turn: { id: 'turn-1' },
+        step: 1,
+        provider: 'commandcode',
+        model: 'm',
+        failure: creditFailure,
+      }
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        const pending = h.emit(payload, async () => undefined)
+        await settle(h.timers)
+        h.timers.fireAll()
+        assert.deepEqual(await pending, { kind: 'retry' })
+      }
+      let cards = (await listEntries(dataRoot)).entries
+      assert.equal(cards.length, 1, 'one card for the whole request')
+      assert.equal(cards[0].status, 'open')
+      assert.doesNotMatch(cards[0].title, /重试中/)
+      assert.equal(await inboxCount(), 0, 'attempts 1-3 inject nothing')
+
+      for (let attempt = 4; attempt <= 5; attempt += 1) {
+        const pending = h.emit(payload, async () => undefined)
+        await settle(h.timers)
+        h.timers.fireAll()
+        assert.deepEqual(await pending, { kind: 'retry' })
+      }
+      cards = (await listEntries(dataRoot)).entries
+      assert.equal(cards.length, 1)
+      assert.match(cards[0].title, /（重试中，下次 \d\d:\d\d）$/)
+      assert.equal(await inboxCount(), 1, 'exactly one injection after attempt 3')
+      assert.match(cards[0].detail, /第 4 次尝试/)
+      assert.match(cards[0].detail, /第 5 次尝试/)
+      const ledger = JSON.parse(await readFile(join(dataRoot, 'records', 'llm-retries.json'), 'utf8'))
+      assert.equal(Object.values(ledger.retries).find(item => item.model === 'm').displayAttempts, 5)
+
+      const decided = { kind: 'retry', source: 'downstream' }
+      const done = await h.emit(payload, async () => decided)
+      assert.equal(done, decided, 'a downstream decision is returned untouched')
+      cards = (await listEntries(dataRoot, { status: 'all' })).entries
+      assert.equal(cards.length, 1)
+      assert.equal(cards[0].status, 'open', 'a decision is not a success: the card stays open until the turn boundary')
+      assert.equal(await inboxCount(), 1, 'resolution never injects')
+
+      // The turn boundary is the honest success signal; the recovered count matches the fired
+      // attempts (5), not only the attempts this process happened to observe.
+      await h.emitTurnStopping({ agent: { session: { id: 'sess-1' } }, turn: { id: 'turn-1' }, signal: new AbortController().signal })
+      cards = (await listEntries(dataRoot, { status: 'all' })).entries
+      assert.equal(cards[0].status, 'resolved')
+      assert.match(cards[0].detail, /recovered after 5 attempts/)
+      assert.doesNotMatch(cards[0].title, /重试中/)
+
+      const before = await inboxCount()
+      const mustFail = await h.emit({
+        agent: { session: { id: 'sess-2' } },
+        turn: { id: 'turn-2' },
+        step: 1,
+        provider: 'p',
+        model: 'm',
+        failure: { code: 'INVALID_CREDENTIAL', status: 401, message: 'invalid api key' },
+      }, async () => undefined)
+      assert.equal(mustFail, undefined)
+      const all = (await listEntries(dataRoot, { status: 'all' })).entries
+      const mustCard = all.find(entry => entry.assignment === 'sess-2:turn-2:1')
+      assert.ok(mustCard, 'a must-fail request gets exactly one card')
+      assert.equal(mustCard.status, 'open')
+      assert.match(mustCard.detail, /不会自动重试：INVALID_CREDENTIAL/)
+      assert.equal(await inboxCount(), before)
+      ok('plugin: one card per request, silent 1-3, one injection, next-time title, success resolves, must-fail open')
+    }
+
+    // 10e. The turn stop boundary is the success signal: no request-error follows a real recovery, so
+    // `agent/turn-stopping` resolves the open card for that session/turn. A must-fail card stays open.
+    {
+      const dataRoot = join(base, 'part3')
+      process.env.SPV_INBOX_DIR = join(base, 'inbox-part3')
+      const h = harness({ dataRoot })
+      const payload = {
+        agent: { session: { id: 'sess-3' } },
+        turn: { id: 'turn-3' },
+        step: 1,
+        provider: 'commandcode',
+        model: 'm',
+        failure: creditFailure,
+      }
+      const pending = h.emit(payload, async () => undefined)
+      await settle(h.timers)
+      h.timers.fireAll()
+      assert.deepEqual(await pending, { kind: 'retry' })
+      let cards = (await listEntries(dataRoot)).entries
+      assert.equal(cards.length, 1)
+      assert.equal(cards[0].status, 'open')
+
+      await h.emitTurnStopping({ agent: { session: { id: 'sess-3' } }, turn: { id: 'turn-3' }, signal: new AbortController().signal })
+      cards = (await listEntries(dataRoot, { status: 'all' })).entries
+      assert.equal(cards.length, 1)
+      assert.equal(cards[0].status, 'resolved')
+      assert.match(cards[0].detail, /recovered after 1 attempt,/)
+      assert.doesNotMatch(cards[0].title, /重试中/)
+
+      // A cancelled turn must not claim "recovered".
+      const h2 = harness({ dataRoot, timers: fakeTimers() })
+      const abortPayload = {
+        agent: { session: { id: 'sess-4' } },
+        turn: { id: 'turn-4' },
+        step: 1,
+        provider: 'commandcode',
+        model: 'm',
+        failure: creditFailure,
+      }
+      const pending2 = h2.emit(abortPayload, async () => undefined)
+      await settle(h2.timers)
+      h2.timers.fireAll()
+      assert.deepEqual(await pending2, { kind: 'retry' })
+      const controller = new AbortController()
+      controller.abort()
+      await h2.emitTurnStopping({ agent: { session: { id: 'sess-4' } }, turn: { id: 'turn-4' }, signal: controller.signal })
+      cards = (await listEntries(dataRoot, { status: 'all' })).entries
+      const aborted = cards.find(entry => entry.assignment === 'sess-4:turn-4:1')
+      assert.equal(aborted.status, 'resolved')
+      assert.match(aborted.detail, /中断结束（会话已取消）/)
+      assert.doesNotMatch(aborted.detail, /recovered after/)
+
+      // Must-fail is not a recovery: turn-stopping must leave it open.
+      const must = await h.emit({
+        agent: { session: { id: 'sess-5' } },
+        turn: { id: 'turn-5' },
+        step: 1,
+        provider: 'p',
+        model: 'm',
+        failure: { code: 'INVALID_CREDENTIAL', status: 401, message: 'invalid api key' },
+      }, async () => undefined)
+      assert.equal(must, undefined)
+      await h.emitTurnStopping({ agent: { session: { id: 'sess-5' } }, turn: { id: 'turn-5' }, signal: new AbortController().signal })
+      cards = (await listEntries(dataRoot, { status: 'all' })).entries
+      const mustCard = cards.find(entry => entry.assignment === 'sess-5:turn-5:1')
+      assert.equal(mustCard.status, 'open')
+      assert.match(mustCard.detail, /不会自动重试/)
+      ok('turn-stopping: a real turn boundary resolves the card, cancellation is neutral, must-fail stays open')
+    }
+
+    // 10f. Resolving one interruption resets the ladder for the next one: it must start at 1m, not
+    // inherit the resolved interruption's tail position.
+    {
+      const dataRoot = join(base, 'ladder-reset')
+      process.env.SPV_INBOX_DIR = join(base, 'inbox-ladder-reset')
+      const h = harness({ dataRoot })
+      const first = {
+        agent: { session: { id: 'sess-a' } },
+        turn: { id: 'turn-a' },
+        step: 1,
+        provider: 'commandcode',
+        model: 'm',
+        failure: creditFailure,
+      }
+      let pending = h.emit(first, async () => undefined)
+      await settle(h.timers)
+      assert.equal(h.timers.delays[0], MIN)
+      h.timers.fireAll()
+      assert.deepEqual(await pending, { kind: 'retry' })
+      await h.emitTurnStopping({ agent: { session: { id: 'sess-a' } }, turn: { id: 'turn-a' }, signal: new AbortController().signal })
+
+      const second = {
+        agent: { session: { id: 'sess-b' } },
+        turn: { id: 'turn-b' },
+        step: 1,
+        provider: 'commandcode',
+        model: 'm',
+        failure: creditFailure,
+      }
+      pending = h.emit(second, async () => undefined)
+      await settle(h.timers)
+      assert.deepEqual(h.timers.delays, [MIN, MIN], 'a new interruption starts at 1m, not the tail')
+      h.timers.fireAll()
+      assert.deepEqual(await pending, { kind: 'retry' })
+      ok('plugin ladder: resolving an interruption resets the delay for the next one')
+    }
+
+    // 10g. Restart hydration: attempts 1..5 across two processes keep one card, one injection and an
+    // honest recovered count (the ledger is the only memory a fresh process has).
+    {
+      const dataRoot = join(base, 'restart-part2')
+      process.env.SPV_INBOX_DIR = join(base, 'inbox-restart2')
+      const inboxCount = async () => {
+        try {
+          return (await readdir(process.env.SPV_INBOX_DIR)).filter(name => name.endsWith('.json')).length
+        } catch (error) {
+          if (error?.code === 'ENOENT') return 0
+          throw error
+        }
+      }
+      const payload = {
+        agent: { session: { id: 'sess-r' } },
+        turn: { id: 'turn-r' },
+        step: 1,
+        provider: 'commandcode',
+        model: 'm',
+        failure: creditFailure,
+      }
+      const first = harness({ dataRoot })
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        const pending = first.emit(payload, async () => undefined)
+        await settle(first.timers)
+        first.timers.fireAll()
+        assert.deepEqual(await pending, { kind: 'retry' })
+      }
+      first.dispose()
+
+      const second = harness({ dataRoot })
+      for (let attempt = 3; attempt <= 5; attempt += 1) {
+        const pending = second.emit(payload, async () => undefined)
+        await settle(second.timers)
+        second.timers.fireAll()
+        assert.deepEqual(await pending, { kind: 'retry' })
+      }
+      const cards = (await listEntries(dataRoot)).entries
+      assert.equal(cards.length, 1, 'one card across both processes')
+      assert.equal(cards[0].status, 'open')
+      assert.match(cards[0].title, /（重试中，下次 \d\d:\d\d）$/)
+      assert.match(cards[0].detail, /第 4 次尝试/)
+      assert.match(cards[0].detail, /第 5 次尝试/)
+      assert.doesNotMatch(cards[0].detail, /第 3 次尝试/, 'attempts 1-3 stay silent across the restart')
+      assert.equal(await inboxCount(), 1, 'exactly one notice across both processes')
+      const ledger = JSON.parse(await readFile(join(dataRoot, 'records', 'llm-retries.json'), 'utf8'))
+      assert.equal(Object.values(ledger.retries).find(item => item.model === 'm').displayAttempts, 5)
+      await second.emitTurnStopping({ agent: { session: { id: 'sess-r' } }, turn: { id: 'turn-r' }, signal: new AbortController().signal })
+      const resolved = (await listEntries(dataRoot, { status: 'all' })).entries
+      assert.equal(resolved[0].status, 'resolved')
+      assert.match(resolved[0].detail, /recovered after 5 attempts/)
+      ok('plugin restart: hydration keeps one card, one injection and an honest recovered count')
+    }
+
+    // 10h. A must-fail that lands on an already-resolved card must reopen it, not hide the terminal
+    // failure behind a "recovered" status.
+    {
+      const dataRoot = join(base, 'reopen')
+      process.env.SPV_INBOX_DIR = join(base, 'inbox-reopen')
+      const h = harness({ dataRoot })
+      const payload = {
+        agent: { session: { id: 'sess-x' } },
+        turn: { id: 'turn-x' },
+        step: 1,
+        provider: 'p',
+        model: 'm',
+        failure: creditFailure,
+      }
+      const pending = h.emit(payload, async () => undefined)
+      await settle(h.timers)
+      h.timers.fireAll()
+      assert.deepEqual(await pending, { kind: 'retry' })
+      await h.emitTurnStopping({ agent: { session: { id: 'sess-x' } }, turn: { id: 'turn-x' }, signal: new AbortController().signal })
+      let cards = (await listEntries(dataRoot, { status: 'all' })).entries
+      assert.equal(cards[0].status, 'resolved')
+      assert.match(cards[0].detail, /recovered after 1 attempt,/)
+
+      const must = h.emit({ ...payload, failure: { code: 'INVALID_CREDENTIAL', status: 401, message: 'invalid api key' } }, async () => undefined)
+      assert.equal(await must, undefined)
+      cards = (await listEntries(dataRoot, { status: 'all' })).entries
+      assert.equal(cards.length, 1)
+      assert.equal(cards[0].status, 'open', 'the terminal failure reopens the resolved card')
+      assert.match(cards[0].detail, /不会自动重试：INVALID_CREDENTIAL/)
+      assert.doesNotMatch(cards[0].title, /重试中/)
+      ok('must-fail after a resolved card reopens it instead of hiding the terminal failure')
+    }
+
+    // 10i. A silent recovery (attempts 1–3) still ends the interruption: even when the box was not
+    // writable and no card exists, its ladder entry is forgotten so the NEXT interruption starts at 1m.
+    {
+      const dataRoot = join(base, 'silent')
+      process.env.SPV_INBOX_DIR = join(base, 'inbox-silent')
+      const h = harness({ dataRoot })
+      // A file where the mailbox directory belongs: card creation fails, the ledger still writes.
+      await mkdir(dataRoot, { recursive: true })
+      await writeFile(join(dataRoot, 'wca-box'), 'not a directory')
+      const payload = {
+        agent: { session: { id: 'sess-s' } },
+        turn: { id: 'turn-s1' },
+        step: 1,
+        provider: 'commandcode',
+        model: 'm',
+        failure: creditFailure,
+      }
+      const first = h.emit(payload, async () => undefined)
+      await settle(h.timers)
+      assert.deepEqual(h.timers.delays, [MIN], 'the first attempt waits 1m')
+      h.timers.fireAll()
+      assert.deepEqual(await first, { kind: 'retry' })
+      const file = join(dataRoot, 'records', 'llm-retries.json')
+      assert.equal(
+        Object.values(JSON.parse(await readFile(file, 'utf8')).retries).find(item => item.interruption === 'sess-s:turn-s1:1').attempt,
+        1,
+      )
+
+      await h.emitTurnStopping({ agent: { session: { id: 'sess-s' } }, turn: { id: 'turn-s1' }, signal: new AbortController().signal })
+      assert.equal(
+        Object.values(JSON.parse(await readFile(file, 'utf8')).retries).find(item => item.interruption === 'sess-s:turn-s1:1'),
+        undefined,
+        'a silent recovery forgets the ladder entry even without a card',
+      )
+
+      const second = h.emit({ ...payload, turn: { id: 'turn-s2' } }, async () => undefined)
+      await settle(h.timers)
+      assert.equal(h.timers.delays.at(-1), MIN, 'the next interruption starts at 1m, not at the tail')
+      h.timers.fireAll()
+      assert.deepEqual(await second, { kind: 'retry' })
+      ok('silent recovery: no card still forgets the ladder, so the next interruption starts at 1m')
+    }
+
+    // 10j. A ledger entry from a DIFFERENT unresolved interruption must not lend its ladder position.
+    {
+      const dataRoot = join(base, 'inherit')
+      process.env.SPV_INBOX_DIR = join(base, 'inbox-inherit')
+      await mkdir(join(dataRoot, 'records'), { recursive: true })
+      await writeFile(
+        join(dataRoot, 'records', 'llm-retries.json'),
+        `${JSON.stringify({ version: 1, retries: { 'commandcode/m': {
+          attempt: 7,
+          interruption: 'sess-old:turn-old:1',
+          displayAttempts: 7,
+          cardId: 'box-old',
+          injected: true,
+          firstRetryAt: 1,
+        } } })}\n`,
+      )
+      const h = harness({ dataRoot })
+      const pending = h.emit({
+        agent: { session: { id: 'sess-new' } },
+        turn: { id: 'turn-new' },
+        step: 1,
+        provider: 'commandcode',
+        model: 'm',
+        failure: creditFailure,
+      }, async () => undefined)
+      await settle(h.timers)
+      assert.deepEqual(h.timers.delays, [MIN], 'an unrelated older entry does not make a new interruption wait 5m')
+      h.timers.fireAll()
+      assert.deepEqual(await pending, { kind: 'retry' })
+      const entry = Object.values(JSON.parse(await readFile(join(dataRoot, 'records', 'llm-retries.json'), 'utf8')).retries)
+        .find(item => item.interruption === 'sess-new:turn-new:1')
+      assert.equal(entry.attempt, 1, 'the new interruption gets its own slot instead of inheriting')
+      assert.equal(entry.displayAttempts, 1)
+      ok('ladder ownership: an unrelated older ledger entry is not inherited')
+    }
+
+    // 10k. Two concurrent interruptions for one provider/model own two slots and two ladders; a
+    // restart continues each one's own attempt, and resolving one leaves the other alone.
+    {
+      const dataRoot = join(base, 'concurrent')
+      process.env.SPV_INBOX_DIR = join(base, 'inbox-concurrent')
+      const h = harness({ dataRoot })
+      const mk = id => ({
+        agent: { session: { id } },
+        turn: { id: `turn-${id}` },
+        step: 1,
+        provider: 'commandcode',
+        model: 'm',
+        failure: creditFailure,
+      })
+      const a1 = h.emit(mk('sess-a'), async () => undefined)
+      await settle(h.timers)
+      h.timers.fireAll()
+      assert.deepEqual(await a1, { kind: 'retry' })
+      const b1 = h.emit(mk('sess-b'), async () => undefined)
+      await settle(h.timers)
+      assert.equal(h.timers.delays.at(-1), MIN, 'the second interruption starts at its own 1m, not a tail')
+      h.timers.fireAll()
+      assert.deepEqual(await b1, { kind: 'retry' })
+      assert.equal(Object.keys(JSON.parse(await readFile(join(dataRoot, 'records', 'llm-retries.json'), 'utf8')).retries).length, 2)
+
+      const a2 = h.emit(mk('sess-a'), async () => undefined)
+      await settle(h.timers)
+      assert.equal(h.timers.delays.at(-1), 5 * MIN, 'A continues its own rung')
+      h.timers.fireAll()
+      assert.deepEqual(await a2, { kind: 'retry' })
+      const afterA2 = JSON.parse(await readFile(join(dataRoot, 'records', 'llm-retries.json'), 'utf8')).retries
+      assert.equal(afterA2['sess-a:turn-sess-a:1'].attempt, 2)
+      assert.equal(afterA2['sess-b:turn-sess-b:1'].attempt, 1)
+
+      const h2 = harness({ dataRoot })
+      const b2 = h2.emit(mk('sess-b'), async () => undefined)
+      await settle(h2.timers)
+      assert.equal(h2.timers.delays.at(-1), 5 * MIN, 'a restart resumes B at its own second rung')
+      h2.timers.fireAll()
+      assert.deepEqual(await b2, { kind: 'retry' })
+
+      await h.emitTurnStopping({ agent: { session: { id: 'sess-a' } }, turn: { id: 'turn-sess-a' }, signal: new AbortController().signal })
+      const remaining = JSON.parse(await readFile(join(dataRoot, 'records', 'llm-retries.json'), 'utf8')).retries
+      assert.deepEqual(Object.keys(remaining), ['sess-b:turn-sess-b:1'], 'resolving A leaves B in place')
+      ok('concurrent interruptions: one slot and one ladder each, independent resolution and restart')
+
+      // 10l. Two sessions failing together: the ledger is re-read right before the write, so the
+      // slower handler cannot drop the other's slot (lost update).
+      const shared = join(base, 'shared-ledger')
+      const both = harness({ dataRoot: shared })
+      const left = both.emit(
+        { agent: { session: { id: 'sess-left' } }, turn: { id: 'turn-left' }, step: 1, provider: 'p', model: 'm', failure: creditFailure },
+        async () => undefined,
+      )
+      const right = both.emit(
+        { agent: { session: { id: 'sess-right' } }, turn: { id: 'turn-right' }, step: 1, provider: 'p', model: 'm', failure: creditFailure },
+        async () => undefined,
+      )
+      for (let i = 0; i < 50 && both.timers.size < 2; i += 1) await new Promise(resolve => setImmediate(resolve))
+      assert.equal(both.timers.size, 2, 'both handlers armed their first rung')
+      both.timers.fireAll()
+      assert.deepEqual(await left, { kind: 'retry' })
+      assert.deepEqual(await right, { kind: 'retry' })
+      const merged = JSON.parse(await readFile(join(shared, 'records', 'llm-retries.json'), 'utf8'))
+      const slots = Object.entries(merged.retries)
+      assert.equal(slots.length, 2, 'one slot per interruption survives the concurrent write')
+      assert.deepEqual(slots.map(([, item]) => item.interruption).sort(), ['sess-left:turn-left:1', 'sess-right:turn-right:1'])
+      for (const [, item] of slots) {
+        assert.equal(item.attempt, 1)
+        assert.equal(item.displayAttempts, 1)
+      }
+      ok('ledger: concurrent sessions neither drop nor inherit each other\'s slot')
+
+      // 10m. A session killed before turn-stopping leaves a slot; older than 7 days it is pruned on
+      // the next write, while a recent one stays.
+      const old = join(base, 'prune-ledger')
+      const oldFile = join(old, 'records', 'llm-retries.json')
+      const pruned = harness({ dataRoot: old, ledgerFile: oldFile })
+      await mkdir(join(old, 'records'), { recursive: true })
+      const stamp = Date.now()
+      await writeFile(
+        oldFile,
+        JSON.stringify({
+          version: 1,
+          retries: {
+            'sess-dead:turn-1:1': { attempt: 4, provider: 'p', model: 'm', lastRetryAt: stamp - 8 * 24 * 60 * 60 * 1000, interruption: 'sess-dead:turn-1:1' },
+            'sess-live:turn-1:1': { attempt: 2, provider: 'p', model: 'm', lastRetryAt: stamp - 60 * 1000, interruption: 'sess-live:turn-1:1' },
+          },
+        }),
+      )
+      const kept = pruned.emit(
+        { agent: { session: { id: 'sess-new' } }, turn: { id: 'turn-new' }, step: 1, provider: 'p', model: 'm', failure: creditFailure },
+        async () => undefined,
+      )
+      await settle(pruned.timers)
+      pruned.timers.fireAll()
+      assert.deepEqual(await kept, { kind: 'retry' })
+      const afterPrune = JSON.parse(await readFile(oldFile, 'utf8'))
+      assert.equal(afterPrune.retries['sess-dead:turn-1:1'], undefined, 'an idle slot older than 7 days is gone')
+      assert.equal(afterPrune.retries['sess-live:turn-1:1'].attempt, 2, 'a recent slot is kept')
+      assert.equal(afterPrune.retries['sess-new:turn-new:1'].attempt, 1)
+      ok('ledger: slots untouched for over 7 days are pruned on the next write')
     }
 
     // 11. preset + install wiring: a row in all three profiles, the TUI dependency, the export, the files.

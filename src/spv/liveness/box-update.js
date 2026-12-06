@@ -1,15 +1,17 @@
 /**
- * Append one line to an existing mailbox entry's body.
+ * The two mailbox writes the Rust core does not expose: append a line to an entry's body, and update
+ * an entry's title/detail/status in place.
  *
  * The mailbox itself lives in Rust (`crates/wca-core/src/mailbox.rs`) and its operation set has no
- * "update" verb — `add`/`resolve`/`reopen`/`remind` cannot rewrite `detail`. The retry ladder needs
- * exactly that: every attempt and every 24h reminder is appended to the *same* ticket+assignment
- * anomaly, not a new entry per attempt. So this module performs the one write the core cannot:
- * read-modify-write `box.jsonl` under the same `box.lock` the core uses, with the same stale-reap
- * and timeout rules, and the same 1 KB clamp/truncation note.
+ * "update" verb — `add`/`resolve`/`reopen`/`remind` cannot rewrite `detail` or `title`. An interruption
+ * is one anomaly whose title carries the next retry time and whose body grows by one line per attempt,
+ * so the supervisor needs exactly those two writes. This module performs them by read-modify-writing
+ * `box.jsonl` under the same `box.lock` the core uses, with the same stale-reap and timeout rules, and
+ * the same 1 KB clamp/truncation note.
  *
- * It is deliberately tiny and only appends; resolve/reopen/search stay in `src/shared/box.js`.
+ * It is deliberately tiny: add/list/search/get/resolve/reopen/remind stay in `src/shared/box.js`.
  */
+import { randomUUID } from 'node:crypto'
 import { open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
@@ -62,11 +64,72 @@ export async function appendEntryDetail(root, { id, line, now = new Date().toISO
       break
     }
     if (!found) return false
-    const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
-    await writeFile(temporary, `${lines.filter(item => item.trim() !== '').join('\n')}\n`, { mode: 0o644 })
-    await rename(temporary, file)
+    await writeEntries(dir, file, lines)
     return true
   })
+}
+
+/**
+ * Rewrite one entry's title / detail / status in place. Omitted fields keep their stored value; the
+ * status may only be `open` or `resolved` (the two the core knows). Returns `false` for an unknown
+ * id so the caller can re-create the entry instead of silently dropping the update.
+ */
+export async function updateEntry(root, { id, title, detail, status, now = new Date().toISOString() } = {}) {
+  const box = typeof root === 'string' && root !== '' ? resolveBoxRoot({ home: root }) : resolveBoxRoot({})
+  const dir = box.dir
+  const file = join(dir, BOX_FILE)
+  if (id === undefined || id === null || String(id) === '') return false
+  if (status !== undefined && status !== 'open' && status !== 'resolved') return false
+  return withBoxLock(dir, async () => {
+    const lines = await readLines(file)
+    if (lines === null) return false
+    let found = false
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      const body = lines[index].trim()
+      if (body === '') continue
+      let entry
+      try {
+        entry = JSON.parse(body)
+      } catch {
+        continue
+      }
+      if (String(entry?.id ?? '') !== String(id)) continue
+      if (title !== undefined) entry.title = String(title)
+      if (detail !== undefined) entry.detail = clampDetail(detail)
+      if (status === 'resolved') {
+        entry.status = 'resolved'
+        entry.resolvedAt = now
+      } else if (status === 'open') {
+        entry.status = 'open'
+        delete entry.resolvedAt
+        delete entry.resolvedBy
+        delete entry.resolution
+      }
+      entry.updatedAt = now
+      lines[index] = JSON.stringify(entry)
+      found = true
+      break
+    }
+    if (!found) return false
+    await writeEntries(dir, file, lines)
+    return true
+  })
+}
+
+async function readLines(file) {
+  try {
+    return (await readFile(file, 'utf8')).split('\n')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null
+    throw error
+  }
+}
+
+/** Unique temp name: two writers in the same process must not share a temp path. */
+async function writeEntries(dir, file, lines) {
+  const temporary = join(dir, `${BOX_FILE}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`)
+  await writeFile(temporary, `${lines.filter(item => item.trim() !== '').join('\n')}\n`, { mode: 0o644 })
+  await rename(temporary, file)
 }
 
 /** Same truncation contract as `clamp_detail()` in the Rust core. */

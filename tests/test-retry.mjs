@@ -7,7 +7,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -58,6 +58,18 @@ async function dueTick(dataRoot, now, extra) {
   return tickRetries({ entry: { port: 9 }, dataRoot, now: iso(now), config: CONFIG, ...extra })
 }
 
+/** Files in the sandbox inbox: one per injected notice. */
+async function inboxFiles(dataRoot) {
+  const root = process.env.SPV_INBOX_DIR
+  if (!root) return []
+  try {
+    return (await readdir(root)).filter(name => !name.startsWith('.'))
+  } catch (error) {
+    if (error?.code === 'ENOENT') return []
+    throw error
+  }
+}
+
 async function main() {
   const base = await mkdtemp(join(tmpdir(), 'wheelchair-agent-retry-'))
   process.env.WHEELCHAIR_AGENT_HOME = join(base, 'home')
@@ -97,9 +109,18 @@ async function main() {
     })
     assert.equal(credit.waiting, 1)
     let record = (await readRetries(a)).retries['t1:a1']
-    assert.equal(record.attempts, 0)
+    // The display counter counts the waited probe; the ladder rung is untouched.
+    assert.equal(record.attempts, 1)
+    assert.equal(record.rungs, 0)
     assert.equal(record.nextAt, iso(T0 + MIN + CONFIG.tail))
     assert.equal(record.history.at(-1).event, 'wait')
+    let entriesA = (await listEntries(a)).entries
+    assert.equal(entriesA.length, 1)
+    assert.equal(entriesA[0].status, 'open')
+    assert.match(entriesA[0].title, /provider-credit/)
+    // Attempts 1-3 are silent: no attempt note, no injected notice.
+    assert.doesNotMatch(entriesA[0].detail, /第 1 次尝试/)
+    assert.equal((await inboxFiles(a)).length, 0)
 
     let posts = 0
     const recovered = await dueTick(a, T0 + MIN + CONFIG.tail, {
@@ -114,12 +135,12 @@ async function main() {
     assert.equal(posts, 1)
     record = (await readRetries(a)).retries['t1:a1']
     assert.equal(record.state, 'retried')
-    assert.equal(record.attempts, 1)
+    assert.equal(record.attempts, 2)
     assert.equal(record.nextAt, null)
-    const entriesA = (await listEntries(a)).entries
+    entriesA = (await listEntries(a, { status: 'all' })).entries
     assert.equal(entriesA.length, 1)
-    assert.match(entriesA[0].detail, /预检 credit/)
-    assert.match(entriesA[0].detail, /重试成功（第 1 次/)
+    assert.equal(entriesA[0].status, 'resolved')
+    assert.match(entriesA[0].detail, /recovered after 2 attempts/)
     assert.equal(entriesA[0].ticket, 't1')
     ok('credit: wait on the 15m tail without consuming a rung, then one POST after recovery')
 
@@ -250,7 +271,11 @@ async function main() {
     assert.equal(refused.stopped, 1)
     record = (await readRetries(d)).retries['t4:d1']
     assert.equal(record.stopReason, 'Only an open ticket can be retried, and only when its worker last reported failed or blocked')
-    assert.equal(record.attempts, 0)
+    assert.equal(record.attempts, 1)
+    const cardsD = (await listEntries(d)).entries
+    assert.equal(cardsD.length, 1)
+    assert.equal(cardsD[0].status, 'open')
+    assert.match(cardsD[0].detail, /不会自动重试：Only an open ticket can be retried/)
     ok('endpoint refusal: the server text is the recorded stop reason')
 
     // E: a restart keeps the schedule; a future nextAt is not due early.
@@ -285,17 +310,39 @@ async function main() {
     assert.equal((await readRetries(f)).retries['t6:f1'].history.filter(item => item.event === 'reminder').length, 1)
     const body = (await listEntries(f)).entries.find(item => item.assignment === 'f1')
     assert.equal(typeof body?.detail, 'string')
-    assert.match(body.detail, /仍在重试中：第 0 次/)
+    // Two credit probes fired by now (1m and 25h), so the reminder names attempt 2, not 0.
+    assert.match(body.detail, /仍在重试中：第 2 次/)
     ok('reminder: exactly one line after 24h of waiting, none on the next 16m tick')
 
-    // G: operator stop.
+    // G: operator stop leaves a terminal card, not a card promising "重试中".
     const g = join(base, 'g')
+    // Isolate the shared sandbox inbox: this section announces attempts 4/5 and injects one notice.
+    process.env.SPV_INBOX_DIR = join(g, 'inbox')
     const ticketG = failedTicket({ id: 't7', assignment: 'g1' })
-    await enqueueRetries({ tickets: [ticketG], dataRoot: g, now: iso(T0), config: CONFIG })
-    assert.equal((await stopRetries({ dataRoot: g, ticketId: 't7', now: iso(T0 + MIN) })).stopped, 1)
+    const SHORT = { ladder: [MIN, MIN], tail: MIN }
+    await enqueueRetries({ tickets: [ticketG], dataRoot: g, now: iso(T0), config: SHORT })
+    // Build up attempts 1..5 with a network verdict, so the announced title carries the retry suffix.
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      const tick = await dueTick(g, T0 + attempt * MIN, {
+        config: SHORT,
+        ticket: ticketG,
+        preflight: async () => ({ result: 'network', reason: 'boom' }),
+      })
+      assert.equal(tick.due, 1)
+    }
+    const announced = (await listEntries(g, { status: 'all' })).entries
+    assert.equal(announced.length, 1)
+    assert.match(announced[0].title, /（重试中，下次 \d\d:\d\d）$/)
+    assert.equal((await stopRetries({ dataRoot: g, ticketId: 't7', now: iso(T0 + 6 * MIN) })).stopped, 1)
     assert.equal((await readRetries(g)).retries['t7:g1'].stopReason, 'operator stop')
-    assert.equal((await dueTick(g, T0 + 2 * MIN, { ticket: ticketG, preflight: async () => ({ result: 'ok' }) })).due, 0)
-    ok('operator stop: a stopped record is never due again')
+    const gCards = (await listEntries(g, { status: 'all' })).entries
+    assert.equal(gCards.length, 1)
+    assert.doesNotMatch(gCards[0].title, /重试中/, 'a stopped card must not claim it is retrying')
+    assert.match(gCards[0].title, /不会自动重试/)
+    assert.match(gCards[0].detail, /不会自动重试：operator stop/)
+    assert.equal((await dueTick(g, T0 + 7 * MIN, { config: SHORT, ticket: ticketG, preflight: async () => ({ result: 'ok' }) })).due, 0)
+    process.env.SPV_INBOX_DIR = join(base, 'inbox')
+    ok('operator stop: a stopped record is never due again and its card turns terminal')
 
     // H: `--stop-all` also stops live plugin retries through the shared marker.
     const h = join(base, 'h')
@@ -324,10 +371,170 @@ async function main() {
     const rows = await statusRetries({ dataRoot: a })
     const text = formatRetryRows(rows, [{ id: 'held-x', kind: 'worker', reason: 'provider-credit', state: 'held', nextAt: iso(T0) }])
     assert.match(text, /t1/)
-    assert.match(text, /attempts=1/)
+    assert.match(text, /attempts=2/)
     assert.match(text, /held:/)
     assert.match(text, /held-x/)
     ok('status text: attempts, cause, next time and held rows')
+    // M3: a closed ticket and an assignment that is not waiting for a person never enter the ladder.
+    const m3 = join(base, 'm3')
+    const closed = { ...failedTicket({ id: 't10' }), ended: { at: iso(T0), reason: 'done' } }
+    const stillRunning = {
+      id: 't11',
+      title: 'Running',
+      updatedAt: iso(T0),
+      mandate: { basis: { scope: { project: 'tools/demo', thread: 'main', queueId: 'spv:t11' } } },
+      assignments: [{ id: 'r1', state: 'running', startedAt: iso(T0) }],
+    }
+    const skipped = await enqueueRetries({ tickets: [closed, stillRunning], dataRoot: m3, now: iso(T0), config: CONFIG })
+    assert.equal(skipped.created, 0)
+    assert.deepEqual(Object.keys((await readRetries(m3)).retries), [])
+    ok('enqueue: a closed ticket or a non-retryable assignment never enters the ladder')
+
+    // I: ONE interruption card across the ladder — silent first three attempts, one injection from
+    // the fourth, the title carries the next time, and success resolves that same entry.
+    const i = join(base, 'i')
+    const ticketI = failedTicket({ id: 't8', assignment: 'i1' })
+    await enqueueRetries({ tickets: [ticketI], dataRoot: i, now: iso(T0), config: CONFIG })
+    const creditTick = at => dueTick(i, at, {
+      ticket: ticketI,
+      preflight: async () => ({ result: 'credit', reason: 'no balance' }),
+      postRetryImpl: async () => {
+        throw new Error('must not POST while credit is exhausted')
+      },
+    })
+    await creditTick(T0 + MIN)
+    await creditTick(T0 + 16 * MIN)
+    await creditTick(T0 + 31 * MIN)
+    let cards = (await listEntries(i)).entries
+    assert.equal(cards.length, 1)
+    assert.equal(cards[0].status, 'open')
+    assert.doesNotMatch(cards[0].title, /重试中/)
+    assert.equal((await inboxFiles(i)).length, 0)
+    assert.doesNotMatch(cards[0].detail, /第 3 次尝试/)
+
+    await creditTick(T0 + 46 * MIN) // attempt 4
+    cards = (await listEntries(i)).entries
+    assert.equal(cards.length, 1)
+    assert.match(cards[0].title, /（重试中，下次 \d\d:\d\d）$/)
+    const injectedI = (await inboxFiles(i)).length
+    assert.equal(injectedI, 1)
+    await creditTick(T0 + 61 * MIN) // attempt 5
+    cards = (await listEntries(i)).entries
+    assert.equal(cards.length, 1)
+    assert.equal((await inboxFiles(i)).length, injectedI)
+    assert.match(cards[0].detail, /第 4 次尝试/)
+    assert.match(cards[0].detail, /第 5 次尝试/)
+    record = (await readRetries(i)).retries['t8:i1']
+    assert.equal(record.attempts, 5)
+    assert.equal(record.cardInjected, true)
+
+    const successI = await dueTick(i, T0 + 76 * MIN, {
+      ticket: ticketI,
+      preflight: async () => ({ result: 'ok' }),
+      postRetryImpl: async () => ({ ok: true, status: 200 }),
+    })
+    assert.equal(successI.retried, 1)
+    cards = (await listEntries(i, { status: 'all' })).entries
+    assert.equal(cards.length, 1)
+    assert.equal(cards[0].status, 'resolved')
+    assert.match(cards[0].detail, /recovered after 6 attempts/)
+    // A resolved card must not still say it is retrying.
+    assert.doesNotMatch(cards[0].title, /重试中/)
+    assert.equal((await inboxFiles(i)).length, injectedI)
+    ok('one card: silent first three attempts, single injection after 3, title next time, success resolves')
+
+    // J: must-fail — one card left open with the reason and "不会自动重试", no injection.
+    const j = join(base, 'j')
+    const ticketJ = failedTicket({ id: 't9', assignment: 'j1' })
+    await enqueueRetries({ tickets: [ticketJ], dataRoot: j, now: iso(T0), config: CONFIG })
+    const inboxBeforeJ = (await inboxFiles()).length
+    const refusedJ = await dueTick(j, T0 + MIN, {
+      ticket: ticketJ,
+      preflight: async () => ({ result: 'ok' }),
+      postRetryImpl: async () => ({ ok: false, status: 400, code: 'notRetryable', error: 'model_not_allowed' }),
+    })
+    assert.equal(refusedJ.stopped, 1)
+    const cardsJ = (await listEntries(j)).entries
+    assert.equal(cardsJ.length, 1)
+    assert.equal(cardsJ[0].status, 'open')
+    assert.match(cardsJ[0].detail, /不会自动重试：model_not_allowed/)
+    assert.equal((await inboxFiles()).length, inboxBeforeJ)
+    ok('must-fail: one open card, the exact reason, "不会自动重试", no injection')
+
+    // J2: a late notRetryable (the ladder already announced "next HH:MM") flips the same card to the
+    // must-fail wording and drops the retry suffix.
+    const j2 = join(base, 'j2')
+    const ticketJ2 = failedTicket({ id: 't14', assignment: 'n1' })
+    await enqueueRetries({ tickets: [ticketJ2], dataRoot: j2, now: iso(T0), config: CONFIG })
+    let probesJ2 = 0
+    const tickJ2 = at =>
+      dueTick(j2, at, {
+        ticket: ticketJ2,
+        preflight: async () => (probesJ2++ < 4 ? { result: 'credit', reason: 'no balance' } : { result: 'ok' }),
+        postRetryImpl: async () => ({ ok: false, status: 400, code: 'notRetryable', error: 'model_not_allowed' }),
+      })
+    await tickJ2(T0 + MIN)
+    await tickJ2(T0 + 16 * MIN)
+    await tickJ2(T0 + 31 * MIN)
+    await tickJ2(T0 + 46 * MIN) // attempt 4 announces the next time
+    let cardsJ2 = (await listEntries(j2)).entries
+    assert.match(cardsJ2[0].title, /（重试中，下次 \d\d:\d\d）$/)
+    await tickJ2(T0 + 61 * MIN) // attempt 5: provider ok, but the endpoint refuses
+    cardsJ2 = (await listEntries(j2)).entries
+    assert.equal(cardsJ2[0].status, 'open')
+    assert.match(cardsJ2[0].title, /（不会自动重试）$/)
+    assert.doesNotMatch(cardsJ2[0].title, /重试中/)
+    assert.match(cardsJ2[0].detail, /不会自动重试：model_not_allowed/)
+    ok('late must-fail: the announced title is stripped and names the must-fail state')
+
+    // L: 100%-fail at enqueue time (a dead key) never enters the ladder; it gets one card with the
+    // must-fail note and no injection (the #107 failure notice already covered the interruption).
+    const l = join(base, 'l')
+    const inboxBeforeL = (await inboxFiles()).length
+    const authTicket = failedTicket({ id: 't12', assignment: 'l1', summary: 'HTTP 401 invalid api key' })
+    const authEnqueue = await enqueueRetries({ tickets: [authTicket], dataRoot: l, now: iso(T0), config: CONFIG })
+    assert.equal(authEnqueue.created, 0)
+    assert.equal(authEnqueue.refused, 1)
+    assert.deepEqual(Object.keys((await readRetries(l)).retries), [])
+    let cardsL = (await listEntries(l)).entries
+    assert.equal(cardsL.length, 1)
+    assert.equal(cardsL[0].status, 'open')
+    assert.match(cardsL[0].title, /（不会自动重试）$/)
+    assert.doesNotMatch(cardsL[0].title, /重试中/)
+    assert.match(cardsL[0].detail, /不会自动重试：密钥无效（auth）/)
+    assert.equal((await inboxFiles()).length, inboxBeforeL)
+    const authAgain = await enqueueRetries({ tickets: [authTicket], dataRoot: l, now: iso(T0 + MIN), config: CONFIG })
+    assert.equal(authAgain.refused, 0)
+    assert.equal((await listEntries(l)).entries.length, 1)
+    ok('enqueue: a dead key is a must-fail card, never a ladder, and never a second entry')
+
+    // M: preflight auth (every slot 401/403) stops instead of waiting the tail forever.
+    const m = join(base, 'm')
+    const ticketM = failedTicket({ id: 't13', assignment: 'm1' })
+    await enqueueRetries({ tickets: [ticketM], dataRoot: m, now: iso(T0), config: CONFIG })
+    const authTick = await dueTick(m, T0 + MIN, {
+      ticket: ticketM,
+      preflight: async () => ({ result: 'credit', auth: true, reason: '密钥无效：所有已探测槽位都返回 401/403' }),
+      postRetryImpl: async () => {
+        throw new Error('must not POST with a dead key')
+      },
+    })
+    assert.equal(authTick.stopped, 1)
+    assert.equal(authTick.waiting, 0)
+    const recordM = (await readRetries(m)).retries['t13:m1']
+    assert.equal(recordM.state, 'stopped')
+    assert.equal(recordM.attempts, 1)
+    assert.match(recordM.stopReason, /密钥无效/)
+    const cardsM = (await listEntries(m)).entries
+    assert.equal(cardsM.length, 1)
+    assert.match(cardsM[0].detail, /不会自动重试：密钥无效/)
+    ok('auth preflight: a dead key stops the ladder with the must-fail note')
+
+    // K: mutation assertion — the success branch is load-bearing. If `resolveRecovered` (and its
+    // status write) were deleted, the card above would still be `open`, so this suite would fail.
+    assert.equal((await readRetries(i)).retries['t8:i1'].state, 'retried')
+    assert.equal((await listEntries(i, { status: 'all' })).entries[0].status, 'resolved')
+    ok('mutation guard: success must resolve the card (open status fails the suite)')
   } finally {
     await rm(base, { recursive: true, force: true })
   }

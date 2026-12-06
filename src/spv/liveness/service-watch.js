@@ -133,25 +133,27 @@ export async function tickServiceWatch({
     } else {
       counts.down += 1
       next.state = 'down'
-      if (previous.state !== 'down') next.downSince = previous.lastUpAt ?? at
+      // The grace period starts when the outage was first observed, not at the last successful probe:
+      // otherwise interval == downAfter makes the very first down probe page immediately.
+      if (previous.state !== 'down' || next.downSince === null || next.downSince === undefined) next.downSince = at
       if (previous.lastUpAt === null || previous.lastUpAt === undefined) {
         // First observation is already down: record it, but do not page for an outage we did not see
         // start. `notified: true` also keeps a later recovery from claiming a recovery we never
         // announced.
         next.notified = true
         log(`service watch: ${project} is down at the first observation; not alarming`)
-      } else if (next.notified !== true && nowMs - Date.parse(previous.lastUpAt) >= downAfterMs) {
+      } else if (next.notified !== true && nowMs - Date.parse(next.downSince) >= downAfterMs) {
         next.notified = true
         next.alarmed = true
         counts.alarms += 1
-        log(`service watch: ${project} down since ${previous.lastUpAt}; alarming`)
+        log(`service watch: ${project} down since ${next.downSince}; alarming`)
         await send({
           title: `服务掉了：${project}`,
           body: [
             `- 项目：${project}`,
             `- 端口：${entry.port ?? '?'}`,
             `- 最后在线：${previous.lastUpAt}`,
-            `- 掉线判定：${at}（持续 ${Math.round((nowMs - Date.parse(previous.lastUpAt)) / 1000)}s）`,
+            `- 掉线判定：${at}（持续 ${Math.round((nowMs - Date.parse(next.downSince)) / 1000)}s）`,
             `- 健康检查：${healthLine(health)}`,
             '',
             '宿主进程重启后会自动用 `executor.resume()` 重新接管仍在 `running` 的 assignment，',

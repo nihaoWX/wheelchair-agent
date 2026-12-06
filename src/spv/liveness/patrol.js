@@ -14,6 +14,7 @@ import { safeSummary } from '../inbox/failures.js'
 import { createFailureMessage } from '../inbox/messages.js'
 import { addEntry, KIND_ANOMALY } from '../../shared/box.js'
 import { causeAction, CAUSE_LABELS } from './cause.js'
+import { findCard } from './interrupt.js'
 import { deploymentPlanes, livenessConfig, staleAssignments } from './planes.js'
 import { openTickets } from './tickets.js'
 
@@ -80,7 +81,10 @@ export async function scanLiveness({
     return { ...counts, planes: null, tickets: [] }
   }
   const planes = await deploymentPlanes(entry, { now: Date.parse(at), dshHome: deps.dshHome, config, deps })
-  const logText = planes.session.state === 'stale' ? await readTail(planes.session.facts?.path, deps.readFile) : ''
+  // Read the log hint whenever the log is readable, not only when the session plane is stale: a fresh
+  // log can already contain the provider error that killed the worker, and stale assignments fire at
+  // 30m while a healthy session log may idle for a day.
+  const logText = await readTail(planes.session.facts?.path, deps.readFile)
   const cursorPath = typeof dataRoot === 'string' && dataRoot !== '' ? join(dataRoot, 'records', LIVENESS_CURSOR) : null
   const cursor = cursorPath === null ? {} : await readLivenessCursor(cursorPath, log)
   const known = cursor.tickets ?? {}
@@ -127,51 +131,74 @@ export async function scanLiveness({
   counts.stale = stale
   if (cursorPath === null) return { ...counts, planes, tickets: evaluated }
   const reported = cursor.reported ?? {}
-  let dirty = false
+  const persist = async () => {
+    cursor.reported = reported
+    cursor.tickets = Object.fromEntries(merged)
+    cursor.lastPatrol = {
+      at,
+      planes: Object.fromEntries(Object.entries(planes).map(([name, value]) => [name, { state: value.state, reason: value.reason }])),
+    }
+    await writeCursor(cursorPath, cursor)
+  }
   for (const item of stale) {
     const key = `${item.ticketId}:${item.assignmentId}:liveness`
-    if (reported[key] !== undefined) {
+    const previous = reported[key]
+    if (previous !== undefined && previous.injected === true) {
       counts.duplicates += 1
       continue
     }
-    let entryId = '(wca-box)'
+    let boxId = previous?.boxId ?? null
     try {
-      const boxEntry = await addEntry(dataRoot, {
-        kind: KIND_ANOMALY,
-        title: noticeTitle(item),
-        detail: staleBody(item, '本条目'),
-        ...(item.project === '' ? {} : { project: item.project }),
-        thread: item.thread,
-        ticket: item.ticketId,
-        assignment: item.assignmentId,
-        source: 'liveness',
-        now: at,
-      })
-      entryId = boxEntry?.id ?? entryId
+      if (boxId === null) {
+        // Adopt the anomaly already on record for this assignment (the failure notice or an earlier
+        // patrol) instead of adding a second one; create it only when there is none.
+        const existing = await findCard({ dataRoot, ticketId: item.ticketId, assignmentId: item.assignmentId, log })
+        let created = false
+        if (existing?.id !== undefined && existing.id !== null) {
+          boxId = existing.id
+        } else {
+          const boxEntry = await addEntry(dataRoot, {
+            kind: KIND_ANOMALY,
+            title: noticeTitle(item),
+            detail: staleBody(item, '本条目'),
+            ...(item.project === '' ? {} : { project: item.project }),
+            thread: item.thread,
+            ticket: item.ticketId,
+            assignment: item.assignmentId,
+            source: 'liveness',
+            now: at,
+          })
+          boxId = boxEntry?.id ?? null
+          created = true
+        }
+        if (boxId === null) throw new Error('wca-box returned no entry id')
+        reported[key] = { at, ticket: item.ticketId, assignment: item.assignmentId, cause: item.cause, plane: item.plane, boxId, injected: false }
+        if (created) counts.recorded += 1
+        // Persist `{id, injected:false}` *before* injecting: a crash here leaves one card that the next
+        // poll injects, never a second anomaly.
+        await persist()
+        if (typeof deps.afterBox === 'function') await deps.afterBox({ key, boxId })
+      }
     } catch (error) {
       log(`warning: liveness patrol: ${item.ticketId}/${item.assignmentId}: could not enter wca-box (${messageOf(error)}); retried next poll`)
       continue
     }
-    reported[key] = { at, ticket: item.ticketId, assignment: item.assignmentId, cause: item.cause, plane: item.plane }
-    dirty = true
-    counts.recorded += 1
     try {
-      await createFailureMessage(inboxRoot, { title: noticeTitle(item), body: staleBody(item, entryId), thread: item.thread })
+      await createFailureMessage(inboxRoot, { title: noticeTitle(item), body: staleBody(item, boxId), thread: item.thread })
       counts.injected += 1
-      log(`liveness ${item.ticketId}/${item.assignmentId}: recorded ${entryId} and injected to ${item.queue}`)
+      log(`liveness ${item.ticketId}/${item.assignmentId}: recorded ${boxId} and injected to ${item.queue}`)
+      if (typeof deps.afterInject === 'function') await deps.afterInject({ key, boxId })
+      reported[key].injected = true
+      await persist()
     } catch (error) {
+      // The card stays recorded with `injected:false`, so the next poll retries the notice instead of
+      // adding another anomaly. Notices are at-least-once; the box entry is exactly-once.
       counts.injectionFailed += 1
-      log(`warning: liveness patrol: ${item.ticketId}/${item.assignmentId}: anomaly ${entryId} stays open, injection failed (${messageOf(error)})`)
+      log(`warning: liveness patrol: ${item.ticketId}/${item.assignmentId}: anomaly ${boxId} stays open, injection failed (${messageOf(error)})`)
     }
   }
-  cursor.reported = reported
-  cursor.tickets = Object.fromEntries(merged)
-  cursor.lastPatrol = {
-    at,
-    planes: Object.fromEntries(Object.entries(planes).map(([name, value]) => [name, { state: value.state, reason: value.reason }])),
-  }
   try {
-    await writeCursor(cursorPath, cursor)
+    await persist()
   } catch (error) {
     log(`warning: liveness patrol: could not write ${cursorPath} (${messageOf(error)})`)
   }

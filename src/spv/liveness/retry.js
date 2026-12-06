@@ -13,12 +13,23 @@
  * `notRetryable` (the exact unmet condition is recorded) or the operator runs
  * `wheelchair-agent retry --stop`.
  */
+import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 import { addEntry, KIND_ANOMALY, searchEntries } from '../../shared/box.js'
+import { createFailureMessage } from '../inbox/messages.js'
+import { resolveInboxRoot } from '../inbox/items.js'
 import { appendEntryDetail } from './box-update.js'
 import { causeOfAssignment, causeTitle, retryableCause, CAUSE_LABELS } from './cause.js'
+import {
+  announceAttempt,
+  ensureCard,
+  findCard,
+  mustFailCard,
+  resolveCard,
+  stripRetrySuffix,
+} from './interrupt.js'
 import { preflight as runPreflight } from './preflight.js'
 import { latestAssignment, postRetry, retryBlocker, ticketById } from './tickets.js'
 
@@ -65,7 +76,7 @@ export function rungFor(attempt, { ladder = DEFAULT_LADDER.map(parseDuration), t
 }
 
 function emptyLedger() {
-  return { version: 1, retries: {} }
+  return { version: 1, retries: {}, mustFail: {} }
 }
 
 /** Read the ledger; a corrupt file is empty (a fresh record is better than a stuck patrol). */
@@ -76,6 +87,7 @@ export async function readRetries(dataRoot, log = () => {}) {
     const value = JSON.parse(await readFile(file, 'utf8'))
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return emptyLedger()
     if (value.retries === null || typeof value.retries !== 'object' || Array.isArray(value.retries)) value.retries = {}
+    if (value.mustFail === null || typeof value.mustFail !== 'object' || Array.isArray(value.mustFail)) value.mustFail = {}
     return value
   } catch (error) {
     if (error?.code !== 'ENOENT') log(`warning: retry ledger ${file} is unreadable (${messageOf(error)}); starting empty`)
@@ -88,7 +100,7 @@ export async function writeRetries(dataRoot, ledger) {
   if (typeof dataRoot !== 'string' || dataRoot === '') return
   const file = join(dataRoot, 'records', RETRY_FILE)
   await mkdir(dirname(file), { recursive: true })
-  const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
+  const temporary = `${file}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`
   await writeFile(temporary, `${JSON.stringify(ledger, null, 2)}\n`, { mode: 0o644 })
   await rename(temporary, file)
 }
@@ -116,7 +128,15 @@ function newRecord({ ticket, assignment, cause, now, config, title, project, thr
     title,
     mode,
     lastCause: cause,
+    // `attempts` counts every fired attempt (including a credit/rate probe that waited instead of
+    // posting), because it drives the operator-facing title/notes. `rungs` counts only the attempts
+    // that consumed a ladder rung; a credit/rate wait must not burn one.
     attempts: 0,
+    rungs: 0,
+    // The cause belongs in the title from the first line: the operator must see why it is retrying.
+    baseTitle: causeTitle(cause, title),
+    cardId: null,
+    cardInjected: false,
     state: 'waiting',
     createdAt: now,
     updatedAt: now,
@@ -134,6 +154,7 @@ function newRecord({ ticket, assignment, cause, now, config, title, project, thr
 export async function enqueueRetries({ tickets = [], stale = [], dataRoot, now = new Date().toISOString(), config = retryConfig(), log = () => {} } = {}) {
   const ledger = await readRetries(dataRoot, log)
   let created = 0
+  let refused = 0
   const add = (ticket, assignment, cause) => {
     const key = retryKey(ticket.id, assignment.id)
     if (ledger.retries[key] !== undefined) return
@@ -154,8 +175,38 @@ export async function enqueueRetries({ tickets = [], stale = [], dataRoot, now =
     const assignment = latestAssignment(ticket)
     if (assignment === undefined) continue
     if (assignment.state !== 'ended') continue
+    // A closed ticket is not waiting for the provider any more, and a ticket the retry endpoint would
+    // refuse must not enter the ladder: stop conditions are decided when the ticket is known, not
+    // discovered as a `notRetryable` refusal later.
+    if (ticket.ended !== undefined && ticket.ended !== null && ticket.ended !== false) continue
+    if (retryBlocker(ticket) !== null) continue
     const cause = causeOfAssignment(assignment)
-    if (!retryableCause(cause)) continue
+    if (!retryableCause(cause)) {
+      // The 100%-fail real interruption (dead key, context too long, malformed body): no ladder, no
+      // loop. It still gets exactly one card with the reason, and that note is appended once by the
+      // `mustFail` map below (the #107 failure anomaly, if any, is adopted; no second entry).
+      const key = retryKey(ticket.id, assignment.id)
+      if (ledger.mustFail[key] !== undefined) continue
+      const reason = `${CAUSE_LABELS[cause] ?? cause}（${cause}）`
+      const card = await ensureCard({
+        dataRoot,
+        ticketId: String(ticket.id ?? ''),
+        assignmentId: String(assignment.id ?? ''),
+        title: causeTitle(cause, ticket.title),
+        detail: `工单 ${ticket.id} 的 assignment ${assignment.id} 中断：${reason}。`,
+        cause,
+        thread: String(ticket.mandate?.basis?.scope?.thread ?? 'main'),
+        project: String(ticket.mandate?.basis?.scope?.project ?? ''),
+        source: 'retry',
+        now,
+        log,
+      })
+      if (card.id !== null) await mustFailCard({ dataRoot, cardId: card.id, reason, now, log })
+      ledger.mustFail[key] = { at: now, cause, cardId: card.id ?? null }
+      refused += 1
+      log(`retry ${key}: not retryable (${cause}); recorded the must-fail outcome on ${card.id ?? 'no card'}`)
+      continue
+    }
     add(ticket, assignment, cause)
   }
   for (const item of stale) {
@@ -175,8 +226,8 @@ export async function enqueueRetries({ tickets = [], stale = [], dataRoot, now =
     created += 1
     log(`retry ${key}: watching the stale assignment for host resume (${item.cause ?? 'interrupt'})`)
   }
-  if (created > 0) await writeRetries(dataRoot, ledger)
-  return { created, total: Object.keys(ledger.retries).length }
+  if (created > 0 || refused > 0) await writeRetries(dataRoot, ledger)
+  return { created, refused, total: Object.keys(ledger.retries).length }
 }
 
 /**
@@ -289,6 +340,97 @@ async function watchHostResume({ record, current, readError, at, nowMs, config, 
   )
 }
 
+/** The single anomaly for this record: adopt the one on record, or create the first one. */
+async function cardFor({ dataRoot, record, cause, at, log }) {
+  if (typeof record.cardId === 'string' && record.cardId !== '') return record.cardId
+  const found = await findCard({ dataRoot, ticketId: record.ticketId, assignmentId: record.assignmentId, log })
+  if (found !== null) {
+    record.cardId = found.id
+    record.baseTitle = stripRetrySuffix(found.title)
+    return found.id
+  }
+  const base = record.baseTitle ?? causeTitle(cause, record.title)
+  const ensured = await ensureCard({
+    dataRoot,
+    ticketId: record.ticketId,
+    assignmentId: record.assignmentId,
+    title: base,
+    detail: `工单 ${record.ticketId} 的 assignment ${record.assignmentId} 中断：${CAUSE_LABELS[cause] ?? cause}。`,
+    cause,
+    thread: record.thread,
+    project: record.project,
+    source: 'retry',
+    now: at,
+    log,
+  })
+  if (ensured.id !== null) {
+    record.cardId = ensured.id
+    record.baseTitle = stripRetrySuffix(ensured.entry?.title ?? base)
+  }
+  return ensured.id ?? null
+}
+
+/**
+ * Tell the operator through the same card. Attempts 1–3 are silent (the card exists, open); from the
+ * fourth the title carries the next time, one line is appended, and the persisted `cardInjected`
+ * flag keeps the dispatcher notice to exactly one per card.
+ */
+async function announceTick({ dataRoot, inboxRoot, record, cause, reason, at, log }) {
+  // The card is created on the first fired attempt; `announceAttempt` itself stays silent for the
+  // first three, so the operator sees one open entry from the start.
+  const cardId = await cardFor({ dataRoot, record, cause, at, log })
+  if (cardId === null) return false
+  const result = await announceAttempt({
+    dataRoot,
+    inboxRoot: inboxRoot ?? inboxRootOf(log),
+    cardId,
+    baseTitle: record.baseTitle ?? causeTitle(cause, record.title),
+    attempts: record.attempts,
+    cause,
+    reason,
+    nextAt: record.nextAt,
+    thread: record.thread,
+    body: `工单 ${record.ticketId}（${record.title}）已重试 ${record.attempts} 次：${CAUSE_LABELS[cause] ?? cause}。`,
+    now: at,
+    injected: record.cardInjected === true,
+    log,
+  })
+  record.cardInjected = result.injected === true
+  return true
+}
+
+/** Same card, resolved: `recovered after N attempts, <elapsed>`; no new anomaly and no injection. */
+async function resolveRecovered({ dataRoot, record, at, log }) {
+  const card = await findCard({ dataRoot, ticketId: record.ticketId, assignmentId: record.assignmentId, log })
+  const cardId = card?.id ?? record.cardId ?? null
+  if (cardId === null) return false
+  record.cardId = cardId
+  return resolveCard({
+    dataRoot,
+    cardId,
+    attempts: record.attempts,
+    elapsedMs: Date.parse(at) - Date.parse(record.createdAt),
+    now: at,
+    log,
+  })
+}
+
+/** The 100%-fail outcome: the card stays open with the reason and `不会自动重试`. */
+async function mustFail({ dataRoot, record, reason, at, log }) {
+  const cardId = await cardFor({ dataRoot, record, cause: record.lastCause ?? 'other', at, log })
+  if (cardId === null) return false
+  return mustFailCard({ dataRoot, cardId, reason, now: at, log })
+}
+
+function inboxRootOf(log) {
+  try {
+    return resolveInboxRoot({})
+  } catch (error) {
+    log(`warning: retry: no inbox root (${messageOf(error)}); the anomaly stays open locally`)
+    return undefined
+  }
+}
+
 /**
  * One retry tick. Only `waiting` records whose `nextAt` is due move; everything is persisted before
  * the next round so a restart keeps the schedule.
@@ -339,6 +481,9 @@ export async function tickRetries({
       })
       if (outcome.dirty) dirty = true
       if (outcome.action === 'recovered') {
+        // The replacement host took the assignment over: the same interruption card is resolved in
+        // place, with no extra injection.
+        await resolveRecovered({ dataRoot, record, at, log })
         counts.recovered += 1
         continue
       }
@@ -357,7 +502,7 @@ export async function tickRetries({
       record.history.push({ at, event: 'notRetryable', reason: record.stopReason })
       dirty = true
       counts.stopped += 1
-      await note({ dataRoot, record, line: `已停止：${record.stopReason}`, now: at, log })
+      await mustFail({ dataRoot, record, reason: record.stopReason, at, log })
       continue
     }
     const blocker = retryBlocker(current)
@@ -369,29 +514,41 @@ export async function tickRetries({
       dirty = true
       counts.stopped += 1
       log(`retry ${record.ticketId}/${record.assignmentId}: notRetryable — ${blocker}`)
-      await note({ dataRoot, record, line: `已停止（notRetryable）：${blocker}`, now: at, log })
+      await mustFail({ dataRoot, record, reason: blocker, at, log })
       continue
     }
     const verdict = await preflight()
-    record.lastPreflight = { at, result: verdict.result, reason: verdict.reason }
-    if (verdict.result === 'credit' || verdict.result === 'rate') {
+    record.lastPreflight = { at, result: verdict.result, reason: verdict.reason, auth: verdict.auth === true }
+    if (verdict.result === 'credit' && verdict.auth === true) {
+      // Every slot refused the key: waiting the 15m tail forever would never fix it. This is the
+      // 100%-fail real interruption, so stop with the must-fail note instead of another wait.
+      record.attempts += 1
+      record.state = 'stopped'
+      record.stopReason = `密钥无效：${verdict.reason ?? '所有槽位都返回 401/403'}`
+      record.nextAt = null
+      record.history.push({ at, event: 'notRetryable', auth: true, reason: record.stopReason })
+      dirty = true
+      counts.stopped += 1
+      log(`retry ${record.ticketId}/${record.assignmentId}: preflight auth failure; stopping (${record.stopReason})`)
+      await mustFail({ dataRoot, record, reason: record.stopReason, at, log })
+    } else if (verdict.result === 'credit' || verdict.result === 'rate') {
+      // A wait still counts as a fired attempt for the operator-facing title/notes, but it must not
+      // consume a ladder rung.
+      record.attempts += 1
       record.nextAt = iso(nowMs + config.tail)
-      record.history.push({ at, event: 'wait', cause: verdict.result, nextAt: record.nextAt })
+      record.history.push({ at, event: 'wait', cause: verdict.result, attempt: record.attempts, nextAt: record.nextAt })
       dirty = true
       counts.waiting += 1
-      const line = `预检 ${verdict.result}：不消耗重试次数（已完成 ${record.attempts} 次），等待 provider 恢复；下次探测 ${record.nextAt}。`
       log(`retry ${record.ticketId}/${record.assignmentId}: ${verdict.result}; waiting until ${record.nextAt}`)
-      await note({ dataRoot, record, line, now: at, log })
+      await announceTick({ dataRoot, record, cause: verdict.result, reason: verdict.reason, at, log })
     } else if (verdict.result === 'network') {
       record.attempts += 1
-      // The ladder rung is the wait *before* the next attempt: after attempt 1 the next wait is the
-      // second rung (5m), not the first one again.
-      record.nextAt = iso(nowMs + rungFor(record.attempts + 1, config))
+      record.rungs = (record.rungs ?? 0) + 1
+      record.nextAt = iso(nowMs + rungFor(record.rungs + 1, config))
       record.history.push({ at, event: 'retry', cause: 'provider-network', attempt: record.attempts, nextAt: record.nextAt })
       dirty = true
       counts.waiting += 1
-      const line = `预检 network：按第 ${record.attempts} 级梯子等待，下次重试 ${record.nextAt}。`
-      await note({ dataRoot, record, line, now: at, log })
+      await announceTick({ dataRoot, record, cause: 'provider-network', reason: verdict.reason, at, log })
     } else {
       const result = await postRetryImpl({ port: entry?.port, ticketId: record.ticketId, fetchImpl })
       if (result.ok) {
@@ -402,36 +559,33 @@ export async function tickRetries({
         dirty = true
         counts.retried += 1
         log(`retry ${record.ticketId}: retried successfully (attempt ${record.attempts})`)
-        await note({
-          dataRoot,
-          record,
-          line: `重试成功（第 ${record.attempts} 次，HTTP ${result.status ?? 200}）：已重新派单；若再失败，新的 assignment 会从 1m 重新开始。`,
-          now: at,
-          log,
-        })
+        await resolveRecovered({ dataRoot, record, at, log })
       } else if (result.code === 'notRetryable') {
+        record.attempts += 1
         record.state = 'stopped'
         record.stopReason = result.error ?? valuesText(result.values) ?? 'retry endpoint refused: notRetryable'
         record.nextAt = null
         record.history.push({ at, event: 'notRetryable', status: result.status, reason: record.stopReason })
         dirty = true
         counts.stopped += 1
-        await note({ dataRoot, record, line: `已停止（notRetryable）：${record.stopReason}`, now: at, log })
+        await mustFail({ dataRoot, record, reason: record.stopReason, at, log })
       } else if (result.network === true) {
         record.attempts += 1
-        record.nextAt = iso(nowMs + rungFor(record.attempts + 1, config))
+        record.rungs = (record.rungs ?? 0) + 1
+        record.nextAt = iso(nowMs + rungFor(record.rungs + 1, config))
         record.history.push({ at, event: 'retry', attempt: record.attempts, error: result.error, nextAt: record.nextAt })
         dirty = true
         counts.waiting += 1
-        await note({ dataRoot, record, line: `重试请求不通（${result.error ?? 'network'}）：下次重试 ${record.nextAt}。`, now: at, log })
+        await announceTick({ dataRoot, record, cause: 'provider-network', reason: result.error ?? 'network', at, log })
       } else {
         // The orchestrator answered but refused for another reason; keep the ladder moving, but do not
         // consume a rung for what may be a transient 5xx.
+        record.attempts += 1
         record.nextAt = iso(nowMs + config.tail)
         record.history.push({ at, event: 'error', status: result.status, error: result.error, nextAt: record.nextAt })
         dirty = true
         counts.waiting += 1
-        await note({ dataRoot, record, line: `重试失败（HTTP ${result.status ?? '?'}）：${result.error ?? 'unknown'}；下次 ${record.nextAt}。`, now: at, log })
+        await announceTick({ dataRoot, record, cause: `HTTP ${result.status ?? '?'}`, reason: result.error ?? 'unknown', at, log })
       }
     }
     record.updatedAt = at
@@ -443,7 +597,7 @@ export async function tickRetries({
       await note({
         dataRoot,
         record,
-        line: `仍在重试中：第 ${record.attempts} 次，上次原因 ${record.lastCause}（${CAUSE_LABELS[record.lastCause] ?? record.lastCause}），下次 ${record.nextAt}。`,
+        line: `仍在重试中：第 ${Math.max(1, record.attempts)} 次，上次原因 ${record.lastCause}（${CAUSE_LABELS[record.lastCause] ?? record.lastCause}），下次 ${record.nextAt}。`,
         now: at,
         log,
       })
@@ -456,7 +610,7 @@ export async function tickRetries({
 /** Operator stop: one ticket (all its assignments) or everything still waiting. */
 export async function stopRetries({ dataRoot, ticketId, all = false, now = new Date().toISOString(), log = () => {} } = {}) {
   const ledger = await readRetries(dataRoot, log)
-  let stopped = 0
+  const stoppedRecords = []
   for (const record of Object.values(ledger.retries)) {
     if (record?.state !== 'waiting') continue
     if (!all && String(record.ticketId) !== String(ticketId)) continue
@@ -465,10 +619,19 @@ export async function stopRetries({ dataRoot, ticketId, all = false, now = new D
     record.nextAt = null
     record.updatedAt = now
     record.history.push({ at: now, event: 'stop', by: all ? 'operator --stop-all' : 'operator --stop' })
-    stopped += 1
+    stoppedRecords.push(record)
   }
-  if (stopped > 0) await writeRetries(dataRoot, ledger)
-  return { stopped }
+  // A stopped record must not leave a card promising "重试中": append the terminal reason and strip
+  // the retry suffix in place. The box work is best-effort so a stopped ledger still stops the ladder.
+  for (const record of stoppedRecords) {
+    try {
+      await mustFail({ dataRoot, record, reason: 'operator stop', at: now, log })
+    } catch (error) {
+      log(`warning: retry: could not record the operator stop for ${record.ticketId} (${messageOf(error)})`)
+    }
+  }
+  if (stoppedRecords.length > 0) await writeRetries(dataRoot, ledger)
+  return { stopped: stoppedRecords.length }
 }
 
 /** Rows for `wheelchair-agent retry` status: waiting first, then the rest, oldest first. */

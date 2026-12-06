@@ -43,6 +43,29 @@ async function main() {
     assert.equal(classifyPreflight({ error: new Error('ECONNRESET') }), 'network')
     ok('classifyPreflight: credit, rate, auth-as-credit, 5xx/network, odd 4xx is still sendable')
 
+    const refused = await probeSlot(
+      { id: 'COMMANDCODE_API_KEY', key: 'sk-dead' },
+      {
+        apiBase: 'http://preflight.invalid',
+        model: 'test-model',
+        fetchImpl: async () => response(401, 'invalid api key'),
+      },
+    )
+    assert.equal(refused.result, 'credit')
+    assert.equal(refused.auth, true)
+    assert.match(refused.reason, /密钥无效/)
+
+    const scoped = await probeSlot(
+      { id: 'COMMANDCODE_API_KEY', key: 'sk-scoped' },
+      {
+        apiBase: 'http://preflight.invalid',
+        model: 'test-model',
+        fetchImpl: async () => response(403, 'forbidden'),
+      },
+    )
+    assert.equal(scoped.auth, true)
+    ok('probeSlot: a 401/403 is flagged as an auth failure with the key-switch reason')
+
     let request = null
     const slot = { id: 'COMMANDCODE_API_KEY', key: 'sk-test' }
     const one = await probeSlot(slot, {
@@ -114,6 +137,27 @@ async function main() {
     assert.equal(blocksDispatch(none), false)
     assert.match(none.reason, /COMMANDCODE_API_KEY/)
     ok('preflight: any ok short-circuits, else credit > rate > network, no slot means network')
+
+    const allRefused = await preflight({
+      env: {},
+      home,
+      slots: [{ id: 'a', key: 'k1' }, { id: 'b', key: 'k2' }],
+      fetchImpl: stubbed([response(401, 'invalid api key'), response(403, 'forbidden')]),
+    })
+    assert.equal(allRefused.result, 'credit')
+    assert.equal(allRefused.auth, true)
+    assert.match(allRefused.reason, /密钥无效/)
+    assert.equal(blocksDispatch(allRefused), true)
+
+    const mixed = await preflight({
+      env: {},
+      home,
+      slots: [{ id: 'a', key: 'k1' }, { id: 'b', key: 'k2' }],
+      fetchImpl: stubbed([response(401, 'invalid api key'), response(402, 'no balance')]),
+    })
+    assert.equal(mixed.result, 'credit')
+    assert.equal(mixed.auth, false)
+    ok('preflight: every slot refusing the key is an auth stop, one spent balance is a credit wait')
 
     assert.equal(blocksDispatch('credit'), true)
     assert.equal(blocksDispatch({ result: 'rate' }), true)

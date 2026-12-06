@@ -88,7 +88,12 @@ async function main() {
     clock.at = iso(T0 + 30 * 1000)
     assert.equal((await bWatch.tick()).alarms, 0)
     assert.equal(bSend.sent.length, 0)
+    // The grace starts at the first down observation (T0+30s), not at the last healthy probe: one
+    // full minute of confirmed downtime is required, so T0+70s is still silent and T0+90s pages.
     clock.at = iso(T0 + 70 * 1000)
+    assert.equal((await bWatch.tick()).alarms, 0)
+    assert.equal(bSend.sent.length, 0)
+    clock.at = iso(T0 + 95 * 1000)
     const alarmed = await bWatch.tick()
     assert.equal(alarmed.alarms, 1)
     assert.equal(bSend.sent.length, 1)
@@ -142,6 +147,10 @@ async function main() {
     dClock.at = iso(T0 + 2 * MIN)
     const failedProbe = await dWatch.tick()
     assert.equal(failedProbe.down, 1)
+    assert.equal(dSend.sent.length, 0)
+    dClock.at = iso(T0 + 3 * MIN)
+    const alarmedProbe = await dWatch.tick()
+    assert.equal(alarmedProbe.alarms, 1)
     assert.equal(dSend.sent.length, 1)
     assert.match(dSend.sent[0].body, /probe failed: boom/)
     dWatch.stop()

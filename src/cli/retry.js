@@ -79,6 +79,12 @@ export async function commandRetry(argv) {
   if (forceId !== undefined) {
     const result = await releaseHeld({ dataRoot: DATA_ROOT, id: forceId, now })
     if (result.record === null) throw new UsageError(`no held task ${JSON.stringify(forceId)} (see "wheelchair-agent retry --status")`)
+    if (!result.released && result.record.state === 'releasing') {
+      // Another process already claimed the release; it will finish or the crash grace will win.
+      if (json) process.stdout.write(`${JSON.stringify({ force: forceId, releasing: true })}\n`)
+      else process.stdout.write(`${forceId}: a release is already running for this task (not restarting it)\n`)
+      return 0
+    }
     if (!result.released) throw new UsageError(`held task ${forceId} is already ${result.record.state}`)
     const { releaseHeldTask } = await import('../spv/liveness/release.js')
     const counts = await tickHeld({

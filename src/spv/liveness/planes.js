@@ -91,7 +91,10 @@ export function servicePlane(entry, {
   if (!answers) {
     return plane('stale', `端口 ${port} 没有应答（服务进程/套接字不在）`, { port, pid, http: false })
   }
-  if (pid !== null && alive(pid) === false) {
+  if (pid === null) {
+    return plane('stale', `HTTP 有应答，但找不到持有端口 ${port} 的进程（旧 socket/backlog）`, { port, pid, http: true })
+  }
+  if (alive(pid) === false) {
     return plane('stale', `HTTP 有应答，但持有端口 ${port} 的进程 ${pid} 已退出（旧 socket/backlog）`, { port, pid, http: true })
   }
   return plane('running', `端口 ${port} 有监听且有 HTTP 应答`, { port, pid, http: true })

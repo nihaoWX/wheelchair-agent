@@ -22,6 +22,7 @@ import {
   statusHeld,
   stopHeld,
   tickHeld,
+  writeHeld,
 } from '../src/spv/liveness/held.js'
 
 const T0 = Date.parse('2026-01-01T00:00:00Z')
@@ -83,7 +84,13 @@ async function main() {
     assert.equal(record.releasedBy, 'provider recovery')
     assert.equal(record.releasedId, 'task-1')
     assert.equal(record.nextAt, null)
-    ok('held tick: provider recovery releases the task once, with the dispatch id')
+    // The held card is closed on success; it must not stay open promising an auto-release.
+    const releasedCardEntry = (await listEntries(a, { status: 'all' })).entries[0]
+    assert.match(releasedCardEntry.title, /^已释放（task-1）：/)
+    assert.match(releasedCardEntry.detail, /已释放：task-1/)
+    assert.doesNotMatch(releasedCardEntry.title, /已挂起|自动释放/)
+    assert.equal(releasedCardEntry.status, 'resolved', 'the released card is resolved, not just renamed')
+    ok('held tick: provider recovery releases the task once, with the dispatch id and a closed card')
 
     const b = join(base, 'b')
     const heldB = await holdTask({ dataRoot: b, kind: 'subspv', project: 'tools/demo', thread: 'main', payload: { goal: '把工单做完' }, reason: 'provider-rate', cause: 'provider-rate', now: iso(T0) })
@@ -119,6 +126,67 @@ async function main() {
     assert.equal((await releaseHeld({ dataRoot: b, id: 'held-nope' })).record, null)
     ok('--force: bypasses the provider verdict, and releasing twice is a no-op')
 
+    // D1: an operator stop that lands while a release is in flight is not lost when that release
+    // fails: the record becomes stopped (no more 15m probes) and its card turns terminal.
+    const d = join(base, 'd')
+    const heldD = await holdTask({ dataRoot: d, kind: 'worker', project: 'tools/demo', thread: 'main', payload: { task: 'stop during release' }, reason: 'provider-credit', cause: 'provider-credit', now: iso(T0) })
+    let stopSaw = null
+    const stopDuring = await tickHeld({
+      dataRoot: d,
+      now: iso(T0 + HELD_PROBE_MS),
+      preflight: async () => ({ result: 'ok' }),
+      release: async value => {
+        // The operator stops while the dispatch is running, then the dispatch fails.
+        stopSaw = await stopHeld({ dataRoot: d, id: value.id, now: iso(T0 + HELD_PROBE_MS) })
+        return { ok: false, reason: 'queue is read-only' }
+      },
+    })
+    assert.equal(stopSaw.stopped, 0, 'the record was in flight, not waiting, when the stop arrived')
+    assert.equal(stopDuring.failed, 1)
+    const stoppedRecord = (await readHeld(d)).tasks[heldD.record.id]
+    assert.equal(stoppedRecord.state, 'stopped')
+    assert.equal(stoppedRecord.stopReason, 'operator stop')
+    assert.equal(stoppedRecord.nextAt, null)
+    assert.equal(stoppedRecord.stopRequested, true)
+    const stoppedCards = (await listEntries(d)).entries
+    assert.equal(stoppedCards.length, 1)
+    assert.match(stoppedCards[0].title, /^已停止（operator stop）：/)
+    assert.match(stoppedCards[0].detail, /不会自动重试：operator stop/)
+    let stoppedProbes = 0
+    const afterStop = await tickHeld({
+      dataRoot: d,
+      now: iso(T0 + 5 * HELD_PROBE_MS),
+      preflight: async () => {
+        stoppedProbes += 1
+        return { result: 'ok' }
+      },
+      release: async () => ({ ok: true }),
+    })
+    assert.equal(stoppedProbes, 0)
+    assert.equal(afterStop.probed, 0, 'a stopped-in-flight failure is never probed again')
+    ok('held stop during a release: a failed dispatch honours the stop and closes the card')
+
+    // D2: a successful release after the same in-flight stop is still recorded as released.
+    const e = join(base, 'e')
+    const heldE = await holdTask({ dataRoot: e, kind: 'worker', project: 'tools/demo', thread: 'main', payload: { task: 'stop during successful release' }, reason: 'provider-credit', cause: 'provider-credit', now: iso(T0) })
+    await tickHeld({
+      dataRoot: e,
+      now: iso(T0 + HELD_PROBE_MS),
+      preflight: async () => ({ result: 'ok' }),
+      release: async value => {
+        await stopHeld({ dataRoot: e, id: value.id, now: iso(T0 + HELD_PROBE_MS) })
+        return { ok: true, id: 'task-e' }
+      },
+    })
+    const releasedE = (await readHeld(e)).tasks[heldE.record.id]
+    assert.equal(releasedE.state, 'released')
+    assert.equal(releasedE.releasedId, 'task-e')
+    const releasedCardE = (await listEntries(e, { status: 'all' })).entries[0]
+    assert.match(releasedCardE.title, /^已释放（task-e）：/)
+    assert.match(releasedCardE.detail, /operator stop 请求时已释放/)
+    assert.doesNotMatch(releasedCardE.title, /已挂起/)
+    ok('held release during a stop request: the real dispatch wins and the card says released')
+
     const c = join(base, 'c')
     const heldC = await holdTask({ dataRoot: c, kind: 'worker', project: 'tools/demo', thread: 'main', payload: { task: '长期挂起' }, reason: 'provider-rate', cause: 'provider-rate', now: iso(T0) })
     await tickHeld({ dataRoot: c, now: iso(T0 + HELD_PROBE_MS), preflight: async () => ({ result: 'rate' }) })
@@ -136,8 +204,12 @@ async function main() {
     record = (await readHeld(c)).tasks[heldC.record.id]
     assert.equal(record.state, 'stopped')
     assert.equal(record.stopReason, 'operator stop')
+    const stoppedBox = (await listEntries(c, { status: 'all' })).entries[0]
+    assert.match(stoppedBox.title, /已停止（operator stop）/)
+    assert.doesNotMatch(stoppedBox.title, /已挂起|自动释放/, 'a stopped card must not promise an auto-release')
+    assert.match(stoppedBox.detail, /不会自动重试：operator stop/)
     assert.equal((await tickHeld({ dataRoot: c, now: iso(T0 + 48 * 60 * MIN), preflight: async () => ({ result: 'ok' }) })).probed, 0)
-    ok('stop: a stopped held task is never probed again')
+    ok('stop: a stopped held task is never probed again and its card turns terminal')
 
     assert.equal(heldId({ kind: 'worker', project: 'p', thread: 'main', task: 't' }), heldId({ kind: 'worker', project: 'p', thread: 'main', task: 't' }))
     assert.notEqual(heldId({ kind: 'worker', project: 'p', thread: 'main', task: 't' }), heldId({ kind: 'subspv', project: 'p', thread: 'main', task: 't' }))
@@ -174,6 +246,25 @@ async function main() {
     assert.equal(forcedPreflights, 0)
     assert.equal(forcedRelease.released, 1)
     ok('dispatch gate: holds once by task text, explains the wait, and --force skips the verdict')
+
+    // Auth gate: a dead key still holds (nothing is dispatched), but the note names the real fix, and
+    // the persisted reason distinguishes it from a spent balance.
+    const authRoot = join(base, 'auth')
+    const authGate = await providerGate({
+      config: { dataRoot: authRoot, preflight: async () => ({ result: 'credit', auth: true, reason: '密钥无效：所有槽位 401' }) },
+      kind: 'worker',
+      project: 'tools/demo',
+      thread: 'main',
+      payload: { task: '密钥过期的任务' },
+    })
+    assert.equal(authGate.held, true)
+    assert.equal(authGate.reason, 'auth')
+    assert.match(authGate.note, /密钥无效/)
+    assert.match(authGate.note, /COMMANDCODE_API_KEY_2/)
+    record = (await readHeld(authRoot)).tasks[authGate.id]
+    assert.equal(record.reason, 'auth')
+    assert.match((await listEntries(authRoot)).entries[0].title, /已挂起（auth）/)
+    ok('auth gate: holds with a key-switch note instead of a balance note')
 
     // The acceptance case goes through `dispatch_worker.execute`, not just the gate: a credit verdict
     // must return `state: 'held'` with a reason and write nothing into the queue; `--force` dispatches.
@@ -300,6 +391,82 @@ async function main() {
       ok('providerGate: a forced subspv dispatch returns the persisted record to release, not a second copy')
     }
 
+    // B1: a throwing preflight must not turn an existing held task into a second dispatch.
+    {
+      const dataRoot = join(base, 'gate-throw')
+      const payload = { task: '预检抛错也不许重派' }
+      const held = await holdTask({ dataRoot, kind: 'worker', project: 'tools/demo', thread: 'main', payload, reason: 'provider-credit', cause: 'provider-credit', now: iso(T0) })
+      const thrown = await providerGate({
+        config: { dataRoot, preflight: async () => { throw new Error('ECONNRESET') } },
+        kind: 'worker',
+        project: 'tools/demo',
+        thread: 'main',
+        payload,
+      })
+      assert.equal(thrown.held, true)
+      assert.equal(thrown.id, held.record.id)
+      assert.equal(thrown.fresh, false)
+      assert.match(thrown.note, /provider 无法确认：ECONNRESET/)
+      assert.equal(Object.keys((await readHeld(dataRoot)).tasks).length, 1)
+      ok('B1: a throwing preflight with an existing held task keeps that record and queues nothing')
+    }
+
+    // B2: two concurrent ticks claim the record before dispatching, so exactly one dispatch happens.
+    {
+      const dataRoot = join(base, 'concurrent')
+      await holdTask({ dataRoot, kind: 'worker', project: 'tools/demo', thread: 'main', payload: { task: '并发释放' }, reason: 'provider-credit', cause: 'provider-credit', now: iso(T0) })
+      let dispatches = 0
+      let releaseGate
+      const blocker = new Promise(resolve => { releaseGate = resolve })
+      const release = async record => {
+        dispatches += 1
+        await blocker
+        return { ok: true, id: `task-${record.id}` }
+      }
+      const tickAt = iso(T0 + HELD_PROBE_MS)
+      const first = tickHeld({ dataRoot, now: tickAt, preflight: async () => ({ result: 'ok' }), release })
+      const second = tickHeld({ dataRoot, now: tickAt, preflight: async () => ({ result: 'ok' }), release })
+      await new Promise(resolve => setTimeout(resolve, 60))
+      releaseGate()
+      const results = await Promise.all([first, second])
+      assert.equal(dispatches, 1)
+      assert.equal(results[0].released + results[1].released, 1)
+      assert.equal(results.reduce((sum, item) => sum + item.abandoned, 0), 0)
+      const record = Object.values((await readHeld(dataRoot)).tasks)[0]
+      assert.equal(record.state, 'released')
+      ok('B2: two concurrent held ticks dispatch exactly once (claim under the lock)')
+    }
+
+    // B2: a crash after the claim (state `releasing`, past the grace window) never re-dispatches.
+    {
+      const dataRoot = join(base, 'crash')
+      const held = await holdTask({ dataRoot, kind: 'worker', project: 'tools/demo', thread: 'main', payload: { task: '崩溃后不重派' }, reason: 'provider-credit', cause: 'provider-credit', now: iso(T0) })
+      const ledger = await readHeld(dataRoot)
+      const record = ledger.tasks[held.record.id]
+      record.state = 'releasing'
+      record.releasingAt = iso(T0 + HELD_PROBE_MS)
+      record.history.push({ at: iso(T0 + HELD_PROBE_MS), event: 'releasing', by: 'provider recovery' })
+      await writeHeld(dataRoot, ledger)
+      let dispatches = 0
+      const release = async () => {
+        dispatches += 1
+        return { ok: true, id: 'never' }
+      }
+      const abandoned = await tickHeld({ dataRoot, now: iso(T0 + HELD_PROBE_MS + 6 * 60 * 1000), preflight: async () => ({ result: 'ok' }), release })
+      assert.equal(dispatches, 0)
+      assert.equal(abandoned.abandoned, 1)
+      const after = (await readHeld(dataRoot)).tasks[held.record.id]
+      assert.equal(after.state, 'releasing')
+      assert.ok(after.history.some(item => item.event === 'abandoned'))
+      const notes = (await listEntries(dataRoot, { status: 'all' })).entries.filter(entry => entry.id === after.boxId)
+      assert.equal(notes.length, 1)
+      assert.match(notes[0].detail, /释放中断/)
+      const second = await tickHeld({ dataRoot, now: iso(T0 + HELD_PROBE_MS + 12 * 60 * 1000), preflight: async () => ({ result: 'ok' }), release })
+      assert.equal(second.abandoned, 0)
+      assert.equal(dispatches, 0)
+      ok('B2: a crash after the claim is at-most-once — no re-dispatch, one note')
+    }
+
     // H: `retry --force` releases synchronously; with no deployment it reports the failure, not "queued".
     {
       const cliRoot = join(base, 'cli')
@@ -346,6 +513,40 @@ async function main() {
       assert.equal(untouched.history.some(item => item.event === 'error'), false)
       assert.doesNotMatch(run.stdout + run.stderr, new RegExp(cliOther.record.id))
       ok('retry --force: releases only that id, immediately, and reports failure instead of "queued"')
+    }
+
+    // An in-flight release is not an error: `--force` must report it and succeed, not throw.
+    {
+      const progRoot = join(base, 'progress')
+      const prog = await holdTask({
+        dataRoot: progRoot,
+        kind: 'worker',
+        project: 'tools/demo',
+        thread: 'main',
+        payload: { task: 'release already in progress' },
+        reason: 'provider-credit',
+        cause: 'provider-credit',
+        now: iso(T0),
+      })
+      const progLedger = await readHeld(progRoot)
+      progLedger.tasks[prog.record.id].state = 'releasing'
+      progLedger.tasks[prog.record.id].releasingAt = new Date().toISOString()
+      await writeHeld(progRoot, progLedger)
+      const env = {
+        ...process.env,
+        WHEELCHAIR_AGENT_HOME: progRoot,
+        SPV_INBOX_DIR: join(progRoot, 'inbox'),
+        SPV_QUEUE_DIR: join(progRoot, 'spv'),
+        DSH_SUPERAGENT_STATE_DIR: join(progRoot, 'state'),
+      }
+      const run = spawnSync(
+        process.execPath,
+        [join(import.meta.dirname, '..', 'bin', 'wheelchair-agent.mjs'), 'retry', '--force', prog.record.id],
+        { env, encoding: 'utf8' },
+      )
+      assert.equal(run.status, 0, run.stderr)
+      assert.match(run.stdout, /a release is already running/)
+      ok('retry --force: an in-flight release is reported and exits 0 instead of throwing')
     }
 
     const rows = await statusHeld({ dataRoot: a })

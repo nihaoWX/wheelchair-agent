@@ -14,6 +14,14 @@ import { blocksDispatch, preflight as runPreflight } from './preflight.js'
 const HELD_NOTE = reason =>
   `已挂起（provider ${reason}）：任务已持久化保存，provider 恢复后自动释放；--force 可立即放行。`
 
+/** A dead key is still a hold (nothing was dispatched), but the note must name the real fix. */
+const AUTH_NOTE =
+  '已挂起（provider 密钥无效）：任务已持久化保存；换 COMMANDCODE_API_KEY_2 / _3 后自动释放，或 --force 立即放行。'
+
+function heldNote(verdict) {
+  return verdict?.auth === true ? AUTH_NOTE : HELD_NOTE(verdict?.result ?? 'credit')
+}
+
 export async function providerGate({
   config = {},
   force = false,
@@ -44,8 +52,30 @@ export async function providerGate({
   try {
     verdict = await preflight()
   } catch (error) {
-    log(`warning: provider preflight failed (${error?.message ?? error}); dispatching without a hold`)
-    return { held: false, verdict: { result: 'network' }, dataRoot }
+    // An unverifiable provider is not "the provider is fine": queueing another copy while the task is
+    // already held would run it twice once the held copy is released. Keep the persisted record and
+    // say why; `--force` is the explicit way past an unverifiable preflight.
+    const why = String(error?.message ?? error ?? 'unknown').replace(/\s+/g, ' ').trim() || 'unknown error'
+    log(`warning: provider preflight failed (${why}); keeping the task held until the provider can be verified`)
+    if (heldRecord !== null) {
+      return {
+        held: true,
+        id,
+        fresh: false,
+        reason: 'unverifiable',
+        note: `已挂起（provider 无法确认：${why}）：任务仍在持久化队列里，provider 恢复后自动释放；--force 可立即放行。`,
+        dataRoot,
+      }
+    }
+    const result = await holdTask({ dataRoot, kind, project, thread, payload, reason: 'unverifiable', cause: 'network', log })
+    return {
+      held: true,
+      id: result.record.id,
+      fresh: result.fresh,
+      reason: 'unverifiable',
+      note: `已挂起（provider 无法确认：${why}）：任务已持久化保存，provider 恢复后自动释放；--force 可立即放行。`,
+      dataRoot,
+    }
   }
   if (heldRecord !== null) {
     if (blocksDispatch(verdict)) {
@@ -53,8 +83,8 @@ export async function providerGate({
         held: true,
         id,
         fresh: false,
-        reason: verdict.result,
-        note: HELD_NOTE(verdict.result),
+        reason: verdict.auth === true ? 'auth' : verdict.result,
+        note: heldNote(verdict),
         dataRoot,
       }
     }
@@ -62,13 +92,22 @@ export async function providerGate({
     return { held: false, release: heldRecord, verdict, dataRoot }
   }
   if (!blocksDispatch(verdict)) return { held: false, verdict, dataRoot }
-  const result = await holdTask({ dataRoot, kind, project, thread, payload, reason: verdict.result, cause: verdict.result, log })
+  const result = await holdTask({
+    dataRoot,
+    kind,
+    project,
+    thread,
+    payload,
+    reason: verdict.auth === true ? 'auth' : verdict.result,
+    cause: verdict.auth === true ? 'auth' : verdict.result,
+    log,
+  })
   return {
     held: true,
     id: result.record.id,
     fresh: result.fresh,
-    reason: verdict.result,
-    note: HELD_NOTE(verdict.result),
+    reason: verdict.auth === true ? 'auth' : verdict.result,
+    note: heldNote(verdict),
     dataRoot,
   }
 }

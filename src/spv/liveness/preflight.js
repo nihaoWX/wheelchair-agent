@@ -144,12 +144,18 @@ export async function probeSlot(slot, {
     return { id: slot.id, result: 'network', reason: `请求发不出去：${messageOf(error)}`, at: now }
   }
   const result = classifyPreflight({ status: response?.status, body })
-  return {
-    id: slot.id,
-    result,
-    reason: result === 'ok' ? `HTTP ${response?.status ?? '?'}，可以发送` : `HTTP ${response?.status ?? '?'}：${oneLine(body) || '无正文'}`,
-    at: now,
-  }
+  const status = response?.status ?? '?'
+  // 401/403 is a key problem, not a missing balance: the operator's next move is a different
+  // COMMANDCODE_API_KEY_2/_3, even though the verdict stays `credit` (the slot cannot send). The
+  // separate `auth` flag lets the ladder stop instead of waiting the 15m tail forever.
+  const auth = result === 'credit' && isAuthAnswer(response?.status, body)
+  const reason =
+    result === 'ok'
+      ? `HTTP ${status}，可以发送`
+      : auth
+        ? `密钥无效：HTTP ${status}（换 COMMANDCODE_API_KEY_2/_3）`
+        : `HTTP ${status}：${oneLine(body) || '无正文'}`
+  return { id: slot.id, result, reason, auth, at: now }
 }
 
 /**
@@ -189,7 +195,14 @@ export async function preflight({
   }
   const results = checked.map(item => item.result)
   const result = results.includes('credit') ? 'credit' : results.includes('rate') ? 'rate' : 'network'
-  return { result, reason: checked.map(item => `${item.id}: ${item.result}`).join('；'), checked, at: now }
+  // Every probed slot refusing the key is the 100%-fail case: keep the dispatch-blocking `credit`
+  // verdict (the slot cannot send) but flag it so dispatch/retry stop and say "密钥无效" instead of
+  // waiting forever for a balance that will never recover.
+  const auth = result === 'credit' && checked.length > 0 && checked.every(item => item.auth === true)
+  const reason = auth
+    ? '密钥无效：所有已探测槽位都返回 401/403（换 COMMANDCODE_API_KEY_2/_3）'
+    : checked.map(item => `${item.id}: ${item.result}${item.reason === undefined ? '' : `（${item.reason}）`}`).join('；')
+  return { result, auth, reason, checked, at: now }
 }
 
 /** The name the doctor check (`liveness.interrupted-worker`) and callers use. */
@@ -203,6 +216,12 @@ export function blocksDispatch(verdict) {
 
 function messageOf(error) {
   return String(error?.message ?? error ?? '').replace(/\s+/g, ' ').trim() || 'unknown error'
+}
+
+/** A 401/403 (or an auth word in the body) is a dead key, not a spent balance. */
+function isAuthAnswer(status, body) {
+  if (status === 401 || status === 403) return true
+  return /invalid api key|invalid (?:credential|token)|unauthori[sz]ed|authentication|forbidden/i.test(String(body ?? ''))
 }
 
 function oneLine(value) {

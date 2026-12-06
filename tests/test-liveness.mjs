@@ -11,7 +11,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { listEntries } from '../src/shared/box.js'
-import { causeAction, classifyCause } from '../src/spv/liveness/cause.js'
+import { causeAction, classifyCause, retryableCause } from '../src/spv/liveness/cause.js'
+import { displayClock } from '../src/spv/liveness/interrupt.js'
 import {
   livenessConfig,
   orchestratorPlane,
@@ -43,7 +44,11 @@ async function planeChecks() {
   assert.equal(servicePlane({ port: 0 }, {}).state, 'unknown')
   assert.equal(servicePlane({ port: 41001 }, { listenerPid: () => 1, alive: () => true, reachable: () => true }).state, 'running')
   assert.equal(servicePlane({ port: 41001 }, { listenerPid: () => 1, alive: () => true, reachable: () => false }).state, 'stale')
-  ok('service plane: no answer is stale, HTTP with a dead listener pid is stale, live pid is running')
+  // HTTP answers but nothing owns the port: an old socket/backlog, not a live service.
+  const holderless = servicePlane({ port: 41001 }, { listenerPid: () => null, alive: () => true, reachable: () => true })
+  assert.equal(holderless.state, 'stale')
+  assert.match(holderless.reason, /找不到持有端口 41001 的进程/)
+  ok('service plane: no answer is stale, HTTP with a dead or missing listener pid is stale, live pid is running')
 
   const dead = await orchestratorPlane({ port: 41002 }, {
     probeImpl: async () => ({ alive: true, statusCode: 200 }),
@@ -264,7 +269,135 @@ async function patrolChecks() {
   assert.equal(credit.stale.length, 1)
   assert.equal(credit.stale[0].cause, 'provider-credit')
   assert.equal((await listEntries(data2)).entries[0].title, 'worker 掉了（provider-credit）：Beta / b1')
+
+  // M4: with the default 24h session window the session plane is `running`; a fresh log that names a
+  // provider cause must still classify the stale assignment (read the tail whenever it is readable).
+  const root3 = await tempDir('wca-liveness-freshlog-')
+  const data3 = join(root3, 'data')
+  const inbox3 = join(root3, 'inbox')
+  const state3 = join(root3, 'state')
+  const dsh3 = join(root3, 'dsh')
+  await mkdir(data3, { recursive: true })
+  await mkdir(inbox3, { recursive: true })
+  await mkdir(state3, { recursive: true })
+  await mkdir(join(dsh3, '.artifacts'), { recursive: true })
+  await writeFile(join(dsh3, '.artifacts', 'superagent.log'), 'request failed: insufficient credits\n')
+  const freshTicket = {
+    id: 't4',
+    title: 'Fresh log',
+    updatedAt: old,
+    mandate: { basis: { scope: { project: 'tools/demo', thread: 'main', queueId: 'spv:t4' } } },
+    assignments: [{ id: 'c1', state: 'running', startedAt: old }],
+  }
+  const fresh = await scanLiveness({
+    entry: { project: 'tools/demo', port: 41100, stateDir: state3, queueDir: join(state3, 'spv') },
+    dataRoot: data3,
+    inboxRoot: inbox3,
+    tickets: [freshTicket],
+    now: new Date(now).toISOString(),
+    config: { staleMs: 30 * MIN, sessionIdleMs: 24 * 60 * MIN },
+    deps: { ...deps(null), dshHome: dsh3 },
+  })
+  assert.equal(fresh.planes.session.state, 'running')
+  assert.equal(fresh.stale.length, 1)
+  assert.equal(fresh.stale[0].cause, 'provider-credit')
+  assert.equal((await listEntries(data3)).entries[0].title, 'worker 掉了（provider-credit）：Fresh log / c1')
   ok('patrol: reports once, stays quiet on the next poll, and does not re-report after recovery')
+}
+
+async function crashChecks() {
+  const baseDeps = {
+    listenerPid: () => null,
+    alive: () => true,
+    reachable: () => true,
+    orchestrator: { probeImpl: async () => ({ alive: true }), listenerPid: () => null, alive: () => true },
+    subspv: { readHost: async () => ({ kind: 'absent' }), hostState: async () => ({}), lifecycle: () => ({ state: 'stopped', reason: '未启动' }) },
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ tickets: [] }),
+    }),
+  }
+  const scenario = async prefix => {
+    const root = await tempDir(prefix)
+    const data = join(root, 'data')
+    const inbox = join(root, 'inbox')
+    const state = join(root, 'state')
+    await mkdir(data, { recursive: true })
+    await mkdir(inbox, { recursive: true })
+    await mkdir(state, { recursive: true })
+    const now = Date.parse('2026-03-01T00:00:00Z')
+    const old = new Date(now - 60 * MIN).toISOString()
+    const ticket = {
+      id: 't9',
+      title: 'Crash',
+      updatedAt: old,
+      mandate: { basis: { scope: { project: 'tools/demo', thread: 'main', queueId: 'spv:t9' } } },
+      assignments: [{ id: 'z1', state: 'running', startedAt: old }],
+    }
+    const entry = { project: 'tools/demo', port: 41100, stateDir: state, queueDir: join(state, 'spv') }
+    const config = { staleMs: 30 * MIN, sessionIdleMs: 24 * 60 * MIN }
+    return { data, inbox, entry, ticket, config, now }
+  }
+  const noticesOf = async inbox => (await readdir(inbox)).filter(name => name.endsWith('.json')).length
+
+  // Crash between the box entry and the injection: the cursor remembers `{id, injected:false}`, so a
+  // fresh poll injects that same card and never adds a second anomaly.
+  const one = await scenario('wca-liveness-crash-box-')
+  const crashed = await scanLiveness({
+    entry: one.entry,
+    dataRoot: one.data,
+    inboxRoot: one.inbox,
+    tickets: [one.ticket],
+    now: new Date(one.now).toISOString(),
+    config: one.config,
+    deps: { ...baseDeps, afterBox: async () => { throw new Error('crash after the box write') } },
+  })
+  assert.equal((await listEntries(one.data)).entries.length, 1)
+  assert.equal(await noticesOf(one.inbox), 0)
+  assert.equal((await readFile(join(one.data, 'records', 'liveness.json'), 'utf8')).includes('"injected": false'), true)
+  const resumed = await scanLiveness({
+    entry: one.entry,
+    dataRoot: one.data,
+    inboxRoot: one.inbox,
+    tickets: [one.ticket],
+    now: new Date(one.now + MIN).toISOString(),
+    config: one.config,
+    deps: baseDeps,
+  })
+  assert.equal((await listEntries(one.data)).entries.length, 1)
+  assert.equal(await noticesOf(one.inbox), 1)
+  assert.ok(resumed.injected >= 1)
+  ok('cursor: a crash after the box write leaves one card and the next poll injects it once')
+
+  // Crash after the injection but before `injected:true` is persisted: the notice is at-least-once,
+  // the anomaly is still exactly one.
+  const two = await scenario('wca-liveness-crash-inject-')
+  const injected = await scanLiveness({
+    entry: two.entry,
+    dataRoot: two.data,
+    inboxRoot: two.inbox,
+    tickets: [two.ticket],
+    now: new Date(two.now).toISOString(),
+    config: two.config,
+    deps: { ...baseDeps, afterInject: async () => { throw new Error('crash after the injection') } },
+  })
+  assert.equal(injected.injectionFailed, 1)
+  assert.equal((await listEntries(two.data)).entries.length, 1)
+  assert.equal(await noticesOf(two.inbox), 1)
+  const again = await scanLiveness({
+    entry: two.entry,
+    dataRoot: two.data,
+    inboxRoot: two.inbox,
+    tickets: [two.ticket],
+    now: new Date(two.now + MIN).toISOString(),
+    config: two.config,
+    deps: baseDeps,
+  })
+  assert.equal((await listEntries(two.data)).entries.length, 1)
+  assert.equal(await noticesOf(two.inbox), 2)
+  assert.ok(again.injected >= 1)
+  ok('cursor: a crash after the injection re-injects (at-least-once notice, one box entry)')
 }
 
 async function main() {
@@ -281,11 +414,35 @@ async function main() {
   assert.equal(classifyCause('some other failure'), 'other')
   assert.match(causeAction('provider-credit', 't9'), /COMMANDCODE_API_KEY_2/)
   assert.match(causeAction('provider-credit', 't9'), /wheelchair-agent retry t9/)
-  ok('cause classification: credit, rate, network, interrupt, other + actionable text')
+
+  // A dead key is the 100%-fail class: it must be classified before the credit words a 401 body
+  // often carries, and it must never be retryable.
+  assert.equal(classifyCause('HTTP 401 invalid api key'), 'auth')
+  assert.equal(classifyCause('403 forbidden: the token is not allowed'), 'auth')
+  assert.equal(classifyCause('insufficient credits'), 'provider-credit')
+  assert.equal(classifyCause('402 payment required'), 'provider-credit')
+  assert.equal(retryableCause('auth'), false)
+  assert.equal(retryableCause('provider-credit'), true)
+  assert.match(causeAction('auth', 't9'), /COMMANDCODE_API_KEY_2/)
+  assert.match(causeAction('auth', 't9'), /不会自动重试/)
+
+  // The next-retry time is shown to the operator in local time, not silently in UTC.
+  const savedTz = process.env.TZ
+  try {
+    process.env.TZ = 'Asia/Shanghai'
+    assert.equal(displayClock(Date.parse('2026-01-01T00:00:00Z')), '08:00')
+    process.env.TZ = 'UTC'
+    assert.equal(displayClock(Date.parse('2026-01-01T00:00:00Z')), '00:00')
+  } finally {
+    if (savedTz === undefined) delete process.env.TZ
+    else process.env.TZ = savedTz
+  }
+  ok('cause classification: credit, rate, network, interrupt, auth, other + local clock')
 
   await planeChecks()
   await staleChecks()
   await patrolChecks()
+  await crashChecks()
 
   for (const dir of TEMPS) await rm(dir, { recursive: true, force: true })
   process.stdout.write(`\n${passed} checks passed\n`)
