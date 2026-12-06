@@ -8,8 +8,8 @@
  *
  * `wca-spv-tui` is the terminal surface: the dsh-tui bundle over dsh-base, used by the `spv` session.
  * `wca-spv-web` is the browser-shaped SPV host: dsh-web-app plus the wheelchair-agent SPV plugin rows,
- * without dsh-superagent or the webui. It is rendered only while the `spv.surface` setting is `web`;
- * `spv.surface` picks which of the two SPV profiles the `spv` command starts.
+ * without dsh-superagent or the webui. All four profiles are always installed; the `spv.surface`
+ * setting only picks which of the two SPV profiles the `spv` command starts (tui or web).
  *
  * All profiles are rendered from `preset/profiles/*.{package.json,patch.yml}`; the link targets are
  * resolved from the machine (an existing profile, `DSH_SUPERAGENT_PLUGIN_DIR`, `$HOME`), never
@@ -114,7 +114,7 @@ function cliValue(argv, name) {
 function main(argv) {
   const action = argv[0]
   if (action !== 'sync' && action !== 'check') {
-    process.stderr.write('usage: node src/spv/profiles.js <sync|check> [--dsh-home <dir>] [--data-root <dir>] [--template-dir <dir>] [--panel-overlay <file>] [--spv-overlay <file>] [--state-dir <dir>] [--port <n>] [--surface tui|web]\n')
+    process.stderr.write('usage: node src/spv/profiles.js <sync|check> [--dsh-home <dir>] [--data-root <dir>] [--template-dir <dir>] [--panel-overlay <file>] [--spv-overlay <file>] [--state-dir <dir>] [--preset-dir <dir>] [--port <n>] [--surface tui|web]\n')
     return 2
   }
   const options = {
@@ -124,6 +124,7 @@ function main(argv) {
     panelOverlay: cliValue(argv, '--panel-overlay'),
     spvWebOverlay: cliValue(argv, '--spv-overlay'),
     stateDir: cliValue(argv, '--state-dir'),
+    presetDir: cliValue(argv, '--preset-dir'),
     port: cliValue(argv, '--port'),
     surface: cliValue(argv, '--surface'),
   }

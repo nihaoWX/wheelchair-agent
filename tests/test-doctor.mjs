@@ -3,10 +3,10 @@
  * tests/test-doctor.mjs — `doctor` reports the truth about this checkout, and each check family really checks.
  *
  * Two layers:
- *   - the golden run over the real checkout must report exactly the two known INSTRUCTIONS discrepancies
- *     (the missing wca-spv-web profile and the two undocumented hook events). The tool sets are pinned to the
- *     operator's seven/six names, so a tree that has not renamed them fails too. If a real drift is "fixed"
- *     in the code or the document, this test is the place that says so;
+ *   - the golden run over the real checkout must report exactly the one known INSTRUCTIONS discrepancy
+ *     (the missing wca-spv-web profile; HEAD already documents the two hook events, so that check passes).
+ *     The tool sets are pinned to the operator's seven/six names, so a tree that has not renamed them fails
+ *     too. If a real drift is "fixed" in the code or the document, this test is the place that says so;
  *   - every family is mutated in memory (never on disk) and its check must react: the hook event set, the spv
  *     tool set, the wca-spv-web profile, the reminder gate, and a deleted basis sentence (stale, not run).
  */
@@ -17,6 +17,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { runChecks } from '../src/shared/doctor.js'
+import { syncProfiles } from '../src/spv/profiles.js'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const READ = (relative) => readFileSync(join(ROOT, relative), 'utf8')
@@ -54,6 +55,66 @@ function mutated(file, transform) {
 
 // `hooks.event-set` was the other entry until e6ce5d1 documented the two missing hook events; the
 // profile basis is the one discrepancy the operator has not settled yet.
+/**
+ * A throwaway box with all four profiles actually rendered by the real sync, used to prove the
+ * `profiles.wca-spv-web` check passes once the profile is installed and aligned.
+ */
+function alignedContext() {
+  const home = mkdtempSync(join(tmpdir(), 'wheelchair-agent-doctor-aligned-'))
+  const dsh = join(home, 'dsh')
+  const data = join(home, 'data')
+  const plugin = join(home, 'plugin')
+  const wheelchair = join(home, 'wheelchair-agent')
+  mkdirSync(plugin, { recursive: true })
+  writeFileSync(join(plugin, 'package.json'), '{"name":"dsh-superagent","version":"0.0.0-test"}\n')
+  mkdirSync(wheelchair, { recursive: true })
+  writeFileSync(join(wheelchair, 'package.json'), '{"name":"wheelchair-agent","version":"0.0.0-test"}\n')
+  const tui = join(dsh, 'profiles', 'dsh-tui')
+  for (const name of [
+    'node_modules/@deepseek-harness-tui/dsh-tui',
+    'node_modules/@mars-sea/dsh-commandcode-provider',
+    'node_modules/billion-context',
+  ]) {
+    mkdirSync(join(tui, name), { recursive: true })
+  }
+  writeFileSync(join(tui, 'package.json'), '{"name":"dsh-profile-dsh-tui","private":true,"dependencies":{}}\n')
+  // The four plugin files install.sh copies next to the preset; rendering against a scratch preset keeps
+  // the fixture independent of the checkout and lets a test delete one file to exercise dangling URLs.
+  const preset = join(home, 'preset')
+  for (const name of ['tools.js', 'cron-plugin.js', 'restart-command.js', 'sys-prompt.js']) {
+    mkdirSync(join(preset, 'src', 'spv'), { recursive: true })
+    writeFileSync(join(preset, 'src', 'spv', name), '')
+  }
+  const stateDir = join(dsh, 'state', 'superagent')
+  syncProfiles({
+    dshHome: dsh,
+    dataRoot: data,
+    stateDir,
+    port: 3082,
+    templateDir: join(ROOT, 'preset', 'profiles'),
+    panelOverlay: join(ROOT, 'preset', 'panel.patch.yml'),
+    spvWebOverlay: join(ROOT, 'preset', 'spv-web.patch.yml'),
+    presetDir: preset,
+    env: {
+      ...process.env,
+      HOME: home,
+      DSH_HOME: dsh,
+      WHEELCHAIR_AGENT_HOME: data,
+      DSH_SUPERAGENT_PLUGIN_DIR: plugin,
+      DSH_WHEELCHAIR_AGENT_DIR: wheelchair,
+    },
+  })
+  return {
+    root: ROOT,
+    dshHome: dsh,
+    dataRoot: data,
+    stateDir,
+    preset,
+    projectsRoot: join(home, 'projects'),
+    cleanup: () => rmSync(home, { recursive: true, force: true }),
+  }
+}
+
 const BASE_FAILURES = ['profiles.wca-spv-web']
 const KNOWN_WARNINGS = []
 
@@ -113,14 +174,54 @@ try {
   assert.ok(statusRow, 'a tool removed from the code must turn spv.tool-set red')
   assert.match(statusRow.finding, /queue_wca_status/, 'the finding names the missing tool')
 
-  // --- mutation 3: the profile appears -> the known profile failure flips to pass ---
-  const installed = makeContext({ exists: path => path.endsWith('/profiles/wca-spv-web') })
+  // --- mutation 3: an empty profile directory is not an install -> the check stays red ---
+  const empty = makeContext()
   try {
-    const flips = runChecks(installed)
-    assert.equal(flips.failures.some(item => item.id === 'profiles.wca-spv-web'), false)
-    assert.ok(flips.checks.find(item => item.id === 'profiles.wca-spv-web' && item.status === 'pass'))
+    mkdirSync(join(empty.dshHome, 'profiles', 'wca-spv-web'), { recursive: true })
+    const emptyRun = runChecks(empty)
+    assert.ok(
+      emptyRun.failures.some(item => item.id === 'profiles.wca-spv-web'),
+      'an empty wca-spv-web directory must not satisfy the hard requirement',
+    )
+    assert.equal(
+      emptyRun.checks.find(item => item.id === 'profiles.wca-spv-web').status,
+      'fail',
+      'the row is a failure, not a pass',
+    )
   } finally {
-    installed.cleanup()
+    empty.cleanup()
+  }
+
+  // --- the profile is installed and aligned -> the hard requirement passes ---
+  const aligned = alignedContext()
+  try {
+    const clean = runChecks(aligned)
+    const row = clean.checks.find(item => item.id === 'profiles.wca-spv-web')
+    assert.equal(
+      clean.failures.some(item => item.id === 'profiles.wca-spv-web'),
+      false,
+      'a synced wca-spv-web profile must satisfy the check',
+    )
+    assert.equal(row.status, 'pass', row.finding)
+    assert.match(row.finding, /profiles check.*aligned|aligned/i)
+
+    const overlay = join(aligned.dataRoot, 'deployments', 'spv.yml')
+    const overlayText = readFileSync(overlay, 'utf8')
+    rmSync(overlay)
+    const noOverlay = runChecks(aligned)
+    const overlayRow = noOverlay.checks.find(item => item.id === 'profiles.wca-spv-web')
+    assert.equal(overlayRow.status, 'fail', 'a missing SPV browser overlay must fail the hard requirement')
+    assert.match(overlayRow.finding, /SPV browser overlay/, overlayRow.finding)
+    writeFileSync(overlay, overlayText)
+
+    rmSync(join(aligned.preset, 'src', 'spv', 'sys-prompt.js'))
+    const dangling = runChecks(aligned)
+    const danglingRow = dangling.checks.find(item => item.id === 'profiles.wca-spv-web')
+    assert.equal(danglingRow.status, 'fail', 'a preset plugin file the profile references must not be ignored')
+    assert.match(danglingRow.finding, /plugin files referenced by .* are missing under/, danglingRow.finding)
+    assert.match(danglingRow.finding, /sys-prompt\.js/, danglingRow.finding)
+  } finally {
+    aligned.cleanup()
   }
 
   // --- mutation 4: drop the reminder gate -> wca_box_list would always (or never) repeat ---

@@ -1,6 +1,7 @@
 /** The read-only check and the two human-readable reports. */
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   LEGACY_PANEL_PROFILE_IDS,
   LEGACY_SUPERAGENT_PROFILE_ID,
@@ -9,7 +10,6 @@ import {
   PANEL_OVERLAY_FILE,
   PROFILE_LINKS_FILE,
   PROFILE_PATCH_FILE,
-  SPV_SURFACE_SETTING,
   SPV_WEB_OVERLAY_FILE,
   WCA_PROFILE_ID,
   WCA_SPV_TUI_PROFILE_ID,
@@ -24,11 +24,46 @@ import {
   resolveDshHome,
   resolveSpvSurface,
   resolveSpvWebOverlayTemplate,
+  resolveSpvWebPort,
 } from './render.js'
 import { diffProfileBundles } from './bundles.js'
 import { desiredLinks, existsAsSymlink, linkTarget, readLinkRecord } from './links.js'
 
-function compareProfile({ id, dir, dshHome, template, stateDir, port, notes = [] }) {
+const SPV_PLUGIN_FILES = ['tools.js', 'cron-plugin.js', 'restart-command.js', 'sys-prompt.js']
+
+/** The distinct plugin-file roots a rendered patch names in its `file://…/src/spv/*.js` rows. */
+function referencedPluginRoots(patchText) {
+  const roots = new Set()
+  for (const match of patchText.matchAll(/file:\/\/([^'"\s]+?)\/src\/spv\/[a-z-]+\.js/g)) {
+    roots.add(fileURLToPath(`file://${match[1]}`))
+  }
+  return [...roots]
+}
+
+/** The plugin-file root a profile was rendered from, when every SPV plugin file it names still exists. */
+function installedPluginBase(patchText) {
+  const roots = referencedPluginRoots(patchText)
+  if (roots.length !== 1) return undefined
+  return SPV_PLUGIN_FILES.every(name => existsSync(join(roots[0], 'src', 'spv', name))) ? roots[0] : undefined
+}
+
+/** A problem when the patch names plugin files whose root no longer holds them; undefined when intact. */
+function danglingPluginProblem({ id, patchFile, patchText, fix }) {
+  const roots = referencedPluginRoots(patchText)
+  if (roots.length === 0 || installedPluginBase(patchText) !== undefined) return undefined
+  const details = roots
+    .map(root => {
+      const missing = SPV_PLUGIN_FILES.filter(name => !existsSync(join(root, 'src', 'spv', name)))
+      return `${root}${missing.length > 0 ? ` (missing ${missing.join(', ')})` : ' (not a single SPV plugin root)'}`
+    })
+    .join('; ')
+  return {
+    problem: `profile "${id}": the plugin files referenced by ${patchFile} are missing under ${details}`,
+    fix,
+  }
+}
+
+function compareProfile({ id, dir, dshHome, template, stateDir, port, presetDir, notes = [] }) {
   const problems = []
   const fix = 'run "wheelchair-agent profiles sync"'
   if (!existsSync(dir)) {
@@ -64,8 +99,26 @@ function compareProfile({ id, dir, dshHome, template, stateDir, port, notes = []
   const patchFile = join(dir, PROFILE_PATCH_FILE)
   if (!existsSync(patchFile)) {
     problems.push({ problem: `profile "${id}" has no ${PROFILE_PATCH_FILE}`, fix })
-  } else if (readText(patchFile).trimEnd() !== renderPatch(template.patch, { stateDir, port }).trimEnd()) {
-    problems.push({ problem: `profile "${id}" patch does not match the template`, fix })
+  } else {
+    const currentPatch = readText(patchFile)
+    const dangling = danglingPluginProblem({
+      id,
+      patchFile,
+      patchText: currentPatch,
+      fix: 'run "bash install.sh" from the wheelchair-agent checkout',
+    })
+    if (dangling !== undefined) {
+      problems.push(dangling)
+    } else if (
+      currentPatch.trimEnd() !==
+      // A profile rendered by install.sh from the checkout or from the installed preset differs only in
+      // the plugin-file root. Follow the root the profile itself names while its files are intact, so
+      // `install.sh --check` and `doctor` agree with either rendering.
+      renderPatch(template.patch, { stateDir, port, presetDir: installedPluginBase(currentPatch) ?? presetDir })
+        .trimEnd()
+    ) {
+      problems.push({ problem: `profile "${id}" patch does not match the template`, fix })
+    }
   }
   if (!existsSync(join(dir, 'cordis.yml'))) problems.push({ problem: `profile "${id}" has no cordis.yml`, fix })
 
@@ -160,6 +213,26 @@ function checkDeploymentRegistry({ dataRoot }) {
   return { problems, notes }
 }
 
+/** `spv.webPort` as the Rust schema accepts it: an integer 1–65535, numeric strings included. */
+function usableWebPort(value) {
+  const text = typeof value === 'number' ? String(value) : String(value ?? '').trim()
+  const port = Number(text)
+  return /^[0-9]+$/.test(text) && Number.isInteger(port) && port >= 1 && port <= 65535
+}
+
+/** The configured `spv.webPort` when settings.json holds one that is not a usable port. */
+function invalidSettingsWebPort(dataRoot) {
+  let values
+  try {
+    values = readJson(join(dataRoot, 'settings.json'))?.values
+  } catch {
+    return undefined
+  }
+  const port = values?.['spv.webPort']
+  if (port === undefined) return undefined
+  return usableWebPort(port) ? undefined : port
+}
+
 function checkSpvWebOverlay({ dataRoot, template }) {
   const file = join(dataRoot, 'deployments', SPV_WEB_OVERLAY_FILE)
   const fix = 'run "bash install.sh" from the wheelchair-agent checkout'
@@ -173,9 +246,9 @@ function checkSpvWebOverlay({ dataRoot, template }) {
 }
 
 /**
- * Read-only check: the profiles required by `spv.surface` match their templates, the registry uses
- * `wca`, the panel overlay disables the four deployment rows and, on the web surface, the SPV
- * browser overlay exists.
+ * Read-only check: all four self-built profiles match their templates, the registry uses `wca`, the
+ * panel overlay disables the four deployment rows and the SPV browser overlay exists. `spv.surface`
+ * is read only to report which host `wheelchair-agent spv` starts; it never gates the check.
  */
 function checkProfiles(options = {}) {
   const env = options.env ?? process.env
@@ -186,9 +259,17 @@ function checkProfiles(options = {}) {
   )
   const port = Number(options.port ?? env.DSH_SUPERAGENT_PORT ?? 3082)
   const surface = resolveSpvSurface({ dataRoot, env, surface: options.surface })
+  const webPort = resolveSpvWebPort({ dataRoot, env, webPort: options.webPort })
   const templates = readProfileTemplates({ templateDir: options.templateDir })
   const problems = []
   const notes = []
+  const invalidWebPort = invalidSettingsWebPort(dataRoot)
+  if (invalidWebPort !== undefined && options.webPort === undefined && env.WHEELCHAIR_SPV_WEB_PORT === undefined) {
+    notes.push(
+      `settings.json spv.webPort ${JSON.stringify(invalidWebPort)} is invalid; wca-spv-web uses the ` +
+        'default 3081 until the setting is fixed',
+    )
+  }
   const wcaDir = join(dshHome, 'profiles', WCA_PROFILE_ID)
   const tuiDir = join(dshHome, 'profiles', WCA_SPV_TUI_PROFILE_ID)
   const webDir = join(dshHome, 'profiles', WCA_SPV_WEB_PROFILE_ID)
@@ -214,6 +295,7 @@ function checkProfiles(options = {}) {
         dshHome,
         template: templates.profiles[WCA_PROFILE_ID],
         stateDir,
+        presetDir: options.presetDir,
         port,
         notes,
       }),
@@ -237,42 +319,38 @@ function checkProfiles(options = {}) {
         dshHome,
         template: templates.profiles[WCA_SPV_TUI_PROFILE_ID],
         stateDir,
+        presetDir: options.presetDir,
         port,
         notes,
       }),
     )
   }
 
-  if (surface === 'web') {
-    if (!existsSync(webDir)) {
-      problems.push({
-        problem: `profile "${WCA_SPV_WEB_PROFILE_ID}" is missing (${SPV_SURFACE_SETTING} is "web")`,
-        fix: 'run "bash install.sh" or "wheelchair-agent profiles sync" to render it',
-      })
-    } else {
-      problems.push(
-        ...compareProfile({
-          id: WCA_SPV_WEB_PROFILE_ID,
-          dir: webDir,
-          dshHome,
-          template: templates.profiles[WCA_SPV_WEB_PROFILE_ID],
-          stateDir,
-          port,
-          notes,
-        }),
-      )
-    }
+  if (!existsSync(webDir)) {
+    problems.push({
+      problem: `profile "${WCA_SPV_WEB_PROFILE_ID}" is missing`,
+      fix: 'run "bash install.sh" or "wheelchair-agent profiles sync" to render it',
+    })
+  } else {
     problems.push(
-      ...checkSpvWebOverlay({
-        dataRoot,
-        template: resolveSpvWebOverlayTemplate({ spvWebOverlay: options.spvWebOverlay, templateDir: templates.dir }),
+      ...compareProfile({
+        id: WCA_SPV_WEB_PROFILE_ID,
+        dir: webDir,
+        dshHome,
+        template: templates.profiles[WCA_SPV_WEB_PROFILE_ID],
+        stateDir,
+        presetDir: options.presetDir,
+        port: webPort,
+        notes,
       }),
     )
-  } else if (existsSync(webDir)) {
-    notes.push(
-      `profiles/${WCA_SPV_WEB_PROFILE_ID} exists but ${SPV_SURFACE_SETTING} is "tui"; it is unused and can be deleted by hand`,
-    )
   }
+  problems.push(
+    ...checkSpvWebOverlay({
+      dataRoot,
+      template: resolveSpvWebOverlayTemplate({ spvWebOverlay: options.spvWebOverlay, templateDir: templates.dir }),
+    }),
+  )
 
   if (!existsSync(subspvDir)) {
     problems.push({
@@ -287,6 +365,7 @@ function checkProfiles(options = {}) {
         dshHome,
         template: templates.profiles[WCA_SUBSPV_PROFILE_ID],
         stateDir,
+        presetDir: options.presetDir,
         port,
         notes,
       }),
@@ -359,9 +438,8 @@ function formatCheckReport(report) {
   for (const note of report.notes) lines.push(`note: ${note}`)
   if (report.ok) {
     lines.unshift(
-      report.surface === 'web'
-        ? 'ok: the wca, wca-spv-tui, wca-spv-web and wca-subspv profiles, deployments and overlays match (spv.surface=web)'
-        : 'ok: the wca, wca-spv-tui and wca-subspv profiles, deployments and panel overlay match (spv.surface=tui)',
+      'ok: the wca, wca-spv-tui, wca-spv-web and wca-subspv profiles, deployments and overlays match ' +
+        `(spv.surface=${report.surface})`,
     )
   }
   return lines.join('\n')

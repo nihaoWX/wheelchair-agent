@@ -730,24 +730,98 @@ check '(22) both names: the note names the leftover directory' "$(grep -c 'profi
 check '(22) both names: the old directory is not deleted' "$(cat "$SB/dsh/profiles/superagent/keep-me" 2>/dev/null)" 'stale'
 rm -rf "$SB/dsh/profiles/superagent"
 
-# ---- case 23: the browser-shaped SPV host is opt-in through spv.surface. --check in that shape asks for
-# the wca-spv-web profile and the deployments/spv.yml overlay; the install renders both, then --check is
-# clean again. The terminal profile must survive the switch untouched.
-before_web=$(install_snapshot)
-( export WHEELCHAIR_AGENT_SPV_SURFACE=web; run_install_raw --check --project tools/wheelchair-agent )
-check '(23) web-shaped --check fails while wca-spv-web is missing' "$?" 2
-check '(23) it names the missing browser profile' "$(grep -c 'profile "wca-spv-web" is missing' "$SB/stdout")" 1
-check '(23) it says how to render it' "$(grep -q 'wheelchair-agent profiles sync' "$SB/stdout" && echo yes)" yes
-check '(23) web-shaped --check wrote nothing' "$(install_snapshot)" "$before_web"
+# ---- case 23 (testInstallSyncsSpvWebProfile): the browser-shaped SPV host is installed by default.
+# spv.surface only selects which host `wheelchair-agent spv` starts; a plain (tui default) install renders
+# wca-spv-web, its four plugin files and deployments/spv.yml. The installed CLI and doctor must agree with
+# install.sh --check, including when a plugin file or the overlay is removed.
+installed_profiles_check() {
+  (
+    export HOME="$SB/home" DSH_HOME="$SB/dsh" \
+      WHEELCHAIR_AGENT_HOME="$SB/home/.wheelchair-agent" \
+      DSH_SUPERAGENT_STATE_DIR="$SB/dsh/state/superagent"
+    "$SB/local-bin/wheelchair-agent" profiles check
+  )
+}
+doctor_row_status() {
+  (
+    cd "$REPO" || exit 1
+    export HOME="$SB/home" DSH_HOME="$SB/dsh" \
+      WHEELCHAIR_AGENT_HOME="$SB/home/.wheelchair-agent" \
+      DSH_SUPERAGENT_STATE_DIR="$SB/dsh/state/superagent"
+    "$SB/local-bin/wheelchair-agent" doctor --json
+  ) >"$SB/doctor.json" 2>"$SB/doctor-stderr"
+  node -e 'const fs = require("node:fs"); const report = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); const row = report.checks.find(item => item.id === process.argv[2]); process.stdout.write(row ? row.status : "missing")' \
+    "$SB/doctor.json" profiles.wca-spv-web
+}
+testInstallSyncsSpvWebProfile() {
+  rm -rf "$SB/dsh/profiles/wca-spv-web" "$SB/home/.wheelchair-agent/deployments/spv.yml"
+  run_install_raw --project tools/wheelchair-agent
+  check '(23) a plain (tui) install exits 0' "$?" 0
+  check '(23) it renders wca-spv-web' "$([ -d "$SB/dsh/profiles/wca-spv-web" ] && echo yes)" yes
+  check '(23) it writes the SPV browser overlay' "$([ -f "$SB/home/.wheelchair-agent/deployments/spv.yml" ] && echo yes)" yes
+  for plugin in tools.js cron-plugin.js restart-command.js sys-prompt.js; do
+    check "(23) the preset ships $plugin" \
+      "$([ -f "$SB/dsh/.agent-presets/spv/src/spv/$plugin" ] && echo yes)" yes
+    check "(23) the wca-spv-web patch references $plugin" \
+      "$(grep -q "src/spv/$plugin" "$SB/dsh/profiles/wca-spv-web/cordis.patch.yml" && echo yes)" yes
+  done
+  run_install_raw --check --project tools/wheelchair-agent
+  check '(23) --check passes with wca-spv-web installed' "$?" 0
+  check '(23) --check reports the four profiles' \
+    "$(grep -c 'the wca, wca-spv-tui, wca-spv-web and wca-subspv profiles' "$SB/stdout")" 1
 
-( export WHEELCHAIR_AGENT_SPV_SURFACE=web; run_install_raw --project tools/wheelchair-agent )
-check '(23) the install renders the browser SPV profile' "$?" 0
-check '(23) wca-spv-web exists' "$([ -d "$SB/dsh/profiles/wca-spv-web" ] && echo yes)" yes
-check '(23) the SPV browser overlay exists' "$([ -f "$SB/home/.wheelchair-agent/deployments/spv.yml" ] && echo yes)" yes
-check '(23) the terminal profile survives the switch' "$([ -d "$SB/dsh/profiles/wca-spv-tui" ] && echo yes)" yes
-( export WHEELCHAIR_AGENT_SPV_SURFACE=web; run_install_raw --check --project tools/wheelchair-agent )
-check '(23) web-shaped --check passes after the install' "$?" 0
-check '(23) it reports the four profiles' "$(grep -c 'the wca, wca-spv-tui, wca-spv-web and wca-subspv profiles' "$SB/stdout")" 1
+  check '(23) installed doctor passes profiles.wca-spv-web' \
+    "$(doctor_row_status)" pass
+
+  mv "$SB/home/.wheelchair-agent/deployments/spv.yml" "$SB/home/.wheelchair-agent/deployments/spv.yml.away"
+  check '(23) installed doctor fails profiles.wca-spv-web when the overlay is gone' \
+    "$(doctor_row_status)" fail
+  run_install_raw --check --project tools/wheelchair-agent
+  check '(23) --check exits 2 when the overlay is gone' "$?" 2
+  mv "$SB/home/.wheelchair-agent/deployments/spv.yml.away" "$SB/home/.wheelchair-agent/deployments/spv.yml"
+
+  rm -rf "$SB/dsh/profiles/wca-spv-web"
+  run_install_raw --check --project tools/wheelchair-agent
+  check '(23) --check exits 2 when wca-spv-web is deleted' "$?" 2
+  check '(23) it names the missing browser profile' \
+    "$(grep -c 'profile "wca-spv-web" is missing' "$SB/stdout")" 1
+  installed_profiles_check >"$SB/profiles-stdout" 2>"$SB/profiles-stderr"
+  check '(23) profiles check exits 1 when wca-spv-web is deleted' "$?" 1
+  check '(23) profiles check names the missing browser profile' \
+    "$(grep -c 'profile "wca-spv-web" is missing' "$SB/profiles-stdout")" 1
+
+  run_install_raw --project tools/wheelchair-agent
+  check '(23) a reinstall restores wca-spv-web' "$?" 0
+  check '(23) wca-spv-web exists after the reinstall' "$([ -d "$SB/dsh/profiles/wca-spv-web" ] && echo yes)" yes
+  run_install_raw --check --project tools/wheelchair-agent
+  check '(23) --check is clean again' "$?" 0
+  installed_profiles_check >"$SB/profiles-stdout" 2>"$SB/profiles-stderr"
+  check '(23) the installed profiles check passes after the reinstall' "$?" 0
+  check '(23) the installed profiles check reports the four profiles' \
+    "$(grep -c 'the wca, wca-spv-tui, wca-spv-web and wca-subspv profiles' "$SB/profiles-stdout")" 1
+  check '(23) installed doctor passes after the reinstall' "$(doctor_row_status)" pass
+
+  rm -f "$SB/dsh/.agent-presets/spv/src/spv/sys-prompt.js"
+  installed_profiles_check >"$SB/profiles-stdout" 2>"$SB/profiles-stderr"
+  check '(23) profiles check exits 1 when a preset plugin file is gone' "$?" 1
+  check '(23) profiles check names the dangling plugin files' \
+    "$(grep -c 'plugin files referenced by .* are missing under' "$SB/profiles-stdout")" 1
+  check '(23) profiles check names sys-prompt.js' \
+    "$(grep -c 'sys-prompt.js' "$SB/profiles-stdout")" 1
+  check '(23) installed doctor fails profiles.wca-spv-web when a plugin file is gone' \
+    "$(doctor_row_status)" fail
+  run_install_raw --check --project tools/wheelchair-agent
+  check '(23) --check exits 2 when a preset plugin file is gone' "$?" 2
+
+  run_install_raw --project tools/wheelchair-agent
+  check '(23) a reinstall restores the preset plugin file' "$?" 0
+  check '(23) the preset plugin file is back' \
+    "$([ -f "$SB/dsh/.agent-presets/spv/src/spv/sys-prompt.js" ] && echo yes)" yes
+  installed_profiles_check >"$SB/profiles-stdout" 2>"$SB/profiles-stderr"
+  check '(23) the installed profiles check is clean again' "$?" 0
+  check '(23) installed doctor passes again' "$(doctor_row_status)" pass
+}
+testInstallSyncsSpvWebProfile
 
 # ---- case 24: --check compares the installed panel's bytes with the checkout artifact, not just its
 # existence. check_core_binary computes the checkout digest from build/artifacts/wheelchair-agent-panel-linux-x64

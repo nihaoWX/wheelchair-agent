@@ -4,10 +4,11 @@ The single entry point for the SPV session and the superagent service.
 
 commands:
   spv [dsh-tui args...]
-                               start the one global SPV session: dsh-tui in the terminal, or the
-                               wca-spv-web browser host when settings spv.surface is "web" (no
-                               deployment selector; extra args go to dsh-tui). It starts no backend:
-                               a deployment's instance starts on demand when a task is dispatched
+                               start the one global SPV session: the terminal wca-spv-tui session,
+                               or the wca-spv-web browser host when settings spv.surface is "web"
+                               (both profiles are always installed; no deployment selector;
+                               extra args go to dsh-tui). It starts no backend: a deployment's
+                               instance starts on demand when a task is dispatched
   prepare                      the panel's prepare command: clone the project and give tools/<name>
                                a private GitHub remote (it does not touch AGENTS.md)
   service <start|stop|restart|status|open|detach> [--all]
@@ -27,9 +28,9 @@ commands:
                                the shared "wca" dsh profile plus an overlay that switches off every
                                deployment-only row, so it serves the inbox/settings/hooks/projects
                                routes without an orchestrator or a Source
-  profiles [sync|check]        align the "wca", "wca-spv-tui", "wca-subspv" and (on spv.surface=web)
-                               "wca-spv-web" profiles, the deployment registry and the overlays with
-                               the install templates; "panel sync" is an alias
+  profiles [sync|check]        align the "wca", "wca-spv-tui", "wca-spv-web" and "wca-subspv"
+                               profiles, the deployment registry and the overlays with the install
+                               templates; "panel sync" is an alias
   jobctl <submit|status|log|verify|cancel>
                                hand a long job to systemd so it outlives the worker's turn
   dispatch --project <p> --task <t> [--thread <n>] [--preset <id>]
@@ -193,19 +194,41 @@ A person opens it with "wheelchair-agent service open".`
 
 const PROFILES_USAGE = `usage: wheelchair-agent profiles <sync|check> [--port <n>]
 
-The machine has three self-built dsh profiles, rendered from templates installed with the preset:
+The machine has four self-built dsh profiles, always installed and rendered from templates installed
+with the preset:
   wca           the browser surface: panel + every deployment (dsh-superagent, webui, spv watcher)
-  wca-spv-tui   the terminal surface: the SPV session (dsh-tui), no deployments
-  wca-spv-web   the browser-shaped SPV host, rendered only while settings spv.surface is "web"
+  wca-spv-tui   the terminal SPV surface: the SPV session (dsh-tui), no deployments
+  wca-spv-web   the browser-shaped SPV host: the SPV session in dsh Web UI (deployments/spv.yml)
+  wca-subspv    a subspv host for one project
+
+settings spv.surface only selects which host "wheelchair-agent spv" starts: "tui" (the default)
+starts wca-spv-tui; "web" starts wca-spv-web on settings spv.webPort (default 3081). It never decides
+what is installed.
 
 "sync" migrates a legacy "superagent" profile and the old "wca-tui" terminal profile with whole
 directory moves, aligns the profile package.json files, their cordis.patch.yml rows and their
 node_modules links with the templates, points every deployment at "wca", writes
-<data root>/deployments/panel.yml, and (on spv.surface=web) writes <data root>/deployments/spv.yml.
+<data root>/deployments/panel.yml and <data root>/deployments/spv.yml.
 "check" is read-only and exits 1 on drift.
 
 options:
-  --port <n>                   service port used by the wca profile rows (default 3082)`
+  --port <n>                   service port used by the wca and wca-subspv rows (default 3082);
+                               spv.webPort is the port for wca-spv-web (default 3081)
+  --preset-dir <dir>           installed preset that owns the SPV plugin files (install.sh passes it;
+                               default: this package root)`
+
+const SPV_USAGE = `usage: wheelchair-agent spv [dsh-tui args...]
+
+Start the one global SPV session. Both hosts are always installed; settings spv.surface selects which
+one runs:
+  tui (spv.surface=tui, default)  start the terminal wca-spv-tui session (dsh-tui) in this terminal;
+                 extra args go to dsh-tui
+  web (spv.surface=web)  start the wca-spv-web browser host: dsh --profile wca-spv-web with the SPV overlay
+                 <data root>/deployments/spv.yml, on settings spv.webPort (default 3081), without
+                 opening a browser
+
+It starts no backend: a deployment's instance starts on demand when a task is dispatched. The profiles
+can be inspected with "wheelchair-agent profiles check".`
 
 const RESTART_USAGE = `usage: wheelchair-agent restart-all [--dry-run] [--force] [--no-install] [--detach]
                                     [--session <id>] [--project <p>|--all]
@@ -283,4 +306,4 @@ options:
 When every holder is this process or its ancestor chain, nothing is signalled and the command fails: those
 processes are the CLI itself and its terminal, and killing them would not free the lease.`
 
-export { USAGE, INBOX_USAGE, INBOX_ADD_USAGE, INBOX_WATCH_USAGE, WORK_USAGE, WORK_GC_USAGE, WORK_RESTORED_USAGE, WHERE_USAGE, PANEL_USAGE, PROFILES_USAGE, RESTART_USAGE, SESSION_USAGE }
+export { USAGE, SPV_USAGE, INBOX_USAGE, INBOX_ADD_USAGE, INBOX_WATCH_USAGE, WORK_USAGE, WORK_GC_USAGE, WORK_RESTORED_USAGE, WHERE_USAGE, PANEL_USAGE, PROFILES_USAGE, RESTART_USAGE, SESSION_USAGE }

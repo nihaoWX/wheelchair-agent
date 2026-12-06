@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { UsageError, load, LAUNCHER, DSH_HOME, PRESET_DIR, STATE_DIR } from './io.js'
+import { SPV_USAGE } from './usage.js'
 
 /*
  * `spv` is the one global SPV session: it is not a deployment, and a project has no spv of its own. It takes
@@ -16,7 +17,11 @@ import { UsageError, load, LAUNCHER, DSH_HOME, PRESET_DIR, STATE_DIR } from './i
  * Because the session carries no queue/state override, a stale `SPV_QUEUE_DIR` inherited from the launching
  * shell is removed too; otherwise the injector and `spv_status` would silently watch one queue.
  */
-async function commandSpv(argv) {
+async function commandSpv(argv, { probe } = {}) {
+  if (argv.includes('-h') || argv.includes('--help')) {
+    process.stdout.write(`${SPV_USAGE}\n`)
+    return 0
+  }
   const rest = []
   for (const word of argv) {
     if (word === '--project' || word.startsWith('--project=') || word === '--all') {
@@ -65,6 +70,8 @@ async function commandSpv(argv) {
       logPath: spvHost.spvLogPath({ dshHome: DSH_HOME }),
       listenerPid: candidate => panel.portListenerPid(candidate, process.env),
       cmdline: pid => panel.cmdlineOfProcess(pid),
+      // The CLI passes nothing; a caller that already knows the port state (a test) injects the probe.
+      probe,
     })
     if (state.state === 'running') {
       process.stdout.write(

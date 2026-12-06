@@ -1,4 +1,9 @@
 {
+  "src/cli/usage.js": {
+    "lines": 254,
+    "exports": 13,
+    "reason": "the command list and the SPV/profiles help text in one place"
+  },
   "src/cli/index.js": {
     "lines": 21,
     "exports": 25,
@@ -65,14 +70,14 @@
     "reason": "panel lifecycle: install, start, stop and the liveness probe"
   },
   "src/spv/profiles.js": {
-    "lines": 111,
+    "lines": 112,
     "exports": 36,
     "reason": "explicit facade and the profiles CLI entry"
   },
   "src/spv/profiles/render.js": {
-    "lines": 296,
-    "exports": 34,
-    "reason": "profile templates, rendering and the path/URL resolution they need"
+    "lines": 334,
+    "exports": 35,
+    "reason": "profile templates, rendering, spv.webPort resolution and the path/URL resolution they need"
   },
   "src/spv/restart-ux.js": {
     "lines": 441,
