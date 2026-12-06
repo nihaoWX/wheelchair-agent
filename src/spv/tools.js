@@ -33,12 +33,12 @@ import { deploymentSlug, listDeployments, missingDeploymentError } from '../shar
 import { resolveData, resolveLegacyStateDir } from '../shared/home.js'
 import { writeHookSpoolEvent } from '../shared/hooks.js'
 import { dirsOf } from '../shared/queue.js'
-import { resolveBoxRoot } from '../shared/box.js'
+import { KIND_ANOMALY, resolveBoxRoot, stats } from '../shared/box.js'
 import { boxAddTool, boxListTool, boxResolveTool } from '../shared/box-tools.js'
 import { findSpvProjectOfWorker } from '../shared/spv-projects.js'
 import { parseTask } from '../shared/subspv/schema.js'
 import { dispatchSubspvTask } from '../shared/subspv/tasks.js'
-import { statePathOf, subspvRootOf } from '../shared/subspv/state.js'
+import { readState, statePathOf, subspvRootOf } from '../shared/subspv/state.js'
 import { writeSpvMessage } from '../shared/subspv/messages.js'
 import {
   checkPreset,
@@ -49,15 +49,84 @@ import {
   ensureDispatchAllowed,
   submitTask,
 } from './dispatch.js'
-import { probe, serviceDown } from './health.js'
+import { probe, serviceDown, deploymentState } from './health.js'
 import { startResultInjector } from './injector.js'
 import { ownDeployment } from './ownership.js'
-import { pendingTasks, unreadMessages } from './outbox.js'
+import { RESULT_KINDS, archiveNonDeliverable, pendingTasks, unreadMessages } from './outbox.js'
+import { TASK_STATES } from '../shared/subspv/tasks.js'
 import { missingQueue, resolveDeploymentEntry, resolveRoot, resolveRoots } from './paths.js'
 import { ensureSubspvHostStarted } from './subspv-ensure.js'
 
-/** 读一条队列并整理成 status 的形状：pending 任务条目 + 未读消息条目。 */
-async function readQueueReport(dirs, thread) {
+/** 未读超过这么久就值得在摘要里提一句。 */
+const STALE_AFTER_MS = 6 * 60 * 60 * 1000
+/** 默认摘要的硬上限（行 / 字节）：摘要不是全量报告，超了就用一行指路。 */
+const DEFAULT_MAX_LINES = 15
+const DEFAULT_MAX_BYTES = 1536
+/** 不带 `limit` 时任何模式都不得超过这么多行。 */
+const HARD_MAX_LINES = 40
+/** `--unread` 默认列这么多条；只有显式传 `--limit` 才放宽。 */
+const EXPANDED_UNREAD = 10
+/** 默认摘要最多列这么多条未解决 anomaly。 */
+const SHOW_ANOMALIES = 5
+
+/** 只保留会被注入的结果消息；`acknowledgement` 在归档前也不该算未读。 */
+function isActionable(message) {
+  return RESULT_KINDS.has(String(message.kind))
+}
+
+/** `--since`：ISO 时间或 `2h` / `30m` / `1d` 这类相对时间，返回毫秒时间戳。 */
+function sinceOf(value) {
+  const raw = String(value ?? '').trim()
+  if (raw === '') return undefined
+  const relative = /^(\d+)\s*([hdm])$/.exec(raw)
+  if (relative !== null) {
+    const unit = { h: 3_600_000, d: 86_400_000, m: 60_000 }[relative[2]]
+    return Date.now() - Number(relative[1]) * unit
+  }
+  const parsed = Date.parse(raw)
+  if (!Number.isFinite(parsed)) throw new Error(`--since needs an ISO timestamp or a span like 2h/1d, got ${JSON.stringify(raw)}`)
+  return parsed
+}
+
+/** 一条消息的时间；坏值当作最旧，仍然参与 `since` 过滤。 */
+function messageAt(message) {
+  const parsed = Date.parse(String(message.at ?? ''))
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+/** 默认摘要超出行/字节上限时截断，并留一行说明怎么展开。 */
+function fitOutput(lines, { maxLines, maxBytes, more = '… output truncated' }) {
+  const suffixOf = omitted => (typeof more === 'function' ? more(omitted) : more)
+  let kept = [...lines]
+  let omitted = 0
+  if (kept.length > maxLines) {
+    const room = Math.max(1, maxLines - 1)
+    omitted = kept.length - room
+    kept = kept.slice(0, room)
+  }
+  const sizeOf = () =>
+    Buffer.byteLength(kept.join('\n')) +
+    (omitted > 0 ? Buffer.byteLength(suffixOf(omitted)) + 1 : 0)
+  while (kept.length > 0 && sizeOf() > maxBytes) {
+    kept.pop()
+    omitted += 1
+  }
+  if (omitted > 0) kept.push(suffixOf(omitted))
+  return kept
+}
+
+/** 这个部署的 subspv 里在跑/已占槽的任务数；读不到账本就是 0，不阻塞状态摘要。 */
+async function runningOf(root) {
+  try {
+    const ledger = await readState(statePathOf(join(dirname(root), 'subspv')), { logger: { warn() {} } })
+    return Object.values(ledger.tasks ?? {}).filter(task => task.state === TASK_STATES.queued || task.state === TASK_STATES.processing).length
+  } catch {
+    return 0
+  }
+}
+
+/** 读一条队列并整理成 status 的形状：pending 任务条目 + 未读结果条目。 */
+async function readQueueReport(dirs, thread, { kind, since } = {}) {
   const tasks = await pendingTasks(dirs)
   const messages = await unreadMessages(dirs, thread)
   return {
@@ -67,14 +136,19 @@ async function readQueueReport(dirs, thread) {
         id: task.id,
         thread: task.thread,
         project: task.project,
+        at: task.at,
         preview: preview(task.text, 120),
       })),
-    unread: messages.map(message => ({
-      id: String(message.id ?? ''),
-      thread: String(message.thread ?? message.address?.thread ?? 'main'),
-      kind: String(message.kind ?? 'unknown'),
-      preview: preview(message.text, 120),
-    })),
+    unread: messages
+      .filter(message => (kind === undefined ? isActionable(message) : String(message.kind) === kind))
+      .filter(message => since === undefined || messageAt(message) >= since)
+      .map(message => ({
+        id: String(message.id ?? ''),
+        thread: String(message.thread ?? message.address?.thread ?? 'main'),
+        kind: String(message.kind ?? 'unknown'),
+        at: String(message.at ?? ''),
+        preview: preview(message.text, 120),
+      })),
   }
 }
 
@@ -396,13 +470,14 @@ export function defineSpvTools(root, state, config = {}) {
     {
       name: 'queue_wca_status',
       description:
-        'Report the dispatch queue without waiting: tasks written but not picked up yet, and worker messages that ' +
-        'arrived but were not read. This is the queue, not the mailbox: use `wca_box_list` for decisions and ' +
-        'anomalies. It never injects results into the conversation; the background injector pushes each reply or ' +
-        'notice by itself, so outbox entries are not news here. Once projects have their own deployments the report ' +
-        'is grouped by deployment, so a queue is never invisible just because it is not the one this session ' +
-        'mounted with; pass project to report one deployment only. Use it to confirm a dispatch was taken in or to ' +
-        'see what is still running. A result older than this session stays listed as unread on purpose.',
+        'Summarize the dispatch queue without waiting. The default is one line per deployment: tasks waiting, ' +
+        'actionable unread results, and how many subspv tasks are running, plus at most three lines that need ' +
+        'attention (stale unread, unresolved worker failures, paused/down deployments). It never injects results ' +
+        'and acknowledgements are not results: they are never listed, though the first scan reports how many it archived on the deployment line. This is the queue, not the mailbox: use ' +
+        '`wca_box_list` for decisions and anomalies. Pass `unread` to list unread results (default 10, `limit` to ' +
+        'show more), `kind` to filter one message kind, `since` for an ISO timestamp or a span like 2h/1d, `thread` ' +
+        'for one thread, `project` for one deployment, or `json` for the full structured report. The default is ' +
+        'capped at 15 lines/1.5 KB; without `limit` no report exceeds 40 lines.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -415,13 +490,33 @@ export function defineSpvTools(root, state, config = {}) {
             type: 'string',
             description: 'Only this thread; omit to report every thread.',
           },
+          unread: {
+            type: 'boolean',
+            description: 'List unread actionable results (default 10) instead of only the per-deployment summary.',
+          },
+          limit: {
+            type: 'integer',
+            description: 'Maximum unread results to list; also lifts the 40-line cap for that explicit request.',
+          },
+          kind: {
+            type: 'string',
+            description: 'Only unread messages of this kind, e.g. "reply", "notice"; acknowledgement is never included by default.',
+          },
+          since: {
+            type: 'string',
+            description: 'Only unread messages at or after this time: an ISO timestamp or a span such as 2h, 30m, 1d.',
+          },
+          json: {
+            type: 'boolean',
+            description: 'Return the full structured report (all actionable unread and pending entries) instead of the summary.',
+          },
         },
       },
       output: {
         schema: {
           type: 'object',
           additionalProperties: false,
-          required: ['pending', 'unread'],
+          required: ['pending', 'unread', 'deployments', 'archived', 'attention'],
           properties: {
             pending: {
               type: 'array',
@@ -433,6 +528,7 @@ export function defineSpvTools(root, state, config = {}) {
                   id: { type: 'string' },
                   thread: { type: 'string' },
                   project: { type: 'string' },
+                  at: { type: 'string' },
                   preview: { type: 'string' },
                 },
               },
@@ -447,6 +543,7 @@ export function defineSpvTools(root, state, config = {}) {
                   id: { type: 'string' },
                   thread: { type: 'string' },
                   kind: { type: 'string' },
+                  at: { type: 'string' },
                   preview: { type: 'string' },
                 },
               },
@@ -456,7 +553,7 @@ export function defineSpvTools(root, state, config = {}) {
               items: {
                 type: 'object',
                 additionalProperties: false,
-                required: ['project', 'queueDir', 'pending', 'unread'],
+                required: ['project', 'queueDir', 'pending', 'unread', 'running'],
                 properties: {
                   // dsh 的 schema 子集只接受单个 type 字符串（type 数组会让整个 preset mount 失败），
                   // 可空字段必须写成 oneOf。
@@ -464,28 +561,64 @@ export function defineSpvTools(root, state, config = {}) {
                   queueDir: { type: 'string' },
                   pending: { type: 'integer' },
                   unread: { type: 'integer' },
+                  running: { type: 'integer' },
+                  archived: { type: 'integer' },
                 },
               },
             },
+            archived: { type: 'integer' },
+            attention: { type: 'array', items: { type: 'string' } },
             problem: { type: 'string' },
           },
         },
-        render: (_args, value) => {
+        render: (args, value) => {
+          if (args.json === true) return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
           const lines = []
           if (value.problem !== undefined) lines.push(`problem: ${value.problem}`)
+          for (const line of value.attention.slice(0, 3)) lines.push(line)
           for (const group of value.deployments) {
             const name = group.project === null ? 'this instance' : group.project
-            lines.push(`${name} (${group.queueDir}): ${group.pending} waiting, ${group.unread} unread`)
+            const archived = group.archived > 0
+              ? `; archived ${group.archived} non-deliverable message(s)`
+              : ''
+            lines.push(
+              `${name} (${group.queueDir}): ${group.pending} waiting, ${group.unread} unread actionable, ` +
+                `${group.running} running${archived}`,
+            )
           }
           if (value.deployments.length === 0) lines.push('no deployments: none')
-          for (const item of value.pending) lines.push(`  ${item.id} ${item.thread} ${item.project}: ${item.preview}`)
-          for (const item of value.unread) lines.push(`  ${item.id} [${item.kind}] ${item.thread}: ${item.preview}`)
-          return [{ type: 'text', text: lines.join('\n') }]
+          const expanded =
+            args.unread === true ||
+            args.thread !== undefined ||
+            args.kind !== undefined ||
+            args.since !== undefined ||
+            args.limit !== undefined
+          if (expanded) {
+            const limit = Math.min(1000, Math.max(1, args.limit ?? EXPANDED_UNREAD))
+            for (const item of value.unread.slice(0, limit)) {
+              lines.push(`  ${item.id} [${item.kind}] ${item.thread}: ${item.preview}`)
+            }
+            if (value.unread.length > limit) lines.push(`  … and ${value.unread.length - limit} more (raise --limit)`)
+          }
+          // 默认摘要 15 行；展开模式不带 limit 也最多 40 行；显式 limit 才放宽到 40+。
+          const maxLines = args.limit !== undefined
+            ? Math.max(HARD_MAX_LINES, Math.min(1000, args.limit + 10))
+            : expanded ? HARD_MAX_LINES : DEFAULT_MAX_LINES
+          return [{
+            type: 'text',
+            text: fitOutput(lines, {
+              maxLines,
+              // 默认摘要守住 1.5 KB；显式展开时只受行数上限约束，`--limit` 要多少给多少。
+              maxBytes: expanded ? Number.POSITIVE_INFINITY : DEFAULT_MAX_BYTES,
+              more: omitted => `… ${omitted} more; use --thread/--kind/--since/--json`,
+            }).join('\n'),
+          }]
         },
       },
       async execute(args) {
         const thread = args.thread === undefined ? undefined : checkThread(args.thread)
         const project = args.project === undefined ? undefined : checkProject(args.project)
+        const since = sinceOf(args.since)
         const registry = listDeployments()
         if (project !== undefined && !registry.exists) {
           throw missingDeploymentError(project, registry.file, false)
@@ -503,6 +636,8 @@ export function defineSpvTools(root, state, config = {}) {
             pending: [],
             unread: [],
             deployments: [],
+            archived: 0,
+            attention: [],
             problem: own.entry === null
               ? `${error.message} (instance: ${own.reason})`
               : error.message,
@@ -511,11 +646,37 @@ export function defineSpvTools(root, state, config = {}) {
         const pending = []
         const unread = []
         const deployments = []
+        const archivedByProject = new Map()
+        let archived = 0
+        const stateOf = config.deploymentState ?? deploymentState
+        const probes = new Map()
+        for (const queue of queues) {
+          const entry = registry.deployments?.find(item => item.project === queue.project)
+          if (Number.isInteger(entry?.port)) {
+            probes.set(
+              queue.project,
+              Promise.resolve()
+                .then(() => stateOf(`http://127.0.0.1:${entry.port}`))
+                .catch(error => ({ alive: false, reason: error?.message ?? String(error) })),
+            )
+          }
+        }
         for (const queue of queues) {
           const queueDirs = dirsOf(queue.root)
           let report
+          let archivedHere = 0
           try {
-            report = await readQueueReport(queueDirs, thread)
+            archivedHere = await archiveNonDeliverable(queueDirs)
+            archived += archivedHere
+            if (archivedHere > 0) archivedByProject.set(queue.project, archivedHere)
+          } catch (error) {
+            // 归档失败只影响未读数，不能挡住状态报告；注入器会在下一轮继续尝试并记录警告。
+            if (error.code !== 'ENOENT' && config.logger?.warn !== undefined) {
+              config.logger.warn(`[spv] could not archive the outbox at ${queue.root}: ${error?.message ?? error}`)
+            }
+          }
+          try {
+            report = await readQueueReport(queueDirs, thread, { kind: args.kind, since })
           } catch (error) {
             // 一份部署的队列还没建好（服务没启动）不该让整个 status 失败：它报 0，别的部署照常。
             if (error.code !== 'ENOENT') throw error
@@ -528,12 +689,53 @@ export function defineSpvTools(root, state, config = {}) {
             queueDir: queue.root,
             pending: report.pending.length,
             unread: report.unread.length,
+            running: await runningOf(queue.root),
+            archived: archivedByProject.get(queue.project) ?? 0,
           })
+        }
+        const attention = []
+        const oldest = unread.reduce((min, item) => {
+          const at = messageAt(item)
+          return at > 0 && (min === undefined || at < min.at) ? { at, item } : min
+        }, undefined)
+        if (oldest !== undefined && Date.now() - oldest.at > STALE_AFTER_MS) {
+          const hours = Math.floor((Date.now() - oldest.at) / 3_600_000)
+          attention.push(
+            `stale: ${oldest.item.id} on ${oldest.item.thread} has waited ${hours}h; use --unread to list unread results`,
+          )
+        }
+        try {
+          const boxRoot = resolveBoxRoot(config).root
+          const totals = await stats(boxRoot)
+          const anomalies = totals.openByKind?.[KIND_ANOMALY] ?? 0
+          if (anomalies > 0) {
+            attention.push(`failed: ${anomalies} unresolved worker failure record(s); run wca_box_list`)
+          }
+        } catch {
+          // 信箱读不到不是队列状态，忽略。
+        }
+        for (const [name, probe] of probes) {
+          const state = await probe
+          if (state.paused === true) {
+            attention.push(`paused: ${name} — ${state.problem ?? 'setup is incomplete'}`)
+          } else if (state.alive === false) {
+            attention.push(`down: ${name} — ${state.reason ?? 'not responding'}`)
+          }
+        }
+        // 没有端口的部署从未 setup：没有可探测的服务，但仍要出现在“需要注意”里，而不是伪装成空队列。
+        // 真实问题（stale/failed/paused/down）排在前面，15 行上限不会先把它们挤掉。
+        for (const queue of queues) {
+          const entry = registry.deployments?.find(item => item.project === queue.project)
+          if (!Number.isInteger(entry?.port)) {
+            attention.push(`not setup: ${queue.project ?? 'this instance'} — deployment has no port`)
+          }
         }
         return {
           pending,
           unread,
           deployments,
+          archived,
+          attention: attention.slice(0, 3),
           ...(own.entry === null ? { problem: `ownership: ${own.reason}; polling nothing until this instance can be identified` } : {}),
         }
       },

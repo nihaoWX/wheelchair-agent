@@ -264,9 +264,10 @@ await test('spv_status groups by deployment and --project filters to one', async
   assert.equal(gammaGroup.pending, 0)
   assert.equal(gammaGroup.unread, 0)
   const text = status.output.render({}, all)[0].text
-  assert.match(text, /tools\/alpha \(.*\): 1 waiting, 0 unread/)
-  assert.match(text, /tools\/gamma \(.*\): 0 waiting, 0 unread/)
-  assert.match(text, /alpha-task main tools\/alpha: alpha task/)
+  assert.match(text, /tools\/alpha \(.*\): 1 waiting, 0 unread actionable, 0 running/)
+  assert.match(text, /tools\/gamma \(.*\): 0 waiting, 0 unread actionable, 0 running/)
+  assert.match(text, /tools\/beta \(.*\): 0 waiting, 1 unread actionable, 0 running/)
+  assert.ok(!text.includes('alpha-task'), 'default output does not list pending task bodies')
 
   const only = await status.execute({ project: 'tools/beta' })
   assert.equal(only.deployments.length, 1)

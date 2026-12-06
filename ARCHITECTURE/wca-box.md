@@ -34,6 +34,7 @@
   仍然如实反映信箱里还开着多少条 anomaly。
 - `cursor.json` 损坏或版本不符：重放一次，而不是丢掉提醒。
 - `detail` 截断到 1 KB 并注明 `…[truncated N bytes of M]`，一条异常不能撑爆提醒。
+- 默认列表最多 10 行：一行 `unresolved=N (M anomalies)`、最多 5 条 open anomaly，其余用 `--all`/`--json`；resolved 不进默认输出。
 
 ## 表面
 
@@ -41,7 +42,7 @@
 |---|---|---|
 | Rust | `crates/wca-core/src/mailbox.rs` + `main.rs` 的 `wca-box` | op：`add`/`list`/`search`/`get`/`resolve`/`reopen`/`remind`/`stats` |
 | 壳 | `src/shared/box.js` | `resolveBoxRoot`（`migrate:false`，只解析路径）、`addEntry`/`listEntries`/`remind`/`reminderText` 等 |
-| 工具 | `src/shared/box-tools.js` | `wca_box_list`（先 `remind` 再查询，只读）、`wca_box_add`（写一条）、`wca_box_resolve`（解决/重开）；spv 与 subspv 共用一份定义 |
+| 工具 | `src/shared/box-tools.js` | `wca_box_list`（先 `remind`，默认只给 unresolved 计数 + 少量 anomaly；`all`/`json` 才展开）、`wca_box_add`（写一条）、`wca_box_resolve`（解决/重开）；spv 与 subspv 共用一份定义 |
 | 注册 | `src/spv/tools.js`（spv 表）、`src/spv/subspv-tools.js`（subspv 表） | |
 | CLI | `src/cli/box.js` | `wheelchair-agent wca-box add\|list\|search\|get\|resolve\|reopen\|remind\|stats`，`--json` 打核心信封 |
 | 跨界 | `src/shared/queue.js` 的 `coreOp()` → `mailboxOp()` | 保持 `runCore([…])` 只有 5 个调用点（`tests/test-guards.mjs`） |

@@ -35,7 +35,7 @@ import { access } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { dirsOf } from '../shared/queue.js'
 import { KEY_SPECS, defaultSettings, renderTemplate, resolveSettings } from '../shared/settings.js'
-import { RESULT_KINDS, consumeMessage, threadOf, unreadMessages } from './outbox.js'
+import { NON_DELIVERABLE_KINDS, RESULT_KINDS, archiveNonDeliverable, consumeMessage, threadOf, unreadMessages } from './outbox.js'
 import { recordReply, seedReplies } from './replies.js'
 
 /**
@@ -290,6 +290,23 @@ export function startResultInjector({
     busy = true
     try {
       const queues = refreshQueues()
+      // 明确不注入的 kind（`acknowledgement`）先搬出待消费区：它们永远「未读」只会把状态工具的噪音越积
+      // 越多。归档不看有没有 agent，会话还没挂上也要做；失败只影响这个根，结果消息留给下面的循环。
+      await Promise.all(
+        queues.map(async queue => {
+          if (stopped) return
+          try {
+            const archived = await archiveNonDeliverable(queue.dirs, { logger })
+            if (archived > 0) {
+              logger?.warn?.(`[spv] archived ${archived} non-deliverable message(s) from ${queue.root}`)
+            }
+          } catch (error) {
+            logger?.warn?.(
+              `[spv] the result injector could not archive the outbox at ${queue.root}: ${error?.message ?? error}`,
+            )
+          }
+        }),
+      )
       // 先把每个根的基线填上：新出现的部署从它第一次被看到的那一刻开始算新消息，不重放积压结果。
       const skipByQueue = new Map()
       await Promise.all(
@@ -319,6 +336,7 @@ export function startResultInjector({
         for (const message of messages) {
           if (stopped) return
           if (skip.has(identityOf(queue, message))) continue
+          if (NON_DELIVERABLE_KINDS.has(String(message.kind))) continue
           if (!RESULT_KINDS.has(String(message.kind))) continue
           // 同一个 id 可能被重发：outbox/ 里又出现同名文件时，`outbox/read/` 里已经有上次投递的副本。
           // 在消费之前探一下（`access` 只读，不是消费），消费后据它决定要不要再注入。

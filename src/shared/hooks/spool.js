@@ -1,7 +1,7 @@
 /**
  * hook spool（`records/hook-events/*.json`）与队列事件读取：服务外的调用方写文件，服务侧 drain。
  *
- * 写 spool 是 best effort 且永不抛；读队列只读 `outbox` 与 `outbox/read`，永不消费消息。
+ * 写 spool 是 best effort 且永不抛；读队列只读 `outbox`、`outbox/read` 与 `outbox/acknowledged`，永不消费消息。
  */
 import { randomBytes } from 'node:crypto'
 import { chmodSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -247,8 +247,9 @@ function threadOfMessage(message) {
 /**
  * stage 2 的读取原语：把队列里的 acknowledgement / reply / notice 变成候选事件，**只读**。
  *
- * - 同时读 `outbox/*.json`（未消费）与 `outbox/read/*.json`（append-only 归档），所以 injector 先一步
- *   rename 走的消息仍然会被看到；本函数不做任何 rename、不调用 `consumeMessage`。
+ * - 同时读 `outbox/*.json`（未消费）、`outbox/read/*.json`（已注入归档）与 `outbox/acknowledged/*.json`
+ *   （不可注入的 acknowledgement 归档），所以 injector 先一步 rename 走的消息仍然会被看到；本函数不做任何
+ *   rename、不调用 `consumeMessage`。
  * - 按消息 id 去重（同一条消息可能在两个目录里各有一份）。排序：`at` 可解析就用它，缺失或写坏时用文件
  *   mtime 派生的 ISO，再按 mtime、id 决出同刻顺序，所以一条没有 `at` 的消息不会排到所有日期之前。
  * - 用 `<root>/records/events-cursor.json` 过滤已经处理过的 id；同一个 id 只会返回一次。
@@ -256,7 +257,7 @@ function threadOfMessage(message) {
  *   调用点（见 ARCHITECTURE/hooks/surfaces.md 的「stage 2 放在哪」）。
  *
  * 返回 `[{event, eventId, payload, message, file}]`；`payload` 就是脚本会从 stdin 收到的那份。负载里的
- * `file` 是这条消息在磁盘上的路径（`outbox/` 或 `outbox/read/`），脚本可以自己读全文；`text` 在超过
+ * `file` 是这条消息在磁盘上的路径（`outbox/`、`outbox/read/` 或 `outbox/acknowledged/`），脚本可以自己读全文；`text` 在超过
  * `QUEUE_TEXT_LIMIT` 个 code point 时被截断并带 `textTruncated: true`。
  */
 async function readQueueEvents({
@@ -270,7 +271,12 @@ async function readQueueEvents({
   warn = stderrWarn,
 } = {}) {
   const queueDirs = dirs ?? dirsOf(root ?? resolveQueueRoot({ env, stateDir }))
-  const files = [...(await jsonFiles(queueDirs.outbox)), ...(await jsonFiles(queueDirs.read))]
+  const files = [
+    ...(await jsonFiles(queueDirs.outbox)),
+    ...(await jsonFiles(queueDirs.read)),
+    // acknowledgement 由 injector 移到这个子目录；它仍然要触发 ticket.acknowledged 事件。
+    ...(await jsonFiles(join(queueDirs.outbox, 'acknowledged'))),
+  ]
   const seen = new Map()
   for (const { file, mtime } of files) {
     let message

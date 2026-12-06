@@ -26,7 +26,8 @@
 <stateDir>/spv/done/         # 已消费；rename 到这里即"标记已读"
 <stateDir>/spv/done/*.bad    # 解析失败的任务，移到这里不再重试
 <stateDir>/spv/outbox/       # Channel 写回，一条消息一个 .json
-<stateDir>/spv/outbox/read/  # 被注入器消费的消息移到这里；queue_wca_status 只读，不移动
+<stateDir>/spv/outbox/read/  # 被注入器消费的消息移到这里
+<stateDir>/spv/outbox/acknowledged/  # acknowledgement 由 queue_wca_status/注入器首扫归档；永不注入
 ```
 
 `stateDir` = `/home/nihao/.dsh/state/superagent`（`ctx.deployment.stateDir`，只在 setup 完成后可读）。
@@ -246,5 +247,5 @@ zstd -dc ~/.dsh/sessions/--home-nihao-.dsh-state-superagent--/orchestrator-*/ses
 
 `outbox/` 的消息靠 `rename(outbox/x.json → outbox/read/x.json)` 标记已读。注入器（`src/spv/injector.js`）
 先 `consumeMessage` 再注入；`consumeMessage` 只在真正搬走文件时返回 id，被别的读者抢先时返回 `undefined`，
-调用方据此跳过，所以同一条结果只会注入一次。`queue_wca_status` 只读，不移动任何文件。`--consume` / `--watch`
+调用方据此跳过，所以同一条结果只会注入一次。`queue_wca_status` 只读结果，但首扫会把 `acknowledgement` 归档到 `outbox/acknowledged/`。`--consume` / `--watch`
 这类旧开关已经不存在了。

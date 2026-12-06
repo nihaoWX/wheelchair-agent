@@ -190,7 +190,7 @@ async function testBaselineAndNoAgent() {
   }
 }
 
-/** (d)(e)：notice 也注入，acknowledgement 永不消费。 */
+/** (d)(e)：notice 也注入，acknowledgement 永不注入/消费；归档由真实文件系统用例覆盖。 */
 async function testNoticeAndAcknowledgement() {
   const q = fakeQueue()
   q.state.agent = { id: 'fake-agent' }
@@ -214,7 +214,7 @@ async function testNoticeAndAcknowledgement() {
     await waitForReads(q.state, 2)
     assert.equal(q.state.injected.length, 1, 'an acknowledgement is not a result')
     assert.ok(!q.state.consumed.includes(ack.file), 'an acknowledgement is never consumed')
-    assert.ok(q.state.messages.some(item => item.file === ack.file), 'the acknowledgement stays in the outbox')
+    assert.ok(!q.state.injected.some(item => item.message.file === ack.file), 'an acknowledgement is never injected')
     assert.deepEqual(q.state.warnings, [], 'a healthy run logs no warning')
   } finally {
     stop?.()
@@ -390,14 +390,15 @@ async function testRealFilesystem() {
     // 用 tick 计数而不是固定 sleep，顺序才是可证明的。
     await waitFor(() => state.ticks >= 1, 'the injector to take its baseline')
     assert.deepEqual(await readdir(dirs.read).catch(() => []), [], 'the baseline consumes nothing')
-    assert.deepEqual((await readdir(dirs.outbox)).sort(), ['old-ack.json', 'old-reply.json'], 'the baseline leaves both old messages in outbox/')
+    assert.deepEqual((await readdir(dirs.outbox)).sort(), ['acknowledged', 'old-reply.json'], 'the acknowledgement is archived, the reply stays')
+    assert.deepEqual(await readdir(join(dirs.outbox, 'acknowledged')), ['old-ack.json'], 'the acknowledgement moved to outbox/acknowledged/')
 
     await writeMessage(dirs, { id: 'fresh-reply', thread: 't1', kind: 'reply', text: '新结果正文', ticketId: 'tk-1' })
 
     await waitFor(() => injected.length === 1, 'the fresh reply to be injected')
     const outboxNames = await readdir(dirs.outbox)
     assert.ok(outboxNames.includes('old-reply.json'), 'the pre-mount reply stays in outbox/')
-    assert.ok(outboxNames.includes('old-ack.json'), 'the acknowledgement stays in outbox/')
+    assert.ok(!outboxNames.includes('old-ack.json'), 'the acknowledgement no longer counts as unread in outbox/')
     assert.ok(!outboxNames.includes('fresh-reply.json'), 'the fresh reply left outbox/')
     assert.deepEqual(await readdir(dirs.read), ['fresh-reply.json'], 'only the fresh reply was consumed')
     assert.match(injected[0].text, /^\[spv\] reply on thread "t1" \(ticket tk-1\):$/m)
