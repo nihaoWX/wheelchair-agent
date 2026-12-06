@@ -118,32 +118,87 @@ export function defineSubspvTools({ root, project, config } = {}) {
     {
       name: 'runtime_status',
       description:
-        'Report this subspv host\'s runtime without waiting: whether it is busy, how many tasks are queued, the ' +
-        'last report time, open questions with deadlines, and SPV messages buffered for this host. It is not the ' +
-        'SPV project\'s dispatch queue and not its two-slot budget (that is `dispatch_subspv` on the SPV side); it ' +
-        'also does not read worker results, which arrive through the queue by themselves. Use it before deciding ' +
-        'whether a question is urgent or whether a previous task is still running.',
-      parameters: { type: 'object', additionalProperties: false, properties: {} },
+        'Report this subspv host\'s runtime without waiting, one line per component: the host process, the ' +
+        'queue (queued tasks, busy/idle, last report), open questions, and SPV messages buffered for this host. ' +
+        'Each line is ready/paused/down plus one reason, not a full health tree. Pass `json` for the complete ' +
+        'structured report. It is not the SPV project\'s dispatch queue and not its two-slot budget (that is ' +
+        '`dispatch_subspv` on the SPV side); it also does not read worker results, which arrive through the ' +
+        'queue by themselves. Use it before deciding whether a question is urgent or whether a previous task ' +
+        'is still running.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          json: { type: 'boolean', description: 'Return the full structured status instead of one line per component.' },
+        },
+      },
       output: {
         schema: { type: 'object', additionalProperties: true },
-        render: (_args, value) => [{
-          type: 'text',
-          text:
-            `${value.host?.project ?? 'subspv'} (pid ${value.host?.pid ?? '?'}) ` +
-            `${value.busy ? 'busy' : 'idle'}, queued ${value.queued ?? 0}, ` +
-            `open questions ${Array.isArray(value.openQuestions) ? value.openQuestions.length : 0}, ` +
-            `last report ${value.lastReportAt ?? 'never'}.`,
-        }],
+        render: (args, value) => {
+          if (args?.json === true) return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
+          const lines = []
+          for (const component of value.components ?? []) {
+            lines.push(
+              `${component.name}: ${component.state}` +
+                (component.detail === undefined ? '' : ` (${component.detail})`),
+            )
+          }
+          return [{ type: 'text', text: lines.join('\n') }]
+        },
       },
-      async execute() {
-        const status = await subspvStatus(queueRoot)
-        return {
-          ...status,
-          host: {
-            project: boundProject || null,
-            pid: process.pid,
-            uptimeSeconds: Math.round(process.uptime()),
-          },
+      async execute(args = {}) {
+        const host = {
+          project: boundProject || null,
+          pid: process.pid,
+          uptimeSeconds: Math.round(process.uptime()),
+        }
+        try {
+          const status = await subspvStatus(queueRoot)
+          const openQuestions = Array.isArray(status.openQuestions) ? status.openQuestions : []
+          const inbox = Array.isArray(status.inbox) ? status.inbox : []
+          const now = Date.now()
+          const overdue = openQuestions.filter(question => {
+            const deadline = Date.parse(String(question.deadlineAt ?? ''))
+            return Number.isFinite(deadline) && deadline < now
+          }).length
+          const components = [
+            {
+              name: 'host',
+              state: 'ready',
+              detail: `pid ${host.pid}, up ${Math.max(0, Math.round(host.uptimeSeconds / 60))}m`,
+            },
+            {
+              name: 'queue',
+              state: 'ready',
+              detail:
+                `${status.queued ?? 0} queued, ${status.busy === true ? 'busy' : 'idle'}, ` +
+                `last report ${status.lastReportAt ?? 'never'}`,
+            },
+            {
+              name: 'questions',
+              state: overdue > 0 ? 'paused' : 'ready',
+              detail: overdue > 0
+                ? `${openQuestions.length} open, ${overdue} past the deadline`
+                : `${openQuestions.length} open`,
+            },
+            {
+              name: 'inbox',
+              state: 'ready',
+              detail: `${inbox.length} buffered`,
+            },
+          ]
+          return { ...status, host, components }
+        } catch (error) {
+          const reason = error?.message ?? String(error)
+          return {
+            host,
+            components: [
+              { name: 'host', state: 'ready', detail: `pid ${host.pid}` },
+              { name: 'queue', state: 'down', detail: reason },
+              { name: 'questions', state: 'down', detail: `unavailable: ${reason}` },
+              { name: 'inbox', state: 'down', detail: `unavailable: ${reason}` },
+            ],
+          }
         }
       },
     },

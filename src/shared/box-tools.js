@@ -15,6 +15,7 @@
  * tickets, still sees the anomaly once.
  */
 import {
+  KIND_ANOMALY,
   addEntry,
   getEntry,
   listEntries,
@@ -39,29 +40,45 @@ function describeEntries(entries, empty) {
  * query; no query at all lists the open entries, so a bare call is "what is unresolved, and is
  * there anything new for me". It cannot create an entry: use `wca_box_add` for that.
  */
+const DEFAULT_LIST_LINES = 10
+const SHOW_ANOMALIES = 5
+
+/** 摘要超过行数就截断，并留一行说明怎么展开。 */
+function fitList(lines, maxLines) {
+  if (lines.length <= maxLines) return lines
+  return [...lines.slice(0, maxLines - 1), `… ${lines.length - maxLines + 1} more line(s); use --all`]
+}
+
+/**
+ * `wca_box_list`: 默认只给「还有多少没解决 + 少量 anomaly」的摘要，`all`/`id`/`query`/`kind` 等才展开。
+ *
+ * 默认仍然先 `remind`：信箱的提醒游标要前进，否则一个新的 anomaly 会永远重复。摘要本身只列最多 5 条
+ * anomaly；要完整条目（含 resolved）用 `json`。它不能创建条目：用 `wca_box_add`。
+ */
 export function boxListTool({ boxRoot }) {
   return {
     name: 'wca_box_list',
     description:
-      'Read the wheelchair-agent mailbox shared by spv and subspv: the open items and the runtime anomaly ' +
-      'records. Every call first returns the reminder for unresolved anomalies recorded since this mailbox was ' +
-      'last looked at (it starts with `<wca_box_anomalies unresolved=N>` and lists each one once; the cursor ' +
-      'moves, so a second call does not repeat them), then the query you asked for. Call it with no arguments ' +
-      'to see what is unresolved and whether anything new landed; pass id to read one entry, query for a ' +
-      'case-insensitive substring of title/detail, or list:true for the whole open list. This tool never writes: ' +
-      'record an entry with wca_box_add and close one with wca_box_resolve. Do not try to edit the mailbox files ' +
-      'directly.',
+      'Read the wheelchair-agent mailbox shared by spv and subspv. The default is a short summary: how many ' +
+      'entries are unresolved, how many of those are anomalies, and at most five open anomaly lines. It also ' +
+      'advances the reminder cursor, so a new unresolved anomaly is reported once. The default never lists ' +
+      'resolved entries. Pass `id` to read one entry, `query` for a case-insensitive substring, `kind`/`status`/' +
+      '`project`/`limit`/`all` to list entries (open by default; `all` still honors them), or `json` for the full ' +
+      'structured mailbox. This tool never writes: record an entry with wca_box_add and close one with ' +
+      'wca_box_resolve. Do not edit the mailbox files directly.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        id: { type: 'string', description: 'Read one entry by id instead of listing.' },
+        id: { type: 'string', description: 'Read one entry by id instead of summarizing.' },
         query: { type: 'string', description: 'Case-insensitive substring of title or detail.' },
-        list: { type: 'boolean', description: 'Return the open entries (the default when no other query is given).' },
+        list: { type: 'boolean', description: 'List open entries instead of the summary.' },
+        all: { type: 'boolean', description: 'List up to `limit` entries (open by default) instead of the summary.' },
         kind: { type: 'string', description: 'Only entries of this kind, e.g. "anomaly"; any string is accepted.' },
         status: { type: 'string', enum: STATE_ENUM, description: 'open (default), resolved, or all.' },
         project: { type: 'string', description: 'Only entries recorded for this project (list form).' },
         limit: { type: 'integer', description: 'At most this many entries (1-200; the core caps it).' },
+        json: { type: 'boolean', description: 'Return the full mailbox report (entries plus counts) as JSON.' },
       },
     },
     output: {
@@ -70,7 +87,7 @@ export function boxListTool({ boxRoot }) {
         additionalProperties: false,
         required: ['text', 'new', 'unresolvedAnomalies'],
         properties: {
-          text: { type: 'string', description: 'Reminder (when there is one) followed by the query result.' },
+          text: { type: 'string', description: 'Summary or query result; JSON when `json` is set.' },
           new: { type: 'integer', description: 'Entries reported for the first time by this call.' },
           unresolvedAnomalies: { type: 'integer', description: 'Open anomalies in the whole box, not just this call.' },
         },
@@ -79,10 +96,34 @@ export function boxListTool({ boxRoot }) {
     },
     async execute(args = {}) {
       const root = boxRoot()
-      const parts = []
       const report = await remind(root)
-      const header = reminderText(report)
-      if (header !== '') parts.push(header)
+      if (args.json === true) {
+        const [listed, anomalies, totals] = await Promise.all([
+          listEntries(root, { status: 'all' }),
+          listEntries(root, { kind: KIND_ANOMALY, status: 'open' }),
+          stats(root),
+        ])
+        return {
+          text: JSON.stringify(
+            {
+              new: report.new,
+              unresolvedAnomalies: report.unresolvedAnomalies,
+              unresolved: totals.open,
+              resolved: totals.resolved,
+              total: listed.total,
+              returned: listed.entries.length,
+              truncated: listed.total > listed.entries.length,
+              entries: listed.entries,
+              anomalies: anomalies.entries,
+            },
+            null,
+            2,
+          ),
+          new: report.new,
+          unresolvedAnomalies: report.unresolvedAnomalies,
+        }
+      }
+      const parts = []
       if (args.id !== undefined) {
         const entry = await getEntry(root, String(args.id))
         const body = entry.detail === undefined ? '' : `\n${entry.detail}`
@@ -95,21 +136,38 @@ export function boxListTool({ boxRoot }) {
           limit: args.limit,
         })
         parts.push(describeEntries(found.entries, `no entry matches ${JSON.stringify(args.query)}`))
-      } else if (args.list === true || args.kind !== undefined || args.status !== undefined || args.project !== undefined) {
+      } else if (
+        args.list === true ||
+        args.all === true ||
+        args.kind !== undefined ||
+        args.status !== undefined ||
+        args.project !== undefined ||
+        args.limit !== undefined
+      ) {
         const listed = await listEntries(root, {
           kind: args.kind,
-          status: args.status,
+          status: args.status ?? (args.all === true ? 'all' : 'open'),
           project: args.project,
-          limit: args.limit,
+          limit: args.limit ?? 20,
         })
         parts.push(describeEntries(listed.entries, 'no matching entry'))
         parts.push(`${listed.returned} of ${listed.total}`)
       } else {
-        // A bare call is the "anything for me?" call: unresolved now, plus the fresh reminder above.
-        const listed = await listEntries(root, { status: 'open', limit: args.limit })
-        const unresolved = await stats(root)
-        parts.push(describeEntries(listed.entries, 'no unresolved entry'))
-        parts.push(`unresolved ${unresolved.open}, resolved ${unresolved.resolved}`)
+        // 裸调用是「现在还有什么没解决」：一行总数、少量 anomaly，再加这次新出现的提醒。
+        const lines = []
+        if (report.new > 0) lines.push(`new since last look: ${report.new}`)
+        const [anomalies, totals] = await Promise.all([
+          listEntries(root, { kind: KIND_ANOMALY, status: 'open', limit: SHOW_ANOMALIES }),
+          stats(root),
+        ])
+        lines.push(`unresolved=${totals.open} (${report.unresolvedAnomalies} anomalies)`)
+        for (const entry of anomalies.entries) {
+          lines.push(`  ${entry.id}  [${entry.kind}] ${entry.status}  ${entry.title}`)
+        }
+        if (report.unresolvedAnomalies > anomalies.entries.length) {
+          lines.push(`  … ${report.unresolvedAnomalies - anomalies.entries.length} more anomalies; use --all`)
+        }
+        parts.push(fitList(lines, DEFAULT_LIST_LINES).join('\n'))
       }
       if (parts.length === 0) parts.push('the mailbox is empty')
       return { text: parts.join('\n'), new: report.new, unresolvedAnomalies: report.unresolvedAnomalies }

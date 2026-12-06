@@ -2,7 +2,7 @@
  * 读 `<queue>/outbox/`：superagent 的 `spv` Channel 把回信一条一个 `.json` 写在这里。
  *
  * 关心三种 kind：`reply`（含工单结果）、`notice`，以及别的部署转来的 `review`。`acknowledgement` 不算结果，
- * 它是"接单了"，交给 `queue_wca_status` 展示即可。
+ * 它是"接单了"：归档到 `outbox/acknowledged/`，既不计入未读，也不注入会话。
  *
  * 这里**没有**阻塞读取器：结果由 `src/spv/injector.js` 在后台消费并注入会话，本文件只提供读/消费的原语。
  * 消费标记沿用本包既有约定：`rename(outbox/x.json → outbox/read/x.json)` 是原子的"已读"，而 `consumeMessage`
@@ -13,6 +13,14 @@ import { basename, join } from 'node:path'
 
 /** 算作"结果"的消息种类。 */
 export const RESULT_KINDS = new Set(['reply', 'notice', 'review', 'question', 'report'])
+
+/**
+ * 明确不会注入会话、也不该计入「未读」的消息种类。
+ *
+ * `acknowledgement` 只表示「接单了」，`injector` 永远不消费它；留在 `outbox/` 里只会让未读数只增不减。
+ * 只搬这个已知集合里的 kind，未知 kind 仍留在原地，等代码认识它之后再决定怎么处理。
+ */
+export const NON_DELIVERABLE_KINDS = new Set(['acknowledgement'])
 
 /** outbox 里尚未消费的消息文件，最旧的在前；临时文件与子目录跳过。 */
 async function messageFiles(dirs) {
@@ -43,12 +51,51 @@ export function threadOf(message) {
   return String(message.thread ?? message.address?.thread ?? 'main')
 }
 
+/**
+ * 把明确不注入会话的消息（目前是 `acknowledgement`）移到 `outbox/acknowledged/`，返回本次搬走的条数。
+ *
+ * 与 `consumeMessage` 一样用 `rename` 做原子移动：崩溃只可能停在「已搬走」或「还在原地」两种状态，不会出现
+ * 半个文件。目标文件已存在（别的进程先搬了）或源文件已经消失都当作已处理，不报错；真正的 I/O 错误只记一条
+ * warn 并继续处理后面的文件，绝不因为归档失败挡住 `reply`/`notice` 的注入。读不动的坏文件留在原地，交给
+ * `unreadMessages` 的使用者按原来的方式处理。
+ */
+export async function archiveNonDeliverable(dirs, { logger } = {}) {
+  const target = join(dirs.outbox, 'acknowledged')
+  let archived = 0
+  let failed = 0
+  let firstError
+  for (const file of await messageFiles(dirs)) {
+    const message = await readMessage(file)
+    if (message === undefined) continue
+    if (!NON_DELIVERABLE_KINDS.has(String(message.kind))) continue
+    try {
+      await mkdir(target, { recursive: true })
+      await rename(file, join(target, basename(file)))
+      archived += 1
+    } catch (error) {
+      if (error.code === 'ENOENT') continue
+      failed += 1
+      firstError ??= error
+    }
+  }
+  // 一次扫描只报一条：积压 185 条时逐条 warn 会把真正的告警淹掉。
+  if (failed > 0) {
+    logger?.warn?.(
+      `[spv] could not archive ${failed} non-deliverable message(s) from ${dirs.outbox}: ` +
+        `${firstError?.message ?? firstError}`,
+    )
+  }
+  return archived
+}
+
 /** outbox 里全部未消费消息，最旧的在前。`thread` 给定时只留该线程。 */
 export async function unreadMessages(dirs, thread) {
   const messages = []
   for (const file of await messageFiles(dirs)) {
     const message = await readMessage(file)
     if (message === undefined) continue
+    // 未读只表示“还没送到会话”。acknowledgement 永不投递，归档前也不该计入未读。
+    if (NON_DELIVERABLE_KINDS.has(String(message.kind))) continue
     if (thread !== undefined && threadOf(message) !== thread) continue
     messages.push(message)
   }

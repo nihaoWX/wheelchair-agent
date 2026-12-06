@@ -30,8 +30,8 @@ wheelchair-agent/
 │   └── spv/                      # 只被 SPV preset 与 CLI 加载
 │       ├── paths.js              # 队列根解析（config > env > stateDir）
 │       ├── dispatch.js           # 写 pending/，ACTOR 写死 operator
-│       ├── outbox.js             # 读/消费 outbox/ 的原语（没有阻塞读取器）
-│       ├── injector.js           # 后台注入器：新 reply/notice 消费后注入会话
+│       ├── outbox.js             # 读/消费 outbox/ 的原语；`acknowledgement` 归到 acknowledged/
+│       ├── injector.js           # 后台注入器：每轮先归档不投递的 kind，再把新 reply/notice 注入会话
 │       ├── health.js             # 探健康端点，服务没跑就拒绝派活
 │       ├── inbox.js              # 收件箱：item 存储、gh 轮询、approve/issue→队列、面板 JSON 路由
 │       ├── cron.js               # `/spv-cron` 逻辑（纯逻辑，注入依赖）

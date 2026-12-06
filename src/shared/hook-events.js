@@ -72,7 +72,7 @@ export const EVENTS = [
     explanation:
       'SPV 队列里出现一条 `kind: "acknowledgement"` 的消息：worker 收下了这份活，或者你的追问已经排队。' +
       '它证明任务被接住了，不证明有结果。这个事件没有内建行，全部是操作者自己的脚本。',
-    when: 'acknowledgement 消息出现在 SPV 队列（`outbox/` 或 `outbox/read/`）时，由服务侧 runner 按消息 id 触发一次。',
+    when: 'acknowledgement 消息出现在 SPV 队列（`outbox/`、`outbox/read/` 或归档的 `outbox/acknowledged/`）时，由服务侧 runner 按消息 id 触发一次。',
     repeatable: true,
     repeatNote: '每次接单 / 排队回执都是一条独立消息，各算一次 occurrence。',
     cancellable: true,
@@ -83,7 +83,7 @@ export const EVENTS = [
       kind: '消息种类，固定为 acknowledgement。',
       text: '回执正文；超过 12000 个字符时截断。',
       textTruncated: '`text` 被截断时为 true（缺省不出现）；完整正文可用 `file` 自己读。',
-      file: '这条消息的绝对路径（`outbox/` 或 `outbox/read/` 里的那个文件）。',
+      file: '这条消息的绝对路径（`outbox/`、`outbox/read/` 或 `outbox/acknowledged/` 里的那个文件）。',
       at: '消息写入时间（ISO 8601）。',
     }),
     builtin: [],
