@@ -287,7 +287,9 @@ export function runPanelForeground({ overlay, port, stateDir, log, env = process
         env: {
           ...env,
           [PANEL_PORT_ENV]: String(port),
-          DSH_SUPERAGENT_STATE_DIR: stateDir,
+          // The panel is a separate instance, not the spv host: marking it keeps an inherited
+          // $WHEELCHAIR_SPV_PROJECT from being claimed as this instance's identity.
+          WHEELCHAIR_PANEL_INSTANCE: '1', DSH_SUPERAGENT_STATE_DIR: stateDir,
         },
         stdio: ['inherit', 'pipe', 'pipe'],
       },

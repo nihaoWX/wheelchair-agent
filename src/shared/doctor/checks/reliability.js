@@ -138,7 +138,7 @@ export const CHECKS = [
     basis: {
       file: 'INSTRUCTIONS/4_agent.md',
       line: 72,
-      anchor: '一次`spv_dispatch_subspv`只能对应一次`report`',
+      anchor: '一次`dispatch_subspv`只能对应一次`report`',
     },
     describe: 'a dispatch accepts exactly one report, including after the first report has been consumed',
     run(ctx) {

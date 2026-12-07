@@ -647,6 +647,10 @@ def cmd_start(args):
         # The overlay reads the port through this variable, and the instance keeps its state under its
         # own directory; there is no dsh-superagent entry to receive a config value.
         identity += f'{instance_port_env(args)}={args.port} '
+        if args.mode == 'panel':
+            # The panel is its own dsh instance, not the spv host that launched it: mark it so an inherited
+            # WHEELCHAIR_SPV_PROJECT is not claimed as the panel's spv project identity.
+            identity += 'WHEELCHAIR_PANEL_INSTANCE=1 '
         # tmux keeps the environment of the server that was already running, not the environment of
         # this command. Re-export what the panel resolves its profile and data root from so a panel
         # started from a sandbox (or from a shell with a custom DSH_HOME) boots the same instance.

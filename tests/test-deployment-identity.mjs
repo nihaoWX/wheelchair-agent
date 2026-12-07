@@ -22,7 +22,7 @@ function ok(name) {
 }
 
 const FIX =
-  'run "wheelchair-agent spv" from the project checkout, or set WHEELCHAIR_SPV_DEPLOYMENT=<project>'
+  'start it with "wheelchair-agent service start" from the SPV session, or set WHEELCHAIR_SPV_DEPLOYMENT=<project>'
 
 function makeBox() {
   const base = mkdtempSync(join(tmpdir(), 'wca-identity-'))

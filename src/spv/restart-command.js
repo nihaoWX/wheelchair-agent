@@ -21,7 +21,7 @@
  */
 import { spawnSync } from 'node:child_process'
 
-import { ownDeployment } from './ownership.js'
+import { ownDeployment, ownSpvProject } from './ownership.js'
 
 /** Plugin name used by the preset's plugin row. */
 export const name = 'spv-restart-command'
@@ -126,12 +126,22 @@ function makeHandler(config = {}) {
       }
       return errorResult(USAGE)
     }
-    const own = ownDeployment()
+    // An spv session owns no deployment of its own: restarting one of its subspv projects or all of them must
+    // be explicit, because picking one would silently restart a sibling the operator did not name.
+    const spv = ownSpvProject()
+    const own = spv.root === null ? ownDeployment() : null
     if (all) {
       // --all needs a checkout for install.sh, not a target: prefer this session's deployment, else let the
       // CLI decide and refuse with its own --project guidance.
-      if (project === undefined && own.entry !== null) project = own.entry.project
+      if (project === undefined && spv.root === null && own.entry !== null) project = own.entry.project
     } else if (project === undefined) {
+      if (spv.root !== null) {
+        const count = spv.workers.length
+        return errorResult(
+          `cannot restart: this session is the spv project ${spv.root}, which owns ${count} subspv ` +
+            `project${count === 1 ? '' : 's'}. Pass --project <p> to restart one, or --all to restart all of them.`,
+        )
+      }
       if (own.entry === null) {
         return errorResult(
           `cannot restart: this session does not belong to a registered deployment (${own.reason}). ` +

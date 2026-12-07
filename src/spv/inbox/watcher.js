@@ -7,7 +7,7 @@ import { mkdir, readFile, readdir, rename } from 'node:fs/promises'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 
-import { ownDeployment, projectForRepo } from '../ownership.js'
+import { ownDeployment, ownSpvProject, projectForRepo } from '../ownership.js'
 import { resolveData } from '../../shared/home.js'
 import { KEY_SPECS, resolveSettings } from '../../shared/settings.js'
 import { mergeDecision } from './gates.js'
@@ -361,21 +361,29 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
   // 每轮读一次：面板把 `merge.installRepo` 改掉后，下一次轮询就用新值，不需要重启服务。
   const settings = readPanelSettings()
   const counts = { created: 0, updated: 0, failed: 0, merged: 0, failures: 0, ends: 0 }
-  const own = ownDeployment()
-  // The registry is the only project list. Without an identified deployment this process polls nothing: guessing
+  // The session's identity is its spv project when it has one; its subspv projects are the deployments whose
+  // PRs it polls. Only a session without an spv project falls back to the deployment identity.
+  const spv = ownSpvProject()
+  const own = spv.root === null ? ownDeployment() : null
+  // The registry is the only project list. Without an identified identity this process polls nothing: guessing
   // would let two deployments pull the same PR (or review someone else's). One line says why, once per poll.
-  if (own.entry === null) {
+  if (spv.root === null && own.entry === null) {
     log(`ownership: ${own.reason}; polling nothing until this instance can be identified`)
     return counts
   }
-  const deployments = own.registry.deployments
+  const deployments = spv.root === null ? own.registry.deployments : spv.deploymentRegistry.deployments
   for (const { repo } of discoverRepos(projectsRoot)) {
     const project = projectForRepo(repo, { projectsRoot, deployments })
     if (project === null) {
       log(`skipping ${repo}: not owned by any registered deployment`)
       continue
     }
-    if (project !== own.entry.project) {
+    if (spv.root !== null) {
+      if (!spv.workers.includes(project)) {
+        log(`skipping ${repo}: not a subspv project of spv project ${spv.root}`)
+        continue
+      }
+    } else if (project !== own.entry.project) {
       log(`skipping ${repo}: owned by deployment ${project}`)
       continue
     }
@@ -482,6 +490,10 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
       }
     }
   }
+  // An spv session polls only its subspv projects' PRs. Every other round (failures, ends, silent waiting,
+  // liveness) belongs to the deployment that owns the ticket, and that deployment's own watcher already runs
+  // it: doing it here as well would inject the same record twice.
+  if (spv.root !== null) return counts
   // 失败不静默：同一轮里读本部署自己的工单 API，先把失败入库，再注入派单方。数据根没传（老调用点）时
   // 不扫，保持 `pollOnce` 原来的纯 PR 行为。
   const failures = await scanFailures({
