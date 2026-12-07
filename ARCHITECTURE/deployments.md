@@ -41,11 +41,15 @@ superagent 的原设计就是「一份部署 = 一个仓库」——`deployment.
   （`cannot tell which deployment this process belongs to …` / `no deployment for project "…"`），不再退回
   "基 stateDir 的旧队列"或"轮询所有项目"。`src/spv/paths.js` 的 `resolveRoot()`/`resolveRoots()` 里那条
   legacy 回退已经删除，`$SPV_QUEUE_DIR` 只剩测试与单次调试的逃生口语义。
-- **SPV 会话的身份**：`wheelchair-agent spv` 启动时从 cwd 的 checkout 反推已注册项目，导出
-  `WHEELCHAIR_SPV_DEPLOYMENT=<project>`；`SPV_QUEUE_DIR` 仍按「会话不带运行期覆盖」清掉，身份因此不依赖它，
-  TUI 与 web 两套宿主都继承。推断与 `install.sh --project` 同一套：把「canonical checkout 是 cwd 的祖先」与
-  「checkout 和 cwd 同一个 git origin」两类匹配合在一起、按项目去重；正好一条才认，0 条或多条（共享 origin
-  的兄弟、嵌套注册 checkout）都不猜。
+- **SPV 会话的身份**：不是部署，是 **spv 项目**（`<data root>/spv-projects.json` 里 `root` 那条，`#135`）。
+  `wheelchair-agent spv` 启动时把 cwd 与该表对照：等于某个根 → 认它；在某个根之下、或在某个 subspv checkout 里
+  → 拒绝并指路 `cd <root> && wheelchair-agent spv`；都不是 → 当新 spv 项目登记（必须是 git 仓库，不得是 `/`、
+  `$HOME` 及其上一层、`/usr` `/var` `/etc` `/opt` `/proc` `/sys` `/tmp` `/root` 这类系统目录，也不得是已登记根的
+  祖先）。解析出的绝对根写进 `WHEELCHAIR_SPV_PROJECT`；`SPV_QUEUE_DIR` 与 `DSH_SUPERAGENT_STATE_DIR` 照旧清掉，
+  TUI 与 web 两套宿主都继承。
+  **部署实例不认领这个身份**：它们由 `service-instance.js` 恒传 `--queue-dir` 带 `SPV_QUEUE_DIR` 起，
+  `ownSpvProject()` 见非空队列即判"这是部署实例"；否则收件箱会以为自己是 spv 宿主，跳过
+  failures/ends/silent/liveness 四轮通知。面板实例由 `WHEELCHAIR_PANEL_INSTANCE` 单独标记，同样不认领。
   `ownDeployment()` 的取值顺序：显式 `queue` → `WHEELCHAIR_SPV_DEPLOYMENT`（查注册表拿 `queueDir`）→
   `$SPV_QUEUE_DIR` → cwd 推断（路径或同一 origin 的唯一匹配）→ 报 problem。显式设置的 queue/项目是**终结的**：
   指向未注册的队列或项目就报 problem 并指路 `deployment list`/`deployment add`，不再退回 cwd 认成别的部署；

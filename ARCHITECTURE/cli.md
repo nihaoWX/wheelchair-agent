@@ -29,7 +29,7 @@
 
 | 命令 | 做什么 | 实现 |
 |---|---|---|
-| `wheelchair-agent spv [dsh-tui 参数...]` | 整台机器**唯一**的 SPV 会话：两套宿主都**始终安装**，`spv.surface` 只选启动哪个——`tui`（默认）把其余参数透传给 `dsh-tui`（`wca-spv-tui`）；`web` 起 `wca-spv-web` 宿主 + `<data root>/deployments/spv.yml`，端口取 `spv.webPort`（默认 3081），不自动开浏览器。`spv --help` 解释两者。**一份后端都不启动**（`#59` 起：派单时才按需拉起目标部署）。**没有部署选择器**（`--project`/`--all` 报 UsageError）——会话不属于任何部署，派单按任务的 `project` 路由、回信靠注册表聚合；启动前清掉继承来的 `SPV_QUEUE_DIR`/`DSH_SUPERAGENT_STATE_DIR`，并从当前 checkout 推断出 `WHEELCHAIR_SPV_DEPLOYMENT=<project>` 导出给会话（与 `install.sh --project` 同一套推断：canonical 路径或同一 git origin 的唯一匹配；显式设置优先；推不出就不导出）。注册表缺失只打一行指路 note，不阻断启动 | tui：`runSpvSession` 把 `preset/spv-launcher.sh` 当受监督子进程跑（`src/spv/restart-ux.js`）；web：`src/spv/spv-host.js` 的 `runSpvWebForeground` |
+| `wheelchair-agent spv [dsh-tui 参数...]` | 整台机器**唯一**的 SPV 会话：两套宿主都**始终安装**，`spv.surface` 只选启动哪个——`tui`（默认）把其余参数透传给 `dsh-tui`（`wca-spv-tui`）；`web` 起 `wca-spv-web` 宿主 + `<data root>/deployments/spv.yml`，端口取 `spv.webPort`（默认 3081），不自动开浏览器。`spv --help` 解释两者。**一份后端都不启动**（`#59` 起：派单时才按需拉起目标部署）。**没有部署选择器**（`--project`/`--all` 报 UsageError）——会话的**身份是 spv 项目**，不是部署（`#135`）：启动时把 cwd 与 `<data root>/spv-projects.json` 对照，等于某个 `root` 就认它；在某个根之下、或落在某个 subspv checkout 里就拒绝并给出该从哪个根起；都不认识就当新 spv 项目登记（要求它是 git 仓库，且不是 `/`、`$HOME` 及其上一层、`/usr` `/var` `/etc` `/opt` `/proc` `/sys` `/tmp` `/root` 这类系统目录、也不是已登记根的祖先——否则一次手滑就把整棵树认领了）。解析出的绝对根写进 `WHEELCHAIR_SPV_PROJECT` 给会话，并清掉继承来的 `SPV_QUEUE_DIR`/`DSH_SUPERAGENT_STATE_DIR`/`WHEELCHAIR_SPV_DEPLOYMENT`（`src/spv/spv-identity.js`；注册表写入持 `src/shared/registry-lock.js` 的锁）。派单仍按任务的 `project` 路由、回信靠注册表聚合。注册表缺失只打一行指路 note，不阻断启动 | tui：`runSpvSession` 把 `preset/spv-launcher.sh` 当受监督子进程跑（`src/spv/restart-ux.js`）；web：`src/spv/spv-host.js` 的 `runSpvWebForeground` |
 | `wheelchair-agent prepare` | 面板的 prepare 命令：clone 项目 → 给 `tools/` 配私有远端（不碰 `AGENTS.md`） | `exec sh commands/prepare.sh "$@"` |
 | `wheelchair-agent service <start\|stop\|restart\|status\|open\|detach> [--all]` | 目标由**所在目录**决定：cwd 落在 `<PROJECTS_ROOT>/<project>` 之下（含子目录，最长匹配）就动那份注册部署，`SPV_QUEUE_DIR`（启动器拉起的 shell）作第二兜底；推不出就 exit 2 并列出注册表 + `--all` 指路。**`--project` 已删（`#59`）：部署就是你所处的项目 checkout**，要动别处的那份用 `--all`（全部）或 `restart-all --project <p>`。裸 `status` 不需要推断——先打面板行，再逐份列出所有注册部署。`open` 只开**独立面板**（不属于任何部署，不接受 `--all`）。`detach` 把实例搬进用户级瞬时 unit（`wca-detach-<slug>`，tmux 用自己的 `-L wca-<slug>` socket，否则新窗格会落进已有 server 的旧 cgroup），并把这份偏好记在 `<data root>/detach.json`：`service start` 之后按记录起、`--off` 忘掉、`--dry-run` 只打计划。它是**显式 opt-in**，因为活进程的 cgroup 只能靠重启改变（代价：该实例重启、进行中的回合中断）；`systemd-run --user` 不可用的宿主报 FAIL + fix，不改退出码以外的默认路径 | `import src/spv/deployment.js` / `deployment-detach.js` → `commands/superagent-service.py` |
 | `wheelchair-agent panel [start\|stop\|status\|sync] [--port <n>] [--detach]` | 独立面板本体：**一份自己的 dsh 实例**，跑 `wca` profile 并用 `deployments/panel.yml` 关掉四行（`dsh-superagent`、两个 superagent preset、`wheelchair-spv`），所以它有完整 harness UI（会话列表/新会话/顶栏）也能收发消息，但**不是部署**（不进 `deployments.json`、不接单、没有 orchestrator 可报）。`sync` 是 `profiles sync` 的别名（对齐四份 profile 模板、注册表与这份 overlay）；`start` 前自动 sync 一次；`status` 打 `plugins:`/`config:`/`drift:` 与 port/pid/带 token 的 url/`check: http <code>`/state。`127.0.0.1` + 默认 **3080**（`panel.port` 可改），`--detach` 常驻（tmux `wca-panel`，stateDir `<data root>/panel`）。**不含**收件箱轮询/会话归档/冷安装提醒（那些在每份部署的 dsh 插件里；PR 合并也由 spv/subspv 手动做）。**`service stop/start --all` 把它算进这一圈**（`#62`：停最后、起最后、失败不改部署退出码），并认得 `#58` 之前 `cli.js panel --foreground` 的旧宿主（只 `SIGINT`、有界等待、不 `SIGKILL`；`install.sh` 装完与 `--check` 也会打印它的 pid 与 `kill -INT` 指路） | `src/spv/panel-instance.js` + `src/spv/profiles.js` + `commands/superagent-service.py --mode panel`；`install.sh` 渲染 `$DSH_HOME/profiles/wca/` 与 `deployments/panel.yml` |
@@ -120,10 +120,10 @@ wrapper（`exec wheelchair-agent <子命令> "$@"`）；`spv` 装的是**渲染�
 （`render_launcher` 把 `@SPV_HOME@` 换成 preset 目录），因为 `runSpvSession` 要直接 exec 它、它也要能在
 没有部署身份时起一个会话。
 
-由此有一个已知缺口：直接敲 `spv`（而不是 `wheelchair-agent spv`）时没有经过 CLI 的身份推断，环境里既没有
-`WHEELCHAIR_SPV_DEPLOYMENT` 也没有 `SPV_QUEUE_DIR`，`service status`/`start` 无法反查该会话属于哪份部署，
-启动器只能如实报告"不知道属于哪份部署"。`wheelchair-agent spv` 那条路会从 checkout 导出身份；裸调用若要身份，
-用 `WHEELCHAIR_SPV_DEPLOYMENT=<project> spv`。
+由此有一个已知缺口：直接敲 `spv`（而不是 `wheelchair-agent spv`）时没有经过 CLI 的身份判定，环境里没有
+`WHEELCHAIR_SPV_PROJECT`，也没有任何队列覆盖，工具只能如实报告"不知道这是哪个 spv 项目"，收件箱轮询与
+`service status`/`start` 的反查都不工作。`wheelchair-agent spv` 那条路会解析 cwd 并导出 `WHEELCHAIR_SPV_PROJECT`；
+裸调用若确实要身份，显式设同一个变量即可。
 
 理由：worker 的 prompt、`AGENTS.md`、`PROGRESS.md`、`docs/` 里都是按名字引用它们的，改名要同步改一堆
 文档，收益只是"少三个文件"。CLI 里的子命令是**规范形式**，独立名字是兼容层。
