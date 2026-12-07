@@ -326,8 +326,13 @@ async function commandSubspv(argv) {
       printStatus(state, paths, sessionId)
     }
     // A human asking is the natural moment to notice a pending task nobody consumed. Same check the
-    // consumer runs every poll; its anomaly names this trigger as `subspv-status`. A broken mailbox must
-    // never break `status`, so a failure here is one note and the lifecycle report still prints.
+    // consumer poll and the inbox liveness round run; its anomaly names this trigger as `subspv-status`.
+    // A broken mailbox must never break `status`, so a failure here is one note and the lifecycle report
+    // still prints. With `--json` every note goes to stderr: stdout carries the JSON document and nothing
+    // else, or the whole command is unusable from a script.
+    const note = parsed.json === true
+      ? line => process.stderr.write(line)
+      : line => process.stdout.write(line)
     try {
       const { reportStalePending } = await load('src', 'shared', 'subspv', 'pending-stale.js')
       const { resolveBoxRoot } = await load('src', 'shared', 'box.js')
@@ -336,16 +341,23 @@ async function commandSubspv(argv) {
         project,
         dataRoot: resolveBoxRoot().root,
         triggeredBy: 'subspv-status',
+        logger: parsed.json === true ? { info: () => {}, warn: line => process.stderr.write('note: ' + line + '\n') } : console,
       })
       const threshold = Math.round(stale.thresholdMs / 60_000)
+      if (stale.unreadable === true) {
+        note(`note: the pending queue of ${project} is unreadable; nothing was reported or resolved\n`)
+      }
       for (const id of stale.reported) {
-        process.stdout.write(`note: pending task ${id} has waited over ${threshold}m; recorded a wca-box anomaly\n`)
+        note(`note: pending task ${id} has waited over ${threshold}m; recorded a wca-box anomaly\n`)
+      }
+      for (const id of stale.reopened) {
+        note(`note: pending task ${id} is stuck again; reopened its wca-box anomaly\n`)
       }
       for (const id of stale.resolved) {
-        process.stdout.write(`note: resolved the stale anomaly of ${id}: it is no longer pending\n`)
+        note(`note: resolved the stale anomaly of ${id}: it is no longer pending\n`)
       }
     } catch (error) {
-      process.stdout.write(`note: the stale-pending check of ${project} failed: ${error.message}\n`)
+      note(`note: the stale-pending check of ${project} failed: ${error.message}\n`)
     }
     // running 0, stale or an occupied port 1, unknown 2: the order matters when both fit.
     process.exitCode = state.state === 'unknown' ? 2 : state.state === 'stale' || state.portState === 'occupied' ? 1 : 0
@@ -374,7 +386,10 @@ async function commandSubspv(argv) {
       }
       for (const id of result.released) process.stdout.write(`OK: released assignment ${id} (project ${project})\n`)
       for (const id of result.unattributed) {
-        process.stdout.write(`note: ${id} is in running but has no ledger record; left alone (not provably ${project}'s)\n`)
+        process.stdout.write(`note: ${id} is in running but has no ledger record naming a project; left alone (not provably ${project}'s)\n`)
+      }
+      for (const item of result.failed ?? []) {
+        process.stdout.write(`note: the pending file of ${item.id} could not be consumed (${item.error}); check it by hand\n`)
       }
       for (const item of result.promoted) {
         process.stdout.write(`OK: promoted the waiting task ${item.id} into the freed slot\n`)
@@ -388,6 +403,8 @@ async function commandSubspv(argv) {
     }
     if (!hasOverlay && record.kind === 'absent') {
       process.stdout.write(`subspv: ${project} has no overlay at ${paths.overlay}; nothing to stop\n`)
+      // An absent record is proof no host of this project owns a slot, so a `running` entry is a leftover
+      // and is released. The unverifiable record was refused above; there is nothing else to weigh here.
       await release()
       return
     }

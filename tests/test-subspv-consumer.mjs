@@ -16,7 +16,7 @@
  * 用法：node tests/test-subspv-consumer.mjs（任一断言失败则 exit 1）
  */
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile, chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -24,7 +24,7 @@ import { QUESTION_TIMEOUT_MS, subspvMessageSpv } from '../src/shared/subspv/mess
 import { renderQuestionPrompt, renderTaskPrompt } from '../src/shared/subspv/prompt.js'
 import { parseTask } from '../src/shared/subspv/schema.js'
 import { statePathOf } from '../src/shared/subspv/state.js'
-import { PENDING_STALE_MS, PENDING_SOURCE, reportStalePending, stalePendingMsOf } from '../src/shared/subspv/pending-stale.js'
+import { PENDING_STALE_MS, PENDING_WAITING_STALE_MS, PENDING_SOURCE, reportStalePending, stalePendingMsOf } from '../src/shared/subspv/pending-stale.js'
 import {
   TASK_STATES,
   claimSubspvTask,
@@ -32,6 +32,7 @@ import {
   readPendingTasks,
   writeTaskFile,
 } from '../src/shared/subspv/tasks.js'
+import { livenessRound } from '../src/spv/liveness/round.js'
 import { pollOnce, pollMsOf, queueRootOf, runTask } from '../src/spv/subspv-consumer.js'
 import { addEntry, listEntries, resolveEntry } from '../src/shared/box.js'
 
@@ -496,6 +497,124 @@ async function testAnotherProjectsStaleTaskIsNotTouched() {
   assert.equal((await listEntries(box.data, { kind: 'anomaly' })).entries.length, 1)
 }
 
+// A `waiting-slot` task is a legal backlog, not a stuck one: it uses the long fuse, its title says so,
+// and the short threshold never reports it. Only a queue that has genuinely not moved trips the long one.
+async function testWaitingSlotUsesItsOwnWordingAndFuse() {
+  const box = await sandbox()
+  // `parseTask` owns the dispatch contract and drops runtime fields, so the slot state is stamped here.
+  await writeTaskFile(box.root, { ...makeTask(1), state: 'waiting-slot' })
+  const created = Date.parse(makeTask(1).createdAt)
+  const short = await reportStalePending({
+    root: box.root,
+    project: 'tools/alpha',
+    dataRoot: box.data,
+    now: created + PENDING_STALE_MS + 60_000,
+    logger: quiet,
+  })
+  assert.deepEqual(short.reported, [], 'a waiting-slot task is not "stuck" on the short fuse')
+  assert.equal(short.thresholdMs, PENDING_STALE_MS, 'the reported threshold is still the configured base')
+
+  const long = created + PENDING_WAITING_STALE_MS + 60_000
+  const reported = await reportStalePending({ root: box.root, project: 'tools/alpha', dataRoot: box.data, now: long, logger: quiet })
+  assert.deepEqual(reported.reported, ['task-0001'], 'a queue that has not moved for six hours is reported')
+  const open = await listEntries(box.data, { kind: 'anomaly', status: 'open' })
+  assert.equal(open.entries.length, 1)
+  assert.match(open.entries[0].title, /has waited its slot for 6h/, 'the title says it is waiting its slot, not unaware')
+  assert.doesNotMatch(open.entries[0].title, /unconsumed/, 'a waiting-slot task is never called unconsumed')
+  assert.match(open.entries[0].detail, /state: waiting-slot/, 'the detail keeps the state')
+  assert.match(open.entries[0].detail, /threshold: 6h 00m/, 'the detail records the longer fuse it was measured against')
+}
+
+// "Cannot read the queue" is not "the queue is empty": a permission blip must neither report nor — the
+// dangerous half — resolve the open anomaly of a task that is still stuck.
+async function testUnreadableQueueResolvesNothing() {
+  const box = await sandbox()
+  const task = makeTask(1)
+  await writeTaskFile(box.root, task)
+  const created = Date.parse(task.createdAt)
+  const first = await reportStalePending({ root: box.root, project: 'tools/alpha', dataRoot: box.data, now: created + PENDING_STALE_MS + 60_000, logger: quiet })
+  assert.deepEqual(first.reported, ['task-0001'])
+  assert.equal((await listEntries(box.data, { kind: 'anomaly', status: 'open' })).entries.length, 1)
+
+  const pendingDir = join(box.root, 'pending')
+  await chmod(pendingDir, 0o000)
+  try {
+    const warned = []
+    const blind = await reportStalePending({
+      root: box.root,
+      project: 'tools/alpha',
+      dataRoot: box.data,
+      now: created + 2 * PENDING_STALE_MS,
+      logger: { info: () => {}, warn: line => warned.push(String(line)) },
+    })
+    assert.equal(blind.unreadable, true, 'the pass says the queue could not be read')
+    assert.deepEqual(blind.reported, [], 'nothing is reported from a queue it could not read')
+    assert.deepEqual(blind.resolved, [], 'and nothing is resolved: that would be a false "fixed"')
+    assert.equal((await listEntries(box.data, { kind: 'anomaly', status: 'open' })).entries.length, 1, 'the anomaly stays open')
+    assert.ok(warned.some(line => /cannot read the pending queue/.test(line)), `the warning names the queue: ${warned.join(' | ')}`)
+  } finally {
+    await chmod(pendingDir, 0o755)
+  }
+  // Once the queue is readable again, the ordinary resolution path still works.
+  const { claimSubspvTask } = await import('../src/shared/subspv/tasks.js')
+  await claimSubspvTask(box.root, task.id, { now: new Date(created + 3 * PENDING_STALE_MS).toISOString() })
+  const cleared = await reportStalePending({ root: box.root, project: 'tools/alpha', dataRoot: box.data, now: created + 3 * PENDING_STALE_MS, logger: quiet })
+  assert.deepEqual(cleared.resolved, ['task-0001'], 'a readable queue resolves the finished task as before')
+}
+
+// The 12-05 hole: with the subspv HOST down, no consumer polls, so the inbox liveness round is the only
+// periodic path left. It must notice the task nobody consumed, and name itself as the trigger.
+async function testLivenessRoundReportsWhenTheHostIsDown() {
+  const box = await sandbox()
+  const now = '2026-01-01T10:00:00.000Z'
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now })
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(2), now })
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(3), now })
+  const parkedAt = Date.parse(makeTask(3).createdAt)
+  // The deployment entry the round sees: the same stateDir the dispatch wrote, and a host record that
+  // says the host is gone (nothing was ever started), which is the 12-05 situation.
+  const entry = { project: 'tools/alpha', port: 41200, stateDir: box.state, queueDir: join(box.state, 'spv') }
+  const deps = {
+    subspv: {
+      readHost: async () => ({ kind: 'absent', record: null }),
+      hostState: async () => ({}),
+      lifecycle: () => ({ state: 'stopped', reason: '未启动' }),
+    },
+  }
+  // The whole queue is old by now (nothing consumed any of it), and a round reports every stuck task —
+  // including the two the dead host never fed, which is exactly the 12-05 evidence that was missing.
+  const first = await livenessRound({
+    entry,
+    dataRoot: box.data,
+    inboxRoot: join(box.base, 'inbox'),
+    tickets: [],
+    now: new Date(parkedAt + PENDING_STALE_MS + 60_000).toISOString(),
+    deps,
+    log: () => {},
+  })
+  // The two wakeable tasks are genuinely unconsumed; task-0003 is a legal `waiting-slot` backlog and keeps
+  // its long fuse, so the round must not call it stuck either.
+  assert.deepEqual(first.stalePending.reported.sort(), ['task-0001', 'task-0002'], 'the round reports the tasks nothing consumed')
+  const open = await listEntries(box.data, { kind: 'anomaly', status: 'open' })
+  assert.equal(open.entries.length, 2, 'one anomaly per stuck task, opened by the round')
+  assert.deepEqual(open.entries.map(entry => entry.ticket).sort(), ['task-0001', 'task-0002'])
+  for (const entry of open.entries) {
+    assert.match(entry.detail, /triggered-by: liveness-round/, 'every anomaly names the liveness round')
+  }
+  // Idempotent: the next round adds nothing (the consumer poll and `subspv status` share the same key).
+  const second = await livenessRound({
+    entry,
+    dataRoot: box.data,
+    inboxRoot: join(box.base, 'inbox'),
+    tickets: [],
+    now: new Date(parkedAt + PENDING_STALE_MS + 3000).toISOString(),
+    deps,
+    log: () => {},
+  })
+  assert.deepEqual(second.stalePending.reported, [], 'a second round adds no second anomaly')
+  assert.equal((await listEntries(box.data, { kind: 'anomaly', status: 'all' })).entries.length, 2)
+}
+
 // ---------------------------------------------------------------- questions
 
 async function testQuestionNudgedOnce() {
@@ -703,6 +822,9 @@ try {
   await testPollReportsStalePending()
   await testResolvedStalePendingReopens()
   await testAnotherProjectsStaleTaskIsNotTouched()
+  await testWaitingSlotUsesItsOwnWordingAndFuse()
+  await testUnreadableQueueResolvesNothing()
+  await testLivenessRoundReportsWhenTheHostIsDown()
   await testQuestionNudgedOnce()
   await testApplyWiring()
   await testRunTaskClaimsBeforeAsking()
