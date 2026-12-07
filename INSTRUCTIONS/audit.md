@@ -1,0 +1,32 @@
+# 此文件的作用
+
+存放人类用户检查的记录，含待办和已办，用户检查的东西都是重要内容，agent可以重点核实检查看看改干净没。可能会不及时更新，但是问题不大。
+
+# 待办
+
+## doctor引用`INSTRUCTIONS/4_agent.md`，如果源`4_agent.md`稍微修改，doctor会失败
+
+我建议不要再硬引用和匹配字符串了，仅换成这个检查条目源自哪个文件，然后附上用户的原句。也就是说这个附带的原句只是普通的返回，不含任何对源`INSTRCUTIONS`文件检查匹配。
+
+# 已办
+
+## worker工作结束后自动合并应删
+
+在一开始还没有subspv这个概念的时候我曾规定脚本自动合并：自动合并是通过在wheelchair-agent的这个插口上挂一个脚本`ticket.delivered`。
+这个自动合并应该去掉了。
+
+## prepare的历史遗留（已改）
+
+之前的规划是commands/prepare.sh 每张工单准备 clone 时，会按项目类型把docs/agentsmd-examples/{proj-dev,research-task}-agentsmd.md 拷进 clone当AGENTS.md。
+这个规划现在应废弃了（现在是2026-12-05）。因为和我上面的新规划打架了，我最新规划不再要求AGENTS.md强制刷新了。
+
+## AGENTS.md的遗留
+
+以前会有类似`WHEN AGENT READ THIS, YOU ARE XXX`，现在这个没必要了，因为我们换成了系统提示词，开头会说身份的。
+
+## worker注入变量的历史遗留（`537991f`已改）
+
+截至到`PR#125`，我看了一下目前的worker的系统提示词，会注入这些变量:
+- DSH_SUPERAGENT_GITHUB_REPOSITORY=`nihaowx/bioagentforge`: 这个历史遗留还没改，它应该就是一开始的时候单部署superagent留下的，正确做法就是worker在哪个subspv项目就是哪个仓，比如在wheelchair-agent，那么应该等于`nihaoWX/wheelchair-agent`。
+- DSH_SUPERAGENT_SPV_THREAD：历史遗留，已经没用了
+- DSH_SUPERAGENT_SPV_PROJECT：这个就是之前单部署的时候兼容留下的东西，现在应该没用了，为什么它会出现，因为一开始单部署superagent在整个spv项目，worker需要在各个小仓推PR，然而因为是superagent单部署，`DSH_SUPERAGENT_GITHUB_REPOSITORY`只能等于spv项目，所以如果不加这个变量worker就会错误推到spv项目，但是现在早已换成了多部署superagent，`DSH_SUPERAGENT_GITHUB_REPOSITORY`可以直接等于subspv项目，旧问题不复存在，这个变量应该删掉。
