@@ -16,7 +16,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -27,6 +27,10 @@ import * as writch from '../src/spv/subspv-watch.js'
 import * as host from '../src/spv/subspv-host.js'
 import { queueRootOf as consumerQueueRoot } from '../src/spv/subspv-consumer.js'
 import { subspvRootOf } from '../src/shared/subspv/state.js'
+import { dispatchSubspvTask, readPendingTasks } from '../src/shared/subspv/tasks.js'
+import { subspvMessageSpv } from '../src/shared/subspv/messages.js'
+import { dirsOf } from '../src/shared/queue.js'
+import { releaseStoppedProjectTasks } from '../src/shared/subspv/release.js'
 import { overlayPort, parseSubspvArgv, subspvLifecycle } from '../src/cli/subspv.js'
 import { spawnTracked } from './lib/hygiene.mjs'
 
@@ -789,7 +793,17 @@ async function testStaleRecordLifecycle() {
     await mkdir(dirname(paths.overlay), { recursive: true })
     await writeFile(paths.overlay, '- id: webserver\n  config:\n    port: 3131\n')
     const record = { state: 'running', pid: 99999999, port: 3131, startedAt: '2026-12-05T00:00:00.000Z' }
-    const ledger = { running: ['task-1'], waiting: [], tasks: {} }
+    // `task-1` has no `tasks[]` record (not provably ours: preserved, reported as a note); `task-2` is
+    // this project's own stuck assignment (released and marked done, even though the host is already dead);
+    // `task-3` belongs to another project and must not be touched.
+    const ledger = {
+      running: ['task-1', 'task-2', 'task-3'],
+      waiting: [],
+      tasks: {
+        'task-2': { project: 'tools/alpha', file: null, createdAt: '2026-12-05T00:00:00.000Z', state: 'queued-to-subspv' },
+        'task-3': { project: 'tools/beta', file: null, createdAt: '2026-12-05T00:00:00.000Z', state: 'queued-to-subspv' },
+      },
+    }
     await writeLedger(paths, ledger)
     await writeHost(paths, record)
 
@@ -809,8 +823,23 @@ async function testStaleRecordLifecycle() {
     const envPath = { PATH: `${manager.bin}:${process.env.PATH}` }
     const stop = stopCli(box, envPath)
     check('stop clears a stale record', stop.status === 0 && /OK: cleared a stale record \(pid 99999999\)/.test(stop.stdout), `${stop.status}: ${stop.stdout}`)
+    check('stop says which assignment it released', /OK: released assignment task-2 \(project tools\/alpha\)/.test(stop.stdout), stop.stdout)
+    check('stop never claims the project of another project\'s assignment', !/released assignment task-3/.test(stop.stdout), stop.stdout)
+    check('stop names the id it could not attribute', /note: task-1 is in running but has no ledger record naming a project; left alone \(not provably tools\/alpha's\)/.test(stop.stdout), stop.stdout)
     const cleared = await ledgerOf(paths)
-    check('clearing a stale record keeps the ledger keys', !existsSync(paths.hostPath) && cleared.running?.[0] === 'task-1', JSON.stringify(cleared))
+    check(
+      'only the owned assignment leaves the ledger, and it is marked done without a report time',
+      !existsSync(paths.hostPath) &&
+        JSON.stringify(cleared.running) === JSON.stringify(['task-1', 'task-3']) &&
+        cleared.tasks['task-2']?.state === 'done' &&
+        cleared.tasks['task-2']?.reportAt === undefined &&
+        cleared.tasks['task-3']?.state === 'queued-to-subspv',
+      JSON.stringify(cleared),
+    )
+    const releasedBytes = await readFile(paths.statePath, 'utf8')
+    const again = stopCli(box, envPath)
+    check('a repeated stop is a no-op that still exits 0', again.status === 0, `${again.status}: ${again.stdout}`)
+    check('a repeated stop leaves the ledger byte-identical', (await readFile(paths.statePath, 'utf8')) === releasedBytes, again.stdout)
 
     // Start must accept the same stale record (the operator's repair path) and write a fresh one.
     await writeHost(paths, record)
@@ -825,6 +854,369 @@ async function testStaleRecordLifecycle() {
     // The fake manager starts nothing, so the fresh record is honestly stale again: no listener, no running.
     const after = statusCli(box)
     check('a record without a listener is stale, not running', after.status === 1 && /port 3131 stale/.test(after.stdout), `${after.status}: ${after.stdout}`)
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/**
+ * The slot-release rule, in isolation from the host record: only the assignment the ledger attributes to
+ * this project is released; a foreign project's id and an unattributable id both survive untouched.
+ */
+async function testStopReleasesOwnSlots() {
+  const box = await sandbox()
+  try {
+    await registryOf(box)
+    const paths = pathsOf(box)
+    await mkdir(dirname(paths.overlay), { recursive: true })
+    await writeFile(paths.overlay, '- id: webserver\n  config:\n    port: 3132\n')
+    const ledger = {
+      spvProject: 'tools/alpha',
+      running: ['task-0001', 'task-0003', 'orphan-1'],
+      waiting: [],
+      tasks: {
+        'task-0001': { project: 'tools/alpha', file: null, createdAt: '2026-12-05T00:00:00.000Z', state: 'processing' },
+        'task-0003': { project: 'tools/beta', file: null, createdAt: '2026-12-05T00:00:20.000Z', state: 'queued-to-subspv' },
+      },
+    }
+    await writeLedger(paths, ledger)
+    const manager = await fakeManager(box)
+    const stop = stopCli(box, { PATH: `${manager.bin}:${process.env.PATH}` })
+    check('a stop without a host record still exits 0', stop.status === 0, `${stop.status}: ${stop.stdout}`)
+    check('an owned assignment is released and named', /OK: released assignment task-0001 \(project tools\/alpha\)/.test(stop.stdout), stop.stdout)
+    check("another project's assignment is never released", !/released assignment task-0003/.test(stop.stdout), stop.stdout)
+    check('the unattributable id is named as a note', /note: orphan-1 is in running but has no ledger record naming a project; left alone \(not provably tools\/alpha's\)/.test(stop.stdout), stop.stdout)
+    const after = await ledgerOf(paths)
+    check(
+      "the foreign project's slot and the unattributable id survive untouched",
+      JSON.stringify(after.running) === JSON.stringify(['task-0003', 'orphan-1']) &&
+        after.tasks['task-0003'].state === 'queued-to-subspv',
+      JSON.stringify(after),
+    )
+    check(
+      'a released assignment is marked done, and the release is not faked as a report',
+      after.tasks['task-0001'].state === 'done' && after.tasks['task-0001'].reportAt === undefined,
+      JSON.stringify(after),
+    )
+    check('the freed slot does not promote while the budget is full', !/OK: promoted the waiting task/.test(stop.stdout), stop.stdout)
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/**
+ * The bug the review found: releasing a slot must consume the pending file and must NOT write `reportAt`.
+ *
+ * A real dispatch writes `pending/<id>.json` and a `running` entry. A host killed before reporting leaves
+ * both. `releaseStoppedProjectTasks` must free the slot, move the file into `done/` (the consumed marker,
+ * so a restarted consumer cannot feed it again past MAX_RUNNING), and leave the report gate open — the
+ * assignment's own report, written afterwards, is still accepted and is the one that stamps `reportAt`.
+ */
+async function testReleaseKeepsTheReportPath() {
+  const box = await sandbox()
+  try {
+    await registryOf(box)
+    const paths = pathsOf(box)
+    const root = paths.subspvRoot
+    const task = id => ({
+      id,
+      project: 'tools/alpha',
+      thread: 'main',
+      goal: 'g',
+      acceptance: 'a',
+      createdAt: '2026-12-05T00:00:00.000Z',
+      requestedBy: 'spv',
+    })
+    const first = await dispatchSubspvTask({ root, spvProject: 'tools/alpha', task: task('task-0001') })
+    const second = await dispatchSubspvTask({ root, spvProject: 'tools/alpha', task: task('task-0002') })
+    const third = await dispatchSubspvTask({ root, spvProject: 'tools/alpha', task: task('task-0003') })
+    const filled = await ledgerOf(paths)
+    check(
+      'two dispatches hold the slots and the third waits',
+      JSON.stringify(filled.running) === JSON.stringify(['task-0001', 'task-0002']) &&
+        JSON.stringify(filled.waiting) === JSON.stringify(['task-0003']) &&
+        first.slot === 'queued-to-subspv' &&
+        second.slot === 'queued-to-subspv' &&
+        third.slot === 'waiting-slot',
+      JSON.stringify(filled),
+    )
+    check('three pending files exist before the release', (await readPendingTasks(root)).length === 3, 'pending count')
+
+    const released = await releaseStoppedProjectTasks(root, { project: 'tools/alpha' })
+    check(
+      'the release names both running slots and promotes the waiting task',
+      JSON.stringify(released.released) === JSON.stringify(['task-0001', 'task-0002']) &&
+        released.promoted.some(item => item.id === 'task-0003'),
+      JSON.stringify(released),
+    )
+    const remaining = (await readPendingTasks(root)).map(item => item.id)
+    check(
+      'the running files are consumed but the promoted waiting task still has its pending file',
+      !remaining.includes('task-0001') && !remaining.includes('task-0002') && remaining.includes('task-0003'),
+      JSON.stringify(remaining),
+    )
+    const doneNames = await readdir(dirsOf(root).done)
+    const consumed = doneNames.filter(name => name.endsWith('.json')).map(name => name.replace(/\.json$/, ''))
+    check('the consumed files are in done/', consumed.includes('task-0001') && consumed.includes('task-0002'), JSON.stringify(consumed))
+
+    const ledger = await ledgerOf(paths)
+    check(
+      'the ledger frees the slots without claiming a report',
+      JSON.stringify(ledger.running) === JSON.stringify(['task-0003']) &&
+        ledger.tasks['task-0001']?.state === 'done' &&
+        ledger.tasks['task-0001']?.reportAt === undefined,
+      JSON.stringify(ledger),
+    )
+
+    // The worker had already finished and now reports: it must be accepted, and it is the one that
+    // stamps `reportAt`. This is the assertion the old release code could not pass.
+    const report = await subspvMessageSpv(root, { kind: 'report', body: 'done: released, then reported', taskId: 'task-0001', thread: 'main' })
+    check('a report after a release is accepted', report.released === true && report.taskId === 'task-0001', JSON.stringify(report))
+    const after = await ledgerOf(paths)
+    check(
+      'the report stamps reportAt and frees the promoted slot',
+      typeof after.tasks['task-0001']?.reportAt === 'string' &&
+        !after.running.includes('task-0001'),
+      JSON.stringify(after),
+    )
+    let rejected = null
+    try {
+      await subspvMessageSpv(root, { kind: 'report', body: 'again', taskId: 'task-0001', thread: 'main' })
+    } catch (error) {
+      rejected = error.message
+    }
+    check('a second report is still refused', typeof rejected === 'string' && /already reported/.test(rejected), String(rejected))
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/**
+ * The second review's bug: the ledger directory and the queue directory are different paths.
+ *
+ * A `deployment add`-style registration keeps the queue at `<entry.stateDir>/subspv` while the ledger
+ * lives under the legacy SPV state dir. Handing the ledger dir to the release as if it were the queue
+ * printed `OK: released …` while consuming nothing, so a restarted consumer re-fed the released tasks
+ * past MAX_RUNNING and the operator was told the opposite. `registryOfQueueElsewhere` reproduces that
+ * layout; the fix must consume from the record's own file and promote in the ledger it was given.
+ */
+async function registryOfQueueElsewhere(box, project = 'tools/alpha') {
+  const file = join(box.data, 'deployments.json')
+  await mkdir(dirname(file), { recursive: true })
+  const stateDir = join(box.data, 'state', 'deployments', 'alpha')
+  await writeFile(
+    file,
+    `${JSON.stringify(
+      {
+        version: 1,
+        deployments: [
+          {
+            project,
+            profile: 'wca',
+            stateDir,
+            queueDir: join(stateDir, 'spv'),
+            port: 3083,
+            installedSha: null,
+            repository: 'nihaoWX/alpha',
+          },
+        ],
+      },
+      null,
+      2,
+    )}\n`,
+  )
+  return { file, stateDir, queueRoot: join(stateDir, 'subspv') }
+}
+
+async function testReleaseUsesTheDeploymentQueueRoot() {
+  const box = await sandbox()
+  try {
+    const { stateDir, queueRoot } = await registryOfQueueElsewhere(box)
+    const paths = pathsOf(box)
+    check(
+      'the deployment-add layout really puts the queue outside the ledger directory',
+      queueRoot !== paths.subspvRoot && queueRoot.endsWith(join('deployments', 'alpha', 'subspv')),
+      `${queueRoot} vs ${paths.subspvRoot}`,
+    )
+    const task = id => ({
+      id,
+      project: 'tools/alpha',
+      thread: 'main',
+      goal: 'g',
+      acceptance: 'a',
+      createdAt: '2026-12-05T00:00:00.000Z',
+      requestedBy: 'spv',
+    })
+    // Dispatch as `dispatch_subspv` does: the queue root, with the shared ledger file stamped on it.
+    const ledgerFile = paths.statePath
+    for (const id of ['task-0001', 'task-0002', 'task-0003']) {
+      await dispatchSubspvTask({
+        root: queueRoot,
+        spvProject: 'tools/alpha',
+        task: task(id),
+        stateFile: ledgerFile,
+      })
+    }
+    check('three files reach the real queue', (await readdir(join(queueRoot, 'pending'))).length === 3, 'queue count')
+    check('the queue is not where the ledger lives', !existsSync(join(paths.subspvRoot, 'pending', 'task-0001.json')), 'stray pending under the ledger')
+
+    const manager = await fakeManager(box)
+    const stop = stopCli(box, { PATH: `${manager.bin}:${process.env.PATH}` })
+    check('the stop exits 0', stop.status === 0, `${stop.status}: ${stop.stdout}`)
+    check('the stop claims both released assignments', /OK: released assignment task-0001/.test(stop.stdout) && /OK: released assignment task-0002/.test(stop.stdout), stop.stdout)
+    check('the stop claims the promotion', /OK: promoted the waiting task task-0003/.test(stop.stdout), stop.stdout)
+
+    const pending = (await readdir(join(queueRoot, 'pending'))).filter(name => name.endsWith('.json'))
+    check('the released files are gone from the real queue', !pending.includes('task-0001.json') && !pending.includes('task-0002.json'), JSON.stringify(pending))
+    check('the promoted waiting task keeps its pending file', pending.includes('task-0003.json'), JSON.stringify(pending))
+    const done = (await readdir(join(queueRoot, 'done'))).filter(name => name.endsWith('.json'))
+    check('the consumed files landed in the queue done/', done.includes('task-0001.json') && done.includes('task-0002.json'), JSON.stringify(done))
+
+    const ledger = await ledgerOf(paths)
+    check(
+      'the ledger freed both slots and promoted the third',
+      JSON.stringify(ledger.running) === JSON.stringify(['task-0003']) && JSON.stringify(ledger.waiting) === JSON.stringify([]),
+      JSON.stringify(ledger),
+    )
+    check('the release is not faked as a report', ledger.tasks['task-0001']?.state === 'done' && ledger.tasks['task-0001']?.reportAt === undefined, JSON.stringify(ledger.tasks['task-0001']))
+    check('no second ledger was written under the queue', !existsSync(join(queueRoot, 'state.json')), 'queue state.json must not exist')
+    check('the deployment state dir is not the ledger dir', existsSync(join(stateDir, 'subspv')), 'queue root exists')
+
+    // A restart must feed exactly the promoted task, never the two released ones.
+    const refed = (await readPendingTasks(queueRoot)).map(item => item.id)
+    check('only the promoted task is left to feed after a restart', JSON.stringify(refed) === JSON.stringify(['task-0003']), JSON.stringify(refed))
+
+    // The worker's report for a released task still lands, against the shared ledger.
+    const report = await subspvMessageSpv(queueRoot, { kind: 'report', body: 'done after release', taskId: 'task-0001', thread: 'main' })
+    check('a report after the release is accepted', report.released === true && report.taskId === 'task-0001', JSON.stringify(report))
+    const after = await ledgerOf(paths)
+    check('the report stamps reportAt on the shared ledger', typeof after.tasks['task-0001']?.reportAt === 'string', JSON.stringify(after.tasks['task-0001']))
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/** Release frees the slot AND promotes the waiting task at once when the global budget has room again. */
+/**
+ * The third review's promotion count: releasing two slots must promote two tasks, not one.
+ *
+ * A release of two running tasks frees two slots at once; promoting only once left `waiting` holding a
+ * task while `running` was already empty, so the queue had room but the task sat there. The ledger here
+ * is the `deployment add` layout (queue under the entry, ledger under the SPV state dir).
+ */
+async function testStopPromotesEveryFreedSlot() {
+  const box = await sandbox()
+  try {
+    const { queueRoot } = await registryOfQueueElsewhere(box)
+    const paths = pathsOf(box)
+    const task = id => ({
+      id,
+      project: 'tools/alpha',
+      thread: 'main',
+      goal: 'g',
+      acceptance: 'a',
+      createdAt: `2026-12-05T00:00:0${id.slice(-1)}.000Z`,
+      requestedBy: 'spv',
+    })
+    for (const id of ['task-0001', 'task-0002', 'task-0003', 'task-0004']) {
+      await dispatchSubspvTask({ root: queueRoot, spvProject: 'tools/alpha', task: task(id), stateFile: paths.statePath })
+    }
+    const queued = await ledgerOf(paths)
+    check(
+      'the fixture really has two running and two waiting',
+      JSON.stringify(queued.running) === JSON.stringify(['task-0001', 'task-0002']) && JSON.stringify(queued.waiting) === JSON.stringify(['task-0003', 'task-0004']),
+      JSON.stringify(queued),
+    )
+    const manager = await fakeManager(box)
+    const stop = stopCli(box, { PATH: `${manager.bin}:${process.env.PATH}` })
+    check('the stop exits 0', stop.status === 0, `${stop.status}: ${stop.stdout}`)
+    check(
+      'the stop claims both promotions',
+      /OK: promoted the waiting task task-0003/.test(stop.stdout) && /OK: promoted the waiting task task-0004/.test(stop.stdout),
+      stop.stdout,
+    )
+    const ledger = await ledgerOf(paths)
+    check(
+      'both freed slots are filled',
+      JSON.stringify(ledger.running) === JSON.stringify(['task-0003', 'task-0004']) && JSON.stringify(ledger.waiting) === JSON.stringify([]),
+      JSON.stringify(ledger),
+    )
+    const pending = (await readdir(join(queueRoot, 'pending'))).filter(name => name.endsWith('.json')).sort()
+    check('the two promoted tasks are what is left to feed', JSON.stringify(pending) === JSON.stringify(['task-0003.json', 'task-0004.json']), JSON.stringify(pending))
+    check('no second ledger was written under the queue', !existsSync(join(queueRoot, 'state.json')), 'queue state.json must not exist')
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+async function testStopPromotesTheWaitingTask() {
+  const box = await sandbox()
+  try {
+    await registryOf(box)
+    const paths = pathsOf(box)
+    await writeLedger(paths, {
+      spvProject: 'tools/alpha',
+      running: ['task-0001'],
+      waiting: ['task-0002'],
+      tasks: {
+        'task-0001': { project: 'tools/alpha', file: null, createdAt: '2026-12-05T00:00:00.000Z', state: 'processing' },
+        'task-0002': { project: 'tools/alpha', file: null, createdAt: '2026-12-05T00:00:30.000Z', state: 'waiting-slot' },
+      },
+    })
+    const manager = await fakeManager(box)
+    const stop = stopCli(box, { PATH: `${manager.bin}:${process.env.PATH}` })
+    check('the released slot promotes the waiting task at once', stop.status === 0 && /OK: promoted the waiting task task-0002 into the freed slot/.test(stop.stdout), `${stop.status}: ${stop.stdout}`)
+    const after = await ledgerOf(paths)
+    check(
+      'the promoted task holds the freed slot and the waiting list is empty',
+      JSON.stringify(after.running) === JSON.stringify(['task-0002']) &&
+        JSON.stringify(after.waiting) === JSON.stringify([]) &&
+        after.tasks['task-0002'].state === 'queued-to-subspv',
+      JSON.stringify(after),
+    )
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/**
+ * The three degenerate stop paths: no host at all, a corrupt ledger, and a missing ledger. None may throw,
+ * none may create `state.json`, and the "nothing to stop" path must still release what it owns.
+ */
+async function testStopWithoutHostOrLedger() {
+  const box = await sandbox()
+  try {
+    await registryOf(box)
+    const paths = pathsOf(box)
+    const env = envFor(box)
+    const manager = await fakeManager(box)
+    const envPath = { PATH: `${manager.bin}:${process.env.PATH}` }
+
+    // No overlay and no host record: the early-return path, but the owned assignment is still released.
+    await writeLedger(paths, {
+      running: ['task-0009'],
+      waiting: [],
+      tasks: { 'task-0009': { project: 'tools/alpha', file: null, createdAt: '2026-12-05T00:00:00.000Z', state: 'processing' } },
+    })
+    const bare = stopCli(box, envPath)
+    check('a stop with no host says there is nothing to stop', bare.status === 0 && /has no overlay .*; nothing to stop/.test(bare.stdout), `${bare.status}: ${bare.stdout}`)
+    check('the nothing-to-stop path still releases the owned assignment', /OK: released assignment task-0009/.test(bare.stdout), bare.stdout)
+    const bareLedger = await ledgerOf(paths)
+    check('the released assignment is done in the ledger', bareLedger.tasks['task-0009'].state === 'done' && bareLedger.running.length === 0, JSON.stringify(bareLedger))
+
+    // A corrupt ledger: read as empty (with the existing warning) and left byte-for-byte alone, because
+    // nothing in it is provably ours. It must not throw and must not rewrite the damaged file.
+    await writeFile(paths.statePath, '{not json')
+    const corrupt = stopCli(box, envPath)
+    check('a corrupt ledger does not stop the command', corrupt.status === 0, `${corrupt.status}: ${corrupt.stdout}${corrupt.stderr}`)
+    check('a corrupt ledger is not rewritten destructively', (await readFile(paths.statePath, 'utf8')) === '{not json', corrupt.stdout)
+
+    // A missing ledger: nothing to release, and nothing may be created.
+    await rm(paths.statePath, { force: true })
+    const empty = stopCli(box, envPath)
+    check('a stop with no ledger exits 0', empty.status === 0, `${empty.status}: ${empty.stdout}`)
+    check('a stop with no ledger creates no state.json', !existsSync(paths.statePath), empty.stdout)
+    assert.equal(env.WHEELCHAIR_AGENT_HOME, box.data)
   } finally {
     await rm(box.base, { recursive: true, force: true })
   }
@@ -1132,6 +1524,86 @@ async function testStatusFreeWithoutHolder() {
   }
 }
 
+/**
+ * `subspv status --json` must print one JSON document and nothing else, even when the stale-pending check
+ * has news. Every note of that check goes to stderr in `--json` mode; the old code appended them to stdout
+ * and broke `JSON.parse` for any script (position 546 in the review's reproduction).
+ */
+async function testStatusJsonStaysParseable() {
+  const box = await sandbox()
+  try {
+    const paths = host.subspvPaths('tools/alpha', { env: envFor(box), dshHome: box.dsh })
+    await mkdir(dirname(paths.overlay), { recursive: true })
+    await writeFile(paths.overlay, '- id: webserver\n  config:\n    port: 3133\n')
+    // A task stuck well past the threshold, so the check has a real note to emit.
+    const task = {
+      id: 'task-0001',
+      project: 'tools/alpha',
+      thread: 'main',
+      goal: 'g',
+      acceptance: 'a',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      requestedBy: 'spv',
+    }
+    await dispatchSubspvTask({ root: paths.subspvRoot, spvProject: 'tools/alpha', task })
+    const result = statusCli(box, {}, ['--json'])
+    check('status --json exits 0 for a free port', result.status === 0, `${result.status}: ${result.stdout}${result.stderr}`)
+    let parsed = null
+    let parseError = null
+    try {
+      parsed = JSON.parse(String(result.stdout).trim())
+    } catch (error) {
+      parseError = error.message
+    }
+    check('status --json prints one parseable JSON document', parseError === null && parsed !== null, `${parseError}: ${result.stdout}`)
+    check('the JSON still carries the lifecycle word', parsed?.state !== undefined, String(result.stdout))
+    check('the stale note is on stderr, not mixed into the JSON', /pending task task-0001/.test(result.stderr), `stderr=${result.stderr}`)
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/**
+ * The second review's other half: `subspv status` must read the deployment's real queue too.
+ *
+ * With the queue at `<entry.stateDir>/subspv`, passing the ledger dir made the stale check find
+ * nothing, so `status` was silent while the liveness round (which resolves the entry) reported. Both
+ * halves must see the same task.
+ */
+async function testStatusReadsTheDeploymentQueue() {
+  const box = await sandbox()
+  try {
+    const { queueRoot } = await registryOfQueueElsewhere(box)
+    const paths = pathsOf(box)
+    const task = {
+      id: 'task-0001',
+      project: 'tools/alpha',
+      thread: 'main',
+      goal: 'g',
+      acceptance: 'a',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      requestedBy: 'spv',
+    }
+    await dispatchSubspvTask({ root: queueRoot, spvProject: 'tools/alpha', task, stateFile: paths.statePath })
+    const result = statusCli(box, {}, ['--json'])
+    check('status --json exits 0 with a task stuck in the real queue', result.status === 0, `${result.status}: ${result.stdout}${result.stderr}`)
+    let parsed = null
+    try {
+      parsed = JSON.parse(String(result.stdout).trim())
+    } catch (error) {
+      parsed = null
+    }
+    check('status --json still prints one parseable document', parsed !== null, result.stdout)
+    check(
+      'the stale note comes from the deployment queue, not silence',
+      /pending task task-0001/.test(result.stderr),
+      `stderr=${result.stderr}`,
+    )
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
 async function testTemplateHygiene() {
   for (const name of ['wca-subspv.package.json', 'wca-subspv.patch.yml']) {
     const text = await readFile(join(TEMPLATE_DIR, name), 'utf8')
@@ -1165,9 +1637,17 @@ async function main() {
   await testOverlayPort()
   await testStatusWithoutPort()
   await testStaleRecordLifecycle()
+  await testStopReleasesOwnSlots()
+  await testReleaseKeepsTheReportPath()
+  await testReleaseUsesTheDeploymentQueueRoot()
+  await testStopPromotesEveryFreedSlot()
+  await testStopPromotesTheWaitingTask()
+  await testStopWithoutHostOrLedger()
   await testStartLeavesAHeldStalePort()
   await testRunningThenStale()
   await testStatusFreeWithoutHolder()
+  await testStatusJsonStaysParseable()
+  await testStatusReadsTheDeploymentQueue()
   await testStartRecordsItsPort()
   await testStartPassesHostEnv()
   await testForegroundPassesHostEnv()

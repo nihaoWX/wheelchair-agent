@@ -549,6 +549,7 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
     counts.liveness = liveness.stale
     counts.retried = liveness.retries?.retried ?? 0
     counts.released = liveness.held?.released ?? 0
+    counts.stalePending = liveness.stalePending?.reported?.length ?? 0
   } catch (error) {
     log(`warning: liveness/retry round failed: ${messageOf(error)}; retried next poll`)
   }

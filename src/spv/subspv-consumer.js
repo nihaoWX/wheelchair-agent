@@ -20,7 +20,7 @@
  * 才允许再喂一次，并打上 `refedAt`，保证"重启后最多重喂一次"。
  */
 import { readdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 import { readQuestions, readSpvMessages } from '../shared/subspv/messages.js'
 import {
@@ -31,6 +31,8 @@ import {
 } from '../shared/subspv/prompt.js'
 import { readTask, subspvQueueOp } from '../shared/queue.js'
 import { readState, statePathOf } from '../shared/subspv/state.js'
+import { reportStalePending, stalePendingMsOf } from '../shared/subspv/pending-stale.js'
+import { resolveBoxRoot } from '../shared/box.js'
 import {
   TASK_STATES,
   claimSubspvTask,
@@ -166,7 +168,7 @@ export async function runTask({ task, root, watch, logger = console, now = new D
     warn(logger, `cannot close task ${claimed.id}: ${error.message}`)
   })
   if (failed !== null) await stampTask(root, claimed.id, { error: failed.message, failedAt: closedAt }, logger)
-  await promoteNext(root, { now: closedAt, logger })
+  await promoteNext(root, { now: closedAt, logger, claimed })
   if (failed !== null) {
     await notify({ body: renderTaskFailureNotice(claimed, failed), thread: claimed.thread, logger })
     return { id: claimed.id, status: 'failed', error: failed.message }
@@ -181,12 +183,21 @@ export async function runTask({ task, root, watch, logger = console, now = new D
 /**
  * 一单结束后提升下一个 `waiting-slot`。`spvProject` 从共享账本里读，因为 promotion 的并发上限
  * （≤2）是 SPV 项目级的；账本里没有项目 id 就退回队列目录名。
+ *
+ * 账本和队列不是同一个目录：队列是 `<deployment stateDir>/subspv`，账本是
+ * `<SPV stateDir>/subspv/state.json`，只有 `migrate` 出来的部署两者重合。任务文件在 dispatch 时
+ * 用 `spvStateFile` 记下了真正的账本；拿队列根当账本读会读不到、一个都不提，还会在队列目录里
+ * 静默写出第二个 `state.json`。所以 ledger 取 `claimed.spvStateFile`，队列单独作为 `queueRoot`。
  */
-async function promoteNext(root, { now, logger }) {
+async function promoteNext(root, { now, logger, claimed } = {}) {
   try {
-    const ledger = await readState(statePathOf(root), { logger })
+    const ledgerFile = typeof claimed?.spvStateFile === 'string' && claimed.spvStateFile !== '' ? claimed.spvStateFile : statePathOf(root)
+    const ledger = await readState(ledgerFile, { logger })
     const spvProject = String(ledger?.spvProject ?? '')
-    const promoted = await promoteWaitingTasks(spvProject === '' ? null : spvProject, now, { root })
+    const promoted = await promoteWaitingTasks(spvProject === '' ? null : spvProject, now, {
+      root: dirname(ledgerFile),
+      queueRoot: root,
+    })
     if (promoted.length > 0) info(logger, `promoted the next task ${promoted[0].id}`)
     return promoted
   } catch (error) {
@@ -222,7 +233,7 @@ async function stampTask(root, taskId, patch, logger) {
  *
  * 没有启动 timer，测试可以直接跑一轮；返回值列出这一轮喂了哪些任务、催了哪些问题。
  */
-export async function pollOnce({ root, project, watch, logger = console, now = Date.now(), refeedMs = DEFAULT_ASK_TIMEOUT_MS } = {}) {
+export async function pollOnce({ root, project, watch, logger = console, now = Date.now(), refeedMs = DEFAULT_ASK_TIMEOUT_MS, dataRoot, staleMs } = {}) {
   if (typeof root !== 'string' || root === '') throw new Error('pollOnce needs a queue root')
   const stamp = new Date(now).toISOString()
   const queueRoot = root.replace(/\/+$/, '')
@@ -241,7 +252,21 @@ export async function pollOnce({ root, project, watch, logger = console, now = D
   const nudged = await nudgeOverdueQuestions({ root: queueRoot, watch, logger, now: stamp })
   // 最后才递 `inbox/`：结束通知不该排在正在跑的任务前面抢走会话的注意力。
   const inbox = await deliverSpvInbox({ root: queueRoot, watch, logger, now: stamp })
-  return { tasks: results, nudged, inbox }
+  // A task that has been pending for 30 minutes and was not consumed above is stuck, not queued.
+  // `dataRoot` is absent for a hand-started host; the box check is then a no-op, never an error.
+  const stale = await reportStalePending({
+    root: queueRoot,
+    project,
+    dataRoot,
+    now,
+    staleMs,
+    triggeredBy: 'consumer-poll',
+    logger,
+  }).catch(error => {
+    warn(logger, `cannot report the stale pending tasks: ${error.message}`)
+    return null
+  })
+  return { tasks: results, nudged, inbox, stale }
 }
 
 /**
@@ -349,12 +374,31 @@ export function apply(ctx, config = {}) {
     throw new Error('subspv-consumer needs the subspv-watch plugin (`ctx.subspvWatch`)')
   }
   const interval = pollMsOf(process.env)
+  // The staleness threshold is read once (`WHEELCHAIR_SUBSPV_PENDING_STALE_MS`); a malformed value is the
+  // default, never an error. Resolve the box data root LAZILY, because `box.js` owns that derivation and
+  // may (correctly) refuse a path resolved from a ticket clone: a refusal must cost the check, not pollOnce.
+  let dataRoot = null
+  const boxRoot = () => {
+    if (dataRoot === null) {
+      dataRoot = String(config.dataRoot ?? '').trim()
+      if (dataRoot === '') {
+        try {
+          dataRoot = resolveBoxRoot({ env: process.env }).root
+        } catch (error) {
+          warn(logger, `stale pending check disabled: cannot resolve the wca-box root (${error.message})`)
+          dataRoot = ''
+        }
+      }
+    }
+    return dataRoot
+  }
+  const staleMs = stalePendingMsOf(process.env)
   let busy = false
   const tick = async () => {
     if (busy) return
     busy = true
     try {
-      await pollOnce({ root, project, watch, logger })
+      await pollOnce({ root, project, watch, logger, dataRoot: boxRoot(), staleMs })
     } catch (error) {
       warn(logger, `poll failed: ${error.message}`)
     } finally {
