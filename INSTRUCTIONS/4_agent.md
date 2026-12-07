@@ -61,7 +61,7 @@
 - subspv会话只有一个：因为有billion，不过建议还是定期更换，但是更换不等于普通地换一个会话，我后面再想怎么做，现在（2026-12-04）暂时不考虑.
 - subspv可读写和完全权限：跟spv基本一致，也就只有我们自定义的wheelchair-agent工具略有不同。
 
-工具：
+新增的wheelchair_agent工具：
 - `dispatch_worker`：subspv派遣worker，机制和spv的`dispatch_worker`一样.
 - `runtime_status`: 获取worker状态等，有点类似`queue_wca_status`但返回的信息不太一样。
 - `message_spv`: subspv发消息给spv。
@@ -69,6 +69,12 @@
 - `wca_box_add`: spv和subspv都可以用，作用同spv。
 - `wca_box_resolve`: spv和subspv都可以用，作用同spv
 （`subspv_notify`是历史遗留，现在已经被`wca_box`系列工具代替了）
+
+去掉的工具（dsh原生给的工具需要去掉一些）：
+- `tool-goal`插件提供的工具都去掉：包含`creat_goal`和`get_goal`和`update_goal`。因为subspv用不到goal模式，所以直接去掉。
+- `tool-schedule`插件提供的工具都去掉：包含4个工具。因为subspv不需要类似定时唤醒的机制，spv有定时唤醒所以说subspv就不用了。
+- `tool-ask-user`插件提供的工具都去掉：只有一个工具`ask_user_question`。subspv只能问spv，然而它已经有`message_spv`了。
+- `PlanModeController`插件提供的工具去掉：只有一个`exit_plan_mode`。subspv用不到plan模式。
 
 触发方式：
 - subspv只能由spv通过`dispatch_subspv`唤醒，工作完后无法自行唤醒。

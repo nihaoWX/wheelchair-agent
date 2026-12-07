@@ -4,11 +4,15 @@
 
 # 待办
 
+## worker中断问题没有解决
+
+截至到commit id`e4ea210d`, `Command Code returned no answer text or tool call and reported a token-limit...`这个中断仍然会发生。其实这个中断常发生在command code上游压力大才断的，重试多几次就行了。
+
+# 已办
+
 ## doctor引用`INSTRUCTIONS/4_agent.md`，如果源`4_agent.md`稍微修改，doctor会失败
 
 我建议不要再硬引用和匹配字符串了，仅换成这个检查条目源自哪个文件，然后附上用户的原句。也就是说这个附带的原句只是普通的返回，运行时不再去 INSTRUCTIONS 里找那句话，也不再因为找不到就报错。
-
-# 已办
 
 ## worker工作结束后自动合并应删
 
