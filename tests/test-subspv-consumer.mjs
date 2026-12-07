@@ -223,6 +223,13 @@ async function testConsumesOwnTaskOnce() {
     const record = JSON.parse(await readFile(join(box.root, 'done', 'task-0001.json'), 'utf8'))
     assert.equal(record.synthetic, true, 'the task file carries the same evidence')
     assert.equal(typeof record.endedAt, 'string')
+
+    // The injector consumes messages out of outbox/. The ledger still has to expose the synthetic
+    // close after that, otherwise `lastSyntheticReportAt` quietly drops to null.
+    await rm(reports[0].file)
+    const afterConsume = await subspvStatus(box.root)
+    assert.equal(afterConsume.lastSyntheticReportAt, reports[0].at, 'the synthetic close survives outbox consumption')
+    assert.equal(afterConsume.lastReportAt, null, 'and still is not counted as a real report')
   })
 }
 

@@ -260,11 +260,17 @@ export async function subspvStatus(root, { thread } = {}) {
   const syntheticReports = reports.filter(message => message.synthetic === true)
   // A report is consumed from outbox/ by the injector. The local ledger holds the timestamp only in
   // deployment-local mode; in SPV-wide mode `lastReportAt` covers reports still in outbox/ or read/.
-  // Only a real answer counts as a report; a host-written synthetic close is tracked separately, so
-  // `lastReportAt` and `hasRealReport` agree.
+  // Only a real answer counts as a report; a host-written synthetic close is tracked separately (and
+  // survives injector consumption via the ledger's `endedAt`), so `lastReportAt` and `hasRealReport`
+  // agree.
   const ledgerReports = Object.values(state.tasks).map(task => task.reportAt).filter(value => typeof value === 'string')
+  const ledgerSyntheticReports = Object.values(state.tasks)
+    .filter(task => task.synthetic === true)
+    .map(task => task.endedAt)
+    .filter(value => typeof value === 'string')
   const lastReportAt = [...realReports.map(message => message.at), ...ledgerReports].sort().at(-1) ?? null
-  const lastSyntheticReportAt = syntheticReports.map(message => message.at).sort().at(-1) ?? null
+  const lastSyntheticReportAt =
+    [...syntheticReports.map(message => message.at), ...ledgerSyntheticReports].sort().at(-1) ?? null
   const questions = (await readQuestions(root)).filter(question => question.resolvedAt === undefined || question.resolvedAt === null)
   const inbox = (await readSpvMessages(root)).filter(message => wanted === null || message.thread === wanted)
   return {
