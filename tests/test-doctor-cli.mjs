@@ -13,6 +13,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { findInstalledPreset } from '../src/shared/doctor/checks/agents.js'
+
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const READ = (relative) => readFileSync(join(ROOT, relative), 'utf8')
 
@@ -33,6 +35,9 @@ const KNOWN_FAILURES = [
   'profiles.wca-spv-web',
   ...(SPV_RENAMED ? [] : ['spv.tool-set']),
   ...(SUBSPV_RENAMED ? [] : ['subspv.tool-set']),
+  // `subspv.preset-verbatim` compares the replica with the installed dsh; a box with no global install
+  // (CI) reports that as a finding rather than pretending the copy is verified.
+  ...(findInstalledPreset().source === '' ? ['subspv.preset-verbatim'] : []),
 ].sort()
 const HOME = mkdtempSync(join(tmpdir(), 'wheelchair-agent-doctor-cli-'))
 for (const name of ['wca', 'wca-spv-tui', 'wca-subspv']) mkdirSync(join(HOME, 'profiles', name), { recursive: true })
@@ -91,7 +96,7 @@ try {
   assert.match(human.stdout, /^FAIL profiles\.wca-spv-web /m, 'one line per check: status, id, finding, source')
   assert.match(human.stdout, /← INSTRUCTIONS\/hook\.md "/, 'the source file is part of the line')
   assert.match(human.stdout, /← INSTRUCTIONS\/4_agent\.md "`dispatch_worker`: spv直接派遣worker/, 'the operator sentence is part of the line')
-  assert.match(human.stdout, /\b45 checks:/, 'the default report covers every check')
+  assert.match(human.stdout, /\b46 checks:/, 'the default report covers every check')
 
   const fromBasis = doctor(['--basis-root', ROOT], OUTSIDE)
   assert.equal(fromBasis.status, human.status, '--basis-root reproduces the checkout run')
