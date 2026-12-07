@@ -67,6 +67,9 @@ claim（queue-op 把文件 rename 进 done/）→ ask(renderTaskPrompt(task)) �
   已盖 `deliveredAt` 的，`prompt(body)` 成功后用 `queue-op update-task` 写 `deliveredAt`；失败只警告、下轮重试。
   `message_subspv` 的"下次醒来投递"由此兑现，结束通知也从这里进（见 `ARCHITECTURE/wca-box.md`）。
 - 这套工具靠 `subspv-tools.js` 挂进 `wca-subspv` 的工具表——否则模型会在文件系统里找它们。
+- 反方向也钉住了：`wca-subspv` 覆盖 `standard` preset，把 `tool-goal`/`tool-schedule`/`tool-ask-user`/
+  `plan-mode` 设成 `disabled`（`INSTRUCTIONS/4_agent.md`「去掉的工具」），`doctor` 的
+  `subspv.native-tools-off` 检查它；做法与取舍见 `ARCHITECTURE/profiles.md` §7。
 - `runtime_status` 默认一行一个组件（host/queue/questions/inbox，ready/paused/down + 原因），`json` 才给整份结构；不打印完整健康树。
 
 ## 5. 并发与记忆

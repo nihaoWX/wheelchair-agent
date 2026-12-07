@@ -1,7 +1,8 @@
 # 四份自建 dsh profile：`wca` / `wca-spv-tui` / `wca-spv-web` / `wca-subspv`
 
 > 索引见 `ARCHITECTURE.md`。决策记录（为什么不是别的形状）见 `ARCHITECTURE/decisions.md` 的
-> 「两个 profile 对应两种交互形状」（`#74`）与「`wca-spv-web` 用自建 profile 而不是原生 preset」（`#76`）。
+> 「两个 profile 对应两种交互形状」（`#74`）、「`wca-spv-web` 用自建 profile 而不是原生 preset」（`#76`）
+> 与「subspv 去掉四组 dsh 原生工具」。
 
 ## 0. 为什么只能按"整进程"切
 
@@ -114,3 +115,18 @@ worker 结果能进 web 形态的 spv 会话，靠的是 `src/spv/tools.js` 挂�
   `package.json` 里用户自己加的字段（`preserveUserFields()`），`dependencies` 也保留。校验与合并的纯函数在
   `src/spv/profiles/bundles.js`（`diffProfileBundles()`，第一个同名才算模板行、其余算 extras）。
   理由：检查项给出的 `fix` 不能删用户数据——按模板全量重写会让插件"静默不加载"。
+
+## 7. subspv 覆盖 `standard` preset，去掉四组原生工具
+
+subspv 会话建的时候不带 preset id（`subspv-watch.js` 只传 `{cwd}`），吃 profile 名册的默认 `standard`
+（`dsh-web-app` 的 patch 插入 `agent-preset-registry`，`config.default: standard`）。`INSTRUCTIONS/4_agent.md`
+「去掉的工具」要求 subspv 没有 `tool-goal` / `tool-schedule` / `tool-ask-user` / `PlanModeController`
+（`exit_plan_mode`），而 preset 是 `@deepseek-ai/dsh-agent-preset` 的 `config.plugins` 整表、只能整表替换，
+所以 `preset/profiles/wca-subspv.patch.yml` 末尾有一行 `- id: preset-standard`，逐行复刻
+`dsh-web-app@0.2.1-rc.3` 的 `standard`，给四组（`planning` 连组内 `plan-mode` 子行）加 `disabled: true`；
+`command-goal` 保留——它是斜杠命令，不是模型工具。
+
+**dsh 升级要重抄这张表**（和 §5 手抄插件行同一种已接受的漂移）。闸门：`doctor` 的
+`subspv.native-tools-off` 按文本解析钉住四组 `disabled: true` 与 `preset-standard` 覆盖行本身，
+`tests/test-doctor.mjs` 用两个变异（重新启用 `tool-goal`、删掉整行覆盖）证明会红。为什么没有"只减几行"的
+做法，见 `ARCHITECTURE/decisions/profiles.md` 的同名决策。
