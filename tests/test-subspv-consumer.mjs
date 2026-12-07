@@ -21,7 +21,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile, chmod } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { QUESTION_TIMEOUT_MS, subspvMessageSpv } from '../src/shared/subspv/messages.js'
+import { QUESTION_TIMEOUT_MS, subspvMessageSpv, subspvStatus } from '../src/shared/subspv/messages.js'
 import { renderQuestionPrompt, renderSyntheticReportNotice, renderTaskPrompt } from '../src/shared/subspv/prompt.js'
 import { parseTask } from '../src/shared/subspv/schema.js'
 import { readState, statePathOf } from '../src/shared/subspv/state.js'
@@ -187,7 +187,8 @@ async function testQueueRoot() {
 
 async function testConsumesOwnTaskOnce() {
   const box = await sandbox()
-  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now: '2026-01-01T00:30:00.000Z' })
+  const task = makeTask(1, 'tools/alpha', { thread: 'report-back' })
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task, now: '2026-01-01T00:30:00.000Z' })
   const watch = fakeWatch()
   await withInbox(box, async () => {
     const first = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger: quiet, now: Date.UTC(2026, 0, 1, 1) })
@@ -204,10 +205,15 @@ async function testConsumesOwnTaskOnce() {
     const reports = (await readOutboxMessages(box.root)).filter(message => message.kind === 'report')
     assert.equal(reports.length, 1, 'exactly one synthetic report is written')
     assert.equal(reports[0].taskId, 'task-0001', 'the report names the task')
-    assert.equal(reports[0].thread, 'main', 'the report keeps the task thread')
+    assert.equal(reports[0].thread, 'report-back', 'the report keeps the task thread, not a hard-coded main')
     assert.equal(reports[0].synthetic, true, 'the report says it is synthetic')
     assert.match(reports[0].body, /^spv: 这一轮结束了，没有收到 report。/, 'it says the turn ended without a report')
     assert.match(reports[0].body, /最后一句话：我把活干完了，最后一句。/, 'it carries the last thing subspv said')
+
+    // status: synthetic is not a real report; it gets its own timestamp.
+    const status = await subspvStatus(box.root)
+    assert.equal(status.lastReportAt, null, 'a synthetic close is not counted as a report')
+    assert.equal(status.lastSyntheticReportAt, reports[0].at, 'the synthetic close has its own timestamp')
 
     // The ledger must not claim a report happened; it records the synthetic close instead.
     const ledger = await readState(statePathOf(box.root), { logger: quiet })
@@ -217,6 +223,29 @@ async function testConsumesOwnTaskOnce() {
     const record = JSON.parse(await readFile(join(box.root, 'done', 'task-0001.json'), 'utf8'))
     assert.equal(record.synthetic, true, 'the task file carries the same evidence')
     assert.equal(typeof record.endedAt, 'string')
+  })
+}
+
+/**
+ * The fallback write itself can fail (unwritable/missing outbox). That must not be silent: the task is
+ * still closed as missing-report, and a failure notice reaches the user inbox.
+ */
+async function testSyntheticWriteFailureIsVisible() {
+  const box = await sandbox()
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now: '2026-01-01T00:30:00.000Z' })
+  // Make `outbox/` impossible to write into: a regular file occupies the directory path.
+  await rm(join(box.root, 'outbox'), { recursive: true, force: true })
+  await writeFile(join(box.root, 'outbox'), 'not a directory')
+  const watch = fakeWatch()
+  await withInbox(box, async () => {
+    const result = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger: quiet, now: Date.UTC(2026, 0, 1, 1) })
+    assert.deepEqual(result.tasks.map(entry => entry.status), ['missing-report'], 'the task is still closed')
+    const bodies = await inboxBodies(process.env.SPV_INBOX_DIR)
+    assert.equal(bodies.length, 1, 'the failed fallback leaves one visible notice')
+    assert.match(bodies[0], /无法写入兜底 report/, 'the notice names the failed fallback write')
+    const ledger = await readState(statePathOf(box.root), { logger: quiet })
+    assert.equal(ledger.tasks['task-0001'].reportAt, undefined, 'a failed fallback never fakes reportAt')
+    assert.equal(ledger.tasks['task-0001'].synthetic, undefined, 'and never claims a synthetic report exists')
   })
 }
 
@@ -976,6 +1005,7 @@ try {
   await testPromptText()
   await testQueueRoot()
   await testConsumesOwnTaskOnce()
+  await testSyntheticWriteFailureIsVisible()
   await testIgnoresOtherProjects()
   await testWaitingTaskIsNotFedUntilPromoted()
   await testPromotionFeedsNextOnRoundEnd()

@@ -335,7 +335,7 @@ async function testCorruptStateReadsEmpty() {
 async function testStatusBusy() {
   const box = await sandbox()
   const idle = await subspvStatus(box.root)
-  assert.deepEqual(idle, { queued: 0, busy: false, lastReportAt: null, openQuestions: [], inbox: [] }, '④ idle: busy=false')
+  assert.deepEqual(idle, { queued: 0, busy: false, lastReportAt: null, lastSyntheticReportAt: null, openQuestions: [], inbox: [] }, '④ idle: busy=false')
   assert.equal('running' in idle, false, 'subspv_status never exposes running')
 
   await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now: '2026-01-01T10:00:00.000Z' })
