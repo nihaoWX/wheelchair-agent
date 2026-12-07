@@ -1,9 +1,10 @@
 # Current State
 
-main 在 `7cc067a`：`#134`–`#140` 七单已落 —— `check` 不再误判服务、SPV 身份从"部署"改成"spv 项目"、
-doctor 检查出处改为纯标注、注册表写入有锁、subspv 收尾兜底改投 SPV 的 outbox、subspv 不再拿四组 dsh 原生工具。
+main 在 `3209769`：`#134`–`#141` 八单已落 —— `check` 不再误判服务、SPV 身份从"部署"改成"spv 项目"、
+doctor 检查出处改为纯标注、注册表写入有锁、subspv 收尾兜底改投 SPV 的 outbox、subspv 不再拿四组 dsh 原生工具、
+复刻表与已装 upstream 工具表逐个 id 比对（改坏即红）。
 **已装副本与 checkout 已漂移**（差预设 17 个文件、webui 7 个文件），等操作者退出会话后冷装一次。
-`#139` 遗留的"复刻表保真闸门"工单在跑（表被改坏时 doctor 必须红）。subspv 宿主未跑（`port 3147 free`、
+subspv 宿主未跑（`port 3147 free`、
 `session: (none yet)`），队列已清空，等冷装后派第一单试点。
 
 # Completed
@@ -80,7 +81,7 @@ doctor 检查出处改为纯标注、注册表写入有锁、subspv 收尾兜底
 
 1. **冷安装**（`#134`–`#140` 一次装上）：`cd tools/wheelchair-agent && wheelchair-agent service stop` → 退出 SPV
    会话（Ctrl-D，它持着 preset）→ `bash install.sh --project tools/wheelchair-agent` → `service start` →
-   `wheelchair-agent spv`。装后核：`install.sh --check` 全绿、`wheelchair-agent doctor` 的 `45 checks: 0 failed`、
+   `wheelchair-agent spv`。装后核：`install.sh --check` 全绿、`wheelchair-agent doctor` 的 `46 checks: 0 failed`、
    `queue_wca_status` 不打 ownership problem、`deployment list` 仍六份、subspv 会话里 `create_goal`/`ask_user_question`/
    `exit_plan_mode` 不存在。
 2. **subspv 试点**：`wheelchair-agent subspv status` 应显示 `stopped`；派一单小任务给 `subspv: tools/wheelchair-agent`，
