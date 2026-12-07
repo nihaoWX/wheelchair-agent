@@ -53,14 +53,16 @@ superagent 的 orchestrator 只做一次判断（trigger → assess → ticket �
 
 ```
 claim（queue-op 把文件 rename 进 done/）→ ask(renderTaskPrompt(task)) → 关闭任务 → promoteWaitingTasks()
-                                          └→ 没拿到 report 就写一条 wca_box_add
+                                          └→ 没拿到 report 就往 outbox 写一条 synthetic report
 ```
 
 - **喂一次就够**：claim 是 rename，正常路径不再回 `pending/`。唯一会重复的是"claim 后宿主崩了"——
   那时文件停在 `done/` 里的 `processing`，只有超过该任务自己的 `timeoutMs` 且没打过 `refedAt` 才重喂一次。
 - **失败不静默也不停链**：`ask` 抛错 → 仍然关闭任务（`state: done`）→ 把 `error`/`failedAt` 合并进
   `done/<id>.json`（不覆盖原记录）→ 写"执行失败"通知 → 照样提升下一个。
-- **不假报成功**：一轮结束若 `outbox/` 里没有同 `taskId` 的 `report`，写"没回话"通知。
+- **不假报成功**：一轮结束若 `outbox/` 里没有同 `taskId` 的 `report`，往 outbox 写一条
+  `synthetic:true` 的 `report`（正文说"没回话"，且不写 `reportAt`）；之后真 report 到了仍会被接受，
+  注入器也优先真 report。兜底消息写失败时至少留一条用户收件箱失败通知，不再静默结束。
 - **`question` 到期**：`deadlineAt` 过了、没解决、没催过，用 `prompt()` 催一次并打 `nudgedAt`。
 - 派活前由 `subspv-ensure.js` 保证宿主在跑（形状照 `#59`/`#60`）：起不来就**不写任务文件**。
 - **`inbox/` 有消费者了**（`#116`）：每轮最后 `deliverSpvInbox()` 读 `<stateDir>/subspv/inbox/`，跳过空 `body` 与

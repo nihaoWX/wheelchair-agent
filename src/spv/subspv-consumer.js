@@ -9,7 +9,8 @@
  *     → claim（queue-op 把文件 rename 进 `done/`，同一个任务只喂一次）
  *     → `ask(renderTaskPrompt(task))` 把任务喂进会话
  *     → 一轮结束：结束任务（释放槽位）→ `promoteWaitingTasks()` 提升下一个
- *     → 没等到 `report` 就写一条 `wca_box_add`，让 spv 知道"这单没回话"
+ *     → 没等到 `report` 就往 `<stateDir>/subspv/outbox` 写一条 `synthetic:true` 的 `report`，
+ *       让 SPV 从它本来就监听的通道知道"这单没回话"
  *
  * 另外每一轮扫 `questions/*.json`，`deadlineAt` 过了就用 `prompt()` 催一次（同一问题只催一次）。
  *
@@ -22,10 +23,10 @@
 import { readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
-import { readQuestions, readSpvMessages } from '../shared/subspv/messages.js'
+import { hasRealReport, readQuestions, readSpvMessages, writeSyntheticReport } from '../shared/subspv/messages.js'
 import {
-  renderMissingReportNotice,
   renderQuestionPrompt,
+  renderSyntheticReportNotice,
   renderTaskFailureNotice,
   renderTaskPrompt,
 } from '../shared/subspv/prompt.js'
@@ -38,7 +39,6 @@ import {
   claimSubspvTask,
   markSubspvTaskDone,
   promoteWaitingTasks,
-  readOutboxMessages,
   readPendingTasks,
 } from '../shared/subspv/tasks.js'
 import { resolveInboxRoot } from './inbox/items.js'
@@ -116,7 +116,7 @@ function crashedClaim(task, now, refeedMs) {
   return now - claimedAt >= budget
 }
 
-/** 一条 subspv 通知：写 `wca_box_add` 的收件箱；失败只记日志。 */
+/** 一条失败通知：失败不是“没回话”，仍写用户收件箱（这一单的兜底见 `writeSyntheticReport`）。 */
 async function notify({ body, thread, logger }) {
   try {
     await createSubspvMessage(resolveInboxRoot(), { body, thread: thread ?? 'main' })
@@ -125,14 +125,18 @@ async function notify({ body, thread, logger }) {
   }
 }
 
-/** 这单有没有回过 `report`：`message_spv` 把 report 写进 `outbox/`。 */
+/** 这单有没有真的回过 `report`：synthetic 占位不算，outbox/read 里已消费的算。 */
 async function reportArrived(root, taskId) {
-  const messages = await readOutboxMessages(root).catch(() => [])
-  return messages.some(message => String(message?.taskId ?? '') === taskId && String(message?.kind ?? '') === 'report')
+  try {
+    return await hasRealReport(root, taskId)
+  } catch {
+    // 读不动 outbox 时无法证明有真 report；`writeSyntheticReport` 写之前会再查一次，仍然读不动就不写占位。
+    return false
+  }
 }
 
 /**
- * 喂一单：claim → ask → 结束 → 提升 → 没回话就通知。
+ * 喂一单：claim → ask → 结束 → 提升 → 没回话就把一条 synthetic report 写进 outbox。
  *
  * 返回这一轮发生了什么，测试直接断言；宿主不关心返回值。
  */
@@ -155,8 +159,9 @@ export async function runTask({ task, root, watch, logger = console, now = new D
     }
   }
   let failed = null
+  let outcome = null
   try {
-    await watch.ask(renderTaskPrompt(claimed, { reopen: refeed }), {
+    outcome = await watch.ask(renderTaskPrompt(claimed, { reopen: refeed }), {
       timeoutMs: Number.isFinite(claimed.timeoutMs) && claimed.timeoutMs > 0 ? claimed.timeoutMs : DEFAULT_ASK_TIMEOUT_MS,
     })
   } catch (error) {
@@ -164,7 +169,42 @@ export async function runTask({ task, root, watch, logger = console, now = new D
     warn(logger, `task ${claimed.id} failed: ${error.message}`)
   }
   const closedAt = stamp()
-  await markSubspvTaskDone(root, claimed.id, { now: closedAt }).catch(error => {
+  const reported = failed === null && (await reportArrived(root, claimed.id))
+  let reportFound = reported
+  let synthetic = false
+  const syntheticBody = renderSyntheticReportNotice({
+    lastText: outcome?.lastText,
+    timedOut: outcome?.timedOut === true,
+  })
+  if (failed === null && !reported) {
+    try {
+      const written = await writeSyntheticReport(root, {
+        taskId: claimed.id,
+        // 任务自己的 thread，而不是写死的 main：SPV 的回信要落回它发起的那条线程。
+        thread: claimed.thread,
+        body: syntheticBody,
+        now: closedAt,
+      })
+      // `null` 表示检查之后、写入之前真的 report 落了盘；那就不再造一条占位。
+      if (written === null) reportFound = true
+      else synthetic = true
+    } catch (error) {
+      warn(logger, `cannot write the synthetic report for ${claimed.id}: ${error.message}`)
+      // 兜底通道本身写不进去时不能再静默：至少把这条失败留在用户收件箱（真正的失败通知），
+      // 否则账本没有 reportAt，SPV 完全不知道这一单结束了。收件箱也写不进去时只记日志，
+      // 不能让通知失败挡住下面的关单。
+      try {
+        await notify({
+          body: `subspv 无法写入兜底 report：${error.message}\n\n${syntheticBody}`,
+          thread: claimed.thread,
+          logger,
+        })
+      } catch (notifyError) {
+        warn(logger, `cannot write the fallback failure notice for ${claimed.id}: ${notifyError.message}`)
+      }
+    }
+  }
+  await markSubspvTaskDone(root, claimed.id, { now: closedAt, report: reportFound, synthetic }).catch(error => {
     warn(logger, `cannot close task ${claimed.id}: ${error.message}`)
   })
   if (failed !== null) await stampTask(root, claimed.id, { error: failed.message, failedAt: closedAt }, logger)
@@ -173,10 +213,9 @@ export async function runTask({ task, root, watch, logger = console, now = new D
     await notify({ body: renderTaskFailureNotice(claimed, failed), thread: claimed.thread, logger })
     return { id: claimed.id, status: 'failed', error: failed.message }
   }
-  if (!(await reportArrived(root, claimed.id))) {
-    await notify({ body: renderMissingReportNotice(claimed), thread: claimed.thread, logger })
-    return { id: claimed.id, status: 'missing-report' }
-  }
+  // A synthetic report closes the round but is not an answer: keep the status honest so a caller can
+  // tell "subspv reported" from "the host filled the gap".
+  if (!reportFound) return { id: claimed.id, status: 'missing-report' }
   return { id: claimed.id, status: 'done' }
 }
 

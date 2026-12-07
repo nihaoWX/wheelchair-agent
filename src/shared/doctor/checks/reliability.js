@@ -162,7 +162,7 @@ export const CHECKS = [
       if (!messages.includes('has already reported; a dispatch has exactly one report')) {
         return fail('the duplicate-report refusal is gone from src/shared/subspv/messages.js')
       }
-      if (!/async function hasReport\(/.test(messages)) return fail('the consumed-report scan (hasReport) is gone')
+      if (!/async function hasRealReport\(/.test(messages)) return fail('the consumed-report scan (hasRealReport) is gone')
       if (!messages.includes('markSubspvTaskDone')) return fail('a report no longer closes its dispatch task')
       return pass('one report per dispatch; a second report is refused even after the first was consumed')
     },

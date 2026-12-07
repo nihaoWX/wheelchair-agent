@@ -236,6 +236,104 @@ async function testTwoResultsInOneTick() {
   }
 }
 
+/** 同一 taskId 在一轮里出现两条 report（synthetic 占位 + 真 report）只注入真 report。 */
+async function testOneReportPerTaskInATick() {
+  const q = fakeQueue()
+  q.state.agent = { id: 'fake-agent' }
+  let stop
+  try {
+    stop = q.start()
+    await waitForTicks(q.state, 1)
+
+    let release
+    q.state.gate = new Promise(resolve => { release = resolve })
+    const synthetic = outboxMessage('100.json', 'report', 'spv: 这一轮结束了，没有收到 report。', { taskId: 'task-1', synthetic: true })
+    const real = outboxMessage('101.json', 'report', '补发：真答复', { taskId: 'task-1' })
+    const other = outboxMessage('102.json', 'report', '另一单的答复', { taskId: 'task-2' })
+    q.state.messages = [synthetic, real, other]
+    await waitForReads(q.state, 1)
+    release()
+
+    await poll(() => q.state.injected.length === 2, 'one report per task in one tick')
+    assert.deepEqual(
+      q.state.consumed.sort(),
+      [synthetic.file, real.file, other.file].sort(),
+      'both copies are consumed, so neither is injected again next tick',
+    )
+    assert.deepEqual(
+      q.state.injected.map(entry => entry.message.taskId).sort(),
+      ['task-1', 'task-2'],
+      'only one report per taskId is injected',
+    )
+    assert.equal(
+      q.state.injected.find(entry => entry.message.taskId === 'task-1').message.file,
+      real.file,
+      'the real answer wins over the synthetic placeholder',
+    )
+  } finally {
+    stop?.()
+  }
+}
+
+/**
+ * 基线里的旧真 report 不能把后来到达的 synthetic 永久压掉：旧 report 永远不会注入，不参与这一批的
+ * “已经有真答复”判断。
+ */
+async function testSyntheticAfterBaselineRealReport() {
+  const q = fakeQueue()
+  q.state.agent = { id: 'fake-agent' }
+  let stop
+  try {
+    const oldReal = outboxMessage('090.json', 'report', '基线里的旧真报告', { taskId: 'task-1' })
+    q.state.messages = [oldReal]
+    stop = q.start()
+    await waitForTicks(q.state, 1)
+
+    const synthetic = outboxMessage('100.json', 'report', 'spv: 这一轮结束了，没有收到 report。', {
+      taskId: 'task-1',
+      synthetic: true,
+    })
+    q.state.messages = [oldReal, synthetic]
+    await poll(() => q.state.injected.length === 1, 'the post-baseline synthetic to be injected')
+    assert.equal(q.state.injected[0].message.file, synthetic.file, 'the synthetic is not swallowed by the baseline real report')
+    assert.deepEqual(q.state.consumed, [synthetic.file], 'only the new synthetic is consumed; the baseline report stays untouched')
+  } finally {
+    stop?.()
+  }
+}
+
+/**
+ * synthetic 先到、真 report 下一 tick 才到：synthetic 先压一轮，真 report 到了就只注入真 report。
+ * 不压这一轮会两条都注入。
+ */
+async function testCrossTickSyntheticThenReal() {
+  const q = fakeQueue()
+  q.state.agent = { id: 'fake-agent' }
+  let stop
+  try {
+    // 拉长 tick，给“synthetic 先到、真 report 后到”留出一个可观察的窗口。
+    stop = q.start({ intervalMs: 120 })
+    await waitForTicks(q.state, 1)
+
+    const synthetic = outboxMessage('100.json', 'report', 'spv: 这一轮结束了，没有收到 report。', {
+      taskId: 'task-1',
+      synthetic: true,
+    })
+    q.state.messages = [synthetic]
+    await waitForReads(q.state, 1) // 这一轮读到了 synthetic，只压一轮
+    assert.deepEqual(q.state.injected, [], 'a lone synthetic waits one tick for a possible real report')
+    assert.deepEqual(q.state.consumed, [], 'the deferred synthetic is not consumed yet')
+
+    const real = outboxMessage('101.json', 'report', '补发：真答复', { taskId: 'task-1' })
+    q.state.messages = [synthetic, real]
+    await poll(() => q.state.injected.length === 1, 'the real report to win across the tick boundary')
+    assert.equal(q.state.injected[0].message.file, real.file, 'only the real report is injected')
+    assert.deepEqual(q.state.consumed.sort(), [synthetic.file, real.file].sort(), 'both copies are consumed, so neither is injected again')
+  } finally {
+    stop?.()
+  }
+}
+
 /** 必须先消费、再注入。 */
 async function testConsumeBeforeInject() {
   const q = fakeQueue()
@@ -457,6 +555,10 @@ function testFormatResult() {
   assert.ok(!noticeNoTicket.includes('ticket'), 'formatResult omits the ticket parenthetical when absent')
   assert.match(noticeNoTicket, /^\[spv\] notice on thread "t9":$/m)
 
+  const synthetic = formatResult({ kind: 'report', thread: 't9', text: '没回话', taskId: 'task-1', synthetic: true })
+  assert.ok(synthetic.includes('[synthetic: true]'), 'a synthetic report is marked as synthetic in the injected text')
+  assert.ok(!noticeNoTicket.includes('[synthetic: true]'), 'a real result carries no synthetic marker')
+
   const long = 'x'.repeat(MAX_BODY_CHARS + 50)
   const truncated = formatResult({ kind: 'reply', thread: 't9', text: long }, { read: '/tmp/spv/outbox/read/big.json' })
   assert.ok(
@@ -504,6 +606,9 @@ try {
   await testBaselineAndNoAgent()
   await testNoticeAndAcknowledgement()
   await testTwoResultsInOneTick()
+  await testOneReportPerTaskInATick()
+  await testSyntheticAfterBaselineRealReport()
+  await testCrossTickSyntheticThenReal()
   await testConsumeBeforeInject()
   await testConsumeFailureRecovers()
   await testStopWithInFlightTick()

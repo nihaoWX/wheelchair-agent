@@ -71,18 +71,23 @@ export function renderQuestionPrompt(question, { now = new Date().toISOString() 
   ].join('\n')
 }
 
-/** 任务结束时如果没等到 report，给 SPV 留痕的措辞（宿主用它调 `wca_box_add`）。 */
-export function renderMissingReportNotice(task) {
-  if (task === null || typeof task !== 'object') throw new Error('renderMissingReportNotice needs a task')
-  const id = String(task.id ?? '').trim()
-  if (id === '') throw new Error('renderMissingReportNotice needs a task id')
-  const project = String(task.project ?? '').trim() || '未知项目'
-  return [
-    `任务 \`${id}\`（项目 \`${project}\`）这一轮结束了，但没有收到 \`report\`。`,
-    '',
-    '可能原因：subspv 这轮没干完、会话报错、或者它忘了发。',
-    `可以运行 \`wheelchair-agent subspv status --project ${project}\` 看状态，或看日志确认。`,
-  ].join('\n')
+/**
+ * A synthetic report is written into the outbox when a turn ends without `message_spv`. Keep only the
+ * tail of the last assistant text: the newest words are what SPV needs, and `subspvMessageSpv` caps a
+ * body at 20k characters anyway.
+ */
+export const SYNTHETIC_TAIL_CHARS = 2000
+
+/** 「这一轮没回话」写进 outbox 的正文；`timedOut` 让 SPV 一眼看出不是正常收尾。 */
+export function renderSyntheticReportNotice({ lastText = '', timedOut = false } = {}) {
+  const head = timedOut
+    ? 'spv: 这一轮超时了，没有收到 report。'
+    : 'spv: 这一轮结束了，没有收到 report。'
+  const text = String(lastText ?? '').trim()
+  if (text === '') return head
+  const chars = Array.from(text)
+  const tail = chars.length <= SYNTHETIC_TAIL_CHARS ? text : `…${chars.slice(-SYNTHETIC_TAIL_CHARS).join('')}`
+  return `${head}最后一句话：${tail}`
 }
 
 /** 任务失败时给 SPV 留痕的措辞。`error` 只取 message，不把栈写进收件箱。 */

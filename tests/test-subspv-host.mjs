@@ -369,7 +369,37 @@ async function testWatchAsk() {
     writch.apply(ctx, { project: box.project, stateDir })
     const answer = await provided.subspvWatch.ask('say ok')
     check('ask returns the assistant text', answer.texts.join() === 'ok' && answer.sessionId === 'session-ask', JSON.stringify(answer.texts))
+    check('ask carries the last assistant text for the synthetic report', answer.lastText === 'ok', JSON.stringify(answer))
+    check('a completed ask is ok and not timed out', answer.ok === true && answer.timedOut === false, JSON.stringify(answer))
     check('ask follows the addressed session with the assistant stream', calls.follow === 1 && calls.followRequest?.address?.sessionId === 'session-ask' && calls.followRequest?.assistantStream === true)
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+async function testWatchAskTimeout() {
+  const box = await sandbox()
+  try {
+    const stateDir = join(box.dsh, 'state', 'superagent')
+    const { controller } = fakeController({ items: [], created: 'session-timeout' })
+    // Stream one assistant message, then hang until the ask's abort signal fires. The ref'd timer keeps
+    // the process alive while the unref'd ask timer is the one that aborts.
+    controller.follow = async function* (_request, signal) {
+      yield { type: 'snapshot', records: [] }
+      yield { type: 'event', event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '还在改最后一行' }] } } } }
+      await new Promise((resolve, reject) => {
+        const keepAlive = setTimeout(resolve, 200)
+        signal?.addEventListener('abort', () => {
+          clearTimeout(keepAlive)
+          reject(new Error('aborted'))
+        }, { once: true })
+      })
+    }
+    const { ctx, provided } = fakeCtx(controller)
+    writch.apply(ctx, { project: box.project, stateDir })
+    const answer = await provided.subspvWatch.ask('hang', { timeoutMs: 40 })
+    check('a timed-out ask reports timedOut', answer.timedOut === true && answer.ok === false, JSON.stringify(answer))
+    check('a timed-out ask keeps the last text seen before the timeout', answer.lastText === '还在改最后一行', JSON.stringify(answer))
   } finally {
     await rm(box.base, { recursive: true, force: true })
   }
@@ -1626,6 +1656,7 @@ async function main() {
   await testWatchAdoptsNewest()
   await testWatchNeedsProject()
   await testWatchAsk()
+  await testWatchAskTimeout()
   await testPaths()
   await testPort()
   await testOverlay()
