@@ -18,6 +18,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { runChecks } from '../src/shared/doctor.js'
+import { findInstalledPreset } from '../src/shared/doctor/checks/agents.js'
 import { syncProfiles } from '../src/spv/profiles.js'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
@@ -46,6 +47,25 @@ async function withContext(overrides, fn) {
     return await fn(context)
   } finally {
     context.cleanup()
+  }
+}
+
+/**
+ * Like `withContext`, but with the upstream preset pinned for the call: the fidelity check reads it from disk (the
+ * installed dsh), and a mutation test must exercise the comparison on any box, installed or not.
+ */
+async function withPinnedPreset(overrides, fn) {
+  const previous = process.env.DSH_PRESET_ROOT
+  const dir = mkdtempSync(join(tmpdir(), 'wheelchair-agent-preset-'))
+  mkdirSync(join(dir, 'presets'), { recursive: true })
+  writeFileSync(join(dir, 'presets', 'standard.patch.yml'), UPSTREAM)
+  process.env.DSH_PRESET_ROOT = dir
+  try {
+    return await withContext(overrides, fn)
+  } finally {
+    if (previous === undefined) delete process.env.DSH_PRESET_ROOT
+    else process.env.DSH_PRESET_ROOT = previous
+    rmSync(dir, { recursive: true, force: true })
   }
 }
 
@@ -132,10 +152,26 @@ const SPV_RENAMED = hasTools(['src/spv/tools.js', 'src/shared/box-tools.js'], [
 const SUBSPV_RENAMED = hasTools(['src/subspv/tools.js', 'src/shared/box-tools.js'], [
   'dispatch_worker', 'message_spv', 'runtime_status', 'wca_box_list', 'wca_box_add', 'wca_box_resolve',
 ])
+/**
+ * The upstream preset the replica is compared with. `subspv.preset-verbatim` resolves it from the installed
+ * dsh (this machine, CI, any checkout); a box with no global dsh install reports it as a finding, so the golden
+ * run names that as a known discrepancy instead of pretending the check passed.
+ */
+const INSTALLED_PRESET = findInstalledPreset()
+const PRESET_FOUND = INSTALLED_PRESET.source !== ''
+/**
+ * The upstream table the fidelity check compares against, for the mutation runs: the installed dsh where there is
+ * one, else the copy `preset/profiles/wca-subspv.patch.yml` restates (the copy has to keep the upstream ids anyway,
+ * and the golden run above still names `subspv.preset-verbatim` red on a box with no dsh).
+ */
+const UPSTREAM_PRESET =
+  INSTALLED_PRESET.source !== '' ? INSTALLED_PRESET.source : READ('preset/profiles/wca-subspv.patch.yml')
+const UPSTREAM = UPSTREAM_PRESET.slice(UPSTREAM_PRESET.indexOf('- id: preset-standard'))
 const KNOWN_FAILURES = [
   ...BASE_FAILURES,
   ...(SPV_RENAMED ? [] : ['spv.tool-set']),
   ...(SUBSPV_RENAMED ? [] : ['subspv.tool-set']),
+  ...(PRESET_FOUND ? [] : ['subspv.preset-verbatim']),
 ].sort()
 const ctx = makeContext()
 try {
@@ -189,7 +225,7 @@ try {
   ].join('\n')
   const enabledGoal = READ(profileTemplate).replace(goalRowText, '      - id: tool-goal\n        name: "@deepseek-ai/dsh-tool-goal"')
   assert.notEqual(enabledGoal, READ(profileTemplate), 'the tool-goal row is disabled in the template')
-  const goalRun = await withContext({ read: mutated(profileTemplate, () => enabledGoal) }, runChecks)
+  const goalRun = await withPinnedPreset({ read: mutated(profileTemplate, () => enabledGoal) }, runChecks)
   const goalOff = goalRun.failures.find(item => item.id === 'subspv.native-tools-off')
   assert.ok(goalOff, 're-enabling a removed tool group must turn subspv.native-tools-off red')
   assert.match(goalOff.finding, /tool-goal/, 'the finding names the re-enabled group')
@@ -197,7 +233,7 @@ try {
   // Removing the whole preset-standard override puts every native group back; the check must say so.
   const noPreset = READ(profileTemplate).replace(/\n- id: preset-standard\n[\s\S]*$/, '\n')
   assert.notEqual(noPreset, READ(profileTemplate), 'the template carries the preset-standard override')
-  const presetRun = await withContext({ read: mutated(profileTemplate, () => noPreset) }, runChecks)
+  const presetRun = await withPinnedPreset({ read: mutated(profileTemplate, () => noPreset) }, runChecks)
   const presetOff = presetRun.failures.find(item => item.id === 'subspv.native-tools-off')
   assert.ok(presetOff, 'dropping the preset override must turn subspv.native-tools-off red')
   assert.match(presetOff.finding, /preset-standard/, 'the finding names the missing override')
@@ -208,7 +244,7 @@ try {
   const fsRow = '      - id: tool-fs\n        name: "@deepseek-ai/dsh-tool-fs"\n'
   const noFs = READ(profileTemplate).replace(fsRow, '')
   assert.notEqual(noFs, READ(profileTemplate), 'the replica carries the tool-fs row')
-  const fsRun = await withContext({ read: mutated(profileTemplate, () => noFs) }, runChecks)
+  const fsRun = await withPinnedPreset({ read: mutated(profileTemplate, () => noFs) }, runChecks)
   const fsMiss = fsRun.failures.find(item => item.id === 'subspv.preset-verbatim')
   assert.ok(fsMiss, 'deleting a required replica id must turn subspv.preset-verbatim red')
   assert.match(fsMiss.finding, /missing from the replica: tool-fs/, 'the finding names the missing id')
@@ -221,7 +257,7 @@ try {
     .replace(scheduleRows, jobsRows)
     .replace('\u0000', scheduleRows)
   assert.notEqual(swapped, READ(profileTemplate), 'the replica carries both rows in upstream order')
-  const swapRun = await withContext({ read: mutated(profileTemplate, () => swapped) }, runChecks)
+  const swapRun = await withPinnedPreset({ read: mutated(profileTemplate, () => swapped) }, runChecks)
   const swapRow = swapRun.failures.find(item => item.id === 'subspv.preset-verbatim')
   assert.ok(swapRow, 'reordering replica rows must turn subspv.preset-verbatim red')
   assert.match(swapRow.finding, /out of order/, 'the finding says the copy is out of order')
@@ -232,7 +268,7 @@ try {
     'name: "@deepseek-ai/dsh-tool-fs-search"',
   )
   assert.notEqual(renamedName, READ(profileTemplate))
-  const renamedRun = await withContext({ read: mutated(profileTemplate, () => renamedName) }, runChecks)
+  const renamedRun = await withPinnedPreset({ read: mutated(profileTemplate, () => renamedName) }, runChecks)
   const renamedNameRow = renamedRun.failures.find(item => item.id === 'subspv.preset-verbatim')
   assert.ok(renamedNameRow, 'a row that loads a different plugin must turn subspv.preset-verbatim red')
   assert.match(renamedNameRow.finding, /no longer load the upstream plugin/, 'the finding names the renamed row')
