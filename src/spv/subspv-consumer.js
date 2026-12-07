@@ -31,6 +31,8 @@ import {
 } from '../shared/subspv/prompt.js'
 import { readTask, subspvQueueOp } from '../shared/queue.js'
 import { readState, statePathOf } from '../shared/subspv/state.js'
+import { reportStalePending, stalePendingMsOf } from '../shared/subspv/pending-stale.js'
+import { resolveBoxRoot } from '../shared/box.js'
 import {
   TASK_STATES,
   claimSubspvTask,
@@ -222,7 +224,7 @@ async function stampTask(root, taskId, patch, logger) {
  *
  * 没有启动 timer，测试可以直接跑一轮；返回值列出这一轮喂了哪些任务、催了哪些问题。
  */
-export async function pollOnce({ root, project, watch, logger = console, now = Date.now(), refeedMs = DEFAULT_ASK_TIMEOUT_MS } = {}) {
+export async function pollOnce({ root, project, watch, logger = console, now = Date.now(), refeedMs = DEFAULT_ASK_TIMEOUT_MS, dataRoot, staleMs } = {}) {
   if (typeof root !== 'string' || root === '') throw new Error('pollOnce needs a queue root')
   const stamp = new Date(now).toISOString()
   const queueRoot = root.replace(/\/+$/, '')
@@ -241,7 +243,21 @@ export async function pollOnce({ root, project, watch, logger = console, now = D
   const nudged = await nudgeOverdueQuestions({ root: queueRoot, watch, logger, now: stamp })
   // 最后才递 `inbox/`：结束通知不该排在正在跑的任务前面抢走会话的注意力。
   const inbox = await deliverSpvInbox({ root: queueRoot, watch, logger, now: stamp })
-  return { tasks: results, nudged, inbox }
+  // A task that has been pending for 30 minutes and was not consumed above is stuck, not queued.
+  // `dataRoot` is absent for a hand-started host; the box check is then a no-op, never an error.
+  const stale = await reportStalePending({
+    root: queueRoot,
+    project,
+    dataRoot,
+    now,
+    staleMs,
+    triggeredBy: 'consumer-poll',
+    logger,
+  }).catch(error => {
+    warn(logger, `cannot report the stale pending tasks: ${error.message}`)
+    return null
+  })
+  return { tasks: results, nudged, inbox, stale }
 }
 
 /**
@@ -349,12 +365,31 @@ export function apply(ctx, config = {}) {
     throw new Error('subspv-consumer needs the subspv-watch plugin (`ctx.subspvWatch`)')
   }
   const interval = pollMsOf(process.env)
+  // The staleness threshold is read once (`WHEELCHAIR_SUBSPV_PENDING_STALE_MS`); a malformed value is the
+  // default, never an error. Resolve the box data root LAZILY, because `box.js` owns that derivation and
+  // may (correctly) refuse a path resolved from a ticket clone: a refusal must cost the check, not pollOnce.
+  let dataRoot = null
+  const boxRoot = () => {
+    if (dataRoot === null) {
+      dataRoot = String(config.dataRoot ?? '').trim()
+      if (dataRoot === '') {
+        try {
+          dataRoot = resolveBoxRoot({ env: process.env }).root
+        } catch (error) {
+          warn(logger, `stale pending check disabled: cannot resolve the wca-box root (${error.message})`)
+          dataRoot = ''
+        }
+      }
+    }
+    return dataRoot
+  }
+  const staleMs = stalePendingMsOf(process.env)
   let busy = false
   const tick = async () => {
     if (busy) return
     busy = true
     try {
-      await pollOnce({ root, project, watch, logger })
+      await pollOnce({ root, project, watch, logger, dataRoot: boxRoot(), staleMs })
     } catch (error) {
       warn(logger, `poll failed: ${error.message}`)
     } finally {

@@ -37,10 +37,15 @@ is the manual door to the same process.
 commands:
   start (default)              render the overlay, pick a free port in 3100-3199, start in tmux
   stop                         stop this project's host (SIGINT, like every instance); a record
-                               left by a dead host is cleared instead of reported as running
+                               left by a dead host is cleared instead of reported as running, and
+                               the assignments this project still holds in the ledger are released
+                               (only ids the ledger attributes to this project; an id with no
+                               ledger record is left alone and named as a note)
   status                       print the lifecycle (running, stale, stopped or unknown), the port
                                (unconfigured, free or occupied), pid, token URL, liveness check,
-                               the session id, the ledger, its host record and the log
+                               the session id, the ledger, its host record and the log; also
+                               records (once) a wca-box anomaly for a pending task nobody has
+                               consumed for 30 minutes (WHEELCHAIR_SUBSPV_PENDING_STALE_MS)
 
 lifecycle (status):
   running                      the recorded pid is alive AND the HTTP check answers
@@ -320,6 +325,28 @@ async function commandSubspv(argv) {
     } else {
       printStatus(state, paths, sessionId)
     }
+    // A human asking is the natural moment to notice a pending task nobody consumed. Same check the
+    // consumer runs every poll; its anomaly names this trigger as `subspv-status`. A broken mailbox must
+    // never break `status`, so a failure here is one note and the lifecycle report still prints.
+    try {
+      const { reportStalePending } = await load('src', 'shared', 'subspv', 'pending-stale.js')
+      const { resolveBoxRoot } = await load('src', 'shared', 'box.js')
+      const stale = await reportStalePending({
+        root: paths.subspvRoot,
+        project,
+        dataRoot: resolveBoxRoot().root,
+        triggeredBy: 'subspv-status',
+      })
+      const threshold = Math.round(stale.thresholdMs / 60_000)
+      for (const id of stale.reported) {
+        process.stdout.write(`note: pending task ${id} has waited over ${threshold}m; recorded a wca-box anomaly\n`)
+      }
+      for (const id of stale.resolved) {
+        process.stdout.write(`note: resolved the stale anomaly of ${id}: it is no longer pending\n`)
+      }
+    } catch (error) {
+      process.stdout.write(`note: the stale-pending check of ${project} failed: ${error.message}\n`)
+    }
     // running 0, stale or an occupied port 1, unknown 2: the order matters when both fit.
     process.exitCode = state.state === 'unknown' ? 2 : state.state === 'stale' || state.portState === 'occupied' ? 1 : 0
     return
@@ -327,17 +354,41 @@ async function commandSubspv(argv) {
 
   if (parsed.action === 'stop') {
     const hasOverlay = existsSync(paths.overlay)
-    if (!hasOverlay && record.kind === 'absent') {
-      process.stdout.write(`subspv: ${project} has no overlay at ${paths.overlay}; nothing to stop\n`)
-      return
-    }
-    // Judge first: a dead pid has no tmux session left, but its record must still be cleared, and an
-    // unverifiable record must be left alone rather than "stopped" on a guess.
+    // Judge the record first: a dead pid has no tmux session left, but its record must still be cleared,
+    // and an unverifiable record must be left alone rather than "stopped" on a guess.
     const state = chosen > 0 ? subspvLifecycle({ project, portState: await facts(chosen), record }) : null
-    if (record.kind === 'unknown' || state?.state === 'unknown') {
+    const unknown = record.kind === 'unknown' || state?.state === 'unknown'
+    // Freeing the slots is part of stopping, not part of clearing a record: a host that died before its
+    // report left its assignment in `running`, and MAX_RUNNING then stalls the whole SPV project. It runs
+    // on the paths where no host of this project can still be holding them — the normal stop, the stale
+    // record, and "nothing to stop" — but never on the unverifiable one, where a live host may still own
+    // the slot, and only for ids the ledger attributes to THIS project (see `releaseStoppedProjectTasks`).
+    const release = async () => {
+      const { releaseStoppedProjectTasks } = await load('src', 'shared', 'subspv', 'release.js')
+      let result
+      try {
+        result = await releaseStoppedProjectTasks(paths.subspvRoot, { project })
+      } catch (error) {
+        process.stdout.write(`note: the slots of ${project} could not be released: ${error.message}\n`)
+        return
+      }
+      for (const id of result.released) process.stdout.write(`OK: released assignment ${id} (project ${project})\n`)
+      for (const id of result.unattributed) {
+        process.stdout.write(`note: ${id} is in running but has no ledger record; left alone (not provably ${project}'s)\n`)
+      }
+      for (const item of result.promoted) {
+        process.stdout.write(`OK: promoted the waiting task ${item.id} into the freed slot\n`)
+      }
+    }
+    if (unknown) {
       process.stdout.write(`subspv: ${project} cannot verify its host: ${state?.reason ?? record.reason}\n`)
       process.stdout.write('note: the host record was left untouched\n')
       process.exitCode = 1
+      return
+    }
+    if (!hasOverlay && record.kind === 'absent') {
+      process.stdout.write(`subspv: ${project} has no overlay at ${paths.overlay}; nothing to stop\n`)
+      await release()
       return
     }
     if (hasOverlay) {
@@ -371,6 +422,7 @@ async function commandSubspv(argv) {
           : `OK: stopped the subspv host of ${project} and cleared its record\n`,
       )
     }
+    await release()
     return
   }
 

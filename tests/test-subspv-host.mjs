@@ -789,7 +789,17 @@ async function testStaleRecordLifecycle() {
     await mkdir(dirname(paths.overlay), { recursive: true })
     await writeFile(paths.overlay, '- id: webserver\n  config:\n    port: 3131\n')
     const record = { state: 'running', pid: 99999999, port: 3131, startedAt: '2026-12-05T00:00:00.000Z' }
-    const ledger = { running: ['task-1'], waiting: [], tasks: {} }
+    // `task-1` has no `tasks[]` record (not provably ours: preserved, reported as a note); `task-2` is
+    // this project's own stuck assignment (released and marked done, even though the host is already dead);
+    // `task-3` belongs to another project and must not be touched.
+    const ledger = {
+      running: ['task-1', 'task-2', 'task-3'],
+      waiting: [],
+      tasks: {
+        'task-2': { project: 'tools/alpha', file: null, createdAt: '2026-12-05T00:00:00.000Z', state: 'queued-to-subspv' },
+        'task-3': { project: 'tools/beta', file: null, createdAt: '2026-12-05T00:00:00.000Z', state: 'queued-to-subspv' },
+      },
+    }
     await writeLedger(paths, ledger)
     await writeHost(paths, record)
 
@@ -809,8 +819,23 @@ async function testStaleRecordLifecycle() {
     const envPath = { PATH: `${manager.bin}:${process.env.PATH}` }
     const stop = stopCli(box, envPath)
     check('stop clears a stale record', stop.status === 0 && /OK: cleared a stale record \(pid 99999999\)/.test(stop.stdout), `${stop.status}: ${stop.stdout}`)
+    check('stop says which assignment it released', /OK: released assignment task-2 \(project tools\/alpha\)/.test(stop.stdout), stop.stdout)
+    check('stop never claims the project of another project\'s assignment', !/released assignment task-3/.test(stop.stdout), stop.stdout)
+    check('stop names the id it could not attribute', /note: task-1 is in running but has no ledger record; left alone \(not provably tools\/alpha's\)/.test(stop.stdout), stop.stdout)
     const cleared = await ledgerOf(paths)
-    check('clearing a stale record keeps the ledger keys', !existsSync(paths.hostPath) && cleared.running?.[0] === 'task-1', JSON.stringify(cleared))
+    check(
+      'only the owned assignment leaves the ledger, and it is marked done',
+      !existsSync(paths.hostPath) &&
+        JSON.stringify(cleared.running) === JSON.stringify(['task-1', 'task-3']) &&
+        cleared.tasks['task-2']?.state === 'done' &&
+        typeof cleared.tasks['task-2']?.reportAt === 'string' &&
+        cleared.tasks['task-3']?.state === 'queued-to-subspv',
+      JSON.stringify(cleared),
+    )
+    const releasedBytes = await readFile(paths.statePath, 'utf8')
+    const again = stopCli(box, envPath)
+    check('a repeated stop is a no-op that still exits 0', again.status === 0, `${again.status}: ${again.stdout}`)
+    check('a repeated stop leaves the ledger byte-identical', (await readFile(paths.statePath, 'utf8')) === releasedBytes, again.stdout)
 
     // Start must accept the same stale record (the operator's repair path) and write a fresh one.
     await writeHost(paths, record)
@@ -825,6 +850,125 @@ async function testStaleRecordLifecycle() {
     // The fake manager starts nothing, so the fresh record is honestly stale again: no listener, no running.
     const after = statusCli(box)
     check('a record without a listener is stale, not running', after.status === 1 && /port 3131 stale/.test(after.stdout), `${after.status}: ${after.stdout}`)
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/**
+ * The slot-release rule, in isolation from the host record: only the assignment the ledger attributes to
+ * this project is released; a foreign project's id and an unattributable id both survive untouched.
+ */
+async function testStopReleasesOwnSlots() {
+  const box = await sandbox()
+  try {
+    await registryOf(box)
+    const paths = pathsOf(box)
+    await mkdir(dirname(paths.overlay), { recursive: true })
+    await writeFile(paths.overlay, '- id: webserver\n  config:\n    port: 3132\n')
+    const ledger = {
+      spvProject: 'tools/alpha',
+      running: ['task-0001', 'task-0003', 'orphan-1'],
+      waiting: [],
+      tasks: {
+        'task-0001': { project: 'tools/alpha', file: null, createdAt: '2026-12-05T00:00:00.000Z', state: 'processing' },
+        'task-0003': { project: 'tools/beta', file: null, createdAt: '2026-12-05T00:00:20.000Z', state: 'queued-to-subspv' },
+      },
+    }
+    await writeLedger(paths, ledger)
+    const manager = await fakeManager(box)
+    const stop = stopCli(box, { PATH: `${manager.bin}:${process.env.PATH}` })
+    check('a stop without a host record still exits 0', stop.status === 0, `${stop.status}: ${stop.stdout}`)
+    check('an owned assignment is released and named', /OK: released assignment task-0001 \(project tools\/alpha\)/.test(stop.stdout), stop.stdout)
+    check("another project's assignment is never released", !/released assignment task-0003/.test(stop.stdout), stop.stdout)
+    check('the unattributable id is named as a note', /note: orphan-1 is in running but has no ledger record; left alone \(not provably tools\/alpha's\)/.test(stop.stdout), stop.stdout)
+    const after = await ledgerOf(paths)
+    check(
+      "the foreign project's slot and the unattributable id survive untouched",
+      JSON.stringify(after.running) === JSON.stringify(['task-0003', 'orphan-1']) &&
+        after.tasks['task-0003'].state === 'queued-to-subspv',
+      JSON.stringify(after),
+    )
+    check(
+      'a released assignment is marked done with a report time',
+      after.tasks['task-0001'].state === 'done' && typeof after.tasks['task-0001'].reportAt === 'string',
+      JSON.stringify(after),
+    )
+    check('the freed slot does not promote while the budget is full', !/OK: promoted the waiting task/.test(stop.stdout), stop.stdout)
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/** Release frees the slot AND promotes the waiting task at once when the global budget has room again. */
+async function testStopPromotesTheWaitingTask() {
+  const box = await sandbox()
+  try {
+    await registryOf(box)
+    const paths = pathsOf(box)
+    await writeLedger(paths, {
+      spvProject: 'tools/alpha',
+      running: ['task-0001'],
+      waiting: ['task-0002'],
+      tasks: {
+        'task-0001': { project: 'tools/alpha', file: null, createdAt: '2026-12-05T00:00:00.000Z', state: 'processing' },
+        'task-0002': { project: 'tools/alpha', file: null, createdAt: '2026-12-05T00:00:30.000Z', state: 'waiting-slot' },
+      },
+    })
+    const manager = await fakeManager(box)
+    const stop = stopCli(box, { PATH: `${manager.bin}:${process.env.PATH}` })
+    check('the released slot promotes the waiting task at once', stop.status === 0 && /OK: promoted the waiting task task-0002 into the freed slot/.test(stop.stdout), `${stop.status}: ${stop.stdout}`)
+    const after = await ledgerOf(paths)
+    check(
+      'the promoted task holds the freed slot and the waiting list is empty',
+      JSON.stringify(after.running) === JSON.stringify(['task-0002']) &&
+        JSON.stringify(after.waiting) === JSON.stringify([]) &&
+        after.tasks['task-0002'].state === 'queued-to-subspv',
+      JSON.stringify(after),
+    )
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/**
+ * The three degenerate stop paths: no host at all, a corrupt ledger, and a missing ledger. None may throw,
+ * none may create `state.json`, and the "nothing to stop" path must still release what it owns.
+ */
+async function testStopWithoutHostOrLedger() {
+  const box = await sandbox()
+  try {
+    await registryOf(box)
+    const paths = pathsOf(box)
+    const env = envFor(box)
+    const manager = await fakeManager(box)
+    const envPath = { PATH: `${manager.bin}:${process.env.PATH}` }
+
+    // No overlay and no host record: the early-return path, but the owned assignment is still released.
+    await writeLedger(paths, {
+      running: ['task-0009'],
+      waiting: [],
+      tasks: { 'task-0009': { project: 'tools/alpha', file: null, createdAt: '2026-12-05T00:00:00.000Z', state: 'processing' } },
+    })
+    const bare = stopCli(box, envPath)
+    check('a stop with no host says there is nothing to stop', bare.status === 0 && /has no overlay .*; nothing to stop/.test(bare.stdout), `${bare.status}: ${bare.stdout}`)
+    check('the nothing-to-stop path still releases the owned assignment', /OK: released assignment task-0009/.test(bare.stdout), bare.stdout)
+    const bareLedger = await ledgerOf(paths)
+    check('the released assignment is done in the ledger', bareLedger.tasks['task-0009'].state === 'done' && bareLedger.running.length === 0, JSON.stringify(bareLedger))
+
+    // A corrupt ledger: read as empty (with the existing warning) and left byte-for-byte alone, because
+    // nothing in it is provably ours. It must not throw and must not rewrite the damaged file.
+    await writeFile(paths.statePath, '{not json')
+    const corrupt = stopCli(box, envPath)
+    check('a corrupt ledger does not stop the command', corrupt.status === 0, `${corrupt.status}: ${corrupt.stdout}${corrupt.stderr}`)
+    check('a corrupt ledger is not rewritten destructively', (await readFile(paths.statePath, 'utf8')) === '{not json', corrupt.stdout)
+
+    // A missing ledger: nothing to release, and nothing may be created.
+    await rm(paths.statePath, { force: true })
+    const empty = stopCli(box, envPath)
+    check('a stop with no ledger exits 0', empty.status === 0, `${empty.status}: ${empty.stdout}`)
+    check('a stop with no ledger creates no state.json', !existsSync(paths.statePath), empty.stdout)
+    assert.equal(env.WHEELCHAIR_AGENT_HOME, box.data)
   } finally {
     await rm(box.base, { recursive: true, force: true })
   }
@@ -1165,6 +1309,9 @@ async function main() {
   await testOverlayPort()
   await testStatusWithoutPort()
   await testStaleRecordLifecycle()
+  await testStopReleasesOwnSlots()
+  await testStopPromotesTheWaitingTask()
+  await testStopWithoutHostOrLedger()
   await testStartLeavesAHeldStalePort()
   await testRunningThenStale()
   await testStatusFreeWithoutHolder()
