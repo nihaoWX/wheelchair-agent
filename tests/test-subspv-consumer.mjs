@@ -22,14 +22,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { QUESTION_TIMEOUT_MS, subspvMessageSpv } from '../src/shared/subspv/messages.js'
-import { renderQuestionPrompt, renderTaskPrompt } from '../src/shared/subspv/prompt.js'
+import { renderQuestionPrompt, renderSyntheticReportNotice, renderTaskPrompt } from '../src/shared/subspv/prompt.js'
 import { parseTask } from '../src/shared/subspv/schema.js'
-import { statePathOf } from '../src/shared/subspv/state.js'
+import { readState, statePathOf } from '../src/shared/subspv/state.js'
 import { PENDING_STALE_MS, PENDING_WAITING_STALE_MS, PENDING_SOURCE, reportStalePending, stalePendingMsOf } from '../src/shared/subspv/pending-stale.js'
 import {
   TASK_STATES,
   claimSubspvTask,
   dispatchSubspvTask,
+  readOutboxMessages,
   readPendingTasks,
   writeTaskFile,
 } from '../src/shared/subspv/tasks.js'
@@ -59,8 +60,8 @@ async function sandbox() {
   return box
 }
 
-/** 假的 watch：记录 `ask`/`prompt` 的文本，按需让它们抛错。 */
-function fakeWatch({ failAsk = null, failMax = Infinity } = {}) {
+/** 假的 watch：记录 `ask`/`prompt` 的文本，按需让它们抛错或返回超时结果。 */
+function fakeWatch({ failAsk = null, failMax = Infinity, lastText = '我把活干完了，最后一句。', timedOut = false } = {}) {
   const calls = { ask: [], prompt: [] }
   let failures = 0
   return {
@@ -71,11 +72,11 @@ function fakeWatch({ failAsk = null, failMax = Infinity } = {}) {
         failures += 1
         throw new Error(failAsk)
       }
-      return { sessionId: 'session-1', texts: ['ok'], frames: 1 }
+      return { sessionId: 'session-1', texts: lastText === '' ? [] : [lastText], frames: 1, ok: !timedOut, timedOut, lastText }
     },
     async prompt(text) {
       calls.prompt.push({ text })
-      return { sessionId: 'session-1', texts: ['ok'], frames: 1 }
+      return { sessionId: 'session-1', texts: ['ok'], frames: 1, ok: true, timedOut: false, lastText: 'ok' }
     },
   }
 }
@@ -160,6 +161,18 @@ async function testPromptText() {
   assert.match(nudge, /q1/, 'names the question')
   assert.match(nudge, /wca_box_add/, 'asks for a durable decision')
   assert.throws(() => renderTaskPrompt({ id: '', project: 'tools/x', goal: 'g' }), /task id/)
+  assert.equal(
+    renderSyntheticReportNotice({}),
+    'spv: 这一轮结束了，没有收到 report。',
+    'without last words the synthetic body is a pure placeholder',
+  )
+  assert.match(renderSyntheticReportNotice({ timedOut: true }), /超时/, 'a timeout is distinguishable from a normal end')
+  assert.match(renderSyntheticReportNotice({ lastText: '最后一句' }), /最后一句话：最后一句$/, 'the last words are quoted')
+  assert.equal(
+    renderSyntheticReportNotice({ lastText: 'a'.repeat(5000) }).length < 2100,
+    true,
+    'a very long last message is tail-truncated',
+  )
 }
 
 async function testQueueRoot() {
@@ -174,7 +187,7 @@ async function testQueueRoot() {
 
 async function testConsumesOwnTaskOnce() {
   const box = await sandbox()
-  await writeTaskFile(box.root, makeTask(1))
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now: '2026-01-01T00:30:00.000Z' })
   const watch = fakeWatch()
   await withInbox(box, async () => {
     const first = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger: quiet, now: Date.UTC(2026, 0, 1, 1) })
@@ -185,10 +198,25 @@ async function testConsumesOwnTaskOnce() {
     const second = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger: quiet, now: Date.UTC(2026, 0, 1, 2) })
     assert.deepEqual(second.tasks, [], 'nothing to feed on the second poll')
     assert.equal(watch.calls.ask.length, 1, 'claim is idempotent across polls')
-    const bodies = await inboxBodies(process.env.SPV_INBOX_DIR)
-    assert.equal(bodies.length, 1, 'a task with no report leaves one notice')
-    assert.match(bodies[0], /task-0001/, 'the notice names the task')
-    assert.match(bodies[0], /没有收到 `report`/, 'the notice says the report is missing')
+
+    // The fallback goes to the outbox SPV actually watches, not the user inbox.
+    assert.deepEqual(await inboxBodies(process.env.SPV_INBOX_DIR), [], 'no user-inbox reminder for a silent turn')
+    const reports = (await readOutboxMessages(box.root)).filter(message => message.kind === 'report')
+    assert.equal(reports.length, 1, 'exactly one synthetic report is written')
+    assert.equal(reports[0].taskId, 'task-0001', 'the report names the task')
+    assert.equal(reports[0].thread, 'main', 'the report keeps the task thread')
+    assert.equal(reports[0].synthetic, true, 'the report says it is synthetic')
+    assert.match(reports[0].body, /^spv: 这一轮结束了，没有收到 report。/, 'it says the turn ended without a report')
+    assert.match(reports[0].body, /最后一句话：我把活干完了，最后一句。/, 'it carries the last thing subspv said')
+
+    // The ledger must not claim a report happened; it records the synthetic close instead.
+    const ledger = await readState(statePathOf(box.root), { logger: quiet })
+    assert.equal(ledger.tasks['task-0001'].reportAt, undefined, 'a synthetic close does not set reportAt')
+    assert.equal(typeof ledger.tasks['task-0001'].endedAt, 'string', 'the synthetic close records endedAt')
+    assert.equal(ledger.tasks['task-0001'].synthetic, true, 'and marks the record synthetic')
+    const record = JSON.parse(await readFile(join(box.root, 'done', 'task-0001.json'), 'utf8'))
+    assert.equal(record.synthetic, true, 'the task file carries the same evidence')
+    assert.equal(typeof record.endedAt, 'string')
   })
 }
 
@@ -269,6 +297,7 @@ async function testPromotionUsesTheSharedLedgerNotTheQueueRoot() {
     const ledger = JSON.parse(await readFile(ledgerFile, 'utf8'))
     assert.deepEqual(ledger.running, ['task-0003'], 'the shared ledger holds the promoted task, not the finished ones')
     assert.deepEqual(ledger.waiting, [], 'the single freed slot was filled')
+    assert.equal(ledger.tasks['task-0001'].spvStateFile, ledgerFile, 'the ledger entry remembers the shared ledger path')
     assert.equal(existsSync(join(box.root, 'state.json')), false, 'promotion must not write a second ledger under the queue')
 
     const second = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger: quiet, now: Date.UTC(2026, 0, 1, 12) })
@@ -312,9 +341,15 @@ async function testFailureKeepsEvidenceAndPromotes() {
     const record = JSON.parse(await readFile(join(box.root, 'done', 'task-0001.json'), 'utf8'))
     assert.equal(record.state, TASK_STATES.done, 'the failed task is still closed, not left processing')
     assert.match(record.error, /the session exploded/, 'the error is kept as evidence')
+    assert.equal(record.synthetic, undefined, 'a failed turn is not a synthetic report')
     const bodies = await inboxBodies(process.env.SPV_INBOX_DIR)
-    assert.equal(bodies.length, 2, 'one failure notice and one missing-report notice')
-    assert.ok(bodies.some(body => /执行失败/.test(body)), 'the failure notice is there')
+    assert.equal(bodies.length, 1, 'only the failure notice goes to the user inbox')
+    assert.match(bodies[0], /执行失败/, 'the failure notice is there')
+    const reports = (await readOutboxMessages(box.root)).filter(message => message.kind === 'report')
+    assert.deepEqual(reports.map(message => message.taskId), ['task-0002'], 'the silently finished task leaves a synthetic report, the failed one does not')
+    const ledger = await readState(statePathOf(box.root), { logger: quiet })
+    assert.equal(ledger.tasks['task-0001'].reportAt, undefined, 'a failed task never gets reportAt')
+    assert.equal(ledger.tasks['task-0002'].reportAt, undefined, 'a synthetic close never gets reportAt')
     const second = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger: quiet, now: Date.UTC(2026, 0, 1, 12) })
     assert.deepEqual(second.tasks.map(entry => entry.id), ['task-0003'], 'a failure still promotes the next task')
   })
@@ -322,7 +357,7 @@ async function testFailureKeepsEvidenceAndPromotes() {
 
 async function testReportArrivesSilencesTheNotice() {
   const box = await sandbox()
-  await writeTaskFile(box.root, makeTask(1))
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now: '2026-01-01T00:30:00.000Z' })
   const watch = fakeWatch()
   await withInbox(box, async () => {
     // Simulate subspv answering before the round ends: write the report from inside `ask`.
@@ -335,6 +370,55 @@ async function testReportArrivesSilencesTheNotice() {
     const result = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger: quiet, now: Date.UTC(2026, 0, 1, 1) })
     assert.deepEqual(result.tasks.map(entry => entry.status), ['done'])
     assert.deepEqual(await inboxBodies(process.env.SPV_INBOX_DIR), [], 'no missing-report notice when the report exists')
+    const reports = (await readOutboxMessages(box.root)).filter(message => message.kind === 'report')
+    assert.equal(reports.length, 1, 'a real report is the only report written')
+    assert.equal(reports[0].synthetic, undefined, 'the real report is not marked synthetic')
+    assert.match(reports[0].body, /改了两行/, 'the real body survives')
+    const ledger = await readState(statePathOf(box.root), { logger: quiet })
+    assert.equal(typeof ledger.tasks['task-0001'].reportAt, 'string', 'a real report records reportAt')
+    assert.equal(ledger.tasks['task-0001'].synthetic, undefined, 'a real report has no synthetic mark')
+  })
+}
+
+async function testSyntheticReportDoesNotBlockTheRealOne() {
+  const box = await sandbox()
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now: '2026-01-01T00:30:00.000Z' })
+  const watch = fakeWatch()
+  await withInbox(box, async () => {
+    const first = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger: quiet, now: Date.UTC(2026, 0, 1, 1) })
+    assert.deepEqual(first.tasks.map(entry => entry.status), ['missing-report'])
+    // The dispatch was already closed by the synthetic report; a later real report is still accepted.
+    const sent = await subspvMessageSpv(box.root, {
+      kind: 'report',
+      body: '补发：其实干完了。',
+      taskId: 'task-0001',
+      now: '2026-01-01T00:02:00.000Z',
+    })
+    assert.equal(sent.released, true, 'the real report is accepted after the synthetic one')
+    const reports = (await readOutboxMessages(box.root)).filter(message => message.kind === 'report')
+    assert.equal(reports.length, 2, 'both messages stay on disk as evidence')
+    assert.ok(reports.some(message => message.synthetic === true), 'the synthetic placeholder is still there')
+    assert.ok(reports.some(message => message.synthetic !== true && /补发/.test(message.body)), 'the real report is there')
+    const ledger = await readState(statePathOf(box.root), { logger: quiet })
+    assert.equal(ledger.tasks['task-0001'].reportAt, '2026-01-01T00:02:00.000Z', 'the real report sets reportAt')
+    // The one-report rule still holds for a second real report.
+    await assert.rejects(
+      () => subspvMessageSpv(box.root, { kind: 'report', body: 'again', taskId: 'task-0001' }),
+      /already reported/,
+    )
+  })
+}
+
+async function testSyntheticReportSaysTimeout() {
+  const box = await sandbox()
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now: '2026-01-01T00:30:00.000Z' })
+  const watch = fakeWatch({ timedOut: true, lastText: '还在改最后一处。' })
+  await withInbox(box, async () => {
+    const result = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger: quiet, now: Date.UTC(2026, 0, 1, 1) })
+    assert.deepEqual(result.tasks.map(entry => entry.status), ['missing-report'])
+    const [report] = (await readOutboxMessages(box.root)).filter(message => message.kind === 'report')
+    assert.match(report.body, /超时/, 'the body says the turn timed out')
+    assert.match(report.body, /还在改最后一处/, 'and still carries the last words')
   })
 }
 
@@ -899,6 +983,8 @@ try {
   await testCrashedClaimIsReFedOnceAfterTimeout()
   await testFailureKeepsEvidenceAndPromotes()
   await testReportArrivesSilencesTheNotice()
+  await testSyntheticReportDoesNotBlockTheRealOne()
+  await testSyntheticReportSaysTimeout()
   await testStalePendingThreshold()
   await testFreshPendingIsNotReported()
   await testStalePendingReportedOnceAndResolved()

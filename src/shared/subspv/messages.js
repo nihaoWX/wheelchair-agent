@@ -143,7 +143,7 @@ export async function subspvMessageSpv(root, { kind, body, taskId, thread, quest
     if (target === '') throw new Error('a report needs the taskId of the dispatch it ends')
     const state = await readState(statePathOf(root))
     const already = state.tasks[target]?.reportAt
-    if (already !== undefined || (await hasReport(root, target))) {
+    if (already !== undefined || (await hasRealReport(root, target))) {
       throw new Error(`task ${JSON.stringify(target)} has already reported; a dispatch has exactly one report`)
     }
     const known = [...await readPendingTasks(root), ...await readDoneTasks(root)].some(task => task.id === target)
@@ -152,7 +152,7 @@ export async function subspvMessageSpv(root, { kind, body, taskId, thread, quest
     }
     message.taskId = target
     await writeNumbered(root, 'outbox', message)
-    await markSubspvTaskDone(root, target, { now: at })
+    await markSubspvTaskDone(root, target, { now: at, report: true })
     return { ...message, released: true }
   }
 
@@ -171,11 +171,46 @@ export async function subspvMessageSpv(root, { kind, body, taskId, thread, quest
   return message
 }
 
-async function hasReport(root, taskId) {
+/** Whether a real report already exists for `taskId`; `writeSyntheticReport` and the tool use it alike. */
+export async function hasRealReport(root, taskId) {
   // The injector moves consumed messages into outbox/read/; a report there still counts, otherwise
-  // a second report would slip through after the first one has been delivered.
+  // a second report would slip through after the first one has been delivered. A synthetic report is
+  // the host's placeholder, not subspv's answer: it must not block the real report that follows it.
   const messages = [...await readOutboxMessages(root), ...await readNumbered(root, join('outbox', 'read'))]
-  return messages.some(message => message.kind === 'report' && message.taskId === taskId)
+  return messages.some(
+    message => message.kind === 'report' && String(message.taskId ?? '') === String(taskId) && message.synthetic !== true,
+  )
+}
+
+/**
+ * The host's fallback when a turn ends without `message_spv`: write a report-shaped placeholder into
+ * the outbox, which is the channel SPV actually reads. It is deliberately not a real report: no
+ * `reportAt` is recorded for it, and a later real report for the same task is still accepted.
+ *
+ * Returns the written message, `null` when a real report already exists (including after the caller's
+ * earlier check, which closes the race with a report written during wrap-up).
+ */
+export async function writeSyntheticReport(root, { taskId, body, thread, now } = {}) {
+  const target = String(taskId ?? '').trim()
+  if (target === '') throw new Error('a synthetic report needs the taskId of the dispatch it ends')
+  const text = String(body ?? '').trim()
+  if (text === '') throw new Error('a synthetic report needs a body')
+  if (text.length > 20000) throw new Error('a synthetic report body must be at most 20000 characters')
+  const at = isoNow(now)
+  await ensureQueue(root)
+  const state = await readState(statePathOf(root))
+  if (state.tasks[target]?.reportAt !== undefined || (await hasRealReport(root, target))) return null
+  const message = {
+    id: `subspv-report-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+    kind: 'report',
+    at,
+    thread: checkThread(thread),
+    body: text,
+    taskId: target,
+    synthetic: true,
+  }
+  await writeNumbered(root, 'outbox', message)
+  return message
 }
 
 /**

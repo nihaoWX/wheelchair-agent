@@ -174,6 +174,9 @@ export async function dispatchSubspvTask({ root, spvProject = null, task, now = 
       file,
       createdAt: record.createdAt ?? now,
       state: slot,
+      // Also keep the shared ledger on the ledger entry: a promotion or a later report may only have
+      // this record to follow, and falling back to the queue-local `statePathOf(root)` would undo #138.
+      spvStateFile: ledgerFile,
     }
     state.updatedAt = now
     await writeState(ledgerFile, state)
@@ -227,7 +230,13 @@ export async function promoteWaitingTasks(spvProjectId, now = new Date().toISOSt
     const file = oldest.record.file ?? taskFileOf(queueRoot, oldest.id)
     try {
       await access(file)
-      await subspvQueueOp({ op: 'update-task', file, patch: { state: TASK_STATES.queued, promotedAt: now } })
+      const patch = { state: TASK_STATES.queued, promotedAt: now }
+      // A task file recreated by a recovery path may have lost the ledger path the dispatch stamped
+      // on it; the ledger entry still has it, and the later report needs it to free the right slot.
+      if (typeof oldest.record.spvStateFile === 'string' && oldest.record.spvStateFile !== '') {
+        patch.spvStateFile = oldest.record.spvStateFile
+      }
+      await subspvQueueOp({ op: 'update-task', file, patch })
     } catch {
       // The task file may have been consumed by a crash-recovery path; the ledger promotion is still
       // the durable decision, so keep it.
@@ -240,8 +249,16 @@ export async function promoteWaitingTasks(spvProjectId, now = new Date().toISOSt
 /**
  * End a task: consume a still-pending file (rename = consumed), mark it `done`, and free its slot.
  * Promotion is a separate explicit call, so the caller can decide when the next wake happens.
+ *
+ * `report` is true only for a real `message_spv` report and is the only thing that records
+ * `reportAt`. The host's fallback for a silent turn passes `synthetic` instead: the task is closed
+ * with `endedAt`/`synthetic`, so "didn't reply" is never recorded as "replied".
  */
-export async function markSubspvTaskDone(root, taskId, { now = new Date().toISOString(), promote = false, spvProject = null, stateFile } = {}) {
+export async function markSubspvTaskDone(
+  root,
+  taskId,
+  { now = new Date().toISOString(), promote = false, spvProject = null, stateFile, report = false, synthetic = false } = {},
+) {
   const dirs = dirsOf(root)
   const pendingFile = taskFileOf(root, taskId)
   let file = join(dirs.done, `${taskId}.json`)
@@ -253,10 +270,12 @@ export async function markSubspvTaskDone(root, taskId, { now = new Date().toISOS
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error
   }
+  const patch = { state: TASK_STATES.done, doneAt: now }
+  if (synthetic) Object.assign(patch, { endedAt: now, synthetic: true })
   try {
     await access(file)
     if (record === null) record = await readTask(file)
-    await subspvQueueOp({ op: 'update-task', file, patch: { state: TASK_STATES.done, doneAt: now } })
+    await subspvQueueOp({ op: 'update-task', file, patch })
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error
   }
@@ -272,7 +291,13 @@ export async function markSubspvTaskDone(root, taskId, { now = new Date().toISOS
     state.waiting = state.waiting.filter(id => id !== taskId)
     if (state.tasks[taskId] !== undefined) {
       state.tasks[taskId].state = TASK_STATES.done
-      state.tasks[taskId].reportAt = now
+      // Keep the moment the report actually arrived when a report already recorded it; a later close
+      // (the consumer re-marking the task done) must not rewrite that timestamp.
+      if (report && state.tasks[taskId].reportAt === undefined) state.tasks[taskId].reportAt = now
+      if (synthetic) {
+        state.tasks[taskId].endedAt = now
+        state.tasks[taskId].synthetic = true
+      }
     }
     if (spvProjectId === null) spvProjectId = state.spvProject
     state.updatedAt = now

@@ -26,7 +26,7 @@ import { createSubspvMessage } from '../src/subspv/notify.js'
 import { dirsOf } from '../src/shared/queue.js'
 import { TASK_STATES, claimSubspvTask, dispatchSubspvTask, markSubspvTaskDone, readPendingTasks, writeTaskFile, promoteWaitingTasks } from '../src/shared/subspv/tasks.js'
 import { emptyState, readState, statePathOf, subspvRootOf } from '../src/shared/subspv/state.js'
-import { QUESTION_TIMEOUT_MS, expireQuestions, readQuestions, readSpvMessages, subspvMessageSpv, subspvStatus, writeSpvMessage } from '../src/shared/subspv/messages.js'
+import { QUESTION_TIMEOUT_MS, expireQuestions, readQuestions, readSpvMessages, subspvMessageSpv, subspvStatus, writeSpvMessage, writeSyntheticReport } from '../src/shared/subspv/messages.js'
 import { parseTask } from '../src/shared/subspv/schema.js'
 
 const CLI = fileURLToPath(new URL('../bin/wheelchair-agent.mjs', import.meta.url))
@@ -246,6 +246,7 @@ async function testSlotBudgetAndPromotion() {
   const promotedFile = JSON.parse(await readFile(join(box.root, 'pending', 'task-0003.json'), 'utf8'))
   assert.equal(promotedFile.state, 'queued-to-subspv')
   assert.equal(promotedFile.promotedAt, '2026-01-01T10:11:00.000Z')
+  assert.equal(promotedFile.spvStateFile, statePathOf(box.root), 'promotion copies the ledger path from the ledger entry')
 }
 
 async function testPromotionPicksOldestWaiting() {
@@ -363,6 +364,37 @@ async function testReportOnlyOnce() {
   assert.equal(reports.length, 1, 'the second report writes no file')
   const ledger = JSON.parse(await readFile(statePathOf(box.root), 'utf8'))
   assert.equal(ledger.tasks['task-0001'].reportAt, '2026-01-01T10:01:00.000Z')
+}
+
+async function testSyntheticReportIsNotARealReport() {
+  const box = await sandbox()
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now: '2026-01-01T10:00:00.000Z' })
+  const synthetic = await writeSyntheticReport(box.root, {
+    taskId: 'task-0001',
+    body: 'spv: 这一轮结束了，没有收到 report。',
+    now: '2026-01-01T10:00:30.000Z',
+  })
+  assert.equal(synthetic.kind, 'report', 'the fallback is report-shaped for the injector')
+  assert.equal(synthetic.synthetic, true, 'but it says it is synthetic')
+  assert.equal(synthetic.taskId, 'task-0001')
+  assert.equal(synthetic.thread, 'main')
+  const before = JSON.parse(await readFile(statePathOf(box.root), 'utf8'))
+  assert.equal(before.tasks['task-0001'].reportAt, undefined, 'a synthetic report does not set reportAt')
+
+  // The real report is still accepted after the fallback, and it is the one that records reportAt.
+  const real = await subspvMessageSpv(box.root, { kind: 'report', body: '补发：干完了。', taskId: 'task-0001', now: '2026-01-01T10:01:00.000Z' })
+  assert.equal(real.released, true, 'a real report after a synthetic one is accepted')
+  const ledger = JSON.parse(await readFile(statePathOf(box.root), 'utf8'))
+  assert.equal(ledger.tasks['task-0001'].reportAt, '2026-01-01T10:01:00.000Z', 'only the real report records reportAt')
+
+  // Once a real report exists, the host must not manufacture another placeholder.
+  assert.equal(
+    await writeSyntheticReport(box.root, { taskId: 'task-0001', body: 'again', now: '2026-01-01T10:02:00.000Z' }),
+    null,
+    'a real report suppresses a later synthetic report',
+  )
+  const reports = (await readdir(join(box.root, 'outbox'))).filter(name => name.endsWith('.json'))
+  assert.equal(reports.length, 2, 'exactly the synthetic placeholder and the real report are on disk')
 }
 
 async function testQuestionDeadlineAndExpiry() {
@@ -637,6 +669,7 @@ try {
   await testCorruptStateReadsEmpty()
   await testStatusBusy()
   await testReportOnlyOnce()
+  await testSyntheticReportIsNotARealReport()
   await testQuestionDeadlineAndExpiry()
   await testInboxBuffersInOrder()
   await testQuestionInjectionCarriesDeadline()

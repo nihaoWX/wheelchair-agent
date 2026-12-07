@@ -290,6 +290,9 @@ export function startResultInjector({
     busy = true
     try {
       const queues = refreshQueues()
+      // 同一 `taskId` 可能同时有一条 synthetic 占位和一条真 report（收尾的检查与写入之间 report
+      // 落了盘）：这一轮只注入最旧的那条。消费掉后面那条，免得 SPV 同一件事收到两遍。
+      const injectedReports = new Set()
       // 明确不注入的 kind（`acknowledgement`）先搬出待消费区：它们永远「未读」只会把状态工具的噪音越积
       // 越多。归档不看有没有 agent，会话还没挂上也要做；失败只影响这个根，结果消息留给下面的循环。
       await Promise.all(
@@ -333,6 +336,18 @@ export function startResultInjector({
         if (skip === undefined) continue
         const messages = await readQueue(queue)
         if (messages === undefined) continue
+        // 这一批里已经有真答复的 taskId：同一批的 synthetic 占位只消费、不注入。
+        const realReportKeys = new Set(
+          messages
+            .filter(
+              message =>
+                String(message.kind) === 'report' &&
+                message.synthetic !== true &&
+                message.taskId !== undefined &&
+                String(message.taskId).trim() !== '',
+            )
+            .map(message => `${queue.root}\u0000${String(message.taskId).trim()}`),
+        )
         for (const message of messages) {
           if (stopped) return
           if (skip.has(identityOf(queue, message))) continue
@@ -355,6 +370,18 @@ export function startResultInjector({
           if (consumed === undefined) continue
           // 同名副本已经投递过（同一个 id 的重发）：消费掉，但不再注入。
           if (deliveredBefore) continue
+          // 同一 taskId 的双份 report（synthetic 占位 + 真 report 同时待消费）：占位只是“没回话”的
+          // 记录。只要真 report 也在这批待消费消息里，就消费掉占位但不注入，让 SPV 只看到真答复；
+          // 随后同 key 的真 report 仍按最旧一条注入。
+          const reportKey =
+            String(message.kind) === 'report' && message.taskId !== undefined && String(message.taskId).trim() !== ''
+              ? `${queue.root}\u0000${String(message.taskId).trim()}`
+              : undefined
+          if (reportKey !== undefined) {
+            if (message.synthetic === true && realReportKeys.has(reportKey)) continue
+            if (injectedReports.has(reportKey)) continue
+            injectedReports.add(reportKey)
+          }
           try {
             inject(agent, formatResult(message, { read: target, settings }), message)
             // 只有真的交给了会话才算「回信到过」；注入抛错不记，否则一次结束会被误判成已通知。

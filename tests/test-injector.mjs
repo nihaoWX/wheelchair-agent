@@ -236,6 +236,45 @@ async function testTwoResultsInOneTick() {
   }
 }
 
+/** 同一 taskId 在一轮里出现两条 report（synthetic 占位 + 真 report）只注入真 report。 */
+async function testOneReportPerTaskInATick() {
+  const q = fakeQueue()
+  q.state.agent = { id: 'fake-agent' }
+  let stop
+  try {
+    stop = q.start()
+    await waitForTicks(q.state, 1)
+
+    let release
+    q.state.gate = new Promise(resolve => { release = resolve })
+    const synthetic = outboxMessage('100.json', 'report', 'spv: 这一轮结束了，没有收到 report。', { taskId: 'task-1', synthetic: true })
+    const real = outboxMessage('101.json', 'report', '补发：真答复', { taskId: 'task-1' })
+    const other = outboxMessage('102.json', 'report', '另一单的答复', { taskId: 'task-2' })
+    q.state.messages = [synthetic, real, other]
+    await waitForReads(q.state, 1)
+    release()
+
+    await poll(() => q.state.injected.length === 2, 'one report per task in one tick')
+    assert.deepEqual(
+      q.state.consumed.sort(),
+      [synthetic.file, real.file, other.file].sort(),
+      'both copies are consumed, so neither is injected again next tick',
+    )
+    assert.deepEqual(
+      q.state.injected.map(entry => entry.message.taskId).sort(),
+      ['task-1', 'task-2'],
+      'only one report per taskId is injected',
+    )
+    assert.equal(
+      q.state.injected.find(entry => entry.message.taskId === 'task-1').message.file,
+      real.file,
+      'the real answer wins over the synthetic placeholder',
+    )
+  } finally {
+    stop?.()
+  }
+}
+
 /** 必须先消费、再注入。 */
 async function testConsumeBeforeInject() {
   const q = fakeQueue()
@@ -504,6 +543,7 @@ try {
   await testBaselineAndNoAgent()
   await testNoticeAndAcknowledgement()
   await testTwoResultsInOneTick()
+  await testOneReportPerTaskInATick()
   await testConsumeBeforeInject()
   await testConsumeFailureRecovers()
   await testStopWithInFlightTick()
