@@ -111,5 +111,5 @@ agent在开发wheelchair-agent的时候用户会叫agent帮忙修改一下系统
 ## 4种agent的记忆和上下文管理
 
 目前正在用的记忆就是hindsight，上下文管理用的是billion-context
-- spv和subspv给hindsight完全功能，含读写记忆。worker和orchestrator只读。
+- spv和subspv给hindsight完全功能，含读写记忆(也就是给hindsight全部工具)。worker和orchestrator只读（只给hindsight的读工具不给写的工具）。4种agent它们派的subagent先不动，它的现状就是我们虽然给spv/subspv/orchestrator/worker挂了hindsight，但是subagent还是是没挂上hindsight的，不过我感觉这个问题不大，没挂就没挂。
 - 4种agent全部挂billion-context·
