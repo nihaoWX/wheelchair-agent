@@ -100,6 +100,8 @@ base 是 `agent/cli-restructure`，从未进过 `main`）。
 `--patch` 叠加在已组合好的 profile 上，只有增量、零漂移。所以默认给"整进程隔离 + 零漂移"，把"单会话隔离"
 留成可选路线。命名 `wca` / `wca-spv-tui` 是操作者定的：前者是产品缩写，后者点明"终端面、专跑 spv"。
 
+**例外（2026-12-07）**：subspv 必须"减组"时没有增量办法，只能复刻整表——见下一条。
+
 ## `wca-spv-web` 用自建 profile 而不是原生 agent preset（`#76`，2026-11-29）
 
 **问题**：`#74` 只落地了终端形态（`wca-spv-tui`）。"用户只想用浏览器"那种形态要么复用 `preset-spv`、要么自己
@@ -125,3 +127,15 @@ web-app 自带的 `standard` preset 与我们的 `spv` preset 差别只剩 `agen
 （`probeSpvWebHost` 与 `probePanelHttp` 同形：返回 `statusCode`，连不上才 `null`）；"是不是我们的 host"靠
 日志里的 token URL + `--profile wca-spv-web` 的 cmdline 佐证。`#76` 第一版写 `status === 200` 把正在跑的
 host 判成"端口被占"，这条写进 `ARCHITECTURE/profiles.md` §4 以免重犯。
+
+## subspv 去掉四组 dsh 原生工具（2026-12-07）
+
+**问题**：`INSTRUCTIONS/4_agent.md` 要求 subspv 没有 `tool-goal`/`tool-schedule`/`tool-ask-user`/
+`exit_plan_mode`；subspv 会话不带 preset id，走 profile 名册的默认 `standard`。
+
+**证据**：preset 是 `@deepseek-ai/dsh-agent-preset` 的 `config.plugins` 整表，`applyEntryPatches` 只按 id
+覆盖顶层行的 `config`，内层工具行不可寻址——没有"继承 preset 再减几行"的机制。
+
+**决定**：`preset/profiles/wca-subspv.patch.yml` 复刻 `dsh-web-app@0.2.1-rc.3` 的 `standard`，给四组
+（`planning` 连同 `plan-mode`）置 `disabled: true`；`command-goal` 保留（斜杠命令，不是模型工具）。
+细节、取舍与闸门见 `ARCHITECTURE/profiles.md` §7。

@@ -98,3 +98,133 @@
       name: "wheelchair-agent/subspv-tools"
       config:
         stateDir: !!js process.env.WHEELCHAIR_SUBSPV_STATE_DIR
+# subspv drops four groups the dsh standard preset gives every session (INSTRUCTIONS/4_agent.md
+# 「去掉的工具」): `tool-goal`, `tool-schedule`, `tool-ask-user` and `PlanModeController`/`plan-mode`.
+# subspv has no goal mode, is never woken on a timer (spv owns cron), can only ask spv through
+# `message_spv`, and has no plan mode.
+#
+# There is no way to subtract rows from another preset: `dsh-agent-preset` takes the whole
+# `config.plugins` list, a profile patch replaces a row's whole `config`, and nested preset rows are
+# not addressable. So this row restates @deepseek-ai/dsh-web-app 0.2.1-rc.3 `presets/standard.patch.yml`
+# and marks the four groups `disabled: true`. A dsh upgrade that changes the standard preset needs this
+# list refreshed; `doctor` check `subspv.native-tools-off` keeps the four removals honest, and the
+# copies are otherwise line-for-line the upstream rows.
+- id: preset-standard
+  name: "@deepseek-ai/dsh-agent-preset"
+  config:
+    id: standard
+    order: 1
+    plugins:
+      - id: persona
+        name: "@deepseek-ai/dsh-persona"
+        config:
+          prefix: You are a coding agent powered by the {{model}} model.
+      - id: agent-instructions
+        name: "@deepseek-ai/dsh-agent-instructions"
+        config:
+          maxBytes: 65536
+      - id: time-context
+        name: "@deepseek-ai/dsh-time-context"
+      - id: tool-bash
+        name: "@deepseek-ai/dsh-tool-bash"
+        disabled: !!js process.platform === 'win32'
+      - id: tool-pwsh
+        name: "@deepseek-ai/dsh-tool-pwsh"
+        disabled: !!js process.platform !== 'win32'
+      - id: tool-fs
+        name: "@deepseek-ai/dsh-tool-fs"
+      - id: tool-fs-search
+        name: "@deepseek-ai/dsh-tool-fs-search"
+        config:
+          sampleOverCapGlobResults: false
+      - id: tool-jobs
+        name: "@deepseek-ai/dsh-tool-jobs"
+      - id: tool-schedule
+        name: "@deepseek-ai/dsh-tool-schedule"
+        disabled: true
+      - id: skill-filesystem
+        name: "@deepseek-ai/dsh-skill-filesystem"
+      - id: tool-skill
+        name: "@deepseek-ai/dsh-tool-skill"
+      - id: command-goal
+        name: "@deepseek-ai/dsh-command-goal"
+      # Goal mode is off for subspv: the three `tool-goal` tools go with this row. `/goal` itself
+      # stays mounted above because it is a slash command, not a model tool, and the document only
+      # removes the `tool-goal` group.
+      - id: tool-goal
+        name: "@deepseek-ai/dsh-tool-goal"
+        disabled: true
+      - id: planning
+        name: cordis:group
+        group: true
+        isolate:
+          planMode: true
+        disabled: true
+        config:
+          - id: plan-mode
+            name: "@deepseek-ai/dsh-plan-mode"
+            disabled: true
+      - id: compaction
+        name: cordis:group
+        group: true
+        isolate:
+          compaction: true
+          toolResultPruner: true
+        config:
+          - id: compaction-basic
+            name: "@deepseek-ai/dsh-compaction-basic"
+          - id: command-compact
+            name: "@deepseek-ai/dsh-command-compact"
+          - id: tool-result-pruner
+            name: "@deepseek-ai/dsh-compaction-tool-result-pruner"
+            config:
+              thresholdChars: 8192
+              headChars: 4096
+              tailChars: 1024
+      - id: delegation
+        name: cordis:group
+        group: true
+        isolate:
+          workflowEngine: true
+        config:
+          - id: tool-subagent-control
+            name: "@deepseek-ai/dsh-tool-subagent-control"
+          - id: tool-subagent-list-agents
+            name: "@deepseek-ai/dsh-tool-subagent-control/list-agents"
+          - id: tool-subagent
+            name: "@deepseek-ai/dsh-tool-subagent"
+            config:
+              provider: spawn
+              toolName: subagent
+              modelSelectionSettings: true
+          - id: tool-subagent-fork
+            name: "@deepseek-ai/dsh-tool-subagent"
+            config:
+              provider: fork
+              toolName: subagent_fork
+          - id: workflow-ptc
+            name: "@deepseek-ai/dsh-workflow-ptc"
+            config:
+              provider: spawn
+          - id: tool-workflow
+            name: "@deepseek-ai/dsh-tool-workflow"
+      - id: tool-ask-user
+        name: "@deepseek-ai/dsh-tool-ask-user"
+        disabled: true
+      - id: tool-todo
+        name: "@deepseek-ai/dsh-tool-todo"
+        config:
+          allowParallelInProgress: true
+      - id: tool-web
+        name: "@deepseek-ai/dsh-tool-web"
+        config:
+          fetch: true
+          searchTimeoutMs: 60000
+      - id: present
+        name: "@deepseek-ai/dsh-tool-present"
+      - id: tool-plugin-manager
+        name: "@deepseek-ai/dsh-plugin-manager/tools"
+        disabled: true
+      - id: tool-plugin-market
+        name: "@deepseek-ai/dsh-plugin-market/tools"
+        disabled: true

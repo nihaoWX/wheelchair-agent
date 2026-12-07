@@ -79,6 +79,29 @@ function sectionOf(markdown, start, ends) {
   return markdown.slice(from + start.length, to)
 }
 
+/**
+ * One `- id: <id>` row of a YAML entry list: the row line plus everything indented under it, stopping at the
+ * next sibling row. The doctor reads the profile template as text, so this is the smallest unit it can pin.
+ */
+function entryRow(text, id) {
+  const lines = text.split('\n')
+  const index = lines.findIndex(line => new RegExp(`^(\\s*)- id: ${id}$`).test(line))
+  if (index < 0) return null
+  const indent = lines[index].length - lines[index].trimStart().length
+  const row = [lines[index]]
+  for (let i = index + 1; i < lines.length; i += 1) {
+    const sibling = lines[i].match(/^(\s*)- /)
+    if (sibling && sibling[1].length <= indent) break
+    row.push(lines[i])
+  }
+  return { indent, text: row.join('\n') }
+}
+
+/** Whether a row carries its own `disabled: true` (the key sits exactly one level under the row's `- id:`). */
+function rowDisabled(row) {
+  return row !== null && new RegExp(`^ {${row.indent + 2}}disabled:\\s*true\\s*$`, 'm').test(row.text)
+}
+
 function uniqueSorted(names) {
   return [...new Set(names)].sort()
 }
@@ -108,6 +131,17 @@ const SUBSPV_TOOLS = [
   'wca_box_add',
   'wca_box_list',
   'wca_box_resolve',
+]
+/**
+ * The four dsh-native tool groups subspv removes (INSTRUCTIONS/4_agent.md 「去掉的工具」). `planning` is a
+ * Cordis group, so the row that registers `exit_plan_mode` is its nested `plan-mode` child rather than the
+ * group itself.
+ */
+const SUBSPV_REMOVED_TOOL_GROUPS = [
+  { id: 'tool-schedule' },
+  { id: 'tool-goal' },
+  { id: 'tool-ask-user' },
+  { id: 'planning', child: 'plan-mode' },
 ]
 
 export const CHECKS = [
@@ -304,7 +338,9 @@ export const CHECKS = [
       const doc = read(ctx, 'INSTRUCTIONS/4_agent.md')
       const tools = read(ctx, 'src/subspv/tools.js') + read(ctx, 'src/shared/box-tools.js')
       if (doc === '' || tools === '') return fail('INSTRUCTIONS/4_agent.md, src/subspv/tools.js or src/shared/box-tools.js is unreadable')
-      const documented = uniqueSorted(documentedTools(sectionOf(doc, '工具：', ['触发方式：'])))
+      const documented = uniqueSorted(
+        documentedTools(sectionOf(doc, '新增的wheelchair_agent工具：', ['去掉的工具（', '触发方式：'])),
+      )
       const registered = uniqueSorted(registeredTools(tools))
       if (documented.length === 0) return fail('the subspv 工具 section no longer lists any tool')
       const docDrift = difference(documented, SUBSPV_TOOLS).concat(difference(SUBSPV_TOOLS, documented))
@@ -345,6 +381,45 @@ export const CHECKS = [
         return fail('src/subspv/tools.js registers a dispatch tool, so a subspv can wake itself')
       }
       return pass('a subspv host only wakes from the queue fed by dispatch_subspv and cannot wake another subspv')
+    },
+  },
+  {
+    id: 'subspv.native-tools-off',
+    source: {
+      file: 'INSTRUCTIONS/4_agent.md',
+      quote: '去掉的工具（dsh原生给的工具需要去掉一些）：',
+    },
+    describe: 'the subspv profile disables the four dsh-native tool groups INSTRUCTIONS removes',
+    run(ctx) {
+      const patch = withoutComments(read(ctx, 'preset/profiles/wca-subspv.patch.yml'))
+      if (patch === '') return fail('the wca-subspv profile template is missing')
+      const preset = entryRow(patch, 'preset-standard')
+      if (preset === null) {
+        return fail('the wca-subspv profile no longer overrides the standard agent preset (row `preset-standard`)')
+      }
+      const problems = []
+      if (!/name: ["']@deepseek-ai\/dsh-agent-preset["']/.test(preset.text)) {
+        problems.push('the row does not declare @deepseek-ai/dsh-agent-preset')
+      }
+      for (const group of SUBSPV_REMOVED_TOOL_GROUPS) {
+        const row = entryRow(preset.text, group.id)
+        if (row === null) {
+          problems.push(`${group.id} is missing from the preset`)
+        } else if (!rowDisabled(row)) {
+          problems.push(`${group.id} is still enabled`)
+        }
+        if (group.child) {
+          const child = row === null ? null : entryRow(row.text, group.child)
+          if (child === null) problems.push(`${group.child} is missing from ${group.id}`)
+          else if (!rowDisabled(child)) problems.push(`${group.child} is still enabled`)
+        }
+      }
+      if (problems.length) {
+        return fail(`the subspv profile does not remove all four native tool groups: ${problems.join('; ')}`)
+      }
+      return pass(
+        'the subspv profile overrides the standard preset and disables tool-schedule, tool-goal, tool-ask-user and plan-mode',
+      )
     },
   },
   {

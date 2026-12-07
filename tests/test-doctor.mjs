@@ -146,7 +146,7 @@ try {
   assert.equal('stale' in report, false, 'the engine has no stale state: provenance is never looked up')
   assert.equal('uncovered' in report, false, 'the engine has no coverage ledger')
   assert.equal(report.ok, false)
-  assert.equal(report.checks.length, 44, 'the check inventory changed; update the golden test deliberately')
+  assert.equal(report.checks.length, 45, 'the check inventory changed; update the golden test deliberately')
 
   // Every row cites the INSTRUCTIONS file and the operator sentence the check was written from.
   for (const row of report.checks) {
@@ -179,6 +179,28 @@ try {
   const statusRow = noStatus.failures.find(item => item.id === 'spv.tool-set')
   assert.ok(statusRow, 'a tool removed from the code must turn spv.tool-set red')
   assert.match(statusRow.finding, /queue_wca_status/, 'the finding names the missing tool')
+
+  // --- mutation 2b: re-enable one removed native tool group -> subspv.native-tools-off names it ---
+  const profileTemplate = 'preset/profiles/wca-subspv.patch.yml'
+  const goalRowText = [
+    '      - id: tool-goal',
+    '        name: "@deepseek-ai/dsh-tool-goal"',
+    '        disabled: true',
+  ].join('\n')
+  const enabledGoal = READ(profileTemplate).replace(goalRowText, '      - id: tool-goal\n        name: "@deepseek-ai/dsh-tool-goal"')
+  assert.notEqual(enabledGoal, READ(profileTemplate), 'the tool-goal row is disabled in the template')
+  const goalRun = await withContext({ read: mutated(profileTemplate, () => enabledGoal) }, runChecks)
+  const goalOff = goalRun.failures.find(item => item.id === 'subspv.native-tools-off')
+  assert.ok(goalOff, 're-enabling a removed tool group must turn subspv.native-tools-off red')
+  assert.match(goalOff.finding, /tool-goal/, 'the finding names the re-enabled group')
+
+  // Removing the whole preset-standard override puts every native group back; the check must say so.
+  const noPreset = READ(profileTemplate).replace(/\n- id: preset-standard\n[\s\S]*$/, '\n')
+  assert.notEqual(noPreset, READ(profileTemplate), 'the template carries the preset-standard override')
+  const presetRun = await withContext({ read: mutated(profileTemplate, () => noPreset) }, runChecks)
+  const presetOff = presetRun.failures.find(item => item.id === 'subspv.native-tools-off')
+  assert.ok(presetOff, 'dropping the preset override must turn subspv.native-tools-off red')
+  assert.match(presetOff.finding, /preset-standard/, 'the finding names the missing override')
 
   // --- mutation 3: an empty profile directory is not an install -> the check stays red ---
   const empty = makeContext()
