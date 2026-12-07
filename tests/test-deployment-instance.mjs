@@ -125,7 +125,7 @@ function envFor(box, extra = {}) {
   for (const key of [
     'SPV_QUEUE_DIR', 'WHEELCHAIR_SPV_DEPLOYMENT', 'SPV_SUPERAGENT_URL', 'SPV_SUPERAGENT_PORT',
     'DSH_SUPERAGENT_PORT', 'SPV_SERVICE_PORT', 'DSH_SUPERAGENT_PROFILE', 'SPV_INSTALL_REPO',
-    'SPV_INBOX_DIR', 'SPV_PREPARE_LOG', 'SPV_PROJECTS_ROOT',
+    'SPV_INBOX_DIR', 'SPV_PREPARE_LOG', 'SPV_PROJECTS_ROOT', 'WHEELCHAIR_SPV_PROJECT',
   ]) {
     delete env[key]
   }
@@ -701,12 +701,17 @@ async function testServiceTargetsOwnDeployment() {
   pass('a process that knows its deployment targets itself; a bare command outside every checkout is a usage error')
 }
 
-async function testSpvHasNoDeploymentSelectorAndAggregatesEveryQueue() {
+async function testSpvIdentityIsTheSpvProjectNotTheCheckout() {
   const box = await sandbox()
-  const checkout = join(box.home, 'bioagentforge', 'tools', 'alpha')
+  const spvRoot = join(box.home, 'bioagentforge')
+  const checkout = join(spvRoot, 'tools', 'alpha')
   await mkdir(checkout, { recursive: true })
+  await mkdir(join(spvRoot, 'tools', 'beta'), { recursive: true })
   assert.equal(cli(box, ['deployment', 'add', 'tools/alpha', '--repo', 'test/alpha']).status, 0)
   assert.equal(cli(box, ['deployment', 'add', 'tools/beta', '--repo', 'test/beta']).status, 0)
+  const bound = cli(box, ['spv-project', 'add', spvRoot, '--worker', 'tools/alpha', '--worker', 'tools/beta'])
+  assert.equal(bound.status, 0, `${bound.stdout}${bound.stderr}`)
+  assert.match(bound.stdout, /subspvProjects=2/)
 
   const help = cli(box, ['--help'])
   assert.equal(help.status, 0, help.stderr)
@@ -731,26 +736,64 @@ async function testSpvHasNoDeploymentSelectorAndAggregatesEveryQueue() {
   await writeFile(
     launcher,
     '#!/bin/sh\n{\n  printf "SPV_QUEUE_DIR=%s\\n" "${SPV_QUEUE_DIR-}"\n' +
+      '  printf "WHEELCHAIR_SPV_PROJECT=%s\\n" "${WHEELCHAIR_SPV_PROJECT-}"\n' +
       '  printf "WHEELCHAIR_SPV_DEPLOYMENT=%s\\n" "${WHEELCHAIR_SPV_DEPLOYMENT-}"\n' +
       '  printf "DSH_SUPERAGENT_STATE_DIR=%s\\n" "${DSH_SUPERAGENT_STATE_DIR-}"\n' +
       '  printf "ARGV=%s\\n" "$*"\n} > "$FAKE_LAUNCHER_ENV"\nexit 0\n',
   )
   await chmod(launcher, 0o755)
-  const run = cli(box, ['spv'], {
+  const launchEnv = {
     WHEELCHAIR_AGENT_LAUNCHER: launcher,
     FAKE_LAUNCHER_ENV: recorded,
     SPV_QUEUE_DIR: join(box.state, 'alpha', 'spv'),
     DSH_SUPERAGENT_STATE_DIR: join(box.state, 'alpha'),
     PATH: bin,
-  }, { cwd: checkout })
-  assert.equal(run.status, 0, `${run.stdout}${run.stderr}`)
-  const notes = run.stdout.split('\n').filter(line => line.startsWith('note: backends start on demand:'))
-  assert.equal(notes.length, 1, `spv prints exactly one on-demand note: ${run.stdout}`)
+  }
+
+  // From the spv project root the identity is the project — not the checkout of a subspv project that
+  // happens to be started from, and not a deployment at all.
+  const atRoot = cli(box, ['spv'], launchEnv, { cwd: spvRoot })
+  assert.equal(atRoot.status, 0, `${atRoot.stdout}${atRoot.stderr}`)
+  const notes = atRoot.stdout.split('\n').filter(line => line.startsWith('note: backends start on demand:'))
+  assert.equal(notes.length, 1, `spv prints exactly one on-demand note: ${atRoot.stdout}`)
   assert.match(notes[0], /the deployment a task targets is started when the task is dispatched/)
+  assert.doesNotMatch(atRoot.stdout, /^registered spv project/m, 'an already registered root is not re-announced')
   const seen = await readFile(recorded, 'utf8')
   assert.match(seen, /^SPV_QUEUE_DIR=$/m, `spv must not export a queue identity:\n${seen}`)
-  assert.match(seen, /^WHEELCHAIR_SPV_DEPLOYMENT=tools\/alpha$/m, `spv must export the checkout identity:\n${seen}`)
+  assert.match(seen, /^WHEELCHAIR_SPV_PROJECT=/m, `spv must export the spv project identity:\n${seen}`)
+  assert.ok(
+    seen.includes(`WHEELCHAIR_SPV_PROJECT=${spvRoot}\n`),
+    `spv must export the root it was started from:\n${seen}`,
+  )
+  assert.match(seen, /^WHEELCHAIR_SPV_DEPLOYMENT=$/m, `an spv session is not a deployment:\n${seen}`)
   assert.match(seen, /^DSH_SUPERAGENT_STATE_DIR=$/m, `spv must not export a deployment state dir:\n${seen}`)
+
+  // The checkout of a subspv project is refused, and the refusal names the root to start from instead of
+  // quietly inferring the deployment that owns it.
+  await rm(recorded, { force: true })
+  const atCheckout = cli(box, ['spv'], launchEnv, { cwd: checkout })
+  assert.equal(atCheckout.status, 1, `${atCheckout.stdout}${atCheckout.stderr}`)
+  assert.match(atCheckout.stderr, /is inside subspv project tools\/alpha, not an spv project root/)
+  assert.ok(atCheckout.stderr.includes(`cd ${spvRoot} && wheelchair-agent spv`), atCheckout.stderr)
+  assert.equal(existsSync(recorded), false, 'a refused session never starts a launcher')
+
+  // A directory inside the project is refused too: the root is the identity, not any subdirectory.
+  const atNested = cli(box, ['spv'], launchEnv, { cwd: join(spvRoot, 'tools') })
+  assert.equal(atNested.status, 1, `${atNested.stdout}${atNested.stderr}`)
+  assert.match(atNested.stderr, /is inside spv project /)
+  assert.match(atNested.stderr, /Start from the spv project root/)
+
+  // Any other directory is registered on its first start: that first start is the registration.
+  const fresh = join(box.home, 'fresh-spv')
+  await mkdir(fresh, { recursive: true })
+  const firstStart = cli(box, ['spv'], launchEnv, { cwd: fresh })
+  assert.equal(firstStart.status, 0, `${firstStart.stdout}${firstStart.stderr}`)
+  assert.match(firstStart.stdout, /^registered spv project /m)
+  const freshSeen = await readFile(recorded, 'utf8')
+  assert.ok(freshSeen.includes(`WHEELCHAIR_SPV_PROJECT=${fresh}\n`), freshSeen)
+  const registry = JSON.parse(await readFile(join(box.data, 'spv-projects.json'), 'utf8'))
+  const entry = registry.spvProjects.find(item => item.root === fresh)
+  assert.deepEqual(entry, { root: fresh, workers: [] }, 'the default registration binds no subspv project')
 
   // With no override the same registry must aggregate every deployment into the injector/status roots.
   const saved = { home: process.env.WHEELCHAIR_AGENT_HOME, state: process.env.DSH_SUPERAGENT_STATE_DIR, queue: process.env.SPV_QUEUE_DIR }
@@ -769,7 +812,7 @@ async function testSpvHasNoDeploymentSelectorAndAggregatesEveryQueue() {
     if (saved.state === undefined) delete process.env.DSH_SUPERAGENT_STATE_DIR; else process.env.DSH_SUPERAGENT_STATE_DIR = saved.state
     if (saved.queue === undefined) delete process.env.SPV_QUEUE_DIR; else process.env.SPV_QUEUE_DIR = saved.queue
   }
-  pass('spv takes no deployment selector, exports the checkout identity and no queue/state override, and aggregation sees both queues')
+  pass('spv identity is the spv project: exported, never a deployment, refuses checkouts and subdirectories, registers a fresh root')
 }
 
 async function testStaleSingleDeploymentTextIsGone() {
@@ -919,7 +962,7 @@ try {
   await testRestartProjectDryRunAndErrors()
   await testRestartAllDryRun()
   await testRestartAllDryRunFromInsideSession()
-  await testSpvHasNoDeploymentSelectorAndAggregatesEveryQueue()
+  await testSpvIdentityIsTheSpvProjectNotTheCheckout()
   await testStaleSingleDeploymentTextIsGone()
   await testServiceStatusInfersFromCwd()
   await testServiceStatusListsDeployments()

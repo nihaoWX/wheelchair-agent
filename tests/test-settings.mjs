@@ -248,6 +248,7 @@ async function loadHostApply(box) {
     ['src/spv/spv-host.js', 'lib/core/spv-host.js'],
     ['src/shared/spv-projects.js', 'lib/shared/spv-projects.js'],
     ['src/spv/ownership.js', 'lib/core/ownership.js'],
+    ['src/spv/spv-identity.js', 'lib/core/spv-identity.js'],
     ['src/spv/dispatch.js', 'lib/core/dispatch.js'],
     ['src/spv/deployment-policy.js', 'lib/core/deployment-policy.js'],
     ['src/spv/health.js', 'lib/core/health.js'],

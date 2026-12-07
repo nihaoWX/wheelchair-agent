@@ -20,6 +20,7 @@ import {
   mkdtempSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -772,13 +773,17 @@ async function testSpvSurfaceSelectsHost() {
   const base = mkdtempSync(join(tmpdir(), 'wca-spv-surface-'))
   const savedEnv = {}
   const savedWebui = process.env.WHEELCHAIR_AGENT_WEBUI
+  const savedCwd = process.cwd()
   try {
+    // The session identity is the directory `spv` is started from: run this test from the spv root.
+    process.chdir(base)
     const dsh = join(base, 'dsh')
     const data = join(base, 'data')
     const prompt = join(dsh, '.agent-presets', 'spv', 'sys-prompts', 'spv-sys-prompts.md')
     mkdirSync(dirname(prompt), { recursive: true })
     writeFileSync(prompt, '# Test SPV prompt\n')
     mkdirSync(join(data, 'deployments'), { recursive: true })
+    writeFileSync(join(data, 'spv-projects.json'), `${JSON.stringify({ version: 1, spvProjects: [{ root: base, workers: [] }] }, null, 2)}\n`)
     const overlay = join(data, 'deployments', 'spv.yml')
     writeFileSync(overlay, 'overlay: test\n')
     const settings = join(data, 'settings.json')
@@ -793,6 +798,7 @@ async function testSpvSurfaceSelectsHost() {
         `printf '%s\\n' "\${DSH_SUPERAGENT_STATE_DIR:-}" > "${join(fakeDshDir, 'state')}"\n` +
         `printf '%s\\n' "\${SPV_QUEUE_DIR:-}" > "${join(fakeDshDir, 'queue')}"\n` +
         `printf '%s\\n' "\${WHEELCHAIR_SPV_DEPLOYMENT:-}" > "${join(fakeDshDir, 'deployment')}"\n` +
+        `printf '%s\\n' "\${WHEELCHAIR_SPV_PROJECT:-}" > "${join(fakeDshDir, 'project')}"\n` +
         'exit 0\n',
     )
     chmodSync(fakeDsh, 0o755)
@@ -806,6 +812,7 @@ async function testSpvSurfaceSelectsHost() {
         `printf '%s\\n' "\${WHEELCHAIR_AGENT_SUPERVISED:-}" > "${join(fakeLauncherDir, 'supervised')}"\n` +
         `printf '%s\\n' "\${SPV_QUEUE_DIR:-}" > "${join(fakeLauncherDir, 'queue')}"\n` +
         `printf '%s\\n' "\${WHEELCHAIR_SPV_DEPLOYMENT:-}" > "${join(fakeLauncherDir, 'deployment')}"\n` +
+        `printf '%s\\n' "\${WHEELCHAIR_SPV_PROJECT:-}" > "${join(fakeLauncherDir, 'project')}"\n` +
         'exit 0\n',
     )
     chmodSync(fakeLauncher, 0o755)
@@ -817,6 +824,7 @@ async function testSpvSurfaceSelectsHost() {
       DSH_SUPERAGENT_STATE_DIR: join(data, 'spv'),
       DSH_BIN: fakeDsh,
       WHEELCHAIR_AGENT_LAUNCHER: fakeLauncher,
+      WHEELCHAIR_SPV_PROJECT: base,
       WHEELCHAIR_SPV_DEPLOYMENT: 'tools/alpha',
       SPV_QUEUE_DIR: join(base, 'beta', 'spv'),
     }
@@ -880,8 +888,13 @@ async function testSpvSurfaceSelectsHost() {
       readFileSync(join(fakeDshDir, 'queue'), 'utf8'),
     )
     check(
-      'web surface keeps the deployment identity',
-      readFileSync(join(fakeDshDir, 'deployment'), 'utf8').trim() === 'tools/alpha',
+      'web surface keeps the spv project identity',
+      readFileSync(join(fakeDshDir, 'project'), 'utf8').trim() === realpathSync(base),
+      readFileSync(join(fakeDshDir, 'project'), 'utf8'),
+    )
+    check(
+      'web surface clears the inherited deployment identity',
+      readFileSync(join(fakeDshDir, 'deployment'), 'utf8').trim() === '',
       readFileSync(join(fakeDshDir, 'deployment'), 'utf8'),
     )
 
@@ -905,8 +918,13 @@ async function testSpvSurfaceSelectsHost() {
       readFileSync(join(fakeLauncherDir, 'queue'), 'utf8'),
     )
     check(
-      'tui surface keeps the deployment identity',
-      readFileSync(join(fakeLauncherDir, 'deployment'), 'utf8').trim() === 'tools/alpha',
+      'tui surface keeps the spv project identity',
+      readFileSync(join(fakeLauncherDir, 'project'), 'utf8').trim() === realpathSync(base),
+      readFileSync(join(fakeLauncherDir, 'project'), 'utf8'),
+    )
+    check(
+      'tui surface clears the inherited deployment identity',
+      readFileSync(join(fakeLauncherDir, 'deployment'), 'utf8').trim() === '',
       readFileSync(join(fakeLauncherDir, 'deployment'), 'utf8'),
     )
 
@@ -925,6 +943,7 @@ async function testSpvSurfaceSelectsHost() {
     }
     if (savedWebui === undefined) delete process.env.WHEELCHAIR_AGENT_WEBUI
     else process.env.WHEELCHAIR_AGENT_WEBUI = savedWebui
+    process.chdir(savedCwd)
     rmSync(base, { recursive: true, force: true })
   }
 }

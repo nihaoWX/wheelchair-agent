@@ -374,18 +374,26 @@ async function testCommandsRequireARegisteredDeployment() {
   assert.equal(restartBare.status, 2)
   assert.match(restartBare.stderr, /restart-all needs --project <p> or --all/)
 
-  // `spv` is the one global session: it reads no registry at all and starts no backend, so a missing
-  // launcher is the only thing that can stop it.
+  // `spv` decides its identity from the directory it starts in: an unknown directory is registered as a
+  // new, empty spv project on first start; a registered deployment's checkout is refused instead of
+  // adopting that deployment. Both are exercised below; the deployment checks in between still run with
+  // an empty spv registry.
   const missingLauncher = join(box.base, 'missing-launcher')
-  const spvBare = await cli(box, ['spv'], { WHEELCHAIR_AGENT_LAUNCHER: missingLauncher })
+  const sessionDir = join(box.base, 'session-dir')
+  await mkdir(sessionDir, { recursive: true })
+  const spvBare = await cli(box, ['spv'], { WHEELCHAIR_AGENT_LAUNCHER: missingLauncher }, { cwd: sessionDir })
   assert.equal(spvBare.status, 1)
+  assert.match(spvBare.stdout, /^registered spv project /m)
   assert.doesNotMatch(spvBare.stdout, /no deployments are registered yet/)
   assert.match(spvBare.stderr, /SPV launcher is missing at /)
 
-  const spvProject = await cli(box, ['spv', '--project', 'tools/alpha'])
+  const spvProject = await cli(box, ['spv', '--project', 'tools/alpha'], {}, { cwd: sessionDir })
   assert.equal(spvProject.status, 2)
   assert.match(spvProject.stderr, /spv does not take "--project"/)
   assert.match(spvProject.stderr, /global SPV session/)
+
+  const unregistered = await cli(box, ['spv-project', 'remove', sessionDir])
+  assert.equal(unregistered.status, 0, unregistered.stderr)
 
   const added = await cli(box, ['deployment', 'add', 'tools/alpha', '--repo', 'test/alpha', '--state-dir', box.stateA, '--queue-dir', box.queueA, '--port', '3101'])
   assert.equal(added.status, 0, added.stderr)
@@ -404,23 +412,24 @@ async function testCommandsRequireARegisteredDeployment() {
   assert.match(restartMissing.stderr, /deployment add tools\/nope/)
 
   // A registered deployment does not give `spv` a selector either; the launcher check is the next failure.
-  const spvRegistered = await cli(box, ['spv'], { WHEELCHAIR_AGENT_LAUNCHER: missingLauncher })
+  const spvRegistered = await cli(box, ['spv'], { WHEELCHAIR_AGENT_LAUNCHER: missingLauncher }, { cwd: sessionDir })
   assert.equal(spvRegistered.status, 1)
   assert.match(spvRegistered.stderr, /SPV launcher is missing at /)
   assert.doesNotMatch(spvRegistered.stderr, /cannot infer which deployment/)
 
-  // After adopting an old install the launcher is still the only blocker; cwd never scopes the session.
+  // After adopting an old install the launcher is still the blocker; a registered deployment's checkout
+  // is the one directory `spv` refuses, and it names the spv project to start from instead.
   await cli(box, ['deployment', 'remove', 'tools/alpha', '--force'])
   await cli(box, ['deployment', 'migrate'])
-  const adopted = await cli(box, ['spv'], { WHEELCHAIR_AGENT_LAUNCHER: missingLauncher })
+  const adopted = await cli(box, ['spv'], { WHEELCHAIR_AGENT_LAUNCHER: missingLauncher }, { cwd: sessionDir })
   assert.equal(adopted.status, 1)
   assert.match(adopted.stderr, /SPV launcher is missing at /)
   const checkout = join(box.home, 'bioagentforge', 'tools', 'wheelchair-agent')
   await mkdir(checkout, { recursive: true })
   const fromCheckout = await cli(box, ['spv'], { WHEELCHAIR_AGENT_LAUNCHER: missingLauncher }, { cwd: checkout })
   assert.equal(fromCheckout.status, 1)
-  assert.match(fromCheckout.stderr, /SPV launcher is missing at /)
-  assert.deepEqual(fromCheckout.stderr, adopted.stderr, 'cwd no longer changes what spv targets')
+  assert.match(fromCheckout.stderr, /is inside subspv project tools\/wheelchair-agent, not an spv project root/)
+  assert.doesNotMatch(fromCheckout.stderr, /SPV launcher is missing/)
 }
 
 // ---------------------------------------------------------------- 按项目路由

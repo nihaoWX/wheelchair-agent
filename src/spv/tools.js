@@ -52,7 +52,7 @@ import {
 import { probe, serviceDown, deploymentState } from './health.js'
 import { providerGate } from './liveness/gate.js'
 import { startResultInjector } from './injector.js'
-import { ownDeployment } from './ownership.js'
+import { ownDeployment, ownSpvProject } from './ownership.js'
 import { RESULT_KINDS, archiveNonDeliverable, pendingTasks, unreadMessages } from './outbox.js'
 import { TASK_STATES } from '../shared/subspv/tasks.js'
 import { missingQueue, resolveDeploymentEntry, resolveRoot, resolveRoots } from './paths.js'
@@ -665,11 +665,25 @@ export function defineSpvTools(root, state, config = {}) {
             archived: { type: 'integer' },
             attention: { type: 'array', items: { type: 'string' } },
             problem: { type: 'string' },
+            spvProject: {
+              description: 'the spv project this session is, when it is one; its subspv projects are the deployments',
+              type: 'object',
+              additionalProperties: false,
+              required: ['root', 'workers'],
+              properties: {
+                root: { type: 'string' },
+                workers: { type: 'array', items: { type: 'string' } },
+              },
+            },
           },
         },
         render: (args, value) => {
           if (args.json === true) return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
           const lines = []
+          if (value.spvProject !== undefined) {
+            const count = value.spvProject.workers.length
+            lines.push(`scope: spv project ${value.spvProject.root} (${count} subspv project${count === 1 ? '' : 's'})`)
+          }
           if (value.problem !== undefined) lines.push(`problem: ${value.problem}`)
           for (const line of value.attention.slice(0, 3)) lines.push(line)
           for (const group of value.deployments) {
@@ -682,7 +696,13 @@ export function defineSpvTools(root, state, config = {}) {
                 `${group.running} running${archived}`,
             )
           }
-          if (value.deployments.length === 0) lines.push('no deployments: none')
+          if (value.deployments.length === 0) {
+            lines.push(
+              value.spvProject === undefined
+                ? 'no deployments: none'
+                : `no subspv projects yet: bind one with "wheelchair-agent spv-project add ${value.spvProject.root} --worker <project>"`,
+            )
+          }
           const expanded =
             args.unread === true ||
             args.thread !== undefined ||
@@ -719,12 +739,19 @@ export function defineSpvTools(root, state, config = {}) {
         if (project !== undefined && !registry.exists) {
           throw missingDeploymentError(project, registry.file, false)
         }
-        const own = ownDeployment()
+        // 会话身份优先是 spv 项目：它的 subspv 项目就是绑定的部署，因此列的是它们的队列。只有不认领
+        // spv 项目身份时，才回退到旧的一条部署身份。
+        const spv = ownSpvProject()
+        const own = spv.root === null ? ownDeployment() : null
         let queues
         try {
-          queues = project === undefined
-            ? resolveRoots(config)
-            : [{ project, root: resolveRoot(config, { project }) }]
+          if (project !== undefined) {
+            queues = [{ project, root: resolveRoot(config, { project }) }]
+          } else if (spv.root !== null) {
+            queues = spv.deployments.map(entry => ({ project: entry.project, root: entry.queueDir }))
+          } else {
+            queues = resolveRoots(config)
+          }
         } catch (error) {
           // 注册表是唯一来源：没有它（或本进程无法识别自己）时把原因当 problem 报出来，不退回旧队列。
           if (project !== undefined) throw error
@@ -826,13 +853,21 @@ export function defineSpvTools(root, state, config = {}) {
             attention.push(`not setup: ${queue.project ?? 'this instance'} — deployment has no port`)
           }
         }
+        for (const worker of spv.missingWorkers ?? []) {
+          attention.push(
+            `not registered: ${worker} — subspv project of spv project ${spv.root} has no registered deployment`,
+          )
+        }
         return {
           pending,
           unread,
           deployments,
           archived,
           attention: attention.slice(0, 3),
-          ...(own.entry === null ? { problem: `ownership: ${own.reason}; polling nothing until this instance can be identified` } : {}),
+          ...(spv.root !== null ? { spvProject: { root: spv.root, workers: [...spv.workers] } } : {}),
+          ...(spv.root === null && own.entry === null
+            ? { problem: `ownership: ${own.reason}; polling nothing until this instance can be identified` }
+            : {}),
         }
       },
     },

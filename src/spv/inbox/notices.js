@@ -6,7 +6,7 @@ import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { checkThread } from '../dispatch.js'
-import { ownDeployment, projectForRepo } from '../ownership.js'
+import { ownDeployment, ownSpvProject, projectForRepo } from '../ownership.js'
 import { resolveRoot } from '../paths.js'
 import { resolveData } from '../../shared/home.js'
 import { runHooksFor } from '../../shared/hooks.js'
@@ -39,6 +39,20 @@ const FORWARD_REVIEW_KIND = 'review'
  */
 function forwardTarget(item) {
   if (kindOf(item) !== 'pr' || typeof item.repo !== 'string') return null
+  // An spv session forwards to the deployment of the subspv project that owns the repo; a repo outside its
+  // subspv projects stays local. A deployment session keeps forwarding outside itself.
+  const spv = ownSpvProject()
+  if (spv.root !== null) {
+    const deployments = spv.deploymentRegistry.deployments
+    const project = projectForRepo(item.repo, { projectsRoot: defaultProjectsRoot(), deployments })
+    if (project === null || !spv.workers.includes(project)) return null
+    return {
+      project,
+      from: spv.root,
+      fromKind: 'spv project',
+      queueDir: deployments.find(d => d.project === project)?.queueDir,
+    }
+  }
   const own = ownDeployment()
   if (own.entry === null || own.registry === null) return null
   const project = projectForRepo(item.repo, {
@@ -46,15 +60,20 @@ function forwardTarget(item) {
     deployments: own.registry.deployments,
   })
   if (project === null || project === own.entry.project) return null
-  return { project, from: own.entry.project, queueDir: own.registry.deployments.find(d => d.project === project)?.queueDir }
+  return {
+    project,
+    from: own.entry.project,
+    fromKind: 'deployment',
+    queueDir: own.registry.deployments.find(d => d.project === project)?.queueDir,
+  }
 }
 
 /** The body the owning deployment's injector shows when a review was forwarded from another deployment. */
-function forwardedReviewText({ from, project, item, verdict, comment, reviewedAt }) {
+function forwardedReviewText({ from, fromKind = 'deployment', project, item, verdict, comment, reviewedAt }) {
   return [
     `This review result was forwarded from another deployment (这是另一份部署转来的审查结论).`,
     `kind: review`,
-    `from deployment: ${from}`,
+    `from ${fromKind}: ${from}`,
     `deployment: ${project}`,
     `repo: ${item.repo}`,
     `PR: #${item.pr} ${item.url ?? ''}`.trimEnd(),

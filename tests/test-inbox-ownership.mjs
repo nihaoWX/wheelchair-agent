@@ -12,6 +12,7 @@ import { join } from 'node:path'
 
 import { appendReview, pollOnce, writeItem } from '../src/spv/inbox.js'
 import { ownDeployment, projectForRepo } from '../src/spv/ownership.js'
+import { writeSpvProjects } from '../src/shared/spv-projects.js'
 
 const PASS = []
 function ok(name) {
@@ -104,6 +105,7 @@ function withEnv(box, extra = {}) {
     DSH_SUPERAGENT_STATE_DIR: box.stateA,
     SPV_QUEUE_DIR: join(box.stateA, 'spv'),
     WHEELCHAIR_SPV_DEPLOYMENT: undefined,
+    WHEELCHAIR_SPV_PROJECT: undefined,
     SPV_INBOX_DIR: box.inbox,
     SPV_PROJECTS_ROOT: box.projects,
     ...extra,
@@ -258,11 +260,92 @@ async function testOwnReviewStaysLocal() {
   }
 }
 
+/**
+ * An spv session's identity: the session polls every PR of its subspv projects, skips a registered project
+ * that belongs to another spv project, and forwards a review to the deployment that owns the repo.
+ */
+function spvRegistry(box, spvProjects) {
+  writeSpvProjects(spvProjects, { env: process.env })
+}
+
+async function testSpvProjectPollsItsSubspvProjects() {
+  const box = makeBox()
+  const restore = withEnv(box, { WHEELCHAIR_SPV_PROJECT: box.projects })
+  try {
+    repo(box, 'tools/alpha', 'https://github.com/acme/alpha.git')
+    repo(box, 'tools/beta', 'https://github.com/acme/beta.git')
+    repo(box, 'tools/gamma', 'https://github.com/acme/gamma.git')
+    registry(box, [
+      entry('tools/alpha', box.stateA, 3082),
+      entry('tools/beta', box.stateB, 3083),
+      entry('tools/gamma', box.stateC, 3084),
+    ])
+    spvRegistry(box, [{ root: box.projects, workers: ['tools/alpha', 'tools/beta'] }])
+    const gh = fakeGh(box, {
+      'acme/alpha': [pull(1, 'alpha one')],
+      'acme/beta': [pull(2, 'beta two')],
+      'acme/gamma': [pull(3, 'gamma three')],
+    })
+    mkdirSync(box.inbox, { recursive: true })
+    const logs = []
+    await pollOnce({ root: box.inbox, projectsRoot: box.projects, gh, log: line => logs.push(line) })
+    const items = readdirSync(box.inbox).filter(name => name.endsWith('.json')).sort()
+    assert.deepEqual(items, ['acme-alpha-1.json', 'acme-beta-2.json'], 'both subspv projects are polled, gamma is not')
+    assert.ok(
+      logs.some(line => line === `skipping acme/gamma: not a subspv project of spv project ${box.projects}`),
+      `gamma is skipped by name, got ${JSON.stringify(logs)}`,
+    )
+    assert.ok(!logs.some(line => line.startsWith('ownership:')), 'an spv session has no ownership problem')
+    const calls = readFileSync(box.ghLog, 'utf8')
+    assert.match(calls, /--repo acme\/alpha/)
+    assert.match(calls, /--repo acme\/beta/)
+    assert.doesNotMatch(calls, /--repo acme\/gamma/)
+    ok('an spv session polls every subspv project PR and skips a deployment of another spv project')
+  } finally {
+    restore()
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
+async function testSpvReviewForwarding() {
+  const box = makeBox()
+  const restore = withEnv(box, { WHEELCHAIR_SPV_PROJECT: box.projects })
+  try {
+    repo(box, 'tools/alpha', 'https://github.com/acme/alpha.git')
+    repo(box, 'tools/beta', 'https://github.com/acme/beta.git')
+    registry(box, [entry('tools/alpha', box.stateA, 3082), entry('tools/beta', box.stateB, 3083)])
+    spvRegistry(box, [{ root: box.projects, workers: ['tools/alpha', 'tools/beta'] }])
+    mkdirSync(box.inbox, { recursive: true })
+    await writeItem(box.inbox, {
+      id: 'acme-beta-7',
+      kind: 'pr',
+      repo: 'acme/beta',
+      pr: 7,
+      title: 'beta seven',
+      state: 'OPEN',
+      url: 'https://github.com/acme/beta/pull/7',
+      at: '2026-11-01T00:00:00Z',
+      review: [],
+    })
+    await appendReview(box.inbox, { id: 'acme-beta-7', kind: 'issue', text: 'from the spv session' })
+    const forwarded = readPending(join(box.stateB, 'spv'))
+    assert.equal(forwarded.length, 1, 'the subspv deployment queue receives the review')
+    assert.match(forwarded[0].text, /from spv project: /)
+    assert.equal(forwarded[0].project, 'tools/beta')
+    ok('an spv session forwards a review to the subspv deployment that owns the repo')
+  } finally {
+    restore()
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
 async function main() {
   await testOwnProjectOnly()
   await testNoRegistryPollsNothing()
   await testReviewForwarding()
   await testOwnReviewStaysLocal()
+  await testSpvProjectPollsItsSubspvProjects()
+  await testSpvReviewForwarding()
   console.log(`ok (${PASS.length} passed)`)
 }
 

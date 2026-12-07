@@ -17,9 +17,10 @@ import { SPV_USAGE } from './usage.js'
  * Because the session carries no queue/state override, a stale `SPV_QUEUE_DIR` inherited from the launching
  * shell is removed too; otherwise the injector and `spv_status` would silently watch one queue.
  *
- * Removing the queue would also erase the session's identity, so `WHEELCHAIR_SPV_DEPLOYMENT` is exported
- * instead: the project inferred from this checkout's canonical path in the registry (`install.sh --project`
- * uses the same inference). An explicit value in the environment wins; both surfaces read the same `spvEnv`.
+ * The session's identity is the spv project it is started from, not the deployment that owns that checkout
+ * (INSTRUCTIONS.md): `src/spv/spv-identity.js` resolves the cwd to a registered spv project, registers it on
+ * its first start, and refuses a directory that is inside a project or is a registered subspv checkout. The
+ * resolved root is exported as `WHEELCHAIR_SPV_PROJECT`; both surfaces read the same `spvEnv`.
  */
 /**
  * Start the SPV-parent service watchdog. Tests drive the module directly and set the usual test
@@ -68,19 +69,6 @@ async function commandSpv(argv, { probe } = {}) {
     ...process.env,
     WHEELCHAIR_SPV_SYS_PROMPT: join(PRESET_DIR, 'sys-prompts', 'spv-sys-prompts.md'),
   }
-  // The session must not carry a queue override, so carry the identity separately: infer the deployment from
-  // the checkout `spv` was started in (same idea as `install.sh --project`, unique registry entry by canonical
-  // path or origin). An explicit variable set by the operator is respected as-is.
-  if (String(spvEnv.WHEELCHAIR_SPV_DEPLOYMENT ?? '').trim() === '') {
-    const { deploymentAtCheckout } = await load('src', 'spv', 'ownership.js')
-    const atCheckout = deploymentAtCheckout({ cwd: process.cwd(), env: spvEnv })
-    if (atCheckout !== null) spvEnv.WHEELCHAIR_SPV_DEPLOYMENT = atCheckout.project
-  }
-  // Both surfaces must read the queue through that identity, never through an inherited override: the web
-  // injector would otherwise poll $SPV_QUEUE_DIR under the registry's project. The web host sets its own
-  // stateDir when it spawns dsh, and the TUI session must not carry either override.
-  delete spvEnv.SPV_QUEUE_DIR
-  delete spvEnv.DSH_SUPERAGENT_STATE_DIR
   // dsh only makes a few boot entries fatal; a failed plugin row is a warning in its log. Validate here,
   // before either surface starts, so a stale install cannot report success while running on the native
   // prompt alone. This is the same check the plugin performs at apply time, with the same path and fix.
@@ -92,6 +80,30 @@ async function commandSpv(argv, { probe } = {}) {
     process.exitCode = 1
     return
   }
+  // The session's identity is the spv project it is started from, not the deployment that owns that
+  // checkout (INSTRUCTIONS.md): an spv project is the directory whose subspv projects live directly under
+  // it, and its subspv checkouts are not spv project roots. Resolving registers the directory on its first
+  // start; a directory inside a project (or a registered subspv checkout) is refused with the root to start
+  // from, so the session never runs without an identity.
+  const { SPV_PROJECT_ENV, resolveSpvIdentity } = await load('src', 'spv', 'spv-identity.js')
+  let identity
+  try {
+    identity = resolveSpvIdentity({ cwd: process.cwd(), env: spvEnv })
+  } catch (error) {
+    if (error.code !== 'SPV_IDENTITY') throw error
+    process.stderr.write(`wheelchair-agent: ${error.message}\n`)
+    process.exitCode = 1
+    return
+  }
+  spvEnv[SPV_PROJECT_ENV] = identity.root
+  if (identity.created) process.stdout.write(`registered spv project ${identity.root}\n`)
+  // Both surfaces must read the queue through that identity, never through an inherited override: the web
+  // injector would otherwise poll $SPV_QUEUE_DIR under the registry's project, and an inherited deployment
+  // variable would make the spv session look like that deployment. The web host sets its own stateDir when
+  // it spawns dsh, and the TUI session must not carry any of these overrides.
+  delete spvEnv.SPV_QUEUE_DIR
+  delete spvEnv.DSH_SUPERAGENT_STATE_DIR
+  delete spvEnv.WHEELCHAIR_SPV_DEPLOYMENT
   if (spvHost.spvSurface({ stateDir: STATE_DIR }) === 'web') {
     const overlay = spvHost.spvOverlayPath({ stateDir: STATE_DIR })
     if (!existsSync(overlay)) {

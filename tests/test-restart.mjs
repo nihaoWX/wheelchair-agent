@@ -64,6 +64,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawnTracked } from './lib/hygiene.mjs'
+import { realpathSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -257,6 +258,13 @@ async function makeSandbox() {
         queueDir: box.queue, port: 3082, installedSha: null,
       }],
     }),
+    'utf8',
+  )
+  // `spv` takes its identity from the directory it starts in, and `cli()` runs it from the sandbox base:
+  // register that root here so every case starts an identified session instead of printing a first-start line.
+  await writeFile(
+    join(box.root, 'spv-projects.json'),
+    JSON.stringify({ version: 1, spvProjects: [{ root: realpathSync(box.base), workers: [] }] }),
     'utf8',
   )
   await writeFile(
