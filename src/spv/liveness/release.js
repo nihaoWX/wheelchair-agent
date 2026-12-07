@@ -5,6 +5,7 @@
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 
+import { resolveLegacyStateDir } from '../../shared/home.js'
 import { dirsOf } from '../../shared/queue.js'
 import { parseTask } from '../../shared/subspv/schema.js'
 import { statePathOf, subspvRootOf } from '../../shared/subspv/state.js'
@@ -25,6 +26,7 @@ export async function releaseHeldTask(record, {
   submit = submitTask,
   queueDirs = dirsOf,
   dispatchSubspv = dispatchSubspvTask,
+  spvStateDir = resolveLegacyStateDir({}),
   now = new Date().toISOString(),
 } = {}) {
   const entry = resolveEntry(record.project)
@@ -44,11 +46,16 @@ export async function releaseHeldTask(record, {
     })
     await startHost(record.project)
     const queueRoot = subspvRootOf({ project: record.project, entry })
+    // The queue and the ledger are different files: the task lands in the deployment's queue
+    // (`<entry.stateDir>/subspv`), while its slot belongs to the SPV project's shared ledger
+    // (`<SPV stateDir>/subspv/state.json`) — the one `MAX_RUNNING` is enforced against and the one
+    // `subspv stop` releases. Writing the slot into the queue's own `state.json` (the pre-#125
+    // location) freed nothing and created a ledger that release never read.
     const dispatched = await dispatchSubspv({
       root: queueRoot,
       spvProject: record.project,
       task,
-      stateFile: statePathOf(join(entry.stateDir, 'subspv')),
+      stateFile: statePathOf(join(spvStateDir, 'subspv')),
     })
     return { ok: true, id: task.id, slot: dispatched.slot }
   }

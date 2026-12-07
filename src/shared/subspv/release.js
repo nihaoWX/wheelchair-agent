@@ -138,6 +138,15 @@ export async function releaseStoppedProjectTasks(root, { project, queueRoot, now
   // from `root` (`statePathOf(root)`) and its task files from `queueRoot`, so handing it only the queue
   // root promoted nothing and silently wrote a second `state.json` under the queue. The ledger is `root`
   // here; the queue is where a task without `record.file` still has to be looked up.
-  const promoted = await promoteWaitingTasks(spvProjectId, now, { root: String(root), queueRoot: tasks })
+  //
+  // Freeing `n` slots has to promote `n` tasks, not one: a release of two running tasks otherwise left
+  // `waiting` holding a task while `running` was already empty. `promoteWaitingTasks` stops on its own
+  // when nothing is waiting or no slot is free, so the loop terminates and cannot overshoot `MAX_RUNNING`.
+  const promoted = []
+  while (true) {
+    const next = await promoteWaitingTasks(spvProjectId, now, { root: String(root), queueRoot: tasks })
+    if (next.length === 0) break
+    promoted.push(...next)
+  }
   return { released, unattributed, failed, promoted, wrote, ledgerFile, queueRoot: tasks }
 }

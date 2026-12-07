@@ -1097,6 +1097,58 @@ async function testReleaseUsesTheDeploymentQueueRoot() {
 }
 
 /** Release frees the slot AND promotes the waiting task at once when the global budget has room again. */
+/**
+ * The third review's promotion count: releasing two slots must promote two tasks, not one.
+ *
+ * A release of two running tasks frees two slots at once; promoting only once left `waiting` holding a
+ * task while `running` was already empty, so the queue had room but the task sat there. The ledger here
+ * is the `deployment add` layout (queue under the entry, ledger under the SPV state dir).
+ */
+async function testStopPromotesEveryFreedSlot() {
+  const box = await sandbox()
+  try {
+    const { queueRoot } = await registryOfQueueElsewhere(box)
+    const paths = pathsOf(box)
+    const task = id => ({
+      id,
+      project: 'tools/alpha',
+      thread: 'main',
+      goal: 'g',
+      acceptance: 'a',
+      createdAt: `2026-12-05T00:00:0${id.slice(-1)}.000Z`,
+      requestedBy: 'spv',
+    })
+    for (const id of ['task-0001', 'task-0002', 'task-0003', 'task-0004']) {
+      await dispatchSubspvTask({ root: queueRoot, spvProject: 'tools/alpha', task: task(id), stateFile: paths.statePath })
+    }
+    const queued = await ledgerOf(paths)
+    check(
+      'the fixture really has two running and two waiting',
+      JSON.stringify(queued.running) === JSON.stringify(['task-0001', 'task-0002']) && JSON.stringify(queued.waiting) === JSON.stringify(['task-0003', 'task-0004']),
+      JSON.stringify(queued),
+    )
+    const manager = await fakeManager(box)
+    const stop = stopCli(box, { PATH: `${manager.bin}:${process.env.PATH}` })
+    check('the stop exits 0', stop.status === 0, `${stop.status}: ${stop.stdout}`)
+    check(
+      'the stop claims both promotions',
+      /OK: promoted the waiting task task-0003/.test(stop.stdout) && /OK: promoted the waiting task task-0004/.test(stop.stdout),
+      stop.stdout,
+    )
+    const ledger = await ledgerOf(paths)
+    check(
+      'both freed slots are filled',
+      JSON.stringify(ledger.running) === JSON.stringify(['task-0003', 'task-0004']) && JSON.stringify(ledger.waiting) === JSON.stringify([]),
+      JSON.stringify(ledger),
+    )
+    const pending = (await readdir(join(queueRoot, 'pending'))).filter(name => name.endsWith('.json')).sort()
+    check('the two promoted tasks are what is left to feed', JSON.stringify(pending) === JSON.stringify(['task-0003.json', 'task-0004.json']), JSON.stringify(pending))
+    check('no second ledger was written under the queue', !existsSync(join(queueRoot, 'state.json')), 'queue state.json must not exist')
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
 async function testStopPromotesTheWaitingTask() {
   const box = await sandbox()
   try {
@@ -1588,6 +1640,7 @@ async function main() {
   await testStopReleasesOwnSlots()
   await testReleaseKeepsTheReportPath()
   await testReleaseUsesTheDeploymentQueueRoot()
+  await testStopPromotesEveryFreedSlot()
   await testStopPromotesTheWaitingTask()
   await testStopWithoutHostOrLedger()
   await testStartLeavesAHeldStalePort()

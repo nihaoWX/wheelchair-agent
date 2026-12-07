@@ -16,6 +16,7 @@
  * 用法：node tests/test-subspv-consumer.mjs（任一断言失败则 exit 1）
  */
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile, chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -33,6 +34,7 @@ import {
   writeTaskFile,
 } from '../src/shared/subspv/tasks.js'
 import { livenessRound } from '../src/spv/liveness/round.js'
+import { releaseHeldTask } from '../src/spv/liveness/release.js'
 import { pollOnce, pollMsOf, queueRootOf, runTask } from '../src/spv/subspv-consumer.js'
 import { addEntry, listEntries, resolveEntry } from '../src/shared/box.js'
 
@@ -233,6 +235,45 @@ async function testPromotionFeedsNextOnRoundEnd() {
     const second = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger: quiet, now: Date.UTC(2026, 0, 1, 12) })
     assert.deepEqual(second.tasks.map(entry => entry.id), ['task-0003'], 'the promoted task is fed next')
     assert.deepEqual(await pendingNames(box.root), [])
+  })
+}
+
+/**
+ * The third review's bug, in the consumer: a promotion read the ledger from the QUEUE root.
+ *
+ * A `deployment add`-style registration keeps its queue at `<entry.stateDir>/subspv`, while the SPV
+ * ledger is `<SPV stateDir>/subspv/state.json`. `promoteNext` used the queue root as the ledger, so it
+ * read an empty state, promoted nothing, and quietly wrote a second `state.json` under the queue. The
+ * fixture here is exactly that layout: four tasks (two running, two waiting), both rounds end, and the
+ * NEXT waiting task must be fed — not just the first promoted one.
+ */
+async function testPromotionUsesTheSharedLedgerNotTheQueueRoot() {
+  const box = await sandbox()
+  const ledgerDir = join(box.data, 'spv', 'subspv')
+  const ledgerFile = statePathOf(ledgerDir)
+  const now = '2026-01-01T10:00:00.000Z'
+  for (const index of [1, 2, 3]) {
+    await dispatchSubspvTask({
+      root: box.root,
+      spvProject: 'tools/alpha',
+      task: makeTask(index),
+      now,
+      stateFile: ledgerFile,
+    })
+  }
+  assert.equal((await readPendingTasks(box.root)).length, 3, 'three task files live in the deployment queue')
+  const watch = fakeWatch()
+  await withInbox(box, async () => {
+    const first = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger: quiet, now: Date.UTC(2026, 0, 1, 11) })
+    assert.deepEqual(first.tasks.map(entry => entry.id), ['task-0001', 'task-0002'], 'the two wakeable tasks are fed')
+    const ledger = JSON.parse(await readFile(ledgerFile, 'utf8'))
+    assert.deepEqual(ledger.running, ['task-0003'], 'the shared ledger holds the promoted task, not the finished ones')
+    assert.deepEqual(ledger.waiting, [], 'the single freed slot was filled')
+    assert.equal(existsSync(join(box.root, 'state.json')), false, 'promotion must not write a second ledger under the queue')
+
+    const second = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger: quiet, now: Date.UTC(2026, 0, 1, 12) })
+    assert.deepEqual(second.tasks.map(entry => entry.id), ['task-0003'], 'the promoted task is fed next')
+    assert.deepEqual(await pendingNames(box.root), [], 'the queue is drained')
   })
 }
 
@@ -562,6 +603,48 @@ async function testUnreadableQueueResolvesNothing() {
   assert.deepEqual(cleared.resolved, ['task-0001'], 'a readable queue resolves the finished task as before')
 }
 
+/**
+ * The third review's other half: a released held task must take its slot in the SPV ledger.
+ *
+ * `releaseHeldTask` used to stamp the task with `statePathOf(join(entry.stateDir,'subspv'))` — the
+ * queue's own `state.json`, which is the pre-#125 location. The dispatch therefore filled a ledger
+ * that nothing enforced and that `subspv stop` never released: `MAX_RUNNING` was bypassed and the task
+ * was invisible to the release path. The layout below is the `deployment add` one: queue under the
+ * entry's state dir, ledger under the SPV state dir.
+ */
+async function testLivenessReleaseStampsTheSharedLedger() {
+  const box = await sandbox()
+  const stateDir = join(box.data, 'state', 'deployments', 'alpha')
+  const entry = { project: 'tools/alpha', port: 41200, stateDir, queueDir: join(stateDir, 'spv') }
+  const ledgerDir = join(box.state, 'subspv')
+  const ledgerFile = statePathOf(ledgerDir)
+  const dispatched = []
+  const before = process.env.DSH_SUPERAGENT_STATE_DIR
+  process.env.DSH_SUPERAGENT_STATE_DIR = box.state
+  try {
+    const result = await releaseHeldTask(
+      { project: 'tools/alpha', kind: 'subspv', thread: 'main', payload: { goal: 'g', acceptance: 'a' } },
+      {
+        resolveEntry: () => entry,
+        startHost: async () => {},
+        dispatchSubspv: async args => {
+          dispatched.push(args)
+          return { slot: TASK_STATES.queued }
+        },
+        now: '2026-01-01T00:00:00.000Z',
+      },
+    )
+    assert.equal(result.ok, true)
+    assert.equal(dispatched.length, 1, 'the release dispatches exactly one task')
+    assert.equal(dispatched[0].root, join(stateDir, 'subspv'), 'the task file goes to the deployment queue')
+    assert.equal(dispatched[0].stateFile, ledgerFile, 'the slot goes to the SPV ledger, not the queue-local one')
+    assert.notEqual(dispatched[0].stateFile, join(stateDir, 'subspv', 'state.json'), 'not the pre-#125 queue-local ledger')
+  } finally {
+    if (before === undefined) delete process.env.DSH_SUPERAGENT_STATE_DIR
+    else process.env.DSH_SUPERAGENT_STATE_DIR = before
+  }
+}
+
 // The 12-05 hole: with the subspv HOST down, no consumer polls, so the inbox liveness round is the only
 // periodic path left. It must notice the task nobody consumed, and name itself as the trigger.
 async function testLivenessRoundReportsWhenTheHostIsDown() {
@@ -812,6 +895,7 @@ try {
   await testIgnoresOtherProjects()
   await testWaitingTaskIsNotFedUntilPromoted()
   await testPromotionFeedsNextOnRoundEnd()
+  await testPromotionUsesTheSharedLedgerNotTheQueueRoot()
   await testCrashedClaimIsReFedOnceAfterTimeout()
   await testFailureKeepsEvidenceAndPromotes()
   await testReportArrivesSilencesTheNotice()
@@ -825,6 +909,7 @@ try {
   await testWaitingSlotUsesItsOwnWordingAndFuse()
   await testUnreadableQueueResolvesNothing()
   await testLivenessRoundReportsWhenTheHostIsDown()
+  await testLivenessReleaseStampsTheSharedLedger()
   await testQuestionNudgedOnce()
   await testApplyWiring()
   await testRunTaskClaimsBeforeAsking()

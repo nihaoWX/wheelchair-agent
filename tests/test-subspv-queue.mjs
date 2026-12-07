@@ -186,6 +186,37 @@ async function testWriteClaimComplete() {
   assert.equal(record.doneAt, '2026-01-01T02:00:00.000Z')
 }
 
+// ---------------------------------------------------------------- missing queue warning
+
+/**
+ * A queue directory that does not exist warns ONCE per path, not on every 2 s poll.
+ *
+ * The first version of this warning claimed "say it once" but ran on every read, so a host polling a
+ * mis-configured or unmounted queue logged every 2 s (the third review measured it). The warn is now
+ * deduplicated per path; the empty list is still returned so a first `dispatch_subspv` need not
+ * pre-create the directory.
+ */
+async function testMissingPendingWarnsOncePerPath() {
+  const box = await sandbox()
+  const warned = []
+  const logger = { info: () => {}, warn: line => warned.push(String(line)) }
+  const missing = join(box.base, 'not-created-yet', 'subspv')
+  for (let round = 0; round < 5; round += 1) {
+    const tasks = await readPendingTasks(missing, { logger })
+    assert.deepEqual(tasks, [], 'a missing queue reads as empty')
+  }
+  assert.equal(warned.length, 1, `one warning for five polls, got ${warned.length}: ${warned.join(' | ')}`)
+  assert.match(warned[0], /does not exist; treating the queue as empty/, 'the warning says what it did')
+  // A different missing path is its own warning: the dedup is per directory, not global.
+  await readPendingTasks(join(box.base, 'another-missing', 'subspv'), { logger })
+  assert.equal(warned.length, 2, 'a second path warns once as well')
+  // Once the queue exists there is nothing to warn about any more.
+  const real = join(box.base, 'real', 'subspv')
+  await mkdir(join(real, 'pending'), { recursive: true })
+  await readPendingTasks(real, { logger })
+  assert.equal(warned.length, 2, 'an existing queue adds no warning')
+}
+
 // ---------------------------------------------------------------- slot budget ①–③
 
 async function testSlotBudgetAndPromotion() {
@@ -597,6 +628,7 @@ async function testToolSharesSlotBudgetAcrossDeployments() {
 
 try {
   await testWriteClaimComplete()
+  await testMissingPendingWarnsOncePerPath()
   await testSlotBudgetAndPromotion()
   await testDonePromotesWaiting()
   await testPromotionMissingFileField()

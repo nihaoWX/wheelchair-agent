@@ -20,7 +20,7 @@
  * 才允许再喂一次，并打上 `refedAt`，保证"重启后最多重喂一次"。
  */
 import { readdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 import { readQuestions, readSpvMessages } from '../shared/subspv/messages.js'
 import {
@@ -168,7 +168,7 @@ export async function runTask({ task, root, watch, logger = console, now = new D
     warn(logger, `cannot close task ${claimed.id}: ${error.message}`)
   })
   if (failed !== null) await stampTask(root, claimed.id, { error: failed.message, failedAt: closedAt }, logger)
-  await promoteNext(root, { now: closedAt, logger })
+  await promoteNext(root, { now: closedAt, logger, claimed })
   if (failed !== null) {
     await notify({ body: renderTaskFailureNotice(claimed, failed), thread: claimed.thread, logger })
     return { id: claimed.id, status: 'failed', error: failed.message }
@@ -183,12 +183,21 @@ export async function runTask({ task, root, watch, logger = console, now = new D
 /**
  * 一单结束后提升下一个 `waiting-slot`。`spvProject` 从共享账本里读，因为 promotion 的并发上限
  * （≤2）是 SPV 项目级的；账本里没有项目 id 就退回队列目录名。
+ *
+ * 账本和队列不是同一个目录：队列是 `<deployment stateDir>/subspv`，账本是
+ * `<SPV stateDir>/subspv/state.json`，只有 `migrate` 出来的部署两者重合。任务文件在 dispatch 时
+ * 用 `spvStateFile` 记下了真正的账本；拿队列根当账本读会读不到、一个都不提，还会在队列目录里
+ * 静默写出第二个 `state.json`。所以 ledger 取 `claimed.spvStateFile`，队列单独作为 `queueRoot`。
  */
-async function promoteNext(root, { now, logger }) {
+async function promoteNext(root, { now, logger, claimed } = {}) {
   try {
-    const ledger = await readState(statePathOf(root), { logger })
+    const ledgerFile = typeof claimed?.spvStateFile === 'string' && claimed.spvStateFile !== '' ? claimed.spvStateFile : statePathOf(root)
+    const ledger = await readState(ledgerFile, { logger })
     const spvProject = String(ledger?.spvProject ?? '')
-    const promoted = await promoteWaitingTasks(spvProject === '' ? null : spvProject, now, { root })
+    const promoted = await promoteWaitingTasks(spvProject === '' ? null : spvProject, now, {
+      root: dirname(ledgerFile),
+      queueRoot: root,
+    })
     if (promoted.length > 0) info(logger, `promoted the next task ${promoted[0].id}`)
     return promoted
   } catch (error) {

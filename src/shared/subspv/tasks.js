@@ -48,6 +48,13 @@ export async function writeTaskFile(root, task) {
 }
 
 /**
+ * The pending directories already reported missing, so a 2 s poll loop warns about a given path once
+ * instead of on every tick. Module state, not a file: a new host process starts a new warning, which is
+ * what makes a fresh deployment notice the problem without any code path to reset it.
+ */
+const warnedMissingPending = new Set()
+
+/**
  * Every task still in `pending/`, in queue order. A corrupt file is skipped (and quarantined by the
  * caller's normal queue maintenance, not by a status read), so one bad task cannot hide the rest.
  */
@@ -59,13 +66,16 @@ export async function readPendingTasks(root, { logger = console } = {}) {
   } catch (error) {
     // A queue that was never created and a queue that is empty hold the same tasks (none), but they
     // mean different things to a caller asking "is anything stuck?": silence about a typo'd or
-    // unmounted path is the mistake the 12-05 case punished. Say it once, at warn level, and still
-    // return an empty list so a first `dispatch_subspv` does not have to pre-create the directory.
+    // unmounted path is the mistake the 12-05 case punished. Warn once per path, and still return an
+    // empty list so a first `dispatch_subspv` does not have to pre-create the directory.
     if (error?.code === 'ENOENT') {
-      try {
-        logger?.warn?.(`[subspv] the pending directory ${dirs.pending} does not exist; treating the queue as empty`)
-      } catch {
-        // logging is best-effort
+      if (!warnedMissingPending.has(dirs.pending)) {
+        warnedMissingPending.add(dirs.pending)
+        try {
+          logger?.warn?.(`[subspv] the pending directory ${dirs.pending} does not exist; treating the queue as empty`)
+        } catch {
+          // logging is best-effort
+        }
       }
       return []
     }
