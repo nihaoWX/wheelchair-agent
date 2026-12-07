@@ -73,6 +73,7 @@ const ENV_KEYS = [
   'SPV_PROJECTS_ROOT',
   'SPV_QUEUE_DIR',
   'WHEELCHAIR_SPV_DEPLOYMENT',
+  'WHEELCHAIR_PANEL_INSTANCE',
   SPV_PROJECT_ENV,
 ]
 
@@ -131,9 +132,10 @@ function testResolveIdentity() {
       error => error.code === 'SPV_IDENTITY' && /is inside spv project /.test(error.message),
     )
 
-    // Any other directory is registered by its first start: that first start is the registration.
+    // Any other directory that is a git repository is registered by its first start: that first start is the
+    // registration.
     const fresh = join(box.base, 'fresh-spv')
-    mkdirSync(fresh, { recursive: true })
+    mkdirSync(join(fresh, '.git'), { recursive: true })
     const registered = resolveSpvIdentity({ cwd: fresh })
     assert.equal(registered.created, true)
     assert.equal(registered.root, realpathSync(fresh))
@@ -144,11 +146,11 @@ function testResolveIdentity() {
     // Only a real path segment counts as "inside": a sibling that merely shares the name prefix is its own
     // project and is registered, not refused as if it were below `fresh`.
     const prefixSibling = `${fresh}-extra`
-    mkdirSync(prefixSibling, { recursive: true })
+    mkdirSync(join(prefixSibling, '.git'), { recursive: true })
     const sibling = resolveSpvIdentity({ cwd: prefixSibling })
     assert.equal(sibling.created, true, 'a name-prefix sibling is not inside the registered project')
     assert.equal(sibling.root, realpathSync(prefixSibling))
-    ok('resolveSpvIdentity returns a registered root, registers a first start, and refuses checkouts and subdirectories')
+    ok('resolveSpvIdentity returns a registered root, registers a git first start, and refuses checkouts and subdirectories')
   } finally {
     restore()
     rmSync(box.base, { recursive: true, force: true })
@@ -194,7 +196,56 @@ function testRegistrationGuards() {
 
     const after = listSpvProjects({ env: process.env }).spvProjects.map(entry => entry.root)
     assert.deepEqual(after, before, 'a refused directory is never registered')
-    ok('resolveSpvIdentity refuses the filesystem root, the home layer and ancestors of a registered root')
+
+    // System directories are refused before the registry is even read, so a legacy `/usr` entry cannot keep
+    // the whole tree claimed.
+    for (const systemDir of ['/usr', '/var', '/tmp', '/proc']) {
+      const real = realpathSync(systemDir)
+      assert.throws(
+        () => resolveSpvIdentity({ cwd: systemDir }),
+        error => error.code === 'SPV_IDENTITY' && /is a system directory, not an spv project root/.test(error.message),
+        systemDir,
+      )
+      assert.ok(
+        !listSpvProjects({ env: process.env }).spvProjects.some(entry => entry.root === real),
+        `${systemDir} is not registered`,
+      )
+    }
+
+    // A directory without `.git` is not a project root: a first start does not claim it, and the message says
+    // to register it deliberately instead.
+    const noGit = join(box.base, 'not-a-project')
+    mkdirSync(noGit, { recursive: true })
+    assert.throws(
+      () => resolveSpvIdentity({ cwd: noGit }),
+      error =>
+        error.code === 'SPV_IDENTITY' &&
+        /is not a project root: it has no \.git directory/.test(error.message) &&
+        error.message.includes('spv-project add'),
+    )
+    assert.ok(
+      !listSpvProjects({ env: process.env }).spvProjects.some(entry => entry.root === realpathSync(noGit)),
+      'a directory without .git is not registered',
+    )
+
+    // A git repository is still registered by its first start, and an empty HOME (which used to resolve to the
+    // cwd and refuse everything) skips the home guard instead of matching every directory.
+    const gitProject = join(box.base, 'plain-project')
+    mkdirSync(join(gitProject, '.git'), { recursive: true })
+    assert.equal(resolveSpvIdentity({ cwd: gitProject }).root, realpathSync(gitProject))
+    const emptyHome = withEnv(box, { HOME: '' })
+    try {
+      const homeProject = join(box.base, 'home-unset-project')
+      mkdirSync(join(homeProject, '.git'), { recursive: true })
+      assert.equal(
+        resolveSpvIdentity({ cwd: homeProject }).root,
+        realpathSync(homeProject),
+        'an empty HOME must not make the home guard match every directory',
+      )
+    } finally {
+      emptyHome()
+    }
+    ok('resolveSpvIdentity refuses system directories and non-git first starts, and tolerates an empty HOME')
   } finally {
     restore()
     rmSync(box.base, { recursive: true, force: true })
@@ -246,7 +297,18 @@ function testOwnProject() {
     // A bound worker without a deployment is reported, not dropped.
     spvRegistry(box, [{ root: box.spvRoot, workers: ['tools/alpha', 'tools/beta', 'tools/gamma'] }])
     assert.deepEqual(fromEnv().missingWorkers, ['tools/gamma'])
-    ok('ownSpvProject reads the spv project, never falls back to a deployment, and reports unregistered workers')
+
+    // The panel instance is its own dsh instance, not an spv host: the marker its launcher sets wins over the
+    // identity it inherited from the shell that started the panel.
+    const panel = withEnv(box, { [SPV_PROJECT_ENV]: box.spvRoot, WHEELCHAIR_PANEL_INSTANCE: '1' })
+    try {
+      const marked = ownSpvProject()
+      assert.equal(marked.root, null, 'the panel never claims an inherited spv identity')
+      assert.match(marked.reason, /panel instance/)
+    } finally {
+      panel()
+    }
+    ok('ownSpvProject reads the spv project, never falls back to a deployment, and excludes the panel instance')
   } finally {
     process.chdir(savedCwd)
     restore()

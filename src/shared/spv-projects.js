@@ -10,12 +10,13 @@
  *   - 每个 subspv 项目必须落在该 spv 根之下，且是 `tools/<name>` 或 `research/<name>`；
  *   - 一个 subspv 项目只能属于一个 spv 项目（读取时检测重复，不悄悄取第一个）。
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { isAbsolute, join, resolve, sep } from 'node:path'
 
 import { dataPaths } from './home.js'
 import { PROJECT_PATTERN, listDeployments, projectsRootOf } from './deployments.js'
 import { object, text } from './schema.js'
+import { withRegistryLock, writeFileAtomic } from './registry-lock.js'
 
 export const SPV_PROJECTS_FILE = 'spv-projects.json'
 export const SPV_PROJECTS_VERSION = 1
@@ -178,25 +179,8 @@ function renderRegistry(list) {
   return `${JSON.stringify({ version: SPV_PROJECTS_VERSION, spvProjects: list }, null, 2)}\n`
 }
 
-function writeFile(file, contents) {
-  mkdirSync(dirname(file), { recursive: true })
-  const temporary = `${file}.tmp.${process.pid}`
-  try {
-    writeFileSync(temporary, contents, { mode: 0o644 })
-    chmodSync(temporary, 0o644)
-    renameSync(temporary, file)
-  } catch (error) {
-    try {
-      unlinkSync(temporary)
-    } catch {
-      // 写入可能在文件出现之前就失败，没有临时文件可清。
-    }
-    throw error
-  }
-}
-
-/** 原子写整张表；内容与磁盘逐字节相同时不写，mtime 不变。 */
-export function writeSpvProjects(spvProjects, options = {}) {
+/** 原子写整张表；内容与磁盘逐字节相同时不写，mtime 不变。调用方负责持锁。 */
+function writeSpvProjectsNow(spvProjects, options = {}) {
   const file = spvProjectsPath(options)
   const list = normalizeAll({ spvProjects }, options)
   const contents = renderRegistry(list)
@@ -207,8 +191,13 @@ export function writeSpvProjects(spvProjects, options = {}) {
   } catch (error) {
     if (error?.code !== 'ENOENT') throw registryError(file, `cannot be read (${error?.message ?? error})`)
   }
-  writeFile(file, contents)
+  writeFileAtomic(file, contents)
   return { file, version: SPV_PROJECTS_VERSION, spvProjects: list, changed: true }
+}
+
+/** 原子写整张表；与其他写入者互斥，内容与磁盘相同时不写。 */
+export function writeSpvProjects(spvProjects, options = {}) {
+  return withRegistryLock(spvProjectsPath(options), () => writeSpvProjectsNow(spvProjects, options))
 }
 
 /**
@@ -264,56 +253,60 @@ export function sameSpvRoot(a, b) {
  * 返回 `{created, changed, before, entry, file}`；没有变化时不写盘。
  */
 export function upsertSpvProject(root, workers = [], options = {}) {
-  const registry = listSpvProjects(options)
   const wanted = absoluteDirectory(root, 'root', 'spv-project')
-  const index = registry.spvProjects.findIndex(entry => sameSpvRoot(entry.root, wanted))
-  const before = index === -1 ? undefined : registry.spvProjects[index]
-  const merged = new Set(before?.workers ?? [])
-  for (const worker of workers) merged.add(String(worker).trim())
-  const candidate = { root: before?.root ?? wanted, workers: [...merged].sort(byWorker) }
-  for (const entry of registry.spvProjects) {
-    if (index !== -1 && sameSpvRoot(entry.root, wanted)) continue
-    for (const worker of entry.workers) {
-      if (candidate.workers.includes(worker)) {
-        throw new Error(
-          `subspv project ${JSON.stringify(worker)} is already bound to spv project ${JSON.stringify(entry.root)}; it ` +
-            `cannot also belong to spv project ${JSON.stringify(candidate.root)}. A subspv project can belong ` +
-            `to only one spv project. Remove it from ${JSON.stringify(entry.root)} first.`,
-        )
+  return withRegistryLock(spvProjectsPath(options), () => {
+    const registry = listSpvProjects(options)
+    const index = registry.spvProjects.findIndex(entry => sameSpvRoot(entry.root, wanted))
+    const before = index === -1 ? undefined : registry.spvProjects[index]
+    const merged = new Set(before?.workers ?? [])
+    for (const worker of workers) merged.add(String(worker).trim())
+    const candidate = { root: before?.root ?? wanted, workers: [...merged].sort(byWorker) }
+    for (const entry of registry.spvProjects) {
+      if (index !== -1 && sameSpvRoot(entry.root, wanted)) continue
+      for (const worker of entry.workers) {
+        if (candidate.workers.includes(worker)) {
+          throw new Error(
+            `subspv project ${JSON.stringify(worker)} is already bound to spv project ${JSON.stringify(entry.root)}; it ` +
+              `cannot also belong to spv project ${JSON.stringify(candidate.root)}. A subspv project can belong ` +
+              `to only one spv project. Remove it from ${JSON.stringify(entry.root)} first.`,
+          )
+        }
       }
     }
-  }
-  const next = index === -1 ? [...registry.spvProjects, candidate] : registry.spvProjects.map((entry, at) => (at === index ? candidate : entry))
-  const written = writeSpvProjects(next, options)
-  const entry = written.spvProjects.find(item => sameSpvRoot(item.root, candidate.root))
-  const changed = before === undefined || JSON.stringify(before.workers) !== JSON.stringify(entry.workers)
-  return {
-    created: before === undefined,
-    changed: written.changed && changed,
-    before,
-    entry,
-    file: written.file,
-  }
+    const next = index === -1 ? [...registry.spvProjects, candidate] : registry.spvProjects.map((entry, at) => (at === index ? candidate : entry))
+    const written = writeSpvProjectsNow(next, options)
+    const entry = written.spvProjects.find(item => sameSpvRoot(item.root, candidate.root))
+    const changed = before === undefined || JSON.stringify(before.workers) !== JSON.stringify(entry.workers)
+    return {
+      created: before === undefined,
+      changed: written.changed && changed,
+      before,
+      entry,
+      file: written.file,
+    }
+  })
 }
 
 /**
  * 删除一个 spv 项目。还有 subspv 项目时必须 `force`；报错里列出会解绑哪些项目。
  */
 export function removeSpvProject(root, { force = false, ...options } = {}) {
-  const registry = listSpvProjects(options)
   const wanted = absoluteDirectory(root, 'root', 'spv-project')
-  const entry = registry.spvProjects.find(item => sameSpvRoot(item.root, wanted))
-  if (entry === undefined) return undefined
-  if (entry.workers.length > 0 && !force) {
-    throw new Error(
-      `spv project ${JSON.stringify(entry.root)} still binds ${entry.workers.length} subspv ` +
-        `project${entry.workers.length === 1 ? '' : 's'}: ${entry.workers.join(', ')}. Re-run with --force to remove ` +
-        'it and unbind them, or move them to another spv project first.',
-    )
-  }
-  const remaining = registry.spvProjects.filter(item => !sameSpvRoot(item.root, wanted))
-  const written = writeSpvProjects(remaining, options)
-  return { entry, file: written.file, spvProjects: written.spvProjects }
+  return withRegistryLock(spvProjectsPath(options), () => {
+    const registry = listSpvProjects(options)
+    const entry = registry.spvProjects.find(item => sameSpvRoot(item.root, wanted))
+    if (entry === undefined) return undefined
+    if (entry.workers.length > 0 && !force) {
+      throw new Error(
+        `spv project ${JSON.stringify(entry.root)} still binds ${entry.workers.length} subspv ` +
+          `project${entry.workers.length === 1 ? '' : 's'}: ${entry.workers.join(', ')}. Re-run with --force to remove ` +
+          'it and unbind them, or move them to another spv project first.',
+      )
+    }
+    const remaining = registry.spvProjects.filter(item => !sameSpvRoot(item.root, wanted))
+    const written = writeSpvProjectsNow(remaining, options)
+    return { entry, file: written.file, spvProjects: written.spvProjects }
+  })
 }
 
 /**
@@ -369,13 +362,15 @@ export function bindWorkerToSpvProject(project, binding, options = {}) {
 
 /** 从所有 spv 项目里摘掉一个 subspv 项目；返回被解绑的根。没有变化时不写盘。 */
 export function unbindWorkerFromSpvProjects(project, options = {}) {
-  const registry = listSpvProjects(options)
   const wanted = String(project ?? '').trim()
-  const roots = registry.spvProjects.filter(entry => entry.workers.includes(wanted)).map(entry => entry.root)
-  if (roots.length === 0) return { changed: false, roots }
-  const next = registry.spvProjects.map(entry =>
-    entry.workers.includes(wanted) ? { root: entry.root, workers: entry.workers.filter(worker => worker !== wanted) } : entry,
-  )
-  writeSpvProjects(next, options)
-  return { changed: true, roots }
+  return withRegistryLock(spvProjectsPath(options), () => {
+    const registry = listSpvProjects(options)
+    const roots = registry.spvProjects.filter(entry => entry.workers.includes(wanted)).map(entry => entry.root)
+    if (roots.length === 0) return { changed: false, roots }
+    const next = registry.spvProjects.map(entry =>
+      entry.workers.includes(wanted) ? { root: entry.root, workers: entry.workers.filter(worker => worker !== wanted) } : entry,
+    )
+    writeSpvProjectsNow(next, options)
+    return { changed: true, roots }
+  })
 }

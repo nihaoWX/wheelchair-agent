@@ -783,9 +783,9 @@ async function testSpvIdentityIsTheSpvProjectNotTheCheckout() {
   assert.match(atNested.stderr, /is inside spv project /)
   assert.match(atNested.stderr, /Start from the spv project root/)
 
-  // Any other directory is registered on its first start: that first start is the registration.
+  // Any other git repository is registered on its first start: that first start is the registration.
   const fresh = join(box.home, 'fresh-spv')
-  await mkdir(fresh, { recursive: true })
+  await mkdir(join(fresh, '.git'), { recursive: true })
   const firstStart = cli(box, ['spv'], launchEnv, { cwd: fresh })
   assert.equal(firstStart.status, 0, `${firstStart.stdout}${firstStart.stderr}`)
   assert.match(firstStart.stdout, /^registered spv project /m)

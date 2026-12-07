@@ -22,7 +22,7 @@ import {
   upsertSpvProject,
 } from '../src/shared/spv-projects.js'
 import { projectCards as projectCardsDirect } from '../src/spv/projects-view.js'
-import { forgetTempDir, mkdtempSyncTracked } from './lib/hygiene.mjs'
+import { forgetTempDir, mkdtempSyncTracked, spawnTracked } from './lib/hygiene.mjs'
 
 const CLI = join(import.meta.dirname, '..', 'bin', 'wheelchair-agent.mjs')
 let pass = 0
@@ -418,6 +418,67 @@ async function testSetupProblemShapes() {
   }
 }
 
+/**
+ * Every registry mutation is a read-modify-write of the whole table. Eight concurrent first starts used to read
+ * the same empty table and only the last write survived; an `spv-project add` racing them could equally have its
+ * `workers` list overwritten by a stale read (the spv session then silently stops polling that subspv project).
+ * The lock spans read, validation and write, so nothing is lost and merges survive.
+ */
+async function testConcurrentFirstStarts() {
+  const box = makeBox()
+  const env = envFor(box)
+  const existing = join(box.base, 'already-a-project')
+  mkdirSync(existing, { recursive: true })
+  upsertSpvProject(existing, ['tools/alpha'], { env })
+  const fresh = Array.from({ length: 8 }, (_, index) => join(box.base, `concurrent-${index}`))
+  for (const root of fresh) mkdirSync(root, { recursive: true })
+  const script = `
+import { upsertSpvProject } from ${JSON.stringify(new URL('../src/shared/spv-projects.js', import.meta.url).href)}
+upsertSpvProject(process.env.WCA_CONCURRENT_ROOT, process.env.WCA_CONCURRENT_WORKER ? [process.env.WCA_CONCURRENT_WORKER] : [], { env: process.env })
+`
+  const children = [
+    ...fresh.map(root =>
+      spawnTracked(
+        process.execPath,
+        ['--input-type=module', '-e', script],
+        { env: { ...env, WCA_CONCURRENT_ROOT: root, WCA_CONCURRENT_WORKER: '' }, stdio: ['ignore', 'pipe', 'pipe'] },
+        `first start ${root}`,
+      ),
+    ),
+    spawnTracked(
+      process.execPath,
+      ['--input-type=module', '-e', script],
+      { env: { ...env, WCA_CONCURRENT_ROOT: existing, WCA_CONCURRENT_WORKER: 'tools/beta' }, stdio: ['ignore', 'pipe', 'pipe'] },
+      'concurrent spv-project add',
+    ),
+  ]
+  const results = await Promise.all(
+    children.map(
+      child =>
+        new Promise(resolve => {
+          let stderr = ''
+          child.stderr.on('data', chunk => {
+            stderr += chunk
+          })
+          child.on('error', error => resolve({ code: -1, stderr: String(error) }))
+          child.on('exit', code => resolve({ code, stderr }))
+        }),
+    ),
+  )
+  check('concurrent writers exit 0', results.filter(result => result.code !== 0).map(result => result.stderr.trim()).join(' | ') || 'all ok', 'all ok')
+  const recorded = listSpvProjects({ env }).spvProjects
+  const roots = recorded.map(entry => entry.root)
+  for (const root of fresh) {
+    check(`concurrent first start kept ${root.slice(box.base.length + 1)}`, roots.includes(root), true)
+  }
+  check('every concurrent writer is present', recorded.length, 9)
+  check(
+    'a racing spv-project add keeps its new worker',
+    recorded.find(entry => entry.root === existing)?.workers,
+    ['tools/alpha', 'tools/beta'],
+  )
+}
+
 async function main() {
   testAbsentAndIdempotent()
   testFlagAliases()
@@ -425,6 +486,7 @@ async function main() {
   testRemove()
   testDeploymentBinding()
   testInference()
+  await testConcurrentFirstStarts()
   await testPanelRoute()
   await testSetupProblemShapes()
   // projectCards is re-exported by panel-routes only through createPanelHandlers; this import keeps

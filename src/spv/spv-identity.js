@@ -10,15 +10,19 @@
  *   1. the cwd is a registered spv project root    → that spv project;
  *   2. the cwd is below a registered spv project   → refused, and the message names the root to start from;
  *   3. the cwd is a registered deployment checkout → refused, and the message says it is a subspv project;
- *   4. any other directory                         → registered as a new, empty spv project,
- *      except the filesystem root, the operator's home (and its parent), and ancestors of a registered root.
+ *   4. any other directory that is a git repository   → registered as a new, empty spv project,
+ *      except a system directory (the filesystem root, `/home`, `/usr`, `/tmp`, …), the operator's home
+ *      (and its parent), and ancestors of a registered root.
  *
  * Case 4 is how a new project starts: the directory is registered on its first start, with no separate
- * `spv-project add` step. From then on the session never falls back to a deployment: it either is the
- * spv project on disk or it stops with a message that says what to do.
+ * `spv-project add` step. The git check keeps a slip in a wide system directory from claiming the whole
+ * tree (`cd /usr && spv` would otherwise register `/usr` and refuse `/usr/local` forever); a project without
+ * `.git` is still usable, but it must be registered deliberately with `spv-project add`.
+ * From then on the session never falls back to a deployment: it either is the spv project on disk or it
+ * stops with a message that says what to do.
  */
-import { realpathSync } from 'node:fs'
-import { dirname, resolve, sep } from 'node:path'
+import { existsSync, realpathSync } from 'node:fs'
+import { dirname, join, resolve, sep } from 'node:path'
 
 import { canonicalProjectPath, listDeployments } from '../shared/deployments.js'
 import { listSpvProjects, sameSpvRoot, upsertSpvProject } from '../shared/spv-projects.js'
@@ -47,6 +51,16 @@ function insideRoot(target, root) {
 }
 
 /**
+ * Wide system directories that must never be claimed by a first start: registering one would refuse every
+ * directory below it. The filesystem root has its own message; these are the other trees a slip lands in.
+ */
+const SYSTEM_ROOTS = ['/home', '/Users', '/usr', '/var', '/etc', '/opt', '/proc', '/sys', '/tmp', '/root']
+
+function systemRootAt(here) {
+  return SYSTEM_ROOTS.find(root => here === (realOrNull(root) ?? root)) ?? null
+}
+
+/**
  * Resolve — and, for a directory nothing knows yet, register — the spv project this session is.
  *
  * Returns `{root, entry, created}`; throws an `SPV_IDENTITY` error whose message is the refusal to show.
@@ -55,6 +69,15 @@ export function resolveSpvIdentity({ cwd = process.cwd(), env = process.env, ...
   const here = realOrNull(cwd)
   if (here === null) {
     throw spvIdentityError(`cannot resolve the current directory ${JSON.stringify(String(cwd))}; it no longer exists.`)
+  }
+  // Before the registry: a system directory is refused even when an older build already registered it, so a
+  // stale `/usr` entry cannot keep the whole tree claimed.
+  const systemRoot = systemRootAt(here)
+  if (systemRoot !== null) {
+    throw spvIdentityError(
+      `${here} is a system directory, not an spv project root; start from the directory whose subspv projects ` +
+        'you manage (or register one deliberately with "wheelchair-agent spv-project add <dir>").',
+    )
   }
   const registry = listSpvProjects({ env, ...options })
 
@@ -96,7 +119,9 @@ export function resolveSpvIdentity({ cwd = process.cwd(), env = process.env, ...
       `${here} is the filesystem root, not an spv project; start from the directory whose subspv projects you manage.`,
     )
   }
-  const home = realOrNull(String(env.HOME ?? '').trim())
+  // An empty HOME resolves to the cwd itself, which would make the home guard match every directory.
+  const homeValue = String(env.HOME ?? '').trim()
+  const home = homeValue === '' ? null : realOrNull(homeValue)
   if (home !== null && (here === home || here === realOrNull(dirname(home)))) {
     throw spvIdentityError(
       `${here} is your home directory (or the directory above it), not an spv project; ` +
@@ -108,6 +133,14 @@ export function resolveSpvIdentity({ cwd = process.cwd(), env = process.env, ...
     throw spvIdentityError(
       `${here} is above the registered spv project ${entry.root}; start from that project's root instead: ` +
         `cd ${entry.root} && wheelchair-agent spv.`,
+    )
+  }
+  // A directory with no `.git` is as likely to be a system/tooling directory as a project: require a
+  // deliberate `spv-project add` for it instead of registering it on a slip.
+  if (!existsSync(join(here, '.git'))) {
+    throw spvIdentityError(
+      `${here} is not a project root: it has no .git directory and is not a registered spv project. Register it ` +
+        `first with "wheelchair-agent spv-project add ${here}", then start from it.`,
     )
   }
 

@@ -407,9 +407,10 @@ async function testSpvStartsNoBackend() {
   const box = await sandbox()
   addDeployment(box, 'tools/alpha', await freePort())
   // The session identity is the cwd itself: run from a project directory, not from the fixture's
-  // home (or its parent, which the auto-registration guard refuses).
+  // home (or its parent, which the auto-registration guard refuses). A first start must be a git
+  // repository, so the fixture is one.
   const project = join(box.base, 'projects', 'demo')
-  await mkdir(project, { recursive: true })
+  await mkdir(join(project, '.git'), { recursive: true })
   const launcher = join(box.base, 'fake-launcher.sh')
   await writeFile(
     launcher,

@@ -226,8 +226,17 @@ export function ownDeployment({ env = process.env, queue } = {}) {
  * projects' PRs and skip its own failures, ends, silent-waiting notices and liveness round.
  *
  * Returns `{root, entry, registry, deployments, workers, missingWorkers}` or `{root: null, registry, reason}`.
+ *
+ * The panel instance is marked by its launcher (`$WHEELCHAIR_PANEL_INSTANCE`) and is never an spv project:
+ * it inherits the launching shell's environment and would otherwise claim an spv identity it does not own.
  */
 export function ownSpvProject({ env = process.env, cwd = process.cwd() } = {}) {
+  if (String(env.WHEELCHAIR_PANEL_INSTANCE ?? '').trim() !== '') {
+    return {
+      root: null,
+      reason: 'this is the panel instance, not an spv project session: the panel owns no subspv projects',
+    }
+  }
   let registry
   let deployments
   try {

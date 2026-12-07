@@ -380,7 +380,7 @@ async function testCommandsRequireARegisteredDeployment() {
   // an empty spv registry.
   const missingLauncher = join(box.base, 'missing-launcher')
   const sessionDir = join(box.base, 'session-dir')
-  await mkdir(sessionDir, { recursive: true })
+  await mkdir(join(sessionDir, '.git'), { recursive: true })
   const spvBare = await cli(box, ['spv'], { WHEELCHAIR_AGENT_LAUNCHER: missingLauncher }, { cwd: sessionDir })
   assert.equal(spvBare.status, 1)
   assert.match(spvBare.stdout, /^registered spv project /m)
