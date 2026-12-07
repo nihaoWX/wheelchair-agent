@@ -241,7 +241,9 @@ export const CHECKS = [
   {
     id: 'deploy.github-repository',
     source: {
-      file: 'INSTRUCTIONS/4_agent.md',
+      // The sentence is archived, not live: `4_agent.md` no longer states the repo-name rule; the
+      // operator's record of it sits verbatim under `INSTRUCTIONS/audit.md` → 已办 → worker注入变量的历史遗留.
+      file: 'INSTRUCTIONS/audit.md',
       quote: '正确做法就是worker在哪个subspv项目就是哪个仓，比如在wheelchair-agent，那么应该等于`nihaoWX/wheelchair-agent`。',
     },
     describe: 'every registered deployment with an enabled github source watches its own repository',

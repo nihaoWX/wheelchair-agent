@@ -5,6 +5,13 @@
  * operator's sentence the check was written from. The citation is documentation, not a run-time dependency:
  * the engine never looks the quote up in the file, so editing INSTRUCTIONS cannot make a check stale or skip
  * it. A check is PASS, FAIL or WARN purely from the code and local state it audits.
+ *
+ * There is deliberately no "N INSTRUCTIONS claims not checked" ledger: coverage used to be computed by
+ * intersecting each check's located anchor range with INSTRUCTIONS paragraphs, and with anchors gone any
+ * coverage number would have to re-introduce exactly the run-time text matching this design removes (and the
+ * old number counted paragraphs, not claims). Which claims exist and whether a check covers one is an
+ * INSTRUCTIONS-maintenance question tracked in `INSTRUCTIONS/audit.md`; the doctor only states, per check,
+ * which sentence it came from, and the test suite proves every quote really occurs in its named file.
  */
 
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'

@@ -488,7 +488,7 @@ await test('doctor cites the rule but never reads INSTRUCTIONS at run time', asy
   register(box, { port: panel.port })
   try {
     const check = doctorCheck()
-    assert.equal(check.source.file, 'INSTRUCTIONS/4_agent.md')
+    assert.equal(check.source.file, 'INSTRUCTIONS/audit.md', 'the source is the archived operator record')
     assert.match(check.source.quote, /worker在哪个subspv项目就是哪个仓/)
     const result = await check.run({ ...doctorContext(box), read: () => { throw new Error('must not read INSTRUCTIONS') } })
     assert.equal(result.status, 'pass', result.finding)

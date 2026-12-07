@@ -153,9 +153,18 @@ try {
     assert.match(row.source.file, /^INSTRUCTIONS(\.md|\/)/, `${row.id} names its INSTRUCTIONS file`)
     assert.ok(row.source.quote.length > 0, `${row.id} carries its operator sentence`)
   }
+  // Provenance is not verified at run time, so this is the only guard against a fabricated citation:
+  // every quote must be a sentence of the file it names (one changed character fails the whole suite).
+  const normalize = (text) => text.replace(/\s+/g, ' ').trim()
+  for (const row of report.checks) {
+    assert.ok(
+      normalize(READ(row.source.file)).includes(normalize(row.source.quote)),
+      `${row.id} quotes a sentence that ${row.source.file} does not contain`,
+    )
+  }
   const github = report.checks.find(item => item.id === 'deploy.github-repository')
-  assert.equal(github.source.file, 'INSTRUCTIONS/4_agent.md')
-  assert.match(github.source.quote, /worker在哪个subspv项目就是哪个仓/, 'the citation outlives the deleted sentence')
+  assert.equal(github.source.file, 'INSTRUCTIONS/audit.md')
+  assert.match(github.source.quote, /worker在哪个subspv项目就是哪个仓/, 'the citation is the archived operator record')
 
   // --- mutation 1: remove a documented event -> the set check names the missing id, by id (not by count) ---
   const hookDoc = READ('INSTRUCTIONS/hook.md').split('\n').filter(line => !line.startsWith('- `inbox.merged`')).join('\n')
