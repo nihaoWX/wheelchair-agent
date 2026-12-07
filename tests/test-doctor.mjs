@@ -146,7 +146,7 @@ try {
   assert.equal('stale' in report, false, 'the engine has no stale state: provenance is never looked up')
   assert.equal('uncovered' in report, false, 'the engine has no coverage ledger')
   assert.equal(report.ok, false)
-  assert.equal(report.checks.length, 45, 'the check inventory changed; update the golden test deliberately')
+  assert.equal(report.checks.length, 46, 'the check inventory changed; update the golden test deliberately')
 
   // Every row cites the INSTRUCTIONS file and the operator sentence the check was written from.
   for (const row of report.checks) {
@@ -201,6 +201,79 @@ try {
   const presetOff = presetRun.failures.find(item => item.id === 'subspv.native-tools-off')
   assert.ok(presetOff, 'dropping the preset override must turn subspv.native-tools-off red')
   assert.match(presetOff.finding, /preset-standard/, 'the finding names the missing override')
+
+  // --- mutation 2c: damage the replica -> subspv.preset-verbatim names what changed ---
+  // The review's own mutation: delete `- id: tool-fs` from the copy and the session loses read/write/edit while
+  // every other check stays green. The fidelity gate must name the missing id instead.
+  const fsRow = '      - id: tool-fs\n        name: "@deepseek-ai/dsh-tool-fs"\n'
+  const noFs = READ(profileTemplate).replace(fsRow, '')
+  assert.notEqual(noFs, READ(profileTemplate), 'the replica carries the tool-fs row')
+  const fsRun = await withContext({ read: mutated(profileTemplate, () => noFs) }, runChecks)
+  const fsMiss = fsRun.failures.find(item => item.id === 'subspv.preset-verbatim')
+  assert.ok(fsMiss, 'deleting a required replica id must turn subspv.preset-verbatim red')
+  assert.match(fsMiss.finding, /missing from the replica: tool-fs/, 'the finding names the missing id')
+
+  // Swapping two rows keeps every id but changes what runs around what; the order assertion must react.
+  const jobsRows = '      - id: tool-jobs\n        name: "@deepseek-ai/dsh-tool-jobs"\n'
+  const scheduleRows = '      - id: tool-schedule\n        name: "@deepseek-ai/dsh-tool-schedule"\n        disabled: true\n'
+  const swapped = READ(profileTemplate)
+    .replace(jobsRows, '\u0000')
+    .replace(scheduleRows, jobsRows)
+    .replace('\u0000', scheduleRows)
+  assert.notEqual(swapped, READ(profileTemplate), 'the replica carries both rows in upstream order')
+  const swapRun = await withContext({ read: mutated(profileTemplate, () => swapped) }, runChecks)
+  const swapRow = swapRun.failures.find(item => item.id === 'subspv.preset-verbatim')
+  assert.ok(swapRow, 'reordering replica rows must turn subspv.preset-verbatim red')
+  assert.match(swapRow.finding, /out of order/, 'the finding says the copy is out of order')
+
+  // A row that keeps its id but loads a different plugin is the silent variant: the id set still matches.
+  const renamedName = READ(profileTemplate).replace(
+    'name: "@deepseek-ai/dsh-tool-fs"',
+    'name: "@deepseek-ai/dsh-tool-fs-search"',
+  )
+  assert.notEqual(renamedName, READ(profileTemplate))
+  const renamedRun = await withContext({ read: mutated(profileTemplate, () => renamedName) }, runChecks)
+  const renamedNameRow = renamedRun.failures.find(item => item.id === 'subspv.preset-verbatim')
+  assert.ok(renamedNameRow, 'a row that loads a different plugin must turn subspv.preset-verbatim red')
+  assert.match(renamedNameRow.finding, /no longer load the upstream plugin/, 'the finding names the renamed row')
+
+  // --- mutation 2d: the real subspv tool modules are read, and a missing one fails loudly ---
+  // `readRepoFile` answers null for a missing file, and `null + '…'` used to become the string "null…", which the
+  // old `tools === ''` guard never caught. A module that cannot be read must be a finding, not a pass.
+  const ghostRun = await withContext({ read: mutated('src/spv/subspv-tools.js', () => null) }, runChecks)
+  const ghostRow = ghostRun.failures.find(item => item.id === 'subspv.tool-set')
+  assert.ok(ghostRow, 'an unreadable subspv tool module must turn subspv.tool-set red')
+  assert.match(ghostRow.finding, /src\/spv\/subspv-tools\.js/, 'the finding names the module, not a count')
+
+  // The tool-set check reads the module that actually declares the tools: emptying it must be drift, not a pass.
+  const noHostTools = await withContext(
+    { read: (relative) => (relative === 'src/spv/subspv-tools.js' ? '' : READ(relative)) },
+    runChecks,
+  )
+  assert.ok(
+    noHostTools.failures.some(item => item.id === 'subspv.tool-set'),
+    'the check reads the real subspv module, so emptying it must fail',
+  )
+
+  // --- mutation 2e: the tool-list heading is renamed -> the list is still found, not silently empty ---
+  // The operator edits `4_agent.md` by hand; the review renamed this heading and hit a hard FAIL. A renamed
+  // heading must still yield the tool table, so the check keeps auditing instead of passing on an empty list.
+  for (const heading of ['新增的 `wheelchair-agent` 自定义工具：', '## 自定义工具:', 'wheelchair-agent 工具:']) {
+    const renamedHeading = await withContext(
+      { read: mutated('INSTRUCTIONS/4_agent.md', text => text.replace('新增的wheelchair_agent工具：', heading)) },
+      runChecks,
+    )
+    assert.equal(
+      renamedHeading.checks.map(item => `${item.id}:${item.status}`).join(),
+      report.checks.map(item => `${item.id}:${item.status}`).join(),
+      `renaming the tool heading to ${heading} must not change any verdict`,
+    )
+    assert.equal(
+      renamedHeading.failures.some(item => item.id === 'subspv.tool-set'),
+      false,
+      `renaming the tool heading to ${heading} must still find the six tools`,
+    )
+  }
 
   // --- mutation 3: an empty profile directory is not an install -> the check stays red ---
   const empty = makeContext()

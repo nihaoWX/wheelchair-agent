@@ -7,7 +7,8 @@
  */
 
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { dirname, join } from 'node:path'
 
 function read(ctx, relative) {
   const value = ctx.read(relative)
@@ -80,6 +81,104 @@ function sectionOf(markdown, start, ends) {
 }
 
 /**
+ * The heading a tool list starts at, for the role `label`: any heading whose last word is `工具：` (`工具:`), with
+ * or without the Markdown decoration, the `新增的` designator or the role label in front of it. The operator edits
+ * this document by hand, so the anchor is the shape of the heading, never its exact wording: a renamed heading
+ * must still yield the list, and a heading that is gone entirely returns '' for the caller to report.
+ *
+ * `label` is a regular expression matched anywhere before `工具`, used only to prefer one heading over another
+ * when a document has several tool lists. `ends` close the section, matched as regular expressions.
+ */
+function toolSection(markdown, label, ends) {
+  const lines = markdown.split('\n')
+  let anchor = -1
+  let offset = 0
+  const loose = new RegExp('工具\\s*[:：]\\s*$')
+  const preferred = new RegExp(`(?:${label}).*工具\\s*[:：]\\s*$`)
+  for (const line of lines) {
+    const text = line.replace(/^\s*#{1,6}\s*/, '').trim()
+    if (loose.test(text) && !/^去掉的/.test(text)) {
+      if (preferred.test(text)) {
+        anchor = offset + line.length
+        break
+      }
+      if (anchor < 0) anchor = offset + line.length
+    }
+    offset += line.length + 1
+  }
+  if (anchor < 0) return ''
+  const from = anchor
+  let to = markdown.length
+  for (const end of ends) {
+    const hit = new RegExp(end, 'm').exec(markdown.slice(from))
+    if (hit !== null && from + hit.index < to) to = from + hit.index
+  }
+  return markdown.slice(from, to)
+}
+
+/**
+ * The modules that declare the subspv tools, in reading order: the library that builds the tool objects, the
+ * plugin row that mounts them into a live session, and the shared mailbox tools both roles reuse.
+ */
+const SUBSPV_TOOL_FILES = ['src/subspv/tools.js', 'src/spv/subspv-tools.js', 'src/shared/box-tools.js']
+
+/**
+ * The upstream standard preset the subspv profile copies (`<dsh>/node_modules/@deepseek-ai/dsh-web-app/
+ * presets/standard.patch.yml`), as `{ source, path, problems }`. `source: ''` means it could not be found, and
+ * `problems` says which places were tried — the check reports that instead of silently passing.
+ *
+ * `DSH_PRESET_ROOT` (a directory that holds `presets/standard.patch.yml`) overrides the search, which is how a
+ * test pins a fixture; otherwise the file is resolved from `@deepseek-ai/dsh`'s own `node_modules` under the
+ * npm global prefixes (`npm root -g`, `npm prefix -g`, then the profile's own `node_modules`). A dsh install
+ * whose dsh-web-app is missing is a real finding, not a skipped check.
+ */
+export function findInstalledPreset({ env = process.env } = {}) {
+  const problems = []
+  for (const dir of presetRoots(env)) {
+    const preset = join(dir, 'presets', 'standard.patch.yml')
+    try {
+      const source = readFileSync(preset, 'utf8')
+      if (source.trim() !== '') return { source, path: preset, problems }
+      problems.push(`${preset} is empty`)
+    } catch (error) {
+      problems.push(`${preset} is unreadable (${error?.code ?? error?.name ?? 'error'})`)
+    }
+  }
+  return { source: '', path: '', problems }
+}
+
+/** Candidate directories that hold `presets/standard.patch.yml`, the override first. */
+function presetRoots(env) {
+  const override = env.DSH_PRESET_ROOT
+  if (typeof override === 'string' && override !== '') return [override]
+  const roots = []
+  for (const prefix of npmGlobalPrefixes(env)) {
+    roots.push(join(prefix, 'node_modules', '@deepseek-ai', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-web-app'))
+    roots.push(join(prefix, 'node_modules', '@deepseek-ai', 'dsh-web-app'))
+  }
+  for (const profile of ['wca', 'wca-spv-web', 'wca-subspv']) {
+    roots.push(join(env.HOME ?? '', '.dsh', 'profiles', profile, 'node_modules', '@deepseek-ai', 'dsh-web-app'))
+  }
+  return roots
+}
+
+/** npm's global prefix, asked of npm itself when npm is available, so no machine's path is written down here. */
+function npmGlobalPrefixes(env) {
+  const prefixes = []
+  for (const args of [['root', '-g'], ['prefix', '-g']]) {
+    try {
+      const result = spawnSync('npm', args, { encoding: 'utf8', timeout: 5000, env })
+      const value = (result.stdout ?? '').trim()
+      // `npm root -g` already ends at `node_modules`; `npm prefix -g` is one level above it.
+      if (value !== '') prefixes.push(args[0] === 'root' ? dirname(value) : value)
+    } catch {
+      // npm is not on PATH here; the profile-relative candidates above still apply.
+    }
+  }
+  return prefixes
+}
+
+/**
  * One `- id: <id>` row of a YAML entry list: the row line plus everything indented under it, stopping at the
  * next sibling row. The doctor reads the profile template as text, so this is the smallest unit it can pin.
  */
@@ -100,6 +199,37 @@ function entryRow(text, id) {
 /** Whether a row carries its own `disabled: true` (the key sits exactly one level under the row's `- id:`). */
 function rowDisabled(row) {
   return row !== null && new RegExp(`^ {${row.indent + 2}}disabled:\\s*true\\s*$`, 'm').test(row.text)
+}
+
+/**
+ * Every `- id: <id>` row of a YAML entry list, in document order, with its resolved nesting depth and its
+ * `name:`. Depth is resolved from the row indents alone, so the same table compares equal whether it sits under
+ * an upstream `- insert:` wrapper or is restated at the top level of a profile patch.
+ */
+function rowFrames(text) {
+  const lines = text.split('\n')
+  const frames = []
+  const open = []
+  lines.forEach((line, index) => {
+    const row = line.match(/^(\s*)- id:\s*(\S+)\s*$/)
+    if (!row) return
+    const indent = row[1].length
+    while (open.length > 0 && open[open.length - 1] >= indent) open.pop()
+    open.push(indent)
+    frames.push({ depth: open.length, indent, id: row[2], name: rowName(lines, index, indent) })
+  })
+  return frames
+}
+
+/** The `name:` of the row whose `- id:` line is `index`, or null when the row's first level declares none. */
+function rowName(lines, index, indent) {
+  for (let line = index + 1; line < lines.length; line += 1) {
+    const sibling = lines[line].match(/^(\s*)- id:/)
+    if (sibling && sibling[1].length <= indent) return null
+    const name = lines[line].match(new RegExp(`^ {${indent + 2}}name:\\s*(.+?)\\s*$`))
+    if (name) return name[1].replaceAll(/["']/g, '').trim()
+  }
+  return null
 }
 
 function uniqueSorted(names) {
@@ -336,10 +466,17 @@ export const CHECKS = [
     describe: 'the tools INSTRUCTIONS lists for subspv match the subspv host registration',
     run(ctx) {
       const doc = read(ctx, 'INSTRUCTIONS/4_agent.md')
-      const tools = read(ctx, 'src/subspv/tools.js') + read(ctx, 'src/shared/box-tools.js')
-      if (doc === '' || tools === '') return fail('INSTRUCTIONS/4_agent.md, src/subspv/tools.js or src/shared/box-tools.js is unreadable')
+      if (doc === '') return fail('INSTRUCTIONS/4_agent.md is unreadable')
+      const unreadable = SUBSPV_TOOL_FILES.filter(relative => read(ctx, relative) === '')
+      if (unreadable.length) {
+        return fail(
+          `the subspv tool modules are unreadable: ${unreadable.join(', ')}; the tool set cannot be audited, ` +
+            'so this is a finding rather than a silent pass',
+        )
+      }
+      const tools = SUBSPV_TOOL_FILES.map(relative => read(ctx, relative)).join('\n')
       const documented = uniqueSorted(
-        documentedTools(sectionOf(doc, '新增的wheelchair_agent工具：', ['去掉的工具（', '触发方式：'])),
+        documentedTools(toolSection(doc, 'wheelchair[-_]agent', ['去掉的工具（', '触发方式：', '^#+\\s'])),
       )
       const registered = uniqueSorted(registeredTools(tools))
       if (documented.length === 0) return fail('the subspv 工具 section no longer lists any tool')
@@ -420,6 +557,71 @@ export const CHECKS = [
       return pass(
         'the subspv profile overrides the standard preset and disables tool-schedule, tool-goal, tool-ask-user and plan-mode',
       )
+    },
+  },
+  {
+    id: 'subspv.preset-verbatim',
+    source: {
+      file: 'INSTRUCTIONS/4_agent.md',
+      quote: '去掉的工具（dsh原生给的工具需要去掉一些）：',
+    },
+    describe: 'the standard-preset copy in the subspv profile still carries every upstream row, in order',
+    run(ctx) {
+      const patch = withoutComments(read(ctx, 'preset/profiles/wca-subspv.patch.yml'))
+      if (patch === '') return fail('the wca-subspv profile template is missing')
+      const replica = entryRow(patch, 'preset-standard')
+      if (replica === null) {
+        return fail('the wca-subspv profile no longer overrides the standard agent preset (row `preset-standard`)')
+      }
+      const installed = findInstalledPreset()
+      if (installed.source === '') {
+        return fail(
+          'the installed @deepseek-ai/dsh-web-app presets/standard.patch.yml could not be located, so the replica ' +
+            `cannot be compared with upstream${installed.problems.length ? ` (${installed.problems.join('; ')})` : ''}; ` +
+            'install dsh or set DSH_PRESET_ROOT to a directory holding presets/standard.patch.yml',
+        )
+      }
+      const upstreamFrames = rowFrames(installed.source)
+      if (upstreamFrames.length === 0) {
+        return fail(`the upstream preset at ${installed.path} declares no plugin rows, so it cannot be the comparison`)
+      }
+      const replicaFrames = rowFrames(replica.text)
+      // Upstream puts the whole preset under an `- insert:` row; the replica states it at the top level, so the
+      // wrapper's own frame is the one row the copy is not supposed to carry.
+      const wrapper = upstreamFrames[0]
+      const upstream =
+        wrapper.id === 'insert'
+          ? upstreamFrames.filter(frame => frame.depth > wrapper.depth).map(frame => ({ ...frame, depth: frame.depth - 1 }))
+          : upstreamFrames
+      const problems = []
+      const missing = difference(upstream.map(frame => frame.id), replicaFrames.map(frame => frame.id))
+      const extra = difference(replicaFrames.map(frame => frame.id), upstream.map(frame => frame.id))
+      if (missing.length) problems.push(`missing from the replica: ${missing.join(', ')}`)
+      if (extra.length) problems.push(`not in the upstream standard preset: ${extra.join(', ')}`)
+      const missingSet = new Set(missing)
+      const extraSet = new Set(extra)
+      const renamed = []
+      const moved = []
+      for (const frame of upstream) {
+        const copy = replicaFrames.find(candidate => candidate.id === frame.id)
+        if (copy === undefined || extraSet.has(copy.id)) continue
+        if (copy.name !== frame.name) renamed.push(`${frame.id} is ${copy.name ?? '(no name)'}, upstream ${frame.name}`)
+        if (copy.depth !== frame.depth) moved.push(`${frame.id} sits at depth ${copy.depth}, upstream ${frame.depth}`)
+      }
+      if (renamed.length) problems.push(`rows that no longer load the upstream plugin: ${renamed.join('; ')}`)
+      if (moved.length) problems.push(`rows that moved out of their group: ${moved.join('; ')}`)
+      const order = upstream.map(frame => frame.id).filter(id => !missingSet.has(id))
+      const written = replicaFrames.map(frame => frame.id).filter(id => !extraSet.has(id))
+      if (order.join() !== written.join()) {
+        problems.push(`the rows are out of order (upstream: ${order.join(', ')}; replica: ${written.join(', ')})`)
+      }
+      if (problems.length) {
+        return fail(
+          `the subspv profile's standard-preset copy has drifted from ${installed.path}: ${problems.join('; ')}; ` +
+            'refresh the copy from the installed dsh-web-app preset and re-apply the four `disabled: true` rows',
+        )
+      }
+      return pass(`the standard-preset copy restates all ${upstream.length} upstream rows, in order, from ${installed.path}`)
     },
   },
   {

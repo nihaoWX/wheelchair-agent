@@ -128,5 +128,8 @@ subspv 会话建的时候不带 preset id（`subspv-watch.js` 只传 `{cwd}`）�
 
 **dsh 升级要重抄这张表**（和 §5 手抄插件行同一种已接受的漂移）。闸门：`doctor` 的
 `subspv.native-tools-off` 按文本解析钉住四组 `disabled: true` 与 `preset-standard` 覆盖行本身，
-`tests/test-doctor.mjs` 用两个变异（重新启用 `tool-goal`、删掉整行覆盖）证明会红。为什么没有"只减几行"的
+`subspv.preset-verbatim` 再把复刻表的 id 集、顺序、嵌套深度和每行 `name:` 与**已安装**的
+`@deepseek-ai/dsh-web-app/presets/standard.patch.yml` 逐行比对（删一个 id 就红并点名缺哪个；装不上 dsh 时
+`DSH_PRESET_ROOT` 可指一个带 `presets/standard.patch.yml` 的目录）。`tests/test-doctor.mjs` 用变异（缺
+`tool-fs`、两行对调、改某行 `name:`、重新启用 `tool-goal`、删掉整行覆盖）证明会红。为什么没有"只减几行"的
 做法，见 `ARCHITECTURE/decisions/profiles.md` 的同名决策。
