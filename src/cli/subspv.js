@@ -15,7 +15,7 @@ import { readFile, unlink } from 'node:fs/promises'
 import { resolve } from 'node:path'
 
 import { overlayPort, processAlive, readHostRecord, subspvLifecycle } from '../shared/subspv/lifecycle.js'
-import { withStateLock, writeState } from '../shared/subspv/state.js'
+import { subspvRootOf, withStateLock, writeState } from '../shared/subspv/state.js'
 import { UsageError, load, DSH_HOME, PRESET_DIR, STATE_DIR } from './io.js'
 import { runServiceManager } from './service.js'
 
@@ -298,6 +298,17 @@ async function commandSubspv(argv) {
     )
   }
   const paths = subspvHost.subspvPaths(project, { dshHome: DSH_HOME })
+  // The queue is `<entry.stateDir>/subspv`; `paths.subspvRoot` is the host's LEDGER dir. They coincide
+  // only on a `migrate`-style registration, so every reader of task files resolves the entry first. An
+  // unregistered project falls back to the ledger dir, which keeps `status`/`stop` working (and is the
+  // only honest guess) instead of failing on a project the CLI was explicitly pointed at.
+  const queueRootOfProject = () => {
+    try {
+      return subspvRootOf({ project, entry: subspvHost.resolveSubspvProject(project) })
+    } catch {
+      return paths.subspvRoot
+    }
+  }
   const port = parsed.port ?? overlayPort(paths.overlay) ?? undefined
 
   const record = await readHostRecord(paths)
@@ -337,7 +348,9 @@ async function commandSubspv(argv) {
       const { reportStalePending } = await load('src', 'shared', 'subspv', 'pending-stale.js')
       const { resolveBoxRoot } = await load('src', 'shared', 'box.js')
       const stale = await reportStalePending({
-        root: paths.subspvRoot,
+        // The queue, not the ledger: `paths.subspvRoot` is `<stateDir>/subspv` and the queue is
+        // `<entry.stateDir>/subspv`, which differ on every `deployment add`-style registration.
+        root: queueRootOfProject(),
         project,
         dataRoot: resolveBoxRoot().root,
         triggeredBy: 'subspv-status',
@@ -379,7 +392,7 @@ async function commandSubspv(argv) {
       const { releaseStoppedProjectTasks } = await load('src', 'shared', 'subspv', 'release.js')
       let result
       try {
-        result = await releaseStoppedProjectTasks(paths.subspvRoot, { project })
+        result = await releaseStoppedProjectTasks(paths.subspvRoot, { project, queueRoot: queueRootOfProject() })
       } catch (error) {
         process.stdout.write(`note: the slots of ${project} could not be released: ${error.message}\n`)
         return

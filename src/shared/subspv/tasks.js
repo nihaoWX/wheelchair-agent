@@ -57,7 +57,18 @@ export async function readPendingTasks(root, { logger = console } = {}) {
   try {
     names = await readdir(dirs.pending)
   } catch (error) {
-    if (error?.code === 'ENOENT') return []
+    // A queue that was never created and a queue that is empty hold the same tasks (none), but they
+    // mean different things to a caller asking "is anything stuck?": silence about a typo'd or
+    // unmounted path is the mistake the 12-05 case punished. Say it once, at warn level, and still
+    // return an empty list so a first `dispatch_subspv` does not have to pre-create the directory.
+    if (error?.code === 'ENOENT') {
+      try {
+        logger?.warn?.(`[subspv] the pending directory ${dirs.pending} does not exist; treating the queue as empty`)
+      } catch {
+        // logging is best-effort
+      }
+      return []
+    }
     throw error
   }
   const tasks = []
@@ -169,16 +180,18 @@ export async function dispatchSubspvTask({ root, spvProject = null, task, now = 
  * `promoteWaitingTasks(spvProjectId, now)` defaults to the SPV project's ledger at
  * `<stateDir>/subspv/state.json`, which is where `dispatch_subspv` writes when the session has
  * no deployment identity. A caller holding the ledger directory passes `{ root }`; a caller with a
- * resolved state dir passes `{ stateDir }`.
+ * resolved state dir passes `{ stateDir }`. A deployment whose queue is not `<ledger>/pending` —
+ * every `deployment add`-style registration — also passes `{ queueRoot }`, because the promoted
+ * task's file has to be patched where the queue actually keeps it.
  */
-export async function promoteWaitingTasks(spvProjectId, now = new Date().toISOString(), { root, stateDir } = {}) {
-  // One derivation for both the ledger and the task file: `root` is the ledger directory
-  // (`<stateDir>/subspv`), so a task lives at `<root>/pending/<id>.json`. Keeping `queueRoot` as a
-  // local instead of a second path computation keeps promotion correct when a recovered ledger has
-  // no `file` field.
+export async function promoteWaitingTasks(spvProjectId, now = new Date().toISOString(), { root, stateDir, queueRoot: queue } = {}) {
+  // `root` is the LEDGER directory (`<stateDir>/subspv`); the task files normally live in that same
+  // layout, which is why the fallback below derives them from it. A `deployment add`-style deployment
+  // keeps its queue under `<entry.stateDir>/subspv`, a different path, so that caller passes `queueRoot`
+  // explicitly. A record's own `file` still wins in both cases, so a recovered ledger never needs either.
   const spvStateDir = stateDir ?? resolveLegacyStateDir({})
-  const queueRoot = root ?? join(spvStateDir, SUBSPV_DIR)
-  const ledgerRoot = queueRoot
+  const ledgerRoot = root ?? join(spvStateDir, SUBSPV_DIR)
+  const queueRoot = queue ?? ledgerRoot
   const ledgerFile = statePathOf(ledgerRoot)
   return withStateLock(ledgerFile, async () => {
     const state = await readState(ledgerFile)

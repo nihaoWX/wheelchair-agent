@@ -22,35 +22,50 @@
  * consumer would feed past `MAX_RUNNING`, and a late report is still accepted (the report path then
  * writes the timestamp). The waiting list is not rewritten and the freed slot is filled by the
  * explicit promotion below, exactly like a normal end.
+ *
+ * The ledger directory and the queue directory are NOT the same path. `root` is the ledger dir
+ * (`<stateDir>/subspv`); the queue is `subspvRootOf({project, entry})`, which is `<entry.stateDir>/subspv`
+ * for a `deployment add`-style registration and `<stateDir>/<slug>/subspv` for a `migrate`-style one.
+ * A task's real file is therefore taken from `record.file` (written by `dispatchSubspvTask`), falling
+ * back to `<queueRoot>/pending/<id>.json` — never from `root`. Treating `root` as the queue made the
+ * release print `OK: released …` while consuming nothing, which silently brought the MAX_RUNNING bug
+ * back on every layout except the single one where the two paths coincide.
  */
 import { access } from 'node:fs/promises'
+import { join } from 'node:path'
 
 import { dirsOf, subspvQueueOp } from '../queue.js'
 import { TASK_STATES, promoteWaitingTasks } from './tasks.js'
 import { readState, statePathOf, withStateLock, writeState } from './state.js'
 
-/** `<root>/pending/<id>.json`, the layout `tasks.js` writes; an unsafe id can never be a path. */
-function taskFilePath(root, id) {
+/** A task id that can safely be a file name; the ledger is the only source of these. */
+function assertTaskId(id) {
   const value = String(id ?? '')
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(value)) {
     throw new Error(`invalid subspv task id ${JSON.stringify(id)}`)
   }
-  return `${String(root).replace(/\/+$/, '')}/pending/${value}.json`
+  return value
 }
 
 /**
- * Consume one released task's pending file (the rename into `done/` is the consumed marker). A file
- * that is already gone is not an error: a crash-recovery path may have moved it before us.
+ * Consume one released task's pending file (the rename into `done/` is the consumed marker).
+ *
+ * `file` is the record's own `record.file` when the ledger carries one; otherwise the documented
+ * `<queueRoot>/pending/<id>.json` layout. `queueRoot` is the queue, not the ledger: the two differ on
+ * every `deployment add`-style registration. A file that is already gone is not an error: a
+ * crash-recovery path may have moved it before us.
  */
-async function consumePending(root, id) {
-  const file = taskFilePath(root, id)
+async function consumePending(queueRoot, id, record) {
+  const taskId = assertTaskId(id)
+  const recorded = typeof record?.file === 'string' && record.file.trim() !== '' ? record.file.trim() : null
+  const file = recorded ?? join(queueRoot, 'pending', `${taskId}.json`)
   try {
     await access(file)
   } catch (error) {
     if (error?.code === 'ENOENT') return { consumed: false, file }
     throw error
   }
-  await subspvQueueOp({ op: 'consume-task', file, dirs: dirsOf(root) })
+  await subspvQueueOp({ op: 'consume-task', file, dirs: dirsOf(queueRoot) })
   return { consumed: true, file }
 }
 
@@ -59,16 +74,27 @@ async function consumePending(root, id) {
  * or written, so the caller can report the failure without losing the stop itself. A corrupt ledger
  * never throws here: `readState` already falls back to empty state with a warning.
  *
+ * `root` is the LEDGER directory. `queueRoot` is the queue that holds the task files; it may be
+ * omitted only when the two coincide, which is the rare layout, so a caller with a deployment entry
+ * must pass `subspvRootOf({ project, entry })`. Both are needed: the ledger decides the slot, the
+ * queue is where the consumed file lives. The waiting task that gets promoted is also read from the
+ * queue, via the same `record.file` fallback.
+ *
  * A task file that cannot be consumed lands in `failed` instead of aborting the release: the ledger
  * write is the durable decision, and the caller prints the file that needs a look.
  */
-export async function releaseStoppedProjectTasks(root, { project, now = new Date().toISOString(), logger = console } = {}) {
+export async function releaseStoppedProjectTasks(root, { project, queueRoot, now = new Date().toISOString(), logger = console } = {}) {
   const wanted = String(project ?? '').trim()
   if (wanted === '') throw new Error('releaseStoppedProjectTasks needs a project')
   const ledgerFile = statePathOf(root)
+  // No entry-based derivation here: this module only knows the paths it was handed. Defaulting to the
+  // ledger dir keeps a caller that owns a single-directory layout working, and every other caller is
+  // expected to pass the queue it resolved from the deployment registry.
+  const tasks = String(queueRoot ?? '').trim() || String(root)
   const released = []
   const unattributed = []
   const failed = []
+  const records = new Map()
   let spvProjectId = null
   let wrote = false
   await withStateLock(ledgerFile, async () => {
@@ -81,7 +107,10 @@ export async function releaseStoppedProjectTasks(root, { project, now = new Date
         unattributed.push(id)
         continue
       }
-      if (String(record.project) === wanted) released.push(id)
+      if (String(record.project) === wanted) {
+        released.push(id)
+        records.set(id, record)
+      }
     }
     if (released.length === 0) return
     state.running = state.running.filter(id => !released.includes(id))
@@ -94,10 +123,10 @@ export async function releaseStoppedProjectTasks(root, { project, now = new Date
     await writeState(ledgerFile, state)
     wrote = true
   })
-  if (!wrote) return { released, unattributed, failed, promoted: [], wrote, ledgerFile }
+  if (!wrote) return { released, unattributed, failed, promoted: [], wrote, ledgerFile, queueRoot: tasks }
   for (const id of released) {
     try {
-      const consumed = await consumePending(root, id)
+      const consumed = await consumePending(tasks, id, records.get(id))
       // Its pending file is already gone (a crash-recovery path may have moved it): the slot is still
       // freed, and saying nothing keeps a routine stop quiet.
       if (consumed.consumed !== true) continue
@@ -105,6 +134,10 @@ export async function releaseStoppedProjectTasks(root, { project, now = new Date
       failed.push({ id, error: String(error?.message ?? error) })
     }
   }
-  const promoted = await promoteWaitingTasks(spvProjectId, now, { root })
-  return { released, unattributed, failed, promoted, wrote, ledgerFile }
+  // Promotion needs BOTH paths, and they are not the same one: `promoteWaitingTasks` takes its ledger
+  // from `root` (`statePathOf(root)`) and its task files from `queueRoot`, so handing it only the queue
+  // root promoted nothing and silently wrote a second `state.json` under the queue. The ledger is `root`
+  // here; the queue is where a task without `record.file` still has to be looked up.
+  const promoted = await promoteWaitingTasks(spvProjectId, now, { root: String(root), queueRoot: tasks })
+  return { released, unattributed, failed, promoted, wrote, ledgerFile, queueRoot: tasks }
 }

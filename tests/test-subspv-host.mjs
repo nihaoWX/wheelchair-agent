@@ -991,6 +991,111 @@ async function testReleaseKeepsTheReportPath() {
   }
 }
 
+/**
+ * The second review's bug: the ledger directory and the queue directory are different paths.
+ *
+ * A `deployment add`-style registration keeps the queue at `<entry.stateDir>/subspv` while the ledger
+ * lives under the legacy SPV state dir. Handing the ledger dir to the release as if it were the queue
+ * printed `OK: released …` while consuming nothing, so a restarted consumer re-fed the released tasks
+ * past MAX_RUNNING and the operator was told the opposite. `registryOfQueueElsewhere` reproduces that
+ * layout; the fix must consume from the record's own file and promote in the ledger it was given.
+ */
+async function registryOfQueueElsewhere(box, project = 'tools/alpha') {
+  const file = join(box.data, 'deployments.json')
+  await mkdir(dirname(file), { recursive: true })
+  const stateDir = join(box.data, 'state', 'deployments', 'alpha')
+  await writeFile(
+    file,
+    `${JSON.stringify(
+      {
+        version: 1,
+        deployments: [
+          {
+            project,
+            profile: 'wca',
+            stateDir,
+            queueDir: join(stateDir, 'spv'),
+            port: 3083,
+            installedSha: null,
+            repository: 'nihaoWX/alpha',
+          },
+        ],
+      },
+      null,
+      2,
+    )}\n`,
+  )
+  return { file, stateDir, queueRoot: join(stateDir, 'subspv') }
+}
+
+async function testReleaseUsesTheDeploymentQueueRoot() {
+  const box = await sandbox()
+  try {
+    const { stateDir, queueRoot } = await registryOfQueueElsewhere(box)
+    const paths = pathsOf(box)
+    check(
+      'the deployment-add layout really puts the queue outside the ledger directory',
+      queueRoot !== paths.subspvRoot && queueRoot.endsWith(join('deployments', 'alpha', 'subspv')),
+      `${queueRoot} vs ${paths.subspvRoot}`,
+    )
+    const task = id => ({
+      id,
+      project: 'tools/alpha',
+      thread: 'main',
+      goal: 'g',
+      acceptance: 'a',
+      createdAt: '2026-12-05T00:00:00.000Z',
+      requestedBy: 'spv',
+    })
+    // Dispatch as `dispatch_subspv` does: the queue root, with the shared ledger file stamped on it.
+    const ledgerFile = paths.statePath
+    for (const id of ['task-0001', 'task-0002', 'task-0003']) {
+      await dispatchSubspvTask({
+        root: queueRoot,
+        spvProject: 'tools/alpha',
+        task: task(id),
+        stateFile: ledgerFile,
+      })
+    }
+    check('three files reach the real queue', (await readdir(join(queueRoot, 'pending'))).length === 3, 'queue count')
+    check('the queue is not where the ledger lives', !existsSync(join(paths.subspvRoot, 'pending', 'task-0001.json')), 'stray pending under the ledger')
+
+    const manager = await fakeManager(box)
+    const stop = stopCli(box, { PATH: `${manager.bin}:${process.env.PATH}` })
+    check('the stop exits 0', stop.status === 0, `${stop.status}: ${stop.stdout}`)
+    check('the stop claims both released assignments', /OK: released assignment task-0001/.test(stop.stdout) && /OK: released assignment task-0002/.test(stop.stdout), stop.stdout)
+    check('the stop claims the promotion', /OK: promoted the waiting task task-0003/.test(stop.stdout), stop.stdout)
+
+    const pending = (await readdir(join(queueRoot, 'pending'))).filter(name => name.endsWith('.json'))
+    check('the released files are gone from the real queue', !pending.includes('task-0001.json') && !pending.includes('task-0002.json'), JSON.stringify(pending))
+    check('the promoted waiting task keeps its pending file', pending.includes('task-0003.json'), JSON.stringify(pending))
+    const done = (await readdir(join(queueRoot, 'done'))).filter(name => name.endsWith('.json'))
+    check('the consumed files landed in the queue done/', done.includes('task-0001.json') && done.includes('task-0002.json'), JSON.stringify(done))
+
+    const ledger = await ledgerOf(paths)
+    check(
+      'the ledger freed both slots and promoted the third',
+      JSON.stringify(ledger.running) === JSON.stringify(['task-0003']) && JSON.stringify(ledger.waiting) === JSON.stringify([]),
+      JSON.stringify(ledger),
+    )
+    check('the release is not faked as a report', ledger.tasks['task-0001']?.state === 'done' && ledger.tasks['task-0001']?.reportAt === undefined, JSON.stringify(ledger.tasks['task-0001']))
+    check('no second ledger was written under the queue', !existsSync(join(queueRoot, 'state.json')), 'queue state.json must not exist')
+    check('the deployment state dir is not the ledger dir', existsSync(join(stateDir, 'subspv')), 'queue root exists')
+
+    // A restart must feed exactly the promoted task, never the two released ones.
+    const refed = (await readPendingTasks(queueRoot)).map(item => item.id)
+    check('only the promoted task is left to feed after a restart', JSON.stringify(refed) === JSON.stringify(['task-0003']), JSON.stringify(refed))
+
+    // The worker's report for a released task still lands, against the shared ledger.
+    const report = await subspvMessageSpv(queueRoot, { kind: 'report', body: 'done after release', taskId: 'task-0001', thread: 'main' })
+    check('a report after the release is accepted', report.released === true && report.taskId === 'task-0001', JSON.stringify(report))
+    const after = await ledgerOf(paths)
+    check('the report stamps reportAt on the shared ledger', typeof after.tasks['task-0001']?.reportAt === 'string', JSON.stringify(after.tasks['task-0001']))
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
 /** Release frees the slot AND promotes the waiting task at once when the global budget has room again. */
 async function testStopPromotesTheWaitingTask() {
   const box = await sandbox()
@@ -1406,6 +1511,47 @@ async function testStatusJsonStaysParseable() {
   }
 }
 
+/**
+ * The second review's other half: `subspv status` must read the deployment's real queue too.
+ *
+ * With the queue at `<entry.stateDir>/subspv`, passing the ledger dir made the stale check find
+ * nothing, so `status` was silent while the liveness round (which resolves the entry) reported. Both
+ * halves must see the same task.
+ */
+async function testStatusReadsTheDeploymentQueue() {
+  const box = await sandbox()
+  try {
+    const { queueRoot } = await registryOfQueueElsewhere(box)
+    const paths = pathsOf(box)
+    const task = {
+      id: 'task-0001',
+      project: 'tools/alpha',
+      thread: 'main',
+      goal: 'g',
+      acceptance: 'a',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      requestedBy: 'spv',
+    }
+    await dispatchSubspvTask({ root: queueRoot, spvProject: 'tools/alpha', task, stateFile: paths.statePath })
+    const result = statusCli(box, {}, ['--json'])
+    check('status --json exits 0 with a task stuck in the real queue', result.status === 0, `${result.status}: ${result.stdout}${result.stderr}`)
+    let parsed = null
+    try {
+      parsed = JSON.parse(String(result.stdout).trim())
+    } catch (error) {
+      parsed = null
+    }
+    check('status --json still prints one parseable document', parsed !== null, result.stdout)
+    check(
+      'the stale note comes from the deployment queue, not silence',
+      /pending task task-0001/.test(result.stderr),
+      `stderr=${result.stderr}`,
+    )
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
 async function testTemplateHygiene() {
   for (const name of ['wca-subspv.package.json', 'wca-subspv.patch.yml']) {
     const text = await readFile(join(TEMPLATE_DIR, name), 'utf8')
@@ -1441,12 +1587,14 @@ async function main() {
   await testStaleRecordLifecycle()
   await testStopReleasesOwnSlots()
   await testReleaseKeepsTheReportPath()
+  await testReleaseUsesTheDeploymentQueueRoot()
   await testStopPromotesTheWaitingTask()
   await testStopWithoutHostOrLedger()
   await testStartLeavesAHeldStalePort()
   await testRunningThenStale()
   await testStatusFreeWithoutHolder()
   await testStatusJsonStaysParseable()
+  await testStatusReadsTheDeploymentQueue()
   await testStartRecordsItsPort()
   await testStartPassesHostEnv()
   await testForegroundPassesHostEnv()
