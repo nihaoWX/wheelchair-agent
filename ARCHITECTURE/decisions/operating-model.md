@@ -94,7 +94,7 @@ worker 环境里的 `DSH_SUPERAGENT_GITHUB_REPOSITORY` 永远是面板那一个�
 
 ## 记忆系统按路径挂，不按 profile 名挂（`#95`）
 
-自托管 Hindsight（docker，`127.0.0.1:8888`/`9999`）只给 **spv 与 worker** 挂记忆，orchestrator 与面板不挂。
+自托管 Hindsight（docker，`127.0.0.1:8888`/`9999`）挂载现状：只有 `wca` 与 `wca-spv-tui` 两个 profile 装了插件，`optInPaths` 覆盖四个部署的 `<stateDir>/work` 与 spv 根。因此 **spv 读写**；**worker 只有 hook 层生效**（turn-end 自动 retain + 注入，会话工具被 `WORK_TOOLS` 白名单挡掉）；orchestrator 与面板的 cwd 落在 opt-in 之外；**subspv 未挂**（`wca-subspv` 还没装插件，缺口，目标是读写）；**任何 subagent 全禁**（`origin === "subagent"` → `workspaceForAgent` 返回 undefined，读写都没有，操作者已裁定维持现状）。
 
 **判据是路径，不是 profile**：插件在 `~/.hindsight/coding-agent.json` 里配 `optInOnly: true` +
 `optInPaths` = 四个部署的 `<stateDir>/work` + spv 根（`/home/nihao/bioagentforge`）。orchestrator 会话的
@@ -130,7 +130,7 @@ ticket → launch），所以"规划与思考"全压在 spv 身上——spv 的�
 
 - **并发**：一个 subspv 项目只有一个 subspv，所以项目内部串行；上限 **2** 属于**spv 项目**（同时最多两个
   subspv 在跑，其余排队）——早期草稿把它写成 subspv 项目级，已由操作者纠正。
-- **记忆**：hindsight 全线挂；**spv 与 subspv 读写，worker 与 orchestrator 只读**。
+- **记忆**（目标）：spv 与 subspv 读写，worker 与 orchestrator 只读；subagent 不挂（维持现状）。现状与目标不一致的三处见上一节：subspv 未挂、worker 只有 hook、subagent 全禁。
 - **工作区**：subspv 就地读源仓（不 clone、不 worktree），所以 prepare 那套对它不适用；它要保证的是别把源仓
   搞脏（只读 + 跑测试 + 合并时用分支）。
 - **信息流**：抄 superagent 的队列与工单机制（`<stateDir>/subspv/{pending,done,outbox,inbox,questions}`），

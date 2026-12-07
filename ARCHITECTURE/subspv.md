@@ -73,7 +73,7 @@ claim（queue-op 把文件 rename 进 done/）→ ask(renderTaskPrompt(task)) �
 
 - 并发上限 **2 属于 spv 项目**（"单个 subspv 项目只有一个 subspv，没有并发这个概念"）；超出标 `waiting-slot`，
   `promoteWaitingTasks()` 一次提升一个、按 `createdAt` 最早先来。
-- 记忆：hindsight 全线挂载，**spv 与 subspv 读写，worker 与 orchestrator 只读**（`docs/setup/hindsight.md`）。
+- 记忆：目标 **spv 与 subspv 读写，worker 与 orchestrator 只读**；现状 `wca-subspv` profile **还没装 hindsight 插件**（`preset/profiles/wca-subspv.package.json` 无该 bundle），所以 subspv 目前完全没有记忆——缺口，操作者已知并同意先维持现状（`INSTRUCTIONS/4_agent.md:114`）。
 - 工作区：subspv **就地读源仓**，不 clone、不 worktree；它要保证的是别把源仓搞脏（只读 + 跑测试 + 合并走分支）。
 
 ## 6. 和 "spv Source" 的区别（别混淆）
