@@ -10,14 +10,15 @@
  *   1. the cwd is a registered spv project root    → that spv project;
  *   2. the cwd is below a registered spv project   → refused, and the message names the root to start from;
  *   3. the cwd is a registered deployment checkout → refused, and the message says it is a subspv project;
- *   4. any other directory                         → registered as a new, empty spv project.
+ *   4. any other directory                         → registered as a new, empty spv project,
+ *      except the filesystem root, the operator's home (and its parent), and ancestors of a registered root.
  *
  * Case 4 is how a new project starts: the directory is registered on its first start, with no separate
  * `spv-project add` step. From then on the session never falls back to a deployment: it either is the
  * spv project on disk or it stops with a message that says what to do.
  */
 import { realpathSync } from 'node:fs'
-import { resolve, sep } from 'node:path'
+import { dirname, resolve, sep } from 'node:path'
 
 import { canonicalProjectPath, listDeployments } from '../shared/deployments.js'
 import { listSpvProjects, sameSpvRoot, upsertSpvProject } from '../shared/spv-projects.js'
@@ -81,6 +82,31 @@ export function resolveSpvIdentity({ cwd = process.cwd(), env = process.env, ...
     if (!insideRoot(here, entry.root)) continue
     throw spvIdentityError(
       `${here} is inside spv project ${entry.root}. Start from the spv project root instead: ` +
+        `cd ${entry.root} && wheelchair-agent spv.`,
+    )
+  }
+
+  // A first start registers its directory, so a slip in the wrong directory would claim it for good: the
+  // registry is edited by hand, and every directory below a wide root would then be refused. Wide roots that
+  // are never a project (the filesystem root and the operator's home, plus the `/home/<user>` level) and
+  // ancestors of a registered root (which would swallow that project) are refused instead of registered.
+  const atRoot = realOrNull(sep)
+  if (here === atRoot) {
+    throw spvIdentityError(
+      `${here} is the filesystem root, not an spv project; start from the directory whose subspv projects you manage.`,
+    )
+  }
+  const home = realOrNull(String(env.HOME ?? '').trim())
+  if (home !== null && (here === home || here === realOrNull(dirname(home)))) {
+    throw spvIdentityError(
+      `${here} is your home directory (or the directory above it), not an spv project; ` +
+        'start from the directory whose subspv projects you manage.',
+    )
+  }
+  for (const entry of registry.spvProjects) {
+    if (!insideRoot(entry.root, here) || sameSpvRoot(entry.root, here)) continue
+    throw spvIdentityError(
+      `${here} is above the registered spv project ${entry.root}; start from that project's root instead: ` +
         `cd ${entry.root} && wheelchair-agent spv.`,
     )
   }

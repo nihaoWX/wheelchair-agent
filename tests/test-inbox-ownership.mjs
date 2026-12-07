@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { appendReview, pollOnce, writeItem } from '../src/spv/inbox.js'
-import { ownDeployment, projectForRepo } from '../src/spv/ownership.js'
+import { ownDeployment, ownSpvProject, projectForRepo } from '../src/spv/ownership.js'
 import { writeSpvProjects } from '../src/shared/spv-projects.js'
 
 const PASS = []
@@ -270,7 +270,7 @@ function spvRegistry(box, spvProjects) {
 
 async function testSpvProjectPollsItsSubspvProjects() {
   const box = makeBox()
-  const restore = withEnv(box, { WHEELCHAIR_SPV_PROJECT: box.projects })
+  const restore = withEnv(box, { WHEELCHAIR_SPV_PROJECT: box.projects, SPV_QUEUE_DIR: undefined })
   try {
     repo(box, 'tools/alpha', 'https://github.com/acme/alpha.git')
     repo(box, 'tools/beta', 'https://github.com/acme/beta.git')
@@ -307,9 +307,44 @@ async function testSpvProjectPollsItsSubspvProjects() {
   }
 }
 
-async function testSpvReviewForwarding() {
+/**
+ * A deployment instance is spawned from an environment that may still carry `$WHEELCHAIR_SPV_PROJECT`
+ * (the tmux server's environment). Its own queue marks it as the deployment: it must keep running its
+ * failures, ends, silent-waiting and liveness rounds instead of becoming an spv session.
+ */
+async function testDeploymentInstanceKeepsItsRounds() {
   const box = makeBox()
   const restore = withEnv(box, { WHEELCHAIR_SPV_PROJECT: box.projects })
+  try {
+    repo(box, 'tools/alpha', 'https://github.com/acme/alpha.git')
+    registry(box, [entry('tools/alpha', box.stateA, 3082)])
+    spvRegistry(box, [{ root: box.projects, workers: ['tools/alpha'] }])
+    mkdirSync(box.inbox, { recursive: true })
+    assert.equal(
+      ownSpvProject().root,
+      null,
+      'the inherited variable does not turn the deployment instance into the spv project',
+    )
+    const gh = fakeGh(box, { 'acme/alpha': [] })
+    const logs = []
+    const counts = await pollOnce({ root: box.inbox, projectsRoot: box.projects, gh, log: line => logs.push(line) })
+    assert.equal(typeof counts.failures, 'number', `the failure round runs, got ${JSON.stringify(counts)}`)
+    assert.equal(typeof counts.ends, 'number', 'the end round runs')
+    assert.equal(typeof counts.silent, 'number', 'the silent-waiting round runs')
+    assert.ok(
+      !logs.some(line => line.startsWith('skipping acme/alpha')),
+      `the deployment is not skipped as another spv project's worker, got ${JSON.stringify(logs)}`,
+    )
+    ok('a deployment instance that inherited the spv variable still runs its own rounds')
+  } finally {
+    restore()
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
+async function testSpvReviewForwarding() {
+  const box = makeBox()
+  const restore = withEnv(box, { WHEELCHAIR_SPV_PROJECT: box.projects, SPV_QUEUE_DIR: undefined })
   try {
     repo(box, 'tools/alpha', 'https://github.com/acme/alpha.git')
     repo(box, 'tools/beta', 'https://github.com/acme/beta.git')
@@ -345,6 +380,7 @@ async function main() {
   await testReviewForwarding()
   await testOwnReviewStaysLocal()
   await testSpvProjectPollsItsSubspvProjects()
+  await testDeploymentInstanceKeepsItsRounds()
   await testSpvReviewForwarding()
   console.log(`ok (${PASS.length} passed)`)
 }

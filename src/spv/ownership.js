@@ -220,6 +220,11 @@ export function ownDeployment({ env = process.env, queue } = {}) {
  * show. Its subspv projects are the registered deployments bound to it; a bound worker without a
  * deployment is reported in `missingWorkers` instead of being dropped silently.
  *
+ * A deployment instance is never an spv project, even when it inherited `$WHEELCHAIR_SPV_PROJECT` from the
+ * environment it was spawned in: the deployment queue (`$SPV_QUEUE_DIR`) marks it, and an `spv` session
+ * deletes that variable before it starts. Without the guard, such an instance would poll only its subspv
+ * projects' PRs and skip its own failures, ends, silent-waiting notices and liveness round.
+ *
  * Returns `{root, entry, registry, deployments, workers, missingWorkers}` or `{root: null, registry, reason}`.
  */
 export function ownSpvProject({ env = process.env, cwd = process.cwd() } = {}) {
@@ -232,6 +237,16 @@ export function ownSpvProject({ env = process.env, cwd = process.cwd() } = {}) {
     // A broken operator file must not make every tool call throw: the session is unknown, and the reason
     // (which names the file to fix) is reported by whoever asks.
     return { root: null, reason: `cannot read the spv project registry: ${error.message}` }
+  }
+  const deploymentQueue = String(env.SPV_QUEUE_DIR ?? '').trim()
+  if (deploymentQueue !== '') {
+    return {
+      root: null,
+      registry,
+      reason:
+        `this instance reads the deployment queue ${deploymentQueue}, so it is a deployment instance, ` +
+        'not an spv project session',
+    }
   }
   const view = entry => {
     const byProject = new Map(deployments.map(item => [item.project, item]))

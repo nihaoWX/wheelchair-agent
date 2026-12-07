@@ -11,7 +11,7 @@
 import assert from 'node:assert/strict'
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 import { ownDeployment, ownSpvProject } from '../src/spv/ownership.js'
 import { SPV_PROJECT_ENV, resolveSpvIdentity } from '../src/spv/spv-identity.js'
@@ -140,7 +140,61 @@ function testResolveIdentity() {
     assert.deepEqual(registered.entry.workers, [], 'the default registration binds no subspv project')
     const recorded = listSpvProjects({ env: process.env }).spvProjects
     assert.ok(recorded.some(entry => entry.root === realpathSync(fresh)), 'the new root is on disk')
+
+    // Only a real path segment counts as "inside": a sibling that merely shares the name prefix is its own
+    // project and is registered, not refused as if it were below `fresh`.
+    const prefixSibling = `${fresh}-extra`
+    mkdirSync(prefixSibling, { recursive: true })
+    const sibling = resolveSpvIdentity({ cwd: prefixSibling })
+    assert.equal(sibling.created, true, 'a name-prefix sibling is not inside the registered project')
+    assert.equal(sibling.root, realpathSync(prefixSibling))
     ok('resolveSpvIdentity returns a registered root, registers a first start, and refuses checkouts and subdirectories')
+  } finally {
+    restore()
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
+function testRegistrationGuards() {
+  const box = makeBox()
+  const restore = withEnv(box)
+  try {
+    prepare(box)
+    mkdirSync(box.home, { recursive: true })
+    const nested = join(box.base, 'nest')
+    const nestedRoot = join(nested, 'bioagentforge')
+    mkdirSync(nestedRoot, { recursive: true })
+    spvRegistry(box, [
+      { root: box.spvRoot, workers: ['tools/alpha', 'tools/beta'] },
+      { root: nestedRoot, workers: [] },
+    ])
+    const before = listSpvProjects({ env: process.env }).spvProjects.map(entry => entry.root)
+
+    assert.throws(
+      () => resolveSpvIdentity({ cwd: '/' }),
+      error => error.code === 'SPV_IDENTITY' && /is the filesystem root/.test(error.message),
+    )
+    assert.throws(
+      () => resolveSpvIdentity({ cwd: box.home }),
+      error => error.code === 'SPV_IDENTITY' && /is your home directory/.test(error.message),
+    )
+    assert.throws(
+      () => resolveSpvIdentity({ cwd: dirname(box.home) }),
+      error => error.code === 'SPV_IDENTITY' && /is your home directory/.test(error.message),
+      'the directory above HOME is refused with it',
+    )
+    assert.throws(
+      () => resolveSpvIdentity({ cwd: nested }),
+      error =>
+        error.code === 'SPV_IDENTITY' &&
+        /is above the registered spv project /.test(error.message) &&
+        error.message.includes(`cd ${realpathSync(nestedRoot)} && wheelchair-agent spv`),
+      'registering an ancestor would swallow the project below it',
+    )
+
+    const after = listSpvProjects({ env: process.env }).spvProjects.map(entry => entry.root)
+    assert.deepEqual(after, before, 'a refused directory is never registered')
+    ok('resolveSpvIdentity refuses the filesystem root, the home layer and ancestors of a registered root')
   } finally {
     restore()
     rmSync(box.base, { recursive: true, force: true })
@@ -182,6 +236,12 @@ function testOwnProject() {
     assert.equal(inside.root, null, 'a checkout inside the spv root is not the spv project')
     assert.match(inside.reason, /is not the root of a registered spv project/)
     assert.equal(ownDeployment().entry?.project, 'tools/alpha', 'the deployment inference is unchanged, just unused here')
+
+    // A deployment instance may inherit the spv variable through the environment it was spawned in; its
+    // queue is the marker that it is the deployment, and it must not run as the spv project instead.
+    const inherited = fromEnv({ SPV_QUEUE_DIR: join(box.state, 'alpha', 'spv') })
+    assert.equal(inherited.root, null, 'a deployment instance never claims an inherited spv identity')
+    assert.match(inherited.reason, /deployment queue/)
 
     // A bound worker without a deployment is reported, not dropped.
     spvRegistry(box, [{ root: box.spvRoot, workers: ['tools/alpha', 'tools/beta', 'tools/gamma'] }])
@@ -268,6 +328,7 @@ function testRestartRefusal() {
 
 function main() {
   testResolveIdentity()
+  testRegistrationGuards()
   testOwnProject()
   testRestartRefusal()
   return testStatusScope().then(() => {
