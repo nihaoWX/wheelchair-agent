@@ -195,6 +195,7 @@ withRegistryLock(process.env.WCA_LOCK_FILE, () => {
     check('all three contenders ran their critical section', results.filter(result => result.stdout.includes('DONE')).length, 3)
     check('no two contenders hold the lock at once', results.filter(result => result.stdout.includes('OVERLAP')).length, 0)
     check('the stale lock is released after the last contender', existsSync(lock), false)
+    check('the takeover claim does not outlive the takeover', existsSync(`${lock}.takeover`), false)
   } finally {
     for (const contender of contenders) {
       if (contender.child.exitCode === null) contender.child.kill('SIGKILL')
