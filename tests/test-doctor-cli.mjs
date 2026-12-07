@@ -59,7 +59,7 @@ try {
     noCheckout.stderr,
     /no INSTRUCTIONS\.md in .* \(or its parents\): run doctor from the tool's checkout, or pass --basis-root <path>/,
   )
-  assert.equal(noCheckout.stdout, '', 'no stale-bases report is printed without a basis root')
+  assert.equal(noCheckout.stdout, '', 'no check report is printed without a checkout')
 
   const listOutside = doctor(['--list'], OUTSIDE)
   assert.equal(listOutside.status, 0, '--list needs no basis files')
@@ -72,26 +72,30 @@ try {
   const list = doctor(['--list'])
   assert.equal(list.status, 0, list.stderr)
   assert.match(list.stdout, /spv\.tool-set/, '--list names every check')
-  assert.match(list.stdout, /INSTRUCTIONS\/4_agent\.md:32/, '--list prints each check\'s basis line')
+  assert.match(list.stdout, /← INSTRUCTIONS\/4_agent\.md "/, '--list prints each check\'s source file and sentence')
 
   const json = doctor(['--json'])
   assert.equal(json.status, 1, 'the known failures exit 1')
   const report = JSON.parse(json.stdout)
   assert.equal(report.ok, false)
   assert.deepEqual(report.failures.map(item => item.id).sort(), KNOWN_FAILURES)
-  assert.equal(report.stale.length, 0)
-  assert.ok(Array.isArray(report.uncovered) && report.uncovered.length > 0)
+  assert.equal('stale' in report, false, 'the JSON report has no stale state')
+  assert.equal('uncovered' in report, false, 'the JSON report has no coverage ledger')
+  for (const row of report.checks) {
+    assert.match(row.source.file, /^INSTRUCTIONS(\.md|\/)/)
+    assert.ok(row.source.quote.length > 0)
+  }
 
   const human = doctor([])
   assert.equal(human.status, 1)
-  assert.match(human.stdout, /^FAIL profiles\.wca-spv-web /m, 'one line per check: status, id, finding, anchor')
-  assert.match(human.stdout, /← INSTRUCTIONS\/hook\.md:9/, 'the anchor is part of the line')
-  assert.match(human.stdout, /in INSTRUCTIONS but not checked:/, 'the uncovered summary is not optional')
+  assert.match(human.stdout, /^FAIL profiles\.wca-spv-web /m, 'one line per check: status, id, finding, source')
+  assert.match(human.stdout, /← INSTRUCTIONS\/hook\.md "/, 'the source file is part of the line')
+  assert.match(human.stdout, /← INSTRUCTIONS\/4_agent\.md "`dispatch_worker`: spv直接派遣worker/, 'the operator sentence is part of the line')
   assert.match(human.stdout, /\b44 checks:/, 'the default report covers every check')
 
   const fromBasis = doctor(['--basis-root', ROOT], OUTSIDE)
   assert.equal(fromBasis.status, human.status, '--basis-root reproduces the checkout run')
-  assert.equal(fromBasis.stdout, human.stdout, '--basis-root reads the same basis files from outside')
+  assert.equal(fromBasis.stdout, human.stdout, '--basis-root reads the same checkout files from outside')
 
   const empty = join(HOME, 'empty-basis')
   mkdirSync(empty, { recursive: true })
@@ -101,7 +105,8 @@ try {
 
   const explain = doctor(['--explain', 'spv.tool-set'])
   assert.equal(explain.status, SPV_RENAMED ? 0 : 1)
-  assert.match(explain.stdout, /basis: INSTRUCTIONS\/4_agent\.md:32/)
+  assert.match(explain.stdout, /source: INSTRUCTIONS\/4_agent\.md/)
+  assert.match(explain.stdout, /quote: `dispatch_worker`: spv直接派遣worker/)
   assert.match(explain.stdout, new RegExp(`current: ${SPV_RENAMED ? 'PASS' : 'FAIL'} `))
   const explainOutside = doctor(['--explain', 'spv.tool-set', '--basis-root', ROOT], OUTSIDE)
   assert.equal(explainOutside.status, explain.status, '--explain accepts --basis-root')

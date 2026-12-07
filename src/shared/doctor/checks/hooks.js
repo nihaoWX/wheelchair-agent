@@ -62,7 +62,10 @@ function builtinRows(source) {
 export const CHECKS = [
   {
     id: 'hooks.event-set',
-    basis: { file: 'INSTRUCTIONS/hook.md', line: 9, anchor: '`spv.dispatch`spv派遣worker' },
+    source: {
+      file: 'INSTRUCTIONS/hook.md',
+      quote: '`spv.dispatch`spv派遣worker：在orchestrator接到`dispatch_worker`信息之前，spv调用了工具`dispatch_worker`后触发。',
+    },
     describe: 'the events INSTRUCTIONS lists match the IDs src/shared/hook-events.js defines',
     run(ctx) {
       const doc = read(ctx, 'INSTRUCTIONS/hook.md')
@@ -84,7 +87,10 @@ export const CHECKS = [
   },
   {
     id: 'hooks.id-spelling',
-    basis: { file: 'INSTRUCTIONS/hook.md', line: 10, anchor: '`spv.dispatchsubspv`spv派遣subspv' },
+    source: {
+      file: 'INSTRUCTIONS/hook.md',
+      quote: '`spv.dispatchsubspv`spv派遣subspv：在subspv接到信息之前，spv调用了工具`dispatch_subspv`后触发。',
+    },
     describe: 'the spv.dispatchsubspv event id is documented and emitted by the dispatch_subspv tool',
     run(ctx) {
       const doc = read(ctx, 'INSTRUCTIONS/hook.md')
@@ -99,7 +105,10 @@ export const CHECKS = [
   },
   {
     id: 'hooks.builtin-rows',
-    basis: { file: 'INSTRUCTIONS/hook.md', line: 6, anchor: 'wheelchair-agent部分特殊功能基于hook但不可配置' },
+    source: {
+      file: 'INSTRUCTIONS/hook.md',
+      quote: 'wheelchair-agent部分特殊功能基于hook但不可配置：意思就是某些功能需要在代码里体现这个功能就插在这个hook上，为什么这么搞，只是因为这样看起来很合理，很干净。',
+    },
     describe: 'every builtin row is attached to a real event id',
     run(ctx) {
       const code = read(ctx, 'src/shared/hook-events.js')
@@ -120,7 +129,10 @@ export const CHECKS = [
   },
   {
     id: 'hooks.emit-spv-dispatchsubspv',
-    basis: { file: 'INSTRUCTIONS/hook.md', line: 10, anchor: 'spv调用了工具' },
+    source: {
+      file: 'INSTRUCTIONS/hook.md',
+      quote: '`spv.dispatchsubspv`spv派遣subspv：在subspv接到信息之前，spv调用了工具`dispatch_subspv`后触发。',
+    },
     describe: 'dispatch_subspv emits spv.dispatchsubspv after the dispatch is accepted',
     run(ctx) {
       const tools = read(ctx, 'src/spv/tools.js')
@@ -132,7 +144,10 @@ export const CHECKS = [
   },
   {
     id: 'hooks.custom-script',
-    basis: { file: 'INSTRUCTIONS/hook.md', line: 5, anchor: '允许接入sh脚本，当这些事件发生时将会直接运行配置的sh脚本' },
+    source: {
+      file: 'INSTRUCTIONS/hook.md',
+      quote: '允许接入sh脚本，当这些事件发生时将会直接运行配置的sh脚本。',
+    },
     describe: 'a hook item can run an sh script (the exec module spawns a shell)',
     run(ctx) {
       const exec = read(ctx, 'src/shared/hooks/exec.js')

@@ -22,7 +22,10 @@ function pass(finding) {
 export const CHECKS = [
   {
     id: 'webui.independent-panel-port',
-    basis: { file: 'INSTRUCTIONS/webui.md', line: 3, anchor: 'service open的含义应该就仅仅开一个面板' },
+    source: {
+      file: 'INSTRUCTIONS/webui.md',
+      quote: '分别部署superagent会有很多个端口（截止到`PR#41`之前语境都是webui端口绑定superagent），我平时是需要用到webui的，但是我几乎不用各个端口下的superagent webui，换言之，我想要看的东西基本上不取决于superagent，所以我在想我们的wheelchair-agent service open的含义应该就仅仅开一个面板，这个面板的端口不属于任何一个superagent进程，它是独立的。',
+    },
     describe: 'the panel has its own port setting, separate from any superagent instance',
     run(ctx) {
       const core = read(ctx, 'crates/wca-core/src/settings.rs')
@@ -34,7 +37,10 @@ export const CHECKS = [
   },
   {
     id: 'webui.settings-file',
-    basis: { file: 'INSTRUCTIONS/webui.md', line: 33, anchor: '配置文件在`.wheelchair-agent/settings.json`' },
+    source: {
+      file: 'INSTRUCTIONS/webui.md',
+      quote: '设置的配置文件在`.wheelchair-agent/settings.json`，默认的配置也要写在里面不要不写。',
+    },
     describe: 'the settings file is <dataRoot>/settings.json',
     run(ctx) {
       const home = read(ctx, 'src/shared/home.js')
@@ -46,7 +52,10 @@ export const CHECKS = [
   },
   {
     id: 'webui.settings-defaults',
-    basis: { file: 'INSTRUCTIONS/webui.md', line: 33, anchor: '默认的配置也要写在里面' },
+    source: {
+      file: 'INSTRUCTIONS/webui.md',
+      quote: '设置的配置文件在`.wheelchair-agent/settings.json`，默认的配置也要写在里面不要不写。',
+    },
     describe: 'creating the settings file writes every default, not an empty object',
     run(ctx) {
       const values = read(ctx, 'src/shared/settings/values.js')
@@ -58,7 +67,10 @@ export const CHECKS = [
   },
   {
     id: 'webui.appearance-options',
-    basis: { file: 'INSTRUCTIONS/webui.md', line: 36, anchor: '外观：目前有流体和简洁' },
+    source: {
+      file: 'INSTRUCTIONS/webui.md',
+      quote: '外观：目前有流体和简洁，感觉都不错，参考`Commit 35be1f5`（仅参考外观部分，不要参考设置的排版，文字等）。',
+    },
     describe: 'the appearance setting still offers the fluid and minimal (简洁) styles',
     run(ctx) {
       const core = read(ctx, 'crates/wca-core/src/settings.rs')
@@ -75,7 +87,10 @@ export const CHECKS = [
   },
   {
     id: 'webui.hooks-configurable',
-    basis: { file: 'INSTRUCTIONS/webui.md', line: 37, anchor: '插口：允许调整插口的配置' },
+    source: {
+      file: 'INSTRUCTIONS/webui.md',
+      quote: '插口：允许调整插口的配置。',
+    },
     describe: 'the hook settings block has named items and labels the panel can show',
     run(ctx) {
       const schema = read(ctx, 'src/shared/settings/hooks-schema.js')

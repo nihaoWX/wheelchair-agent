@@ -8,7 +8,8 @@
  *     The tool sets are pinned to the operator's seven/six names, so a tree that has not renamed them fails
  *     too. If a real drift is "fixed" in the code or the document, this test is the place that says so;
  *   - every family is mutated in memory (never on disk) and its check must react: the hook event set, the spv
- *     tool set, the wca-spv-web profile, the reminder gate, and a deleted basis sentence (stale, not run).
+ *     tool set, the wca-spv-web profile and the reminder gate; a reworded or deleted INSTRUCTIONS sentence is
+ *     provenance only, so the run stays identical and no check is skipped.
  */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -54,7 +55,7 @@ function mutated(file, transform) {
 }
 
 // `hooks.event-set` was the other entry until e6ce5d1 documented the two missing hook events; the
-// profile basis is the one discrepancy the operator has not settled yet.
+// missing `wca-spv-web` profile is the one discrepancy the operator has not settled yet.
 /**
  * A throwaway box with all four profiles actually rendered by the real sync, used to prove the
  * `profiles.wca-spv-web` check passes once the profile is installed and aligned.
@@ -116,10 +117,7 @@ function alignedContext() {
 }
 
 const BASE_FAILURES = ['profiles.wca-spv-web']
-// `deploy.github-repository` 的依据原句由操作者手改 INSTRUCTIONS/4_agent.md，可能晚于本分支落地；它不在时
-// 该检查仍审计注册表，但会明确报「依据已变更」。原句落地后这条 warning 自动消失。
-const GITHUB_RULE_ANCHOR = 'worker在哪个subspv项目就是哪个仓'
-const KNOWN_WARNINGS = READ('INSTRUCTIONS/4_agent.md').includes(GITHUB_RULE_ANCHOR) ? [] : ['deploy.github-repository']
+const KNOWN_WARNINGS = []
 
 /** Whether the checkout registers every tool the operator's document lists for a role. */
 function hasTools(files, names) {
@@ -144,24 +142,20 @@ try {
   const report = await runChecks(ctx)
 
   assert.deepEqual(report.failures.map(item => item.id).sort(), KNOWN_FAILURES, 'the golden run reports exactly the known discrepancies')
-  assert.deepEqual(report.warnings.map(item => item.id).sort(), KNOWN_WARNINGS, 'no check warns about tool names any more')
-  assert.equal(report.stale.length, 0, 'every basis sentence still exists in INSTRUCTIONS')
+  assert.deepEqual(report.warnings.map(item => item.id).sort(), KNOWN_WARNINGS, 'no check warns any more')
+  assert.equal('stale' in report, false, 'the engine has no stale state: provenance is never looked up')
+  assert.equal('uncovered' in report, false, 'the engine has no coverage ledger')
   assert.equal(report.ok, false)
   assert.equal(report.checks.length, 44, 'the check inventory changed; update the golden test deliberately')
 
-  // Every row carries the sentence that authorised it, and its anchor points inside that sentence.
+  // Every row cites the INSTRUCTIONS file and the operator sentence the check was written from.
   for (const row of report.checks) {
-    assert.ok(row.sentence.includes(row.basis.anchor.replace(/\s+/g, ' ').trim()) || row.sentence.length > 0)
-    assert.ok(Number.isInteger(row.basis.line) && row.basis.line > 0, `${row.id} has a real line number`)
+    assert.match(row.source.file, /^INSTRUCTIONS(\.md|\/)/, `${row.id} names its INSTRUCTIONS file`)
+    assert.ok(row.source.quote.length > 0, `${row.id} carries its operator sentence`)
   }
-
-  // Coverage is honest: unmatched blocks are listed with file/line/text, including the design-rationale ones.
-  assert.ok(report.uncovered.length > 0, 'uncovered claims are listed rather than silently dropped')
-  for (const entry of report.uncovered) {
-    assert.match(entry.file, /^INSTRUCTIONS(\.md|\/)/)
-    assert.ok(entry.line > 0 && entry.text.length > 0)
-  }
-  assert.ok(report.uncovered.some(entry => entry.file === 'INSTRUCTIONS/reliability.md'), 'the rationale blocks stay listed')
+  const github = report.checks.find(item => item.id === 'deploy.github-repository')
+  assert.equal(github.source.file, 'INSTRUCTIONS/4_agent.md')
+  assert.match(github.source.quote, /worker在哪个subspv项目就是哪个仓/, 'the citation outlives the deleted sentence')
 
   // --- mutation 1: remove a documented event -> the set check names the missing id, by id (not by count) ---
   const hookDoc = READ('INSTRUCTIONS/hook.md').split('\n').filter(line => !line.startsWith('- `inbox.merged`')).join('\n')
@@ -232,23 +226,50 @@ try {
   const repeat = await withContext({ read: mutated('src/shared/box.js', () => noGate) }, runChecks)
   assert.ok(repeat.failures.find(item => item.id === 'box.reminder-on-next-call'), 'the reminder gate is checked behaviour, not a comment')
 
-  // --- mutation 5: delete the spv tool basis sentence -> stale, and the check is not run ---
+  // --- provenance, not matching: editing or deleting an INSTRUCTIONS sentence changes nothing at run time ---
+  const STATUSES = run => run.checks.map(item => `${item.id}:${item.status}`)
+  const reworded = await withContext(
+    { read: mutated('INSTRUCTIONS.md', text => text.replace('数据根在：Linux是`~/.wheelchair-agent/`', '数据根在：Linux 是 `~/.wheelchair-agent/`')) },
+    runChecks,
+  )
+  assert.deepEqual(STATUSES(reworded), STATUSES(report), 'a reworded sentence must not change any verdict')
+  assert.equal('stale' in reworded, false, 'a reworded sentence must not create stale checks')
+  assert.ok(reworded.checks.some(item => item.id === 'state.data-root'), 'the check still runs')
+
+  const deleted = await withContext(
+    { read: mutated('INSTRUCTIONS.md', text => text.replace('数据根在：Linux是`~/.wheelchair-agent/`', '')) },
+    runChecks,
+  )
+  assert.deepEqual(STATUSES(deleted), STATUSES(report), 'a deleted sentence must not change any verdict')
+  assert.ok(deleted.checks.some(item => item.id === 'state.data-root'), 'the check still runs after the sentence is gone')
+
+  // `spv.tool-set` really audits the documented tool list, so prose edits must not move it while deleting the
+  // bullet does (that is a genuine doc/code drift, not a skipped check). Neither case may create a stale row.
   const spvSentence = '`dispatch_worker`: spv直接派遣worker，派遣信息发送给orchestrator，orchestrator真正派遣worker。'
-  const noSpvBasis = READ('INSTRUCTIONS/4_agent.md').replace(spvSentence, '')
-  assert.notEqual(noSpvBasis, READ('INSTRUCTIONS/4_agent.md'), 'the spv anchor is still the operator sentence')
-  const staleTool = await withContext({ read: mutated('INSTRUCTIONS/4_agent.md', () => noSpvBasis) }, runChecks)
-  assert.ok(staleTool.stale.find(item => item.id === 'spv.tool-set'), 'a re-worded paragraph is reported as a stale basis')
-  assert.equal(staleTool.checks.some(item => item.id === 'spv.tool-set'), false, 'a stale tool-set check is not run')
+  assert.ok(READ('INSTRUCTIONS/4_agent.md').includes(spvSentence), 'the tool sentence is still in the document')
+  const rewordedAgent = await withContext(
+    {
+      read: mutated('INSTRUCTIONS/4_agent.md', text =>
+        text.replace(spvSentence, spvSentence.replace('真正派遣worker', '真正地派遣 worker'))),
+    },
+    runChecks,
+  )
+  assert.deepEqual(STATUSES(rewordedAgent), STATUSES(report), 'reworded prose must not change any verdict')
+  assert.equal('stale' in rewordedAgent, false)
 
-  // --- mutation 6: delete a basis sentence -> stale, and the check is not run ---
-  const deleted = READ('INSTRUCTIONS.md').replace('数据根在：Linux是`~/.wheelchair-agent/`', '')
-  assert.notEqual(deleted, READ('INSTRUCTIONS.md'))
-  const stale = await withContext({ read: mutated('INSTRUCTIONS.md', () => deleted) }, runChecks)
-  assert.ok(stale.stale.find(item => item.id === 'state.data-root'), 'a deleted sentence is reported as a stale basis')
-  assert.equal(stale.checks.some(item => item.id === 'state.data-root'), false, 'a stale check is not run')
-  assert.equal(stale.ok, false, 'stale bases make the run unhappy')
+  const deletedAgent = await withContext(
+    { read: mutated('INSTRUCTIONS/4_agent.md', text => text.replace(spvSentence, '')) },
+    runChecks,
+  )
+  assert.deepEqual(
+    deletedAgent.checks.map(item => item.id),
+    report.checks.map(item => item.id),
+    'a deleted sentence must not skip any check',
+  )
+  assert.ok(deletedAgent.checks.some(item => item.id === 'spv.tool-set'), 'the tool-set check still runs')
+  assert.equal('stale' in deletedAgent, false, 'a deleted sentence must not create stale checks')
 
-  // --- mutation 6: the tmux manager drops the prompt env -> the wiring check, not just the row, is red ---
+  // --- mutation 5: the tmux manager drops the prompt env -> the wiring check, not just the row, is red ---
   const noEnv = READ('commands/superagent-service.py')
     .split('\n')
     .filter(line => !line.includes("'WHEELCHAIR_SUBSPV_SYS_PROMPT', 'WHEELCHAIR_SPV_SYS_PROMPT'"))
@@ -269,7 +290,8 @@ try {
     assert.equal(tool.checks.length, 1, 'a project run executes the project checks only')
     assert.equal(tool.checks[0].id, 'project.mode')
     assert.equal(tool.checks[0].status, 'pass')
-    assert.equal(tool.uncovered.length, 0, 'coverage belongs to the full run')
+    assert.equal('stale' in tool, false)
+    assert.equal('uncovered' in tool, false)
 
     const research = await runChecks({ ...projectHome, project: 'research/demo' })
     assert.equal(research.checks[0].status, 'pass', 'a linked worktree satisfies research/')

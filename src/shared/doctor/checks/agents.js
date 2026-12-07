@@ -90,7 +90,7 @@ function difference(left, right) {
 
 /**
  * The operator's tool surface for each role, as written in `INSTRUCTIONS/4_agent.md`. Keeping the set here
- * makes a document edit visible: the bullets can only drift by changing the anchored paragraph or these names.
+ * makes the check independent of the document: the operator's sentence is cited in `source`, never matched.
  */
 const SPV_TOOLS = [
   'dispatch_subspv',
@@ -113,10 +113,9 @@ const SUBSPV_TOOLS = [
 export const CHECKS = [
   {
     id: 'spv.tool-set',
-    basis: {
+    source: {
       file: 'INSTRUCTIONS/4_agent.md',
-      line: 32,
-      anchor: '`dispatch_worker`: spv直接派遣worker，派遣信息发送给orchestrator，orchestrator真正派遣worker。',
+      quote: '`dispatch_worker`: spv直接派遣worker，派遣信息发送给orchestrator，orchestrator真正派遣worker。可以选择preset，preset指的是dsh的preset，内置有普通模式，创造模式等。',
     },
     describe: 'the tools INSTRUCTIONS lists for spv match the tools src/spv/tools.js registers',
     run(ctx) {
@@ -146,7 +145,10 @@ export const CHECKS = [
   },
   {
     id: 'spv.sys-prompt',
-    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 105, anchor: 'spv由前到后加载' },
+    source: {
+      file: 'INSTRUCTIONS/4_agent.md',
+      quote: 'spv由前到后加载：dsh原生系统提示词 + `spv-sys-prompts.md`',
+    },
     describe: 'spv and subspv append exactly one installed prompt file, chosen by role, through the systemPrompt API',
     run(ctx) {
       const preset = withoutComments(read(ctx, 'preset/agent.cordis.yml'))
@@ -273,7 +275,10 @@ export const CHECKS = [
   },
   {
     id: 'spv.slash-commands',
-    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 44, anchor: '以下斜杠命令仅在spv会话内' },
+    source: {
+      file: 'INSTRUCTIONS/4_agent.md',
+      quote: '以下斜杠命令仅在spv会话内（通过`wheelchair-agent spv`启动）出现，非spv会话不出现',
+    },
     describe: '/spv-cron and /restart-wheelchair-agent exist and are mounted by the spv host only',
     run(ctx) {
       const cron = read(ctx, 'src/spv/cron-plugin.js')
@@ -290,10 +295,9 @@ export const CHECKS = [
   },
   {
     id: 'subspv.tool-set',
-    basis: {
+    source: {
       file: 'INSTRUCTIONS/4_agent.md',
-      line: 67,
-      anchor: '`dispatch_worker`：subspv派遣worker，机制和spv的`dispatch_worker`一样.',
+      quote: '`dispatch_worker`：subspv派遣worker，机制和spv的`dispatch_worker`一样.',
     },
     describe: 'the tools INSTRUCTIONS lists for subspv match the subspv host registration',
     run(ctx) {
@@ -324,7 +328,10 @@ export const CHECKS = [
   },
   {
     id: 'subspv.wake-only-by-spv',
-    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 70, anchor: 'subspv只能由spv通过' },
+    source: {
+      file: 'INSTRUCTIONS/4_agent.md',
+      quote: 'subspv只能由spv通过`dispatch_subspv`唤醒，工作完后无法自行唤醒。',
+    },
     describe: 'the subspv profile wakes from the shared queue and exposes no self-dispatch tool',
     run(ctx) {
       const patch = withoutComments(read(ctx, 'preset/profiles/wca-subspv.patch.yml'))
@@ -342,7 +349,10 @@ export const CHECKS = [
   },
   {
     id: 'worker.no-merge',
-    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 87, anchor: 'worker只能提交PR不能通过PR' },
+    source: {
+      file: 'INSTRUCTIONS/4_agent.md',
+      quote: 'worker只能提交PR不能通过PR，spv和subspv可以审核/通过PR。',
+    },
     describe: 'no source path merges a PR; only spv/subspv merge manually after review',
     run(ctx) {
       const offenders = []
@@ -358,7 +368,10 @@ export const CHECKS = [
   },
   {
     id: 'merge.no-auto-merge',
-    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 87, anchor: 'spv和subspv可以审核/通过PR' },
+    source: {
+      file: 'INSTRUCTIONS/4_agent.md',
+      quote: 'worker只能提交PR不能通过PR，spv和subspv可以审核/通过PR。',
+    },
     describe: 'auto-merge is retired: no effect file, builtin row, setting key or installer copy',
     run(ctx) {
       if (Object.hasOwn(ctx.files || {}, 'src/spv/auto-merge-effect.js')) {

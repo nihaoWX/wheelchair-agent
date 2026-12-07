@@ -22,10 +22,9 @@ export const CHECKS = [
   {
     id: 'project.mode',
     scope: 'project',
-    basis: {
+    source: {
       file: 'INSTRUCTIONS.md',
-      line: 24,
-      anchor: '普通开发项目(`tools/<a tool>`)用clone，研究项目（`research/<a task>`）用worktree',
+      quote: '普通开发项目(`tools/<a tool>`)用clone，研究项目（`research/<a task>`）用worktree',
     },
     describe: 'the named project is a plain clone under tools/ and a linked worktree under research/',
     run(ctx) {

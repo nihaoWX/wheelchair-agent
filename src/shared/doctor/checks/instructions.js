@@ -2,8 +2,10 @@
  * Checks for the root `INSTRUCTIONS.md`: the product shape (data root, one-command install, thin plugin,
  * clone vs worktree, session archive) and the profile layout.
  *
- * Every check is tied to one operator sentence by `basis`; `run` only looks at the checkout and the local
- * state the sentence describes. A claim that exists only in ARCHITECTURE/docs/PROGRESS is never checked here.
+ * Every check cites the operator sentence it was written from in `source {file, quote}`; `run` only looks at the
+ * checkout and the local state that sentence describes. The citation is documentation: the sentence is never
+ * looked up at run time, so editing INSTRUCTIONS cannot make a check stale or skip it. A claim that exists only
+ * in ARCHITECTURE/docs/PROGRESS is never checked here.
  */
 import { join } from 'node:path'
 
@@ -50,17 +52,13 @@ function repositoryText(value) {
   return text === '' ? '(unset)' : text
 }
 
-/**
- * `INSTRUCTIONS/4_agent.md` 里那句「worker在哪个subspv项目就是哪个仓」是操作者手改、可能晚于本分支落地的
- * 依据（同 agents.js 里对待重命名工具名的做法）。它不在当前 checkout 时，检查仍按注册表审计，但会报
- * 「依据已变更」，让人知道这条规则的原句还没进仓库。
- */
-const GITHUB_RULE_ANCHOR = 'worker在哪个subspv项目就是哪个仓'
-
 export const CHECKS = [
   {
     id: 'state.data-root',
-    basis: { file: 'INSTRUCTIONS.md', line: 18, anchor: '数据根在：Linux是`~/.wheelchair-agent/`' },
+    source: {
+      file: 'INSTRUCTIONS.md',
+      quote: '数据根在：Linux是`~/.wheelchair-agent/`，主要存放一些wheelchair-agent自身的独有设计内容',
+    },
     describe: 'the single data root is ~/.wheelchair-agent and an env override exists',
     run(ctx) {
       const home = read(ctx, 'src/shared/home.js')
@@ -76,7 +74,10 @@ export const CHECKS = [
   },
   {
     id: 'state.generic-paths',
-    basis: { file: 'INSTRUCTIONS.md', line: 11, anchor: '不要根据本机的路径或特点去硬编码' },
+    source: {
+      file: 'INSTRUCTIONS.md',
+      quote: '因为面向大众，所以不要根据本机的路径或特点去硬编码，而是面向通用场景。',
+    },
     describe: 'no hard-coded machine home path in src/, and the spv project root is configurable',
     run(ctx) {
       const io = read(ctx, 'src/cli/io.js')
@@ -97,7 +98,10 @@ export const CHECKS = [
   },
   {
     id: 'install.one-command',
-    basis: { file: 'INSTRUCTIONS.md', line: 17, anchor: '通过`install.sh`一键安装' },
+    source: {
+      file: 'INSTRUCTIONS.md',
+      quote: '通过`install.sh`一键安装',
+    },
     describe: 'install.sh is the single install entry; its --check mode is read-only and exits non-zero on drift',
     run(ctx) {
       const script = read(ctx, 'install.sh')
@@ -110,7 +114,10 @@ export const CHECKS = [
   },
   {
     id: 'plugin.thin-cli',
-    basis: { file: 'INSTRUCTIONS.md', line: 15, anchor: '真正的业务逻辑在cli' },
+    source: {
+      file: 'INSTRUCTIONS.md',
+      quote: 'cli + 插件，插件是为了与dsh/dsh-superagent接入，通常是薄入口，真正的业务逻辑在cli，并且wheelchair-agent的现有设计部分功能需要脱离dsh运行（jobctl，各类轮询），所以说cli很符合这个要求。',
+    },
     describe: 'the CLI and bin do not import dsh packages, so the CLI works without the plugin host',
     run(ctx) {
       const offenders = []
@@ -126,7 +133,10 @@ export const CHECKS = [
   },
   {
     id: 'git.clone-vs-worktree',
-    basis: { file: 'INSTRUCTIONS.md', line: 24, anchor: '普通开发项目(`tools/<a tool>`)用clone' },
+    source: {
+      file: 'INSTRUCTIONS.md',
+      quote: '普通开发项目(`tools/<a tool>`)用clone，研究项目（`research/<a task>`）用worktree',
+    },
     describe: 'prepare.sh keeps clone as the default and offers worktree, gated to research projects',
     run(ctx) {
       const prepare = read(ctx, 'commands/prepare.sh')
@@ -138,7 +148,10 @@ export const CHECKS = [
   },
   {
     id: 'work.clone-path',
-    basis: { file: 'INSTRUCTIONS.md', line: 27, anchor: 'clone到`<stateDir>/work/<ticket>/`' },
+    source: {
+      file: 'INSTRUCTIONS.md',
+      quote: '在一个开发项目里，真实工单开始时是将仓库clone到`<stateDir>/work/<ticket>/`，然后worker在clone里工作。',
+    },
     describe: 'a ticket clone lives under <stateDir>/work/<ticket>/',
     run(ctx) {
       const work = read(ctx, 'src/shared/work.js')
@@ -149,7 +162,10 @@ export const CHECKS = [
   },
   {
     id: 'work.prepare-project',
-    basis: { file: 'INSTRUCTIONS.md', line: 24, anchor: '研究项目（`research/<a task>`）用worktree' },
+    source: {
+      file: 'INSTRUCTIONS.md',
+      quote: '普通开发项目(`tools/<a tool>`)用clone，研究项目（`research/<a task>`）用worktree',
+    },
     describe: 'a given --project lands in the documented clone/worktree mode',
     run(ctx) {
       const prepare = read(ctx, 'commands/prepare.sh')
@@ -171,7 +187,10 @@ export const CHECKS = [
   },
   {
     id: 'session.archive-on-delivered',
-    basis: { file: 'INSTRUCTIONS.md', line: 44, anchor: 'worker的会话在`ticket.delivered`后归档' },
+    source: {
+      file: 'INSTRUCTIONS.md',
+      quote: 'worker的会话在`ticket.delivered`后归档，理由是webui如果不归档这些积压的会话会很乱，归档也是可以取消的，如果这个worker未来再次被拉起，可以取消归档。',
+    },
     describe: 'the worker session is archived on ticket.delivered and the archive is reversible',
     run(ctx) {
       const effect = read(ctx, 'src/spv/archive-effect.js')
@@ -185,7 +204,10 @@ export const CHECKS = [
   },
   {
     id: 'deploy.own-instance',
-    basis: { file: 'INSTRUCTIONS.md', line: 48, anchor: '跑起来是各自有一个实例（`.wheelchair-agent/deployments.json`）' },
+    source: {
+      file: 'INSTRUCTIONS.md',
+      quote: 'superagent在多部署的语境下，不同subspv项目会共享一个我们自定义的`wca`profile（含web和dsh-superagent），但是跑起来是各自有一个实例（`.wheelchair-agent/deployments.json`）。',
+    },
     describe: 'deployments are tracked per instance in <dataRoot>/deployments.json',
     run(ctx) {
       const deployments = read(ctx, 'src/shared/deployments.js')
@@ -196,7 +218,10 @@ export const CHECKS = [
   },
   {
     id: 'deploy.per-subspv',
-    basis: { file: 'INSTRUCTIONS.md', line: 32, anchor: '各subspv项目分别部署superagent，spv根仓不部署' },
+    source: {
+      file: 'INSTRUCTIONS.md',
+      quote: '各subspv项目分别部署superagent，spv根仓不部署：superagent的原设计似乎是每个仓库各自部署，分别部署的特征就是每个仓都各自含它们的orchestrator。',
+    },
     describe: 'each subspv project is its own deployment, and an spv root cannot double as a subspv project',
     run(ctx) {
       const projects = read(ctx, 'src/shared/spv-projects.js')
@@ -215,30 +240,26 @@ export const CHECKS = [
   },
   {
     id: 'deploy.github-repository',
-    basis: { file: 'INSTRUCTIONS/4_agent.md', line: 7, anchor: '它盯的这个仓库就叫`subspv项目`' },
+    source: {
+      file: 'INSTRUCTIONS/4_agent.md',
+      quote: '正确做法就是worker在哪个subspv项目就是哪个仓，比如在wheelchair-agent，那么应该等于`nihaoWX/wheelchair-agent`。',
+    },
     describe: 'every registered deployment with an enabled github source watches its own repository',
     async run(ctx) {
       const audit = await auditDeploymentGithub({ env: environmentOf(ctx) })
-      const basisPending = !read(ctx, 'INSTRUCTIONS/4_agent.md').includes(GITHUB_RULE_ANCHOR)
-      const note = basisPending
-        ? `; 依据已变更: ${GITHUB_RULE_ANCHOR} 这句不在 INSTRUCTIONS/4_agent.md 中，请人工复核`
-        : ''
       const missing = audit.rows.filter(row => row.status === 'no-repository')
       const drift = audit.rows.filter(row => row.status === 'drift')
       const unreadable = audit.rows.filter(row => row.status === 'unreadable')
       if (missing.length) {
         return fail(missing.map(row =>
-          `${row.project}: no repository recorded; run "wheelchair-agent deployment add ${row.project} --repo owner/name"`).join('; ') + note)
+          `${row.project}: no repository recorded; run "wheelchair-agent deployment add ${row.project} --repo owner/name"`).join('; '))
       }
       if (drift.length) {
         return fail(drift.map(row =>
-          `${row.project}: github repository is ${repositoryText(row.current)}, this deployment is ${row.target}; run "wheelchair-agent deployment github"`).join('; ') + note)
+          `${row.project}: github repository is ${repositoryText(row.current)}, this deployment is ${row.target}; run "wheelchair-agent deployment github"`).join('; '))
       }
       if (unreadable.length) {
-        return warn(unreadable.map(row => `${row.project}: ${row.message}`).join('; ') + note)
-      }
-      if (basisPending) {
-        return warn(`依据已变更: ${GITHUB_RULE_ANCHOR} 这句不在 INSTRUCTIONS/4_agent.md 中，请人工复核这条检查的依据`)
+        return warn(unreadable.map(row => `${row.project}: ${row.message}`).join('; '))
       }
       const aligned = audit.rows.filter(row => row.status === 'aligned').length
       return pass(`${aligned} deployment(s) with an enabled github source watch their own repository`)
@@ -246,7 +267,10 @@ export const CHECKS = [
   },
   {
     id: 'profiles.spv-isolated',
-    basis: { file: 'INSTRUCTIONS.md', line: 48, anchor: 'spv的profile就是隔离的' },
+    source: {
+      file: 'INSTRUCTIONS.md',
+      quote: 'spv的profile就是隔离的，不属于superagent的profile，换言之就是一个单独profile，但是因为spv要在tui或者web端交互(可以选择)，所以需要和dsh-tui绑定，即`wca-spv-tui`或者`wca-spv-web`。',
+    },
     describe: 'the spv profiles are separate templates and neither bundles dsh-superagent',
     run(ctx) {
       const tui = withoutComments(read(ctx, 'preset/profiles/wca-spv-tui.patch.yml'))
@@ -260,7 +284,10 @@ export const CHECKS = [
   },
   {
     id: 'profiles.wca-bundle',
-    basis: { file: 'INSTRUCTIONS.md', line: 51, anchor: "wheelchair-spv, name: 'wheelchair-agent/spv-watch'" },
+    source: {
+      file: 'INSTRUCTIONS.md',
+      quote: "`wca`: base + web + superagent + wca-webui + spv Source(`insert: {id: wheelchair-spv, name: 'wheelchair-agent/spv-watch'`}) + dsh-commandcode-provider + billion-context + dsh-context",
+    },
     describe: 'the wca profile mounts dsh-superagent plus the wheelchair-spv Source',
     run(ctx) {
       const wca = withoutComments(read(ctx, 'preset/profiles/wca.patch.yml'))
@@ -271,7 +298,10 @@ export const CHECKS = [
   },
   {
     id: 'profiles.wca-spv-web',
-    basis: { file: 'INSTRUCTIONS.md', line: 54, anchor: '`wca-spv-web`: base + web + dsh-commandcode-provider' },
+    source: {
+      file: 'INSTRUCTIONS.md',
+      quote: '`wca-spv-web`: base + web + dsh-commandcode-provider + billion-context + spv 那套工具和斜杠命令',
+    },
     describe: 'the wca-spv-web profile and its SPV browser overlay are installed and "wheelchair-agent profiles check" reports them aligned',
     run(ctx) {
       const profileDir = ctx.profileDir ?? join(ctx.dshHome, 'profiles')
