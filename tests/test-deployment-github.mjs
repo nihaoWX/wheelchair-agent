@@ -10,14 +10,14 @@
  *   5. 409 时重读 revision 再试一次；连续 409 失败并提示重跑；
  *   6. `deployment setup` 复用同一段对齐逻辑（一次 PUT，其余字段保留）；
  *   7. doctor 的 `deploy.github-repository` 用同一判定：对齐 PASS、漂移 FAIL、源关闭/没有源跳过、
- *      面板不可达 WARN、依据原句不在时 WARN 提示「依据已变更」。
+ *      面板不可达 WARN；出处原句只是标注，运行时从不读取 INSTRUCTIONS。
  *
  * 这个文件同时是「只写 repository、保留其它字段」的反向证明：把写回时的 `{...config}` 去掉，
  * 「preserves every other field」用例就会变红。
  */
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -33,7 +33,6 @@ import { execFileTracked } from './lib/hygiene.mjs'
 
 const ROOT = new URL('..', import.meta.url).pathname
 const CLI = join(ROOT, 'bin', 'wheelchair-agent.mjs')
-const GITHUB_RULE_ANCHOR = 'worker在哪个subspv项目就是哪个仓'
 
 let failures = 0
 let checks = 0
@@ -161,15 +160,9 @@ function doctorCheck() {
   return CHECKS.find(check => check.id === 'deploy.github-repository')
 }
 
-/** doctor 检查直连时用的 ctx；`withBasis: true` 模拟操作者那行依据已经提交。 */
-function doctorContext(box, { withBasis = true } = {}) {
-  return {
-    env: box.env,
-    read: relative => {
-      if (relative !== 'INSTRUCTIONS/4_agent.md') return readFileSync(join(ROOT, relative), 'utf8')
-      return withBasis ? `${GITHUB_RULE_ANCHOR}\n` : 'no basis here\n'
-    },
-  }
+/** doctor 检查直连时用的 ctx。 */
+function doctorContext(box) {
+  return { env: box.env }
 }
 
 await test('an aligned source is idempotent and sends no PUT', async () => {
@@ -489,15 +482,16 @@ await test('doctor WARNs when a deployment panel is unreachable', async () => {
   }
 })
 
-await test('doctor WARNs with 依据已变更 when the rule sentence is not in the checkout', async () => {
+await test('doctor cites the rule but never reads INSTRUCTIONS at run time', async () => {
   const box = makeBox()
   const panel = await fakePanel({ value: baseValue({ repository: 'nihaoWX/alpha' }) })
   register(box, { port: panel.port })
   try {
-    const result = await doctorCheck().run(doctorContext(box, { withBasis: false }))
-    assert.equal(result.status, 'warn')
-    assert.match(result.finding, /依据已变更/)
-    assert.match(result.finding, /worker在哪个subspv项目就是哪个仓/)
+    const check = doctorCheck()
+    assert.equal(check.source.file, 'INSTRUCTIONS/audit.md', 'the source is the archived operator record')
+    assert.match(check.source.quote, /worker在哪个subspv项目就是哪个仓/)
+    const result = await check.run({ ...doctorContext(box), read: () => { throw new Error('must not read INSTRUCTIONS') } })
+    assert.equal(result.status, 'pass', result.finding)
   } finally {
     panel.close()
     box.cleanup()

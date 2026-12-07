@@ -12,23 +12,24 @@ Usage:
   wheelchair-agent doctor --explain <id> [--basis-root <path>]
   wheelchair-agent doctor -h
 
-Every check is anchored to one sentence in INSTRUCTIONS.md or INSTRUCTIONS/{4_agent,hook,reliability,webui}.md.
-The sentence is located again at run time; if it is gone, the check is reported stale and is NOT run, so a
-changed standard is never silently replaced by the doctor's own opinion.
+Every check cites where it came from: a file under INSTRUCTIONS/ and the operator sentence, copied verbatim
+into the check. The citation is provenance, not a run-time lookup — the sentence is never searched for, so
+editing INSTRUCTIONS cannot make a check stale or skip it. A check is PASS, FAIL or WARN purely from the code
+and local state it audits.
 
 Commands:
-  (default)         run every check: PASS/FAIL/WARN <id> <finding> ← <file>:<line>
-  --list            list every check id, what it verifies, and the INSTRUCTIONS line it is anchored to
-  --explain <id>    print one check's basis sentence and its current result
-  --json            machine-readable report (checks, failures, warnings, stale bases, uncovered claims)
+  (default)         run every check: PASS/FAIL/WARN <id> <finding> ← <file> "<quote>"
+  --list            list every check id, what it verifies, and its source
+  --explain <id>    print one check's source quote and its current result
+  --json            machine-readable report (checks, failures, warnings)
   --project <name>  run the project-scoped checks for tools/<name> or research/<name>
-  --basis-root <p>  read INSTRUCTIONS from checkout <p> instead of the current directory
+  --basis-root <p>  read the checkout from <p> instead of the current directory (the flag name is historical:
+                    checks read the checkout's files, not just INSTRUCTIONS)
 
-Exit: 0 every check passed, 1 a check failed or a basis went stale, 2 the doctor itself is broken.
+Exit: 0 every check passed, 1 a check failed, 2 the doctor itself is broken.
 
-The INSTRUCTIONS files are read from the nearest checkout at or above the current directory; --basis-root
-names one explicitly. -h and --list need no checkout, and a checkout with INSTRUCTIONS.md present but a
-chapter missing is a stale basis, not a usage error.`
+The checkout is found at the nearest directory at or above the current directory that has INSTRUCTIONS.md;
+--basis-root names one explicitly. -h and --list need no checkout.`
 
 /** Parse the doctor flags. Booleans and value options are mixed, so `options()` is not a fit. */
 function parse(argv) {
@@ -64,12 +65,12 @@ function parse(argv) {
 }
 
 /**
- * The checkout the INSTRUCTIONS files live in.
+ * The checkout the checks audit.
  *
- * An explicit `--basis-root` must hold INSTRUCTIONS.md: a typo otherwise turns every basis stale, which is
- * exactly the silent "0 checks" report this replaces. Without one, walk up from the current directory so
- * running the installed CLI from a subdirectory of the checkout still works. Outside every checkout there
- * is no basis to read: that is a usage error, not a report full of stale rows.
+ * An explicit `--basis-root` must hold INSTRUCTIONS.md, the checkout's marker file: a typo otherwise turns the
+ * run into "this is not a checkout" confusion. Without one, walk up from the current directory so running the
+ * installed CLI from a subdirectory of the checkout still works. Outside every checkout there is no checkout
+ * to audit: that is a usage error, not a report full of skipped checks.
  */
 function basisRoot(parsed) {
   if (parsed.basisRoot !== undefined) {
@@ -111,48 +112,41 @@ function context(parsed) {
   }
 }
 
+/** The provenance suffix every text row carries: the source file and the operator's sentence. */
+function sourceText(source) {
+  return `← ${source.file} "${source.quote}"`
+}
+
 function printList() {
   for (const check of CHECKS) {
-    process.stdout.write(`${check.id}  ${check.describe}  ← ${check.basis.file}:${check.basis.line}\n`)
+    process.stdout.write(`${check.id}  ${check.describe}  ${sourceText(check.source)}\n`)
   }
 }
 
 function printHelp() {
   process.stdout.write(`${USAGE}\n\nChecks:\n`)
   for (const check of CHECKS) {
-    process.stdout.write(`  ${check.id}  ${check.describe}  ← ${check.basis.file}:${check.basis.line}\n`)
+    process.stdout.write(`  ${check.id}  ${check.describe}  ${sourceText(check.source)}\n`)
   }
 }
 
-/** One row line, in the format the operator reads: status, id, finding, anchor. */
+/** One row line, in the format the operator reads: status, id, finding, source. */
 function rowLine(row) {
-  return `${row.status.toUpperCase()} ${row.id} ${row.finding} ← ${row.basis.file}:${row.basis.line}`
+  return `${row.status.toUpperCase()} ${row.id} ${row.finding} ${sourceText(row.source)}`
 }
 
 function printReport(report) {
   const lines = []
   for (const row of report.checks) lines.push(rowLine(row))
   lines.push('')
-  lines.push(
-    `${report.checks.length} checks: ${report.failures.length} failed, ` +
-    `${report.warnings.length} warnings, ${report.stale.length} stale bases, ` +
-    `${report.uncovered.length} INSTRUCTIONS claims not checked`,
-  )
+  lines.push(`${report.checks.length} checks: ${report.failures.length} failed, ${report.warnings.length} warnings`)
   if (report.failures.length) {
     lines.push('', 'failures:')
-    for (const row of report.failures) lines.push(`  ${row.id}: ${row.finding}`)
-  }
-  if (report.stale.length) {
-    lines.push('', 'stale bases (needs a human re-read):')
-    for (const row of report.stale) lines.push(`  ${row.id}: ${row.reason}`)
+    for (const row of report.failures) lines.push(`  ${row.id}: ${row.finding} ${sourceText(row.source)}`)
   }
   if (report.warnings.length) {
     lines.push('', 'warnings:')
-    for (const row of report.warnings) lines.push(`  ${row.id}: ${row.finding}`)
-  }
-  if (report.uncovered.length) {
-    lines.push('', 'in INSTRUCTIONS but not checked:')
-    for (const row of report.uncovered) lines.push(`  ${row.file}:${row.line} ${row.text}`)
+    for (const row of report.warnings) lines.push(`  ${row.id}: ${row.finding} ${sourceText(row.source)}`)
   }
   process.stdout.write(`${lines.join('\n')}\n`)
 }
@@ -160,22 +154,19 @@ function printReport(report) {
 async function printExplanation(check, parsed) {
   const report = await runChecks(context(parsed))
   const row = report.checks.find(item => item.id === check.id)
-  const stale = report.stale.find(item => item.id === check.id)
   const lines = [
     check.id,
     `what: ${check.describe}`,
-    `basis: ${check.basis.file}:${check.basis.line} "${check.basis.anchor}"`,
+    `source: ${check.source.file}`,
+    `quote: ${check.source.quote}`,
   ]
   if (row) {
-    lines.push(`sentence: ${row.sentence}`)
     lines.push(`current: ${row.status.toUpperCase()} ${row.finding}`)
-  } else if (stale) {
-    lines.push(`current: STALE ${stale.reason}`)
   } else {
     lines.push('current: NOT RUN (this check is not part of a full run)')
   }
   process.stdout.write(`${lines.join('\n')}\n`)
-  return row ? (row.status === 'fail' ? 1 : 0) : stale ? 1 : 0
+  return row ? (row.status === 'fail' ? 1 : 0) : 0
 }
 
 /** `doctor`：按 INSTRUCTIONS 的每条可机判声明跑一次检查。 */

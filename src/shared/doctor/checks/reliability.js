@@ -27,7 +27,10 @@ function warn(finding) {
 export const CHECKS = [
   {
     id: 'dsh-superagent.untouched',
-    basis: { file: 'INSTRUCTIONS/reliability.md', line: 5, anchor: 'dsh-superagent能不改就不改' },
+    source: {
+      file: 'INSTRUCTIONS/reliability.md',
+      quote: 'dsh-superagent能不改就不改，尽量顺着源码，可以最大程度保证superagent不被我们自己改坏，保证可靠性。',
+    },
     describe: 'the checkout does not vendor or patch dsh-superagent sources',
     run(ctx) {
       const vendored = Object.keys(ctx.files || {}).filter(name => /^dsh-superagent\//.test(name))
@@ -37,7 +40,10 @@ export const CHECKS = [
   },
   {
     id: 'box.two-states',
-    basis: { file: 'INSTRUCTIONS/reliability.md', line: 11, anchor: '只有两种状态，解决和未解决' },
+    source: {
+      file: 'INSTRUCTIONS/reliability.md',
+      quote: '`wca-box`内每一条信息只有两种状态，解决和未解决。',
+    },
     describe: 'a mailbox entry is open (unresolved) or resolved, and any other state is refused',
     run(ctx) {
       const box = read(ctx, 'src/shared/box.js')
@@ -54,7 +60,10 @@ export const CHECKS = [
   },
   {
     id: 'box.anomaly-kind',
-    basis: { file: 'INSTRUCTIONS/reliability.md', line: 27, anchor: '`wca-box`含`anomaly`' },
+    source: {
+      file: 'INSTRUCTIONS/reliability.md',
+      quote: '`wca-box`含`anomaly`，即异常信息是里面的一个分类，专门储存wheelchair-agent运行过程中各种异常。',
+    },
     describe: 'anomaly is a mailbox kind and the reminder counts unresolved anomalies',
     run(ctx) {
       const box = read(ctx, 'src/shared/box.js')
@@ -65,7 +74,10 @@ export const CHECKS = [
   },
   {
     id: 'box.reminder-on-next-call',
-    basis: { file: 'INSTRUCTIONS/reliability.md', line: 28, anchor: '下一次spv或者subspv调用`wca-box`的时候就会返回提醒' },
+    source: {
+      file: 'INSTRUCTIONS/reliability.md',
+      quote: 'anomaly只要有新的未解决信息，下一次spv或者subspv调用`wca-box`的时候就会返回提醒。',
+    },
     describe: 'wca_box_list asks for the reminder on every call, and the reminder only repeats new anomalies once',
     run(ctx) {
       const box = read(ctx, 'src/shared/box.js')
@@ -82,7 +94,10 @@ export const CHECKS = [
   },
   {
     id: 'box.crud',
-    basis: { file: 'INSTRUCTIONS/reliability.md', line: 12, anchor: '查看/搜索/编辑信息' },
+    source: {
+      file: 'INSTRUCTIONS/reliability.md',
+      quote: 'spv或者subspv可以通过`wca-box`工具查看/搜索/编辑信息，给消息标记解决或者未解决。',
+    },
     describe: 'the mailbox tools can view, search, edit (resolve/reopen) entries',
     run(ctx) {
       const box = read(ctx, 'src/shared/box.js')
@@ -94,7 +109,10 @@ export const CHECKS = [
   },
   {
     id: 'failure.anomaly-first',
-    basis: { file: 'INSTRUCTIONS/reliability.md', line: 43, anchor: '先入`wca-box`的`anomaly`' },
+    source: {
+      file: 'INSTRUCTIONS/reliability.md',
+      quote: 'worker失败后这个信息先入`wca-box`的`anomaly`，然后马上注入给spv或者subspv，谁派的就注入给谁。',
+    },
     describe: 'a failed worker is recorded as an anomaly before it is injected to the dispatcher',
     run(ctx) {
       const failures = read(ctx, 'src/spv/inbox/failures.js')
@@ -110,10 +128,9 @@ export const CHECKS = [
   },
   {
     id: 'subspv.question-timeout',
-    basis: {
+    source: {
       file: 'INSTRUCTIONS/4_agent.md',
-      line: 72,
-      anchor: '`question`是要spv或者用户拍板，有timeout（1h），timeout结束subspv自行决策',
+      quote: 'subspv通过`message_spv`发送给spv的消息分级（2级）：`question`是要spv或者用户拍板，有timeout（1h），timeout结束subspv自行决策；',
     },
     describe: 'a subspv question carries a one-hour deadline, and an expired question is nudged once to decide itself',
     run(ctx) {
@@ -135,10 +152,9 @@ export const CHECKS = [
   },
   {
     id: 'subspv.report-once',
-    basis: {
+    source: {
       file: 'INSTRUCTIONS/4_agent.md',
-      line: 72,
-      anchor: '一次`dispatch_subspv`只能对应一次`report`',
+      quote: '`report`就是工作结束后汇报进度，一次`dispatch_subspv`只能对应一次`report`。',
     },
     describe: 'a dispatch accepts exactly one report, including after the first report has been consumed',
     run(ctx) {
@@ -153,7 +169,10 @@ export const CHECKS = [
   },
   {
     id: 'spv-cron-prompt',
-    basis: { file: 'INSTRUCTIONS/reliability.md', line: 37, anchor: '/spv-corn' },
+    source: {
+      file: 'INSTRUCTIONS/reliability.md',
+      quote: '`/spv-corn`的提示词里提示spv使用`wca-box`检查当前`anomaly`，可以在一定程度防worker中断问题，',
+    },
     describe: 'the /spv-cron prompt asks spv to check wca_box_list anomalies and queue_wca_status',
     run(ctx) {
       const cron = read(ctx, 'src/spv/cron.js')
@@ -172,7 +191,10 @@ export const CHECKS = [
   },
   {
     id: 'subspv.instance-binding',
-    basis: { file: 'INSTRUCTIONS/reliability.md', line: 48, anchor: '实例-subspv项目绑定' },
+    source: {
+      file: 'INSTRUCTIONS/reliability.md',
+      quote: '实例-subspv项目绑定，意思就是这个路径的subspv项目不能在别的实例下跑，比如`tools/pitfalls-manager`这个subspv项目现在绑定了`pitfalls-manager`，那么如果想要在别的实例下跑修改`pitfalls-manager`的worker是不行的。',
+    },
     describe: 'a subspace project bound to one spv root is refused under another instance',
     run(ctx) {
       const deployment = read(ctx, 'src/spv/deployment.js')
@@ -187,7 +209,10 @@ export const CHECKS = [
   },
   {
     id: 'liveness.interrupted-worker',
-    basis: { file: 'INSTRUCTIONS/reliability.md', line: 17, anchor: 'worker因上游commandcode provider中断但是spv不知道' },
+    source: {
+      file: 'INSTRUCTIONS/reliability.md',
+      quote: 'worker中断：worker因上游commandcode provider中断但是spv不知道，也就是工单停了却没任何信息。',
+    },
     describe: 'an interrupted or stale worker is detected and reported',
     run(ctx) {
       const watcher = read(ctx, 'src/spv/inbox/watcher.js')

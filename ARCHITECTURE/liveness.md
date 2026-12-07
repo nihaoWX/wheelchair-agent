@@ -112,7 +112,7 @@ session 的 fallback 用 `provider/model:<首次失败时间>`）各存一条，
 `WHEELCHAIR_LLM_RETRY_FOREVER`）、`wheelchair-agent retry --stop-all`（写
 `<dataRoot>/records/llm-retry-always.stop`，运行中的会话在等待结束后停止；`--resume-all` 只删除该
 标记）与 `WHEELCHAIR_LLM_RETRY_FOREVER=0`。不重试 401/上下文/413/请求结构错误，只记一条 warning。
-`wheelchair-agent doctor` 有一条锚在 `INSTRUCTIONS/reliability.md` 的**静态**检查（只确认接线与导出
+`wheelchair-agent doctor` 有一条出处标注为 `INSTRUCTIONS/reliability.md` 的**静态**检查（只确认接线与导出
 存在，不能发现 preset/install 配错；那由 install 测试覆盖）。
 
 ## 文件与变量

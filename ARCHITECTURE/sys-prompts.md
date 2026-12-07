@@ -56,7 +56,7 @@
   `WHEELCHAIR_SUBSPV_SYS_PROMPT`。插件行本身在 `preset/profiles/wca-subspv.patch.yml` 的 `insert:` 块里：
   overlay 的非 insert 行只能覆盖已存在的 id，不能新增；每个项目的文件差异由环境变量携带。
   `tools/*` 与 `research/*` 之外的 project 在 start 阶段直接失败，没有默认值。
-- doctor：`spv.sys-prompt`（basis `INSTRUCTIONS/4_agent.md:105`，anchor `spv由前到后加载`）检查
+- doctor：`spv.sys-prompt`（source `INSTRUCTIONS/4_agent.md`，quote `spv由前到后加载`）检查
   preset/镜像各恰好一行、插件恰好注册一个 section、三个文件存在，以及四条启动路径确实调用了
   `loadPromptFile` / launcher 的前置检查；如果本机已安装 preset，还检查安装目录里的那一行和三个
   `sys-prompts/*.md`，避免“源码改了但没重装”静默通过。
@@ -77,7 +77,7 @@ PR #4）的 prompt 配置支持 `append: {orchestrator, worker}`：该角色的�
   只读，漂移 exit 1。
 - 启动前置：`src/cli/service.js` 的 start/restart 与 `dispatch` 的按需启动先经
   `preflightDeploymentPrompts()` 校验该项目的两份文件存在，安装不全就失败，绝不带着旧 append 启动。
-- doctor `prompts.append.orchestrator` / `.worker`（basis `INSTRUCTIONS/4_agent.md:107-108`）经面板 API
+- doctor `prompts.append.orchestrator` / `.worker`（source `INSTRUCTIONS/4_agent.md`）经面板 API
   比对每份部署的两个 append 与安装文件；部署未运行只 warn，不把“没启动”当失败。
 - `install.sh` 的拷贝/`check_preset` 白名单与 `src/spv/check.js` 的 `PRESET_FILES` 都包含
   `src/spv/deployment-prompts.js`、`src/shared/doctor/checks/prompts.js` 与四份

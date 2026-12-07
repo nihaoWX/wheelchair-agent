@@ -1,15 +1,22 @@
 /**
- * The doctor engine: locate every check's INSTRUCTIONS basis, run the check, and report what is left over.
+ * The doctor engine: run every check and report what failed.
  *
- * A check is only as good as its basis. The engine re-reads the INSTRUCTIONS file at run time and refuses to
- * run a check whose sentence is gone: reporting "basis changed, needs a human re-read" is honest, inventing
- * the standard from the check code is not.
+ * Every check carries `source: { file, quote }` — where its rule comes from: the INSTRUCTIONS file and the
+ * operator's sentence the check was written from. The citation is documentation, not a run-time dependency:
+ * the engine never looks the quote up in the file, so editing INSTRUCTIONS cannot make a check stale or skip
+ * it. A check is PASS, FAIL or WARN purely from the code and local state it audits.
+ *
+ * There is deliberately no "N INSTRUCTIONS claims not checked" ledger: coverage used to be computed by
+ * intersecting each check's located anchor range with INSTRUCTIONS paragraphs, and with anchors gone any
+ * coverage number would have to re-introduce exactly the run-time text matching this design removes (and the
+ * old number counted paragraphs, not claims). Which claims exist and whether a check covers one is an
+ * INSTRUCTIONS-maintenance question tracked in `INSTRUCTIONS/audit.md`; the doctor only states, per check,
+ * which sentence it came from, and the test suite proves every quote really occurs in its named file.
  */
 
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { MIN_ANCHOR_CHARS, locateAnchor, normalizeWithMap } from './anchor.js'
 import { CHECKS as AGENT_CHECKS } from './checks/agents.js'
 import { CHECKS as HOOK_CHECKS } from './checks/hooks.js'
 import { CHECKS as INSTRUCTION_CHECKS } from './checks/instructions.js'
@@ -18,16 +25,7 @@ import { CHECKS as PROMPT_CHECKS } from './checks/prompts.js'
 import { CHECKS as RELIABILITY_CHECKS } from './checks/reliability.js'
 import { CHECKS as WEBUI_CHECKS } from './checks/webui.js'
 
-/** Every INSTRUCTIONS file the doctor walks. A claim outside these files is not a check. */
-export const INSTRUCTION_FILES = [
-  'INSTRUCTIONS.md',
-  'INSTRUCTIONS/4_agent.md',
-  'INSTRUCTIONS/hook.md',
-  'INSTRUCTIONS/reliability.md',
-  'INSTRUCTIONS/webui.md',
-]
-
-/** A doctor defect (bad anchor, crashed check) — the CLI exits 2 for it. */
+/** A doctor defect (a check without provenance, a crashed check) — the CLI exits 2 for it. */
 export class DoctorError extends Error {}
 
 /** All checks, in a stable order: CLI commands, then the role/hook/reliability/webui families. */
@@ -110,57 +108,10 @@ function normalizeContext(ctx) {
 }
 
 /**
- * Whitespace-separated blocks of one INSTRUCTIONS file, with their source offsets.
- *
- * A block that is only headings is not a claim (it is the document's table of contents), so it is skipped.
- */
-function claimBlocks(text) {
-  const blocks = []
-  const lines = text.split('\n')
-  let offset = 0
-  let current = null
-  const flush = () => {
-    if (current === null) return
-    const body = current.lines.filter(line => line.trim() !== '')
-    if (body.length > 0 && body.some(line => !/^\s*#/.test(line))) {
-      blocks.push({
-        start: current.start,
-        end: current.end,
-        line: current.line,
-        text: body.join(' ').replace(/\s+/g, ' ').trim().slice(0, 160),
-      })
-    }
-    current = null
-  }
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index]
-    if (line.trim() === '') {
-      flush()
-      offset += line.length + 1
-      continue
-    }
-    if (current === null) current = { start: offset, end: offset + line.length, line: index + 1, lines: [] }
-    current.lines.push(line)
-    current.end = offset + line.length
-    offset += line.length + 1
-  }
-  flush()
-  return blocks
-}
-
-/** The claims in `file` that no located basis sentence covers. */
-function uncoveredClaims(file, text, located) {
-  const ranges = located.filter(item => item.file === file)
-  return claimBlocks(text)
-    .filter(block => !ranges.some(range => range.start < block.end && range.end > block.start))
-    .map(block => ({ file, line: block.line, text: block.text }))
-}
-
-/**
  * Run every check against `ctx`.
  *
- * Returns `{ ok, checks, failures, warnings, stale, uncovered }`. `ok` is false when a check failed or a basis
- * is stale; warnings are findings that do not, by themselves, mean the claim is broken.
+ * Returns `{ ok, checks, failures, warnings }`. `ok` is false when a check failed; warnings are findings that
+ * do not, by themselves, mean the claim is broken. Each row repeats the check's `source { file, quote }`.
  */
 export async function runChecks(rawContext) {
   const ctx = normalizeContext(rawContext)
@@ -168,14 +119,6 @@ export async function runChecks(rawContext) {
   const checks = []
   const failures = []
   const warnings = []
-  const stale = []
-  const located = []
-  const texts = new Map()
-
-  for (const relative of INSTRUCTION_FILES) {
-    const text = ctx.read(relative)
-    if (typeof text === 'string') texts.set(relative, text)
-  }
 
   // A full run covers the repo-wide claims; `--project` covers the on-disk layout of one project instead.
   const scoped = ctx.project ? CHECKS.filter(check => check.scope === 'project') : CHECKS.filter(check => check.scope !== 'project')
@@ -186,26 +129,10 @@ export async function runChecks(rawContext) {
     if (seen.has(check.id)) throw new DoctorError(`duplicate check id: ${check.id}`)
     seen.add(check.id)
     if (typeof check.run !== 'function') throw new DoctorError(`check ${check.id} has no run()`)
-    const basis = check.basis || {}
-    if (typeof basis.file !== 'string' || typeof basis.anchor !== 'string') {
-      throw new DoctorError(`check ${check.id} has no basis {file, anchor}`)
+    const source = check.source || {}
+    if (typeof source.file !== 'string' || source.file === '' || typeof source.quote !== 'string' || source.quote.trim() === '') {
+      throw new DoctorError(`check ${check.id} has no source {file, quote}`)
     }
-    if (normalizeWithMap(basis.anchor).text.length < MIN_ANCHOR_CHARS) {
-      throw new DoctorError(`check ${check.id}: anchor is shorter than ${MIN_ANCHOR_CHARS} characters`)
-    }
-    const text = texts.get(basis.file)
-    const hit = text === undefined ? null : locateAnchor(text, basis.anchor)
-    if (hit === null) {
-      stale.push({
-        id: check.id,
-        basis,
-        reason: text === undefined
-          ? `basis file ${basis.file} is missing`
-          : `sentence not found in ${basis.file}: "${basis.anchor}"`,
-      })
-      continue
-    }
-    located.push({ file: basis.file, start: hit.start, end: hit.end })
 
     let outcome
     try {
@@ -221,25 +148,17 @@ export async function runChecks(rawContext) {
       status: outcome.status,
       finding: outcome.finding,
       describe: check.describe,
-      basis: { ...basis, line: hit.line },
-      sentence: hit.sentence,
+      source: { file: source.file, quote: source.quote },
     }
     checks.push(row)
     if (row.status === 'fail') failures.push(row)
     else if (row.status === 'warn') warnings.push(row)
   }
 
-  const uncovered = []
-  if (!ctx.project) {
-    for (const [file, text] of texts) uncovered.push(...uncoveredClaims(file, text, located))
-  }
-
   return {
-    ok: failures.length === 0 && stale.length === 0,
+    ok: failures.length === 0,
     checks,
     failures,
     warnings,
-    stale,
-    uncovered,
   }
 }

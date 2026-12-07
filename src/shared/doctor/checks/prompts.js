@@ -1,8 +1,9 @@
 /**
  * `prompts.append.orchestrator` / `prompts.append.worker` — every registered deployment must carry its own
- * role prompt files in dsh-superagent's `append` field, exactly as `INSTRUCTIONS/4_agent.md:107-108` requires:
- * the orchestrator loads `proj-dev-orchestrator-sys-prompts.md` / `research-task-orchestrator-sys-prompts.md`
- * after the native prompt, and the worker the matching `*-worker-sys-prompts.md`.
+ * role prompt files in dsh-superagent's `append` field, as the operator's sentence in `INSTRUCTIONS/4_agent.md`
+ * requires: the orchestrator loads `proj-dev-orchestrator-sys-prompts.md` /
+ * `research-task-orchestrator-sys-prompts.md` after the native prompt, and the worker the matching
+ * `*-worker-sys-prompts.md`. The quote below is provenance only; it is never looked up in the document.
  *
  * The checks read the live settings through each deployment's own loopback panel API, because that is the
  * only path that sees hand edits made in the panel. A deployment that is not running is a warning, not a
@@ -60,10 +61,10 @@ function environmentOf(ctx) {
   return ctx.env ?? (ctx.dataRoot ? { ...process.env, WHEELCHAIR_AGENT_HOME: ctx.dataRoot } : process.env)
 }
 
-function check(role, line, anchor) {
+function check(role, quote) {
   return {
     id: `prompts.append.${role}`,
-    basis: { file: 'INSTRUCTIONS/4_agent.md', line, anchor },
+    source: { file: 'INSTRUCTIONS/4_agent.md', quote },
     describe: `each registered deployment appends the installed ${role} role prompt through dsh-superagent append`,
     async run(ctx) {
       const audit = await auditDeploymentPrompts({ env: environmentOf(ctx), presetRoot: ctx.presetRoot })
@@ -73,6 +74,12 @@ function check(role, line, anchor) {
 }
 
 export const CHECKS = [
-  check('orchestrator', 107, 'orchestrator根据不同任务类型由前到后加载'),
-  check('worker', 108, 'worker根据不同任务类型由前到后加载'),
+  check(
+    'orchestrator',
+    'orchestrator根据不同任务类型由前到后加载：superagent原生定义的系统提示词 + `proj-dev-orchestrator-sys-prompts.md`或`research-task-orchestrator-sys-prompts.md`。',
+  ),
+  check(
+    'worker',
+    'worker根据不同任务类型由前到后加载：superagent原生定义的worker系统提示词 + `proj-dev-worker-sys-prompts.md`或`research-task-worker-sys-prompts.md`',
+  ),
 ]
