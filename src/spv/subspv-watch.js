@@ -79,18 +79,22 @@ export function promptRequest({ sessionId, text, requestId = `subspv-${randomUUI
 }
 
 /** Every assistant message's plain text in one `follow` batch, newest last. */
+function assistantTextOf(frame) {
+  if (frame === null || typeof frame !== 'object') return ''
+  if (frame.type !== 'event' || frame.event?.type !== 'assistant/message') return ''
+  const content = frame.event.data?.message?.content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter(part => part !== null && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string')
+    .map(part => part.text)
+    .join('')
+    .trim()
+}
+
 export function assistantTexts(frames) {
   const texts = []
   for (const frame of frames ?? []) {
-    if (frame === null || typeof frame !== 'object') continue
-    if (frame.type !== 'event' || frame.event?.type !== 'assistant/message') continue
-    const content = frame.event.data?.message?.content
-    if (!Array.isArray(content)) continue
-    const text = content
-      .filter(part => part !== null && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string')
-      .map(part => part.text)
-      .join('')
-      .trim()
+    const text = assistantTextOf(frame)
     if (text !== '') texts.push(text)
   }
   return texts
@@ -205,6 +209,8 @@ function createBindings({ controller, project, stateFile, logger }) {
     // `follow` starts with a snapshot that REPLAYS history, so a naive "break on any assistant message"
     // ends on the previous turn and reports an empty answer. Only a turn that started after this prompt
     // counts: the snapshot is skipped entirely, and the wait ends on `turn/end`.
+    let lastText = ''
+    let timedOut = false
     try {
       for await (const frame of controller.follow(
         { address: { kind: 'session', sessionId: id }, assistantStream: true },
@@ -213,15 +219,22 @@ function createBindings({ controller, project, stateFile, logger }) {
         if (frame?.type === 'snapshot') continue
         if (frame?.type !== 'event') continue
         frames.push(frame)
+        // Keep the newest assistant text even when the turn never reaches `turn/end` (timeout): the
+        // host uses it as the synthetic report's last words instead of reading the session log.
+        if (frame.event?.type === 'assistant/message') {
+          const text = assistantTextOf(frame)
+          if (text !== '') lastText = text
+        }
         if (frame.event?.type === 'turn/end') break
       }
     } catch (error) {
       if (!abort.signal.aborted) throw error
+      timedOut = true
     } finally {
       clearTimeout(timer)
       abort.abort()
     }
-    return { sessionId: id, texts: assistantTexts(frames), frames }
+    return { sessionId: id, texts: assistantTexts(frames), frames, ok: !timedOut, timedOut, lastText }
   }
 
   return {

@@ -77,7 +77,10 @@ function normalizeState(value, spvProject = null) {
         createdAt: typeof record.createdAt === 'string' ? record.createdAt : null,
         state: typeof record.state === 'string' ? record.state : null,
       }
+      if (typeof record.spvStateFile === 'string') entry.spvStateFile = record.spvStateFile
       if (typeof record.reportAt === 'string') entry.reportAt = record.reportAt
+      if (typeof record.endedAt === 'string') entry.endedAt = record.endedAt
+      if (record.synthetic === true) entry.synthetic = true
       state.tasks[id] = entry
     }
   }

@@ -65,6 +65,7 @@ const OUTPUTS = {
         queued: { type: 'number' },
         busy: { type: 'boolean' },
         lastReportAt: { type: 'string' },
+        lastSyntheticReportAt: { type: 'string' },
       },
     },
     render: (_args, value) => [{

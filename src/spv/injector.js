@@ -88,6 +88,8 @@ export function formatResult(message, { read, settings } = {}) {
   if (message.kind === 'question' && message.deadlineAt !== undefined) {
     shown += `\n[question deadline: ${String(message.deadlineAt)}]`
   }
+  // 兜底占位不是 subspv 的答复：让 SPV 一眼看出这是宿主代写的 synthetic，而不是正文首句的暗示。
+  if (message.synthetic === true) shown += '\n[synthetic: true]'
   const template = snapshot?.templates?.injection?.text ?? defaultSettings().templates.injection.text
   return renderTemplate('injection', template, {
     kind: String(message.kind),
@@ -196,6 +198,9 @@ export function startResultInjector({
 
   // 每个根各自的基线：`Map<root, { skip, reading }>`。分开记，一个根的新消息不会因为另一个根读过而被跳过。
   const baselines = new Map()
+  // 单独一条 synthetic 先压一轮：真 report 可能就在下一轮落盘，先等它，别让“没回话”抢在真答复前面。
+  // 下一轮还没有真 report 就照常注入，兜底只晚一个 tick，不会丢。
+  const deferredReportKeys = new Set()
 
   function baselineNames(queue) {
     const key = queue.root || queue.dirs.outbox
@@ -290,6 +295,9 @@ export function startResultInjector({
     busy = true
     try {
       const queues = refreshQueues()
+      // 同一 `taskId` 可能同时有一条 synthetic 占位和一条真 report（收尾的检查与写入之间 report
+      // 落了盘）：这一轮只注入最旧的那条。消费掉后面那条，免得 SPV 同一件事收到两遍。
+      const injectedReports = new Set()
       // 明确不注入的 kind（`acknowledgement`）先搬出待消费区：它们永远「未读」只会把状态工具的噪音越积
       // 越多。归档不看有没有 agent，会话还没挂上也要做；失败只影响这个根，结果消息留给下面的循环。
       await Promise.all(
@@ -333,11 +341,41 @@ export function startResultInjector({
         if (skip === undefined) continue
         const messages = await readQueue(queue)
         if (messages === undefined) continue
+        // 这一批里已经有真答复的 taskId：同一批的 synthetic 占位只消费、不注入。基线里的旧真 report
+        // 不算：它永远不会被注入，不能让它把后来真正到达的 synthetic 永久压掉。
+        const realReportKeys = new Set(
+          messages
+            .filter(
+              message =>
+                !skip.has(identityOf(queue, message)) &&
+                String(message.kind) === 'report' &&
+                message.synthetic !== true &&
+                message.taskId !== undefined &&
+                String(message.taskId).trim() !== '',
+            )
+            .map(message => `${queue.root}\u0000${String(message.taskId).trim()}`),
+        )
         for (const message of messages) {
           if (stopped) return
           if (skip.has(identityOf(queue, message))) continue
           if (NON_DELIVERABLE_KINDS.has(String(message.kind))) continue
           if (!RESULT_KINDS.has(String(message.kind))) continue
+          const reportKey =
+            String(message.kind) === 'report' && message.taskId !== undefined && String(message.taskId).trim() !== ''
+              ? `${queue.root}\u0000${String(message.taskId).trim()}`
+              : undefined
+          // 单独一条 synthetic：先压一轮等真 report；下一轮它还在就注入，兜底只晚一个 tick。
+          // 必须赶在消费之前：消费掉再压，下一轮文件已经不在了，这条就真的丢了。
+          if (reportKey !== undefined && message.synthetic === true) {
+            if (realReportKeys.has(reportKey)) {
+              deferredReportKeys.delete(reportKey)
+            } else if (!deferredReportKeys.has(reportKey)) {
+              deferredReportKeys.add(reportKey)
+              continue
+            } else {
+              deferredReportKeys.delete(reportKey)
+            }
+          }
           // 同一个 id 可能被重发：outbox/ 里又出现同名文件时，`outbox/read/` 里已经有上次投递的副本。
           // 在消费之前探一下（`access` 只读，不是消费），消费后据它决定要不要再注入。
           const target = join(queue.dirs.read, basename(String(message.file ?? '')))
@@ -355,6 +393,14 @@ export function startResultInjector({
           if (consumed === undefined) continue
           // 同名副本已经投递过（同一个 id 的重发）：消费掉，但不再注入。
           if (deliveredBefore) continue
+          // 同一 taskId 的双份 report（synthetic 占位 + 真 report 同时待消费）：占位只是“没回话”的
+          // 记录。只要真 report 也在这批待消费消息里，就消费掉占位但不注入，让 SPV 只看到真答复；
+          // 随后同 key 的真 report 仍按最旧一条注入。
+          if (reportKey !== undefined) {
+            if (message.synthetic === true && realReportKeys.has(reportKey)) continue
+            if (injectedReports.has(reportKey)) continue
+            injectedReports.add(reportKey)
+          }
           try {
             inject(agent, formatResult(message, { read: target, settings }), message)
             // 只有真的交给了会话才算「回信到过」；注入抛错不记，否则一次结束会被误判成已通知。
