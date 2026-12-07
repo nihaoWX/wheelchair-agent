@@ -228,24 +228,31 @@ function testRegistrationGuards() {
       'a directory without .git is not registered',
     )
 
-    // A git repository is still registered by its first start, and an empty HOME (which used to resolve to the
-    // cwd and refuse everything) skips the home guard instead of matching every directory.
+    // A git repository is still registered by its first start, and a missing HOME (which used to resolve to the
+    // cwd and refuse everything) skips the home guard instead of matching every directory. `''`, an absent key
+    // and an explicit `undefined` all mean "no home directory to compare against".
     const gitProject = join(box.base, 'plain-project')
     mkdirSync(join(gitProject, '.git'), { recursive: true })
     assert.equal(resolveSpvIdentity({ cwd: gitProject }).root, realpathSync(gitProject))
-    const emptyHome = withEnv(box, { HOME: '' })
-    try {
-      const homeProject = join(box.base, 'home-unset-project')
+    const withoutHome = { ...process.env }
+    delete withoutHome.HOME
+    const homeShapes = [
+      ['an empty HOME', { ...process.env, HOME: '' }],
+      ['an absent HOME key', withoutHome],
+      ['an undefined HOME', { ...process.env, HOME: undefined }],
+    ]
+    for (const [index, [label, env]] of homeShapes.entries()) {
+      // Each shape needs its own unregistered project: a registered root is returned before the home guard
+      // runs, so reusing one directory would only test the first shape.
+      const homeProject = join(box.base, `home-unset-project-${index}`)
       mkdirSync(join(homeProject, '.git'), { recursive: true })
       assert.equal(
-        resolveSpvIdentity({ cwd: homeProject }).root,
+        resolveSpvIdentity({ cwd: homeProject, env }).root,
         realpathSync(homeProject),
-        'an empty HOME must not make the home guard match every directory',
+        `${label} must not make the home guard match every directory`,
       )
-    } finally {
-      emptyHome()
     }
-    ok('resolveSpvIdentity refuses system directories and non-git first starts, and tolerates an empty HOME')
+    ok('resolveSpvIdentity refuses system directories and non-git first starts, and tolerates an empty, absent or undefined HOME')
   } finally {
     restore()
     rmSync(box.base, { recursive: true, force: true })

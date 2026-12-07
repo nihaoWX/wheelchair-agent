@@ -53,6 +53,7 @@ export const COMMANDS = [
   ['node', ['tests/test-inbox.mjs']],
   ['node', ['tests/test-inbox-ownership.mjs']],
   ['node', ['tests/test-spv-identity.mjs']],
+  ['node', ['tests/test-registry-lock.mjs']],
   ['node', ['tests/test-deployment-identity.mjs']],
   ['node', ['tests/test-inbox-failures.mjs']],
   ['node', ['tests/test-inbox-end-notices.mjs']],
