@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url'
 import { listDeployments } from '../shared/deployments.js'
 import { defaultPrepare } from './deployment-policy.js'
 import { deploymentForPath } from './ownership.js'
+import { deploymentServiceArgs } from './service-instance.js'
 
 /**
  * preset 能被 dsh 挂载所需的文件（相对 preset 根）。
@@ -73,17 +74,52 @@ function firstLine(value) {
   return text === '' ? 'no output' : text.split('\n')[0]
 }
 
-/** 服务在跑吗：`superagent-service status` 的退出码就是答案（0 正常）。 */
-export function checkService({ serviceScript }) {
+/**
+ * 服务在跑吗：`superagent-service status` 的退出码就是答案（0 正常）。
+ *
+ * 这里问的必须是**这个部署实例**，不能只是裸服务：实例以 `--profile/--patch …` 启动，参数不全的
+ * `status` 看不见它，会答 `pids: (none)`，把正在跑的服务报成没跑（真实误报）。所以先用注册表按
+ * `stateDir` 认出实例，再用 `deploymentServiceArgs` 拼出与 `service status` 完全相同的那组参数——
+ * `src/cli/service.js` 的 `serviceArgsFor` 就是它的包装，两处共用同一份描述。
+ */
+export function checkService({ serviceScript, stateDir, env = process.env }) {
   const name = 'service is running'
   if (!existsSync(serviceScript)) {
     return result(name, false, `the service manager is not installed at ${serviceScript}`, 'run: bash install.sh')
   }
+  let args = ['status']
+  if (stateDir) {
+    let entries
+    try {
+      entries = listDeployments({ env }).deployments
+    } catch (error) {
+      return result(
+        name,
+        false,
+        `cannot read the deployment registry: ${error.message}`,
+        'fix the JSON in the deployment registry (WHEELCHAIR_AGENT_HOME/deployments.json)',
+      )
+    }
+    const entry = deploymentForPath(stateDir, entries)
+    if (entry !== undefined) {
+      try {
+        args = deploymentServiceArgs(entry, ['status'], { env })
+      } catch (error) {
+        return result(
+          name,
+          false,
+          firstLine(error?.message),
+          'fix the deployment in the registry: wheelchair-agent deployment add tools/<name>',
+        )
+      }
+    }
+  }
   try {
-    execFileSync('python3', [serviceScript, 'status'], {
+    execFileSync('python3', [serviceScript, ...args], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 30_000,
+      env,
     })
     return result(name, true, 'superagent-service status exited 0')
   } catch (error) {

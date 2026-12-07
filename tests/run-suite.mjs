@@ -65,6 +65,7 @@ export const COMMANDS = [
   ['node', ['tests/test-prepare-worktree.mjs']],
   ['sh', ['tests/test-install.sh']],
   ['node', ['tests/test-on-demand-start.mjs']],
+  ['node', ['tests/test-check-service.mjs']],
   ['node', ['tests/test-deployment-policy.mjs']],
   ['node', ['tests/test-deployment-prompts.mjs']],
   ['node', ['tests/test-deployment-github.mjs']],
