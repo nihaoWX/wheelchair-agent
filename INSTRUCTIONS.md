@@ -34,11 +34,15 @@ clone和worktree实际上可能差不多，superagent官方似乎推荐worktree�
 
 ### spv项目和subspv项目的管理
 
-我建议在wheelchair-agent的数据根下记录：
+我建议在wheelchair-agent的数据根`.wheelchair-agent/spv-projects.json`下记录：spv项目+subspv绑定关系。
 
-这里记录wheelchair-agent的spv的项目，意思就是，假设我在`~/bioagentforge`开了个spv（spv的工作目录就是它）管理这个目录下诸多小仓，那么这个`bioagentforge`就是一个spv项目。但是`~/biaogentforge`下的小仓不可以被当成spv项目
+假设我在`~/bioagentforge`开了个spv（spv的工作目录就是它）管理这个目录下诸多小仓，那么这个`~/bioagentforge`就是一个spv项目。
+而`~/bioagentforge`下的子目录可以被注册为subspv项目。
+但是`~/biaogentforge`下的子目录不可以被当成spv项目，已注册为subspv的项目也不可以同时注册为spv项目。
 
 目的是解决随意在spv项目下再开spv项目，比如说`bioagentforge`与`bioagentforge/wheelchair-agent`绑定，那么`wheelchair-agent`就不能做spv项目，它只能是小仓即subspv项目，但是至于subspv项目能不能跟2个及2个以上的spv项目绑定呢这个待定。
+
+所以落到实际的启动命令`wheelchair-agent spv`, 它应该检测这条命令启动的目录位置是不是spv项目，如果刚好等于`spv-projects.json`的其中一个`root`字段，那就成功，如果是某个已经注册spv项目的目录下或者直接等于某个subspv项目，那不行，如果都不符合那就说明是新建spv项目。
 
 ### git以及clone
 
