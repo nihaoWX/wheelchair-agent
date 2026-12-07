@@ -13,6 +13,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { findInstalledPreset } from '../src/shared/doctor/checks/agents.js'
+
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const READ = (relative) => readFileSync(join(ROOT, relative), 'utf8')
 
@@ -33,6 +35,9 @@ const KNOWN_FAILURES = [
   'profiles.wca-spv-web',
   ...(SPV_RENAMED ? [] : ['spv.tool-set']),
   ...(SUBSPV_RENAMED ? [] : ['subspv.tool-set']),
+  // `subspv.preset-verbatim` compares the replica with the installed dsh; a box with no global install
+  // (CI) reports that as a finding rather than pretending the copy is verified.
+  ...(findInstalledPreset().source === '' ? ['subspv.preset-verbatim'] : []),
 ].sort()
 const HOME = mkdtempSync(join(tmpdir(), 'wheelchair-agent-doctor-cli-'))
 for (const name of ['wca', 'wca-spv-tui', 'wca-subspv']) mkdirSync(join(HOME, 'profiles', name), { recursive: true })
