@@ -10,6 +10,8 @@
  * `queueDir`，外加旧规则那个 `<stateDir>/spv`；见 `src/spv/paths.js` 的 `resolveRoots`）。本文件只做五件事：
  *   1. 挂载时取基线：每个根里此刻已在 outbox 的消息属于更早的会话，永远跳过、也永远不消费（它们仍能在
  *      `queue_wca_status` 里看到），否则新会话一开就会重放一堆积压结果；基线按根分开记，一个根读失败只影响它自己；
+ *      唯一的例外是 `synthetic: true` 的兜底 report——它是“这一轮没回话”的唯一证据，按基线跳过会在宿主重启
+ *      跨过那次延迟 tick 时永久丢掉，所以基线里的 synthetic 仍走延迟注入；
  *   2. 每个 tick 读每个根的 outbox，只认 `reply` / `notice`；`acknowledgement` 只是「接单了」，不是结果；
  *   3. 先用 `consumeMessage` 把消息 rename 进那个根的 `outbox/read/`，**再**注入。消费标记就是那次原子
  *      rename：只有真正搬走文件的那次调用拿到 id，被别的读者抢先的调用拿到 undefined 并跳过；同一个 id 被
@@ -49,6 +51,30 @@ export const MAX_BODY_CHARS = KEY_SPECS['injection.maxBodyChars'].default
 
 /** 面板设置里 `injection.intervalMs` 的下限（`setTimeout` 再快只会空转）。 */
 const MIN_INTERVAL_MS = 50
+
+/**
+ * 延迟中的 synthetic 报告 key 的上限。
+ *
+ * key 是 `根\0taskId`，只会在这条消息被再次看到时删除；被别的读者消费掉、或整个队列根消失时没人回来删，
+ * 于是它永久占着一个位置。512 很宽松：所有被监听的部署里同时待处理的 synthetic 一条一个 key；淘汰一个陈旧
+ * key 的代价只是那次兜底注入再多等一个 tick，永远不是丢消息。
+ */
+export const DEFERRED_REPORT_KEYS_MAX = 512
+
+/**
+ * 记住一个延迟中的 synthetic key，并淘汰最旧的，直到不超过 `max`。
+ *
+ * `Set` 按插入顺序迭代，所以第一个元素就是最旧的 key。已经存在的 key 不动（不刷新顺序，也不改大小）。
+ */
+export function rememberDeferredKey(keys, key, max = DEFERRED_REPORT_KEYS_MAX) {
+  if (keys.has(key)) return keys
+  keys.add(key)
+  while (keys.size > max) {
+    const oldest = keys.values().next().value
+    keys.delete(oldest)
+  }
+  return keys
+}
 
 /** 设置快照里的注入间隔；坏值退回今天的 1s，绝不把轮询停掉。 */
 function intervalOf(settings, fallback = INJECT_INTERVAL_MS) {
@@ -200,6 +226,8 @@ export function startResultInjector({
   const baselines = new Map()
   // 单独一条 synthetic 先压一轮：真 report 可能就在下一轮落盘，先等它，别让“没回话”抢在真答复前面。
   // 下一轮还没有真 report 就照常注入，兜底只晚一个 tick，不会丢。
+  // 基线里的 synthetic 也走这条延迟路径（挂载时被跳过就不是基线，而是等下一轮注入），见文件头第 1 条。
+  // key 是 `根\0taskId`；消息被别人消费/队列根消失后不会有人回来删它，所以按 FIFO 设上限，见 `rememberDeferredKey`。
   const deferredReportKeys = new Set()
 
   function baselineNames(queue) {
@@ -357,7 +385,11 @@ export function startResultInjector({
         )
         for (const message of messages) {
           if (stopped) return
-          if (skip.has(identityOf(queue, message))) continue
+          // A `synthetic: true` close is the only evidence that the round ended without an answer. Skipping it as
+          // baseline would lose that evidence across a restart (the deferral tick is exactly the restart window);
+          // the cost of not skipping is at most one duplicate placeholder after a restart.
+          const inBaseline = skip.has(identityOf(queue, message))
+          if (inBaseline && message.synthetic !== true) continue
           if (NON_DELIVERABLE_KINDS.has(String(message.kind))) continue
           if (!RESULT_KINDS.has(String(message.kind))) continue
           const reportKey =
@@ -370,7 +402,7 @@ export function startResultInjector({
             if (realReportKeys.has(reportKey)) {
               deferredReportKeys.delete(reportKey)
             } else if (!deferredReportKeys.has(reportKey)) {
-              deferredReportKeys.add(reportKey)
+              rememberDeferredKey(deferredReportKeys, reportKey)
               continue
             } else {
               deferredReportKeys.delete(reportKey)

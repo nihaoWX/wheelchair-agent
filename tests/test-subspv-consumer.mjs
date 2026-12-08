@@ -1037,6 +1037,7 @@ try {
   await testApplyWiring()
   await testRunTaskClaimsBeforeAsking()
   await testSubspvToolsMountsSixTools()
+  await testRuntimeStatusRendersTheFallbackClose()
   await testEnsureStartsHostWhenAbsent()
   await testEnsureFailsWithoutTaskFile()
   process.stdout.write('ok\n')
@@ -1046,6 +1047,90 @@ try {
 } finally {
   for (const base of SANDBOXES) await rm(base, { recursive: true, force: true }).catch(() => {})
   await rm(BOOTSTRAP, { recursive: true, force: true }).catch(() => {})
+}
+
+
+/**
+ * `runtime_status` 必须让 SPV 看出上一轮是宿主代写的兜底收尾：只打印 `last report` 时，一条 synthetic 收尾
+ * 看起来和真回话一样。真答复是最新的时输出与旧版逐字节相同。
+ */
+async function writeNumberedMessage(root, number, message) {
+  await mkdir(join(root, 'outbox'), { recursive: true })
+  await writeFile(join(root, 'outbox', `${String(number).padStart(3, '0')}.json`), `${JSON.stringify(message, null, 2)}\n`)
+}
+
+async function testRuntimeStatusRendersTheFallbackClose() {
+  const { defineSubspvTools } = await import('../src/subspv/tools.js')
+  const box = await sandbox()
+  try {
+    const tool = defineSubspvTools({ root: box.root, project: 'tools/alpha' }).find(item => item.name === 'runtime_status')
+    assert.ok(tool !== undefined, 'runtime_status is mounted')
+    const queueLine = async () => {
+      const { components } = await tool.execute({})
+      const queue = components.find(component => component.name === 'queue')
+      assert.ok(queue !== undefined, 'the report carries a queue component')
+      return queue.detail
+    }
+
+    // (a) 只有兜底收尾，一条真报告都没有。
+    await writeNumberedMessage(box.root, 1, {
+      kind: 'report',
+      id: 'synthetic-1',
+      at: '2026-12-08T01:00:00.000Z',
+      thread: 'main',
+      taskId: 'task-0001',
+      body: 'spv: 这一轮结束了，没有收到 report。',
+      synthetic: true,
+    })
+    const fallbackOnly = await queueLine()
+    assert.equal(
+      fallbackOnly,
+      '0 queued, idle, no report yet, last close 2026-12-08T01:00:00.000Z (host fallback, no answer)',
+      'a round that ended with the host fallback must say so',
+    )
+
+    // (b) 真报告更新：输出与旧版逐字节相同，不出现兜底字样。
+    await writeNumberedMessage(box.root, 2, {
+      kind: 'report',
+      id: 'real-1',
+      at: '2026-12-08T02:00:00.000Z',
+      thread: 'main',
+      taskId: 'task-0001',
+      body: '补发：真答复',
+    })
+    const realLatest = await queueLine()
+    assert.equal(realLatest, '0 queued, idle, last report 2026-12-08T02:00:00.000Z', 'the real report stays the headline')
+    assert.ok(!realLatest.includes('host fallback'), 'a real report carries no fallback wording')
+
+    // (c) 兜底收尾更晚（真报告更旧）：两者都出现，兜底标成最新的一次收尾。
+    await writeNumberedMessage(box.root, 3, {
+      kind: 'report',
+      id: 'synthetic-2',
+      at: '2026-12-08T03:00:00.000Z',
+      thread: 'main',
+      taskId: 'task-0002',
+      body: 'spv: 这一轮结束了，没有收到 report。',
+      synthetic: true,
+    })
+    const fallbackLatest = await queueLine()
+    assert.equal(
+      fallbackLatest,
+      '0 queued, idle, last report 2026-12-08T02:00:00.000Z, last close 2026-12-08T03:00:00.000Z (host fallback, no answer)',
+      'a newer fallback close is named after the last real report',
+    )
+
+    // 什么都不曾发生：与旧版一致。
+    const empty = await sandbox()
+    try {
+      const bare = defineSubspvTools({ root: empty.root, project: 'tools/alpha' }).find(item => item.name === 'runtime_status')
+      const detail = (await bare.execute({})).components.find(component => component.name === 'queue').detail
+      assert.equal(detail, '0 queued, idle, last report never', 'the empty queue keeps the old wording')
+    } finally {
+      await rm(empty.base, { recursive: true, force: true })
+    }
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
 }
 
 // ---------------------------------------------------------------- subspv tools plugin

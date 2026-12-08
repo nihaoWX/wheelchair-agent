@@ -26,6 +26,24 @@ function text(value) {
   return String(value ?? '').trim()
 }
 
+/**
+ * The queue component's "how did the last round end" tail.
+ *
+ * `lastReportAt` (a real answer) and `lastSyntheticReportAt` (the host-written fallback close) are both
+ * ISO-8601 UTC strings, so they compare lexicographically. A fallback close that is the latest one has
+ * to be named: printing only `last report` makes a round that ended without an answer look answered.
+ * When the real report is the latest (or there is no fallback timestamp) the text is byte-identical to
+ * the previous wording.
+ */
+function lastRoundTail(status) {
+  const real = text(status?.lastReportAt) || undefined
+  const synthetic = text(status?.lastSyntheticReportAt) || undefined
+  const syntheticIsLatest = synthetic !== undefined && (real === undefined || synthetic > real)
+  if (!syntheticIsLatest) return `last report ${real ?? 'never'}`
+  const close = `last close ${synthetic} (host fallback, no answer)`
+  return real === undefined ? `no report yet, ${close}` : `last report ${real}, ${close}`
+}
+
 /** The project this subspv host serves: config first, then the env the launcher exported. */
 function projectOf(config) {
   return text(config?.project) || text(process.env.WHEELCHAIR_SUBSPV_PROJECT)
@@ -172,7 +190,7 @@ export function defineSubspvTools({ root, project, config } = {}) {
               state: 'ready',
               detail:
                 `${status.queued ?? 0} queued, ${status.busy === true ? 'busy' : 'idle'}, ` +
-                `last report ${status.lastReportAt ?? 'never'}`,
+                lastRoundTail(status),
             },
             {
               name: 'questions',

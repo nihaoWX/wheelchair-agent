@@ -26,7 +26,13 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { dirsOf, ensureDirs, writeMessage } from '../src/shared/queue.js'
 import { consumeMessage, unreadMessages } from '../src/spv/outbox.js'
-import { MAX_BODY_CHARS, formatResult, startResultInjector } from '../src/spv/injector.js'
+import {
+  DEFERRED_REPORT_KEYS_MAX,
+  MAX_BODY_CHARS,
+  formatResult,
+  rememberDeferredKey,
+  startResultInjector,
+} from '../src/spv/injector.js'
 import { waitFor } from './lib/wait.mjs'
 
 /** 测试用的 tick 间隔：足够快，又能让「多跑几轮」的等待保持在毫秒级。 */
@@ -334,6 +340,73 @@ async function testCrossTickSyntheticThenReal() {
   }
 }
 
+/**
+ * 宿主重启正好落在「synthetic 先压一轮」那个 tick 里：下一任注入器会把这条 synthetic 当成基线。
+ * 基线只跳过非 synthetic 的消息，所以这条兜底仍要注入一次——它是“这一轮没回话”的唯一证据。
+ */
+async function testBaselineSyntheticIsInjected() {
+  const q = fakeQueue()
+  q.state.agent = { id: 'fake-agent' }
+  let stop
+  try {
+    const oldReply = outboxMessage('090-reply.json', 'reply', '更早会话的答复')
+    const synthetic = outboxMessage('100-synthetic.json', 'report', 'spv: 这一轮结束了，没有收到 report。', {
+      taskId: 'task-1',
+      synthetic: true,
+    })
+    // 两条都在挂载前就在 outbox 里：都是基线。
+    q.state.messages = [oldReply, synthetic]
+    stop = q.start()
+
+    await poll(() => q.state.injected.length === 1, 'the baseline synthetic to be injected once')
+    assert.equal(q.state.injected[0].message.file, synthetic.file, 'a baseline synthetic close still reaches the session')
+    assert.match(q.state.injected[0].text, /\[synthetic: true\]/, 'the injected text marks it as a host-written close')
+    assert.deepEqual(q.state.consumed, [synthetic.file], 'the baseline synthetic is consumed; the old reply stays')
+    assert.ok(
+      q.state.messages.some(item => item.file === oldReply.file),
+      'an ordinary baseline reply is never consumed',
+    )
+
+    // 仍然只注入一次：后续 tick 不会再看见它。
+    await waitForReads(q.state, 2)
+    assert.equal(q.state.injected.length, 1, 'the baseline synthetic is not injected twice')
+    assert.equal(q.state.consumed.length, 1)
+  } finally {
+    stop?.()
+  }
+}
+
+/**
+ * `deferredReportKeys` 只增不减会一直占内存：key 只在消息被再次看到时删除，被别的读者消费掉或队列根消失时
+ * 没人回来删。按 FIFO 淘汰最旧的 key，代价最多是那次兜底再多等一个 tick。
+ */
+function testRememberDeferredKeyBoundsTheSet() {
+  const keys = new Set()
+  const total = DEFERRED_REPORT_KEYS_MAX + 2
+  for (let index = 0; index < total; index += 1) rememberDeferredKey(keys, `root\u0000task-${index}`)
+  assert.equal(keys.size, DEFERRED_REPORT_KEYS_MAX, 'the deferred-key set is bounded')
+  assert.ok(!keys.has('root\u0000task-0'), 'the oldest key is evicted first')
+  assert.ok(!keys.has('root\u0000task-1'), 'the two oldest keys are gone')
+  assert.ok(keys.has(`root\u0000task-${total - 1}`), 'the newest key is kept')
+  assert.ok(keys.has(`root\u0000task-${total - 2}`), 'and so is the one before it')
+
+  // 已存在的 key 不改大小、也不刷新顺序：再插入一次后最旧的仍在。
+  const fresh = new Set()
+  rememberDeferredKey(fresh, 'a')
+  rememberDeferredKey(fresh, 'b')
+  rememberDeferredKey(fresh, 'a')
+  assert.equal(fresh.size, 2, 're-remembering an existing key does not grow the set')
+  rememberDeferredKey(fresh, 'c', 2)
+  assert.deepEqual([...fresh], ['b', 'c'], 'eviction still follows insertion order')
+
+  // 上限本身：非默认 max 也能用。
+  const two = new Set()
+  rememberDeferredKey(two, 'x', 2)
+  rememberDeferredKey(two, 'y', 2)
+  rememberDeferredKey(two, 'z', 2)
+  assert.deepEqual([...two], ['y', 'z'], 'an explicit max is honoured')
+}
+
 /** 必须先消费、再注入。 */
 async function testConsumeBeforeInject() {
   const q = fakeQueue()
@@ -609,6 +682,7 @@ try {
   await testOneReportPerTaskInATick()
   await testSyntheticAfterBaselineRealReport()
   await testCrossTickSyntheticThenReal()
+  await testBaselineSyntheticIsInjected()
   await testConsumeBeforeInject()
   await testConsumeFailureRecovers()
   await testStopWithInFlightTick()
@@ -616,6 +690,7 @@ try {
   await testRealFilesystem()
   await testDuplicateRedelivery()
   testFormatResult()
+  testRememberDeferredKeyBoundsTheSet()
   await testStop()
   process.stdout.write('ok\n')
 } catch (error) {
