@@ -63,9 +63,9 @@ claim（queue-op 把文件 rename 进 done/）→ ask(renderTaskPrompt(task)) �
 - **不假报成功**：一轮结束若 `outbox/` 里没有同 `taskId` 的 `report`，往 outbox 写一条
   `synthetic:true` 的 `report`（正文说"没回话"，且不写 `reportAt`）；之后真 report 到了仍会被接受，
   注入器也优先真 report。兜底消息写失败时至少留一条用户收件箱失败通知，不再静默结束。
-  这条兜底是"这一轮没回话"的唯一证据，所以注入器的挂载基线不跳过它（普通旧消息仍然跳过，见
-  `ARCHITECTURE/spv.md` 的注入器一节）：宿主恰好在"先压一轮等真 report"那个 tick 里重启时，旧实现会把它
-  当成积压消息永久丢掉；现在它最多晚一个 tick 注入，代价是重启后可能多一条占位。
+  这条兜底是"这一轮没回话"的唯一证据，所以注入器的挂载基线不跳过它（普通旧消息仍然跳过）：宿主恰好
+  在"先压一轮等真 report"那个 tick 里重启时，旧实现会把它当成积压消息永久丢掉；现在它最多晚一个 tick
+  注入，代价是重启后可能多一条占位。
 - **`question` 到期**：`deadlineAt` 过了、没解决、没催过，用 `prompt()` 催一次并打 `nudgedAt`。
 - 派活前由 `subspv-ensure.js` 保证宿主在跑（形状照 `#59`/`#60`）：起不来就**不写任务文件**。
 - **`inbox/` 有消费者了**（`#116`）：每轮最后 `deliverSpvInbox()` 读 `<stateDir>/subspv/inbox/`，跳过空 `body` 与
