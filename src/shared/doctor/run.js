@@ -2,16 +2,19 @@
  * The doctor engine: run every check and report what failed.
  *
  * Every check carries `source: { file, quote }` — where its rule comes from: the INSTRUCTIONS file and the
- * operator's sentence the check was written from. The citation is documentation, not a run-time dependency:
- * the engine never looks the quote up in the file, so editing INSTRUCTIONS cannot make a check stale or skip
- * it. A check is PASS, FAIL or WARN purely from the code and local state it audits.
+ * operator's sentence the check was written from. The sentence is documentation, never a run-time lookup: the
+ * engine never looks the quote up in the file, so rewording INSTRUCTIONS cannot make a check stale or skip
+ * it. The file itself is a run-time guard: a check that cites a file which does not exist, or is not part of
+ * INSTRUCTIONS, FAILs with that provenance rather than being reported as a healthy check. A check is
+ * otherwise PASS, FAIL or WARN from the code and local state it audits.
  *
  * There is deliberately no "N INSTRUCTIONS claims not checked" ledger: coverage used to be computed by
  * intersecting each check's located anchor range with INSTRUCTIONS paragraphs, and with anchors gone any
  * coverage number would have to re-introduce exactly the run-time text matching this design removes (and the
  * old number counted paragraphs, not claims). Which claims exist and whether a check covers one is an
  * INSTRUCTIONS-maintenance question tracked in `INSTRUCTIONS/audit.md`; the doctor only states, per check,
- * which sentence it came from, and the test suite proves every quote really occurs in its named file.
+ * which sentence it came from, and the test suite proves the named file exists (never that the sentence is
+ * still in it — that is the same run-time matching this design removes).
  */
 
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
@@ -52,6 +55,40 @@ export function readRepoFile(root, relative) {
     if (error?.code === 'ENOENT' || error?.code === 'EISDIR') return null
     throw error
   }
+}
+
+/**
+ * The files a check may cite: the root `INSTRUCTIONS.md` plus the markdown docs under `INSTRUCTIONS/`.
+ *
+ * Read from the checkout, so removing a document turns every check that cites it into a failure instead of
+ * leaving a citation to a file that is no longer there.
+ */
+function instructionFiles(root) {
+  const files = new Set(['INSTRUCTIONS.md'])
+  try {
+    for (const entry of readdirSync(join(root, 'INSTRUCTIONS'))) {
+      if (entry.endsWith('.md')) files.add(`INSTRUCTIONS/${entry}`)
+    }
+  } catch {
+    // No INSTRUCTIONS directory: the root document is still citable, and nothing else is.
+  }
+  return files
+}
+
+/** Why `source.file` is not valid provenance, or `null` when it names a real INSTRUCTIONS file. */
+function citationProblem(root, file, known) {
+  if (!/^INSTRUCTIONS(\.md|\/)/.test(file)) return `source file ${file} is not an INSTRUCTIONS file`
+  if (!known.has(file)) {
+    return existsSync(join(root, file))
+      ? `source file ${file} is not an INSTRUCTIONS file`
+      : `source file ${file} does not exist`
+  }
+  try {
+    if (statSync(join(root, file)).isFile()) return null
+  } catch {
+    return `source file ${file} does not exist`
+  }
+  return `source file ${file} is not a regular file`
 }
 
 const SCAN_EXTENSIONS = /\.(js|mjs|cjs|sh|yml|yaml|rs)$/
@@ -124,6 +161,7 @@ export async function runChecks(rawContext) {
   const scoped = ctx.project ? CHECKS.filter(check => check.scope === 'project') : CHECKS.filter(check => check.scope !== 'project')
   if (scoped.length === 0) throw new DoctorError(ctx.project ? `no project checks are registered` : 'no repo checks are registered')
 
+  const known = instructionFiles(ctx.root)
   for (const check of scoped) {
     if (typeof check.id !== 'string' || check.id === '') throw new DoctorError('a check has no id')
     if (seen.has(check.id)) throw new DoctorError(`duplicate check id: ${check.id}`)
@@ -134,21 +172,28 @@ export async function runChecks(rawContext) {
       throw new DoctorError(`check ${check.id} has no source {file, quote}`)
     }
 
-    let outcome
-    try {
-      outcome = await check.run(ctx)
-    } catch (error) {
-      throw new DoctorError(`check ${check.id} crashed: ${error?.message ?? error}`)
-    }
-    if (!outcome || !['pass', 'fail', 'warn'].includes(outcome.status) || typeof outcome.finding !== 'string') {
-      throw new DoctorError(`check ${check.id} returned ${JSON.stringify(outcome)}, expected {status, finding}`)
-    }
     const row = {
       id: check.id,
-      status: outcome.status,
-      finding: outcome.finding,
+      status: 'fail',
+      finding: '',
       describe: check.describe,
       source: { file: source.file, quote: source.quote },
+    }
+    const problem = citationProblem(ctx.root, source.file, known)
+    if (problem) {
+      row.finding = problem
+    } else {
+      let outcome
+      try {
+        outcome = await check.run(ctx)
+      } catch (error) {
+        throw new DoctorError(`check ${check.id} crashed: ${error?.message ?? error}`)
+      }
+      if (!outcome || !['pass', 'fail', 'warn'].includes(outcome.status) || typeof outcome.finding !== 'string') {
+        throw new DoctorError(`check ${check.id} returned ${JSON.stringify(outcome)}, expected {status, finding}`)
+      }
+      row.status = outcome.status
+      row.finding = outcome.finding
     }
     checks.push(row)
     if (row.status === 'fail') failures.push(row)

@@ -12,12 +12,12 @@
  *     provenance only, so the run stays identical and no check is skipped.
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { runChecks } from '../src/shared/doctor.js'
+import { CHECKS, findCheck, runChecks } from '../src/shared/doctor.js'
 import { findInstalledPreset } from '../src/shared/doctor/checks/agents.js'
 import { syncProfiles } from '../src/spv/profiles.js'
 
@@ -185,18 +185,22 @@ try {
   assert.equal(report.checks.length, 46, 'the check inventory changed; update the golden test deliberately')
 
   // Every row cites the INSTRUCTIONS file and the operator sentence the check was written from.
+  // The cited file is a structural fact and must exist; the sentence is provenance, shown as the operator
+  // wrote it. It is deliberately not compared with the file: rewording INSTRUCTIONS is a documentation
+  // edit, not a doctor failure, so one changed character must not turn the suite red.
   for (const row of report.checks) {
     assert.match(row.source.file, /^INSTRUCTIONS(\.md|\/)/, `${row.id} names its INSTRUCTIONS file`)
+    const cited = join(ROOT, row.source.file)
+    assert.ok(existsSync(cited) && statSync(cited).isFile(), `${row.id} cites ${row.source.file}, which does not exist`)
     assert.ok(row.source.quote.length > 0, `${row.id} carries its operator sentence`)
   }
-  // Provenance is not verified at run time, so this is the only guard against a fabricated citation:
-  // every quote must be a sentence of the file it names (one changed character fails the whole suite).
-  const normalize = (text) => text.replace(/\s+/g, ' ').trim()
-  for (const row of report.checks) {
-    assert.ok(
-      normalize(READ(row.source.file)).includes(normalize(row.source.quote)),
-      `${row.id} quotes a sentence that ${row.source.file} does not contain`,
-    )
+
+  // Every registered check, including the project-only one a full run does not execute, cites a real
+  // INSTRUCTIONS file. The engine turns a broken citation into a failing row; this static pass also covers
+  // `project.mode`, which the default 46-row report never reaches.
+  for (const check of CHECKS) {
+    assert.match(check.source.file, /^INSTRUCTIONS(\.md|\/)/, `${check.id} names its INSTRUCTIONS file`)
+    assert.ok(existsSync(join(ROOT, check.source.file)), `${check.id} cites ${check.source.file}, which does not exist`)
   }
   const github = report.checks.find(item => item.id === 'deploy.github-repository')
   assert.equal(github.source.file, 'INSTRUCTIONS/audit.md')
@@ -385,20 +389,24 @@ try {
 
   // `spv.tool-set` really audits the documented tool list, so prose edits must not move it while deleting the
   // bullet does (that is a genuine doc/code drift, not a skipped check). Neither case may create a stale row.
-  const spvSentence = '`dispatch_worker`: spv直接派遣worker，派遣信息发送给orchestrator，orchestrator真正派遣worker。'
-  assert.ok(READ('INSTRUCTIONS/4_agent.md').includes(spvSentence), 'the tool sentence is still in the document')
+  // Rewording is anchored on the bullet, never on the operator's exact sentence: that sentence is provenance,
+  // and pinning it here would re-introduce the run-time matching this design removes.
+  const agentDoc = READ('INSTRUCTIONS/4_agent.md')
+  const spvBullet = agentDoc.split('\n').find(line => line.startsWith('- `dispatch_worker`:'))
+  assert.ok(spvBullet, 'the spv工具 section still has its dispatch_worker bullet')
+  const sentenceEnd = spvBullet.indexOf('。')
+  assert.ok(sentenceEnd > 0, 'the dispatch_worker bullet still has a sentence')
+  const rewordedBullet = `${spvBullet.slice(0, sentenceEnd)}（措辞无关）${spvBullet.slice(sentenceEnd)}`
+  assert.notEqual(rewordedBullet, spvBullet)
   const rewordedAgent = await withContext(
-    {
-      read: mutated('INSTRUCTIONS/4_agent.md', text =>
-        text.replace(spvSentence, spvSentence.replace('真正派遣worker', '真正地派遣 worker'))),
-    },
+    { read: mutated('INSTRUCTIONS/4_agent.md', text => text.replace(spvBullet, rewordedBullet)) },
     runChecks,
   )
   assert.deepEqual(STATUSES(rewordedAgent), STATUSES(report), 'reworded prose must not change any verdict')
   assert.equal('stale' in rewordedAgent, false)
 
   const deletedAgent = await withContext(
-    { read: mutated('INSTRUCTIONS/4_agent.md', text => text.replace(spvSentence, '')) },
+    { read: mutated('INSTRUCTIONS/4_agent.md', text => text.replace(`${spvBullet}\n`, '')) },
     runChecks,
   )
   assert.deepEqual(
@@ -406,8 +414,68 @@ try {
     report.checks.map(item => item.id),
     'a deleted sentence must not skip any check',
   )
-  assert.ok(deletedAgent.checks.some(item => item.id === 'spv.tool-set'), 'the tool-set check still runs')
+  const deletedToolRow = deletedAgent.failures.find(item => item.id === 'spv.tool-set')
+  assert.ok(deletedToolRow, 'deleting the whole dispatch_worker bullet must turn spv.tool-set red')
+  assert.match(deletedToolRow.finding, /drifted: .*dispatch_worker/, 'the finding names the drifted tool')
   assert.equal('stale' in deletedAgent, false, 'a deleted sentence must not create stale checks')
+
+  // --- citation guard: a missing or non-INSTRUCTIONS source file is a FAIL, with its provenance ---
+  const guarded = findCheck('state.data-root')
+  assert.equal(report.checks.find(item => item.id === 'state.data-root').status, 'pass', 'a real citation passes')
+  const realSourceFile = guarded.source.file
+  try {
+    guarded.source.file = 'INSTRUCTIONS/does-not-exist.md'
+    const forged = await withContext({}, runChecks)
+    const forgedRow = forged.checks.find(item => item.id === 'state.data-root')
+    assert.equal(forgedRow.status, 'fail', 'a check citing a missing file must FAIL, not pass or go stale')
+    assert.match(forgedRow.finding, /INSTRUCTIONS\/does-not-exist\.md does not exist/)
+    assert.equal(forgedRow.source.file, 'INSTRUCTIONS/does-not-exist.md', 'the forged provenance is still printed')
+    assert.equal(forged.ok, false)
+    assert.equal('stale' in forged, false)
+
+    guarded.source.file = 'src/shared/box.js'
+    const outside = await withContext({}, runChecks)
+    const outsideRow = outside.checks.find(item => item.id === 'state.data-root')
+    assert.equal(outsideRow.status, 'fail', 'a check citing a repo file outside INSTRUCTIONS must FAIL')
+    assert.match(outsideRow.finding, /src\/shared\/box\.js is not an INSTRUCTIONS file/)
+
+    const projectCheck = findCheck('project.mode')
+    const realProjectFile = projectCheck.source.file
+    const projectGuardHome = makeContext()
+    try {
+      mkdirSync(join(projectGuardHome.projectsRoot, 'tools/demo/.git'), { recursive: true })
+      projectCheck.source.file = 'INSTRUCTIONS/does-not-exist.md'
+      const forgedProject = await runChecks({ ...projectGuardHome, project: 'tools/demo' })
+      assert.equal(forgedProject.checks.length, 1, 'a project run executes project.mode only')
+      assert.equal(forgedProject.checks[0].id, 'project.mode')
+      assert.equal(forgedProject.checks[0].status, 'fail', 'the project-only check is inside the guard too')
+      assert.match(forgedProject.checks[0].finding, /does-not-exist\.md/)
+      assert.equal(forgedProject.ok, false)
+    } finally {
+      projectCheck.source.file = realProjectFile
+      projectGuardHome.cleanup()
+    }
+  } finally {
+    guarded.source.file = realSourceFile
+  }
+
+  // --- the quote is never compared: a sentence the file does not contain changes no verdict ---
+  const quoted = findCheck('state.data-root')
+  const realQuote = quoted.source.quote
+  try {
+    quoted.source.quote = '这句话不在 INSTRUCTIONS.md 里，doctor 也不该去找它'
+    const unknownQuote = await withContext({}, runChecks)
+    assert.deepEqual(STATUSES(unknownQuote), STATUSES(report), 'an unknown quote must not change any verdict')
+    assert.equal(unknownQuote.ok, report.ok)
+    assert.equal(
+      unknownQuote.checks.find(item => item.id === 'state.data-root').source.quote,
+      quoted.source.quote,
+      'the quote is reported verbatim, without a lookup',
+    )
+    assert.equal('stale' in unknownQuote, false)
+  } finally {
+    quoted.source.quote = realQuote
+  }
 
   // --- mutation 5: the tmux manager drops the prompt env -> the wiring check, not just the row, is red ---
   const noEnv = READ('commands/superagent-service.py')
