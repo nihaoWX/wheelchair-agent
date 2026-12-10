@@ -16,6 +16,7 @@
  *   3. 先用 `consumeMessage` 把消息 rename 进那个根的 `outbox/read/`，**再**注入。消费标记就是那次原子
  *      rename：只有真正搬走文件的那次调用拿到 id，被别的读者抢先的调用拿到 undefined 并跳过；同一个 id 被
  *      重发时 `outbox/read/` 里已有上次投递的副本，消费掉但不再注入，所以同一条结果不可能被注入两次，跨进程也成立；
+ *      注入抛错（句柄已死/会话刚好关闭）时把文件从 `read/` 搬回 outbox，下一轮重试，绝不静默吞消息；
  *   4. 去重身份是「队列根 + 消息文件名 + thread」，不是目录、也不是单独的 thread：两个部署里同名的消息文件
  *      （甚至同名 thread）各自都是独立结果，谁也不能压掉谁；同一个根里重发的同名文件仍由上面的 read/ 检查拦住；
  *   5. 正文超过 `MAX_BODY_CHARS` 时截断，并在注入文本末尾给出 `outbox/read/` 里那条消息的完整文件路径。
@@ -33,7 +34,7 @@
  * 继续别的根，下一轮重试。注册表坏掉时 `queuesOf()` 会抛错：这里保留上一轮已知的队列并只 warn 一次，绝不
  * 因为一次坏读就把所有部署的结果静默丢掉。
  */
-import { access } from 'node:fs/promises'
+import { access, rename } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { dirsOf } from '../shared/queue.js'
 import { KEY_SPECS, defaultSettings, renderTemplate, resolveSettings } from '../shared/settings.js'
@@ -140,10 +141,33 @@ function identityOf(queue, message) {
   return [queue.root || queue.dirs.outbox, nameOf(message), threadOf(message)].join('\u0000')
 }
 
+/** 这条消息这一轮会不会被注入：不在基线里、且是结果类消息；基线里的 synthetic 是兜底例外。 */
+function isDeliverable(queue, message, skip) {
+  if (NON_DELIVERABLE_KINDS.has(String(message.kind))) return false
+  if (!RESULT_KINDS.has(String(message.kind))) return false
+  return !skip?.has(identityOf(queue, message)) || message.synthetic === true
+}
+
 /** `outbox/read/` 里已有这个文件吗？`access` 失败（通常是 ENOENT）一律当不存在。 */
 async function fileExists(file) {
   try {
     await access(file)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 注入失败时把已消费的文件从 `read/` 搬回 outbox，下一轮重试；返回是否真的搬回。
+ *
+ * 不搬回就是静默丢消息：`read/` 是「已消费」标记，注入却没发生。如果 outbox 里已经有一份同名副本
+ * （对方重发过），保留那份、把 read 副本当重复即可，绝不覆盖。
+ */
+async function requeueConsumed(message, consumedFile) {
+  if (await fileExists(message.file)) return false
+  try {
+    await rename(consumedFile, message.file)
     return true
   } catch {
     return false
@@ -362,13 +386,26 @@ export function startResultInjector({
       )
       // 卸载发生在基线读取期间：不再开始任何消费。
       if (stopped) return
+      // 先把每个根的待消费消息读出来。没有句柄时也要读：只有这样才知道「确实有待投递的消息」，
+      // 空 outbox 不该触发那条「结果暂不投递」的 warn。读失败只影响那个根（readQueue 已记 warn）。
+      const messagesByQueue = new Map()
+      await Promise.all(
+        queues.map(async queue => {
+          if (!skipByQueue.has(queue)) return
+          messagesByQueue.set(queue, await readQueue(queue))
+        }),
+      )
+      if (stopped) return
       // 每轮都读：模板/截断上限来自这一份快照，同一轮里所有消息用同一版本，改设置下一轮生效。
       const settings = currentSettings()
       const agent = getAgent()
       if (agent === undefined || agent === null) {
-        // 没有句柄就不消费（消费等于把结果丢在没有读者的地方）。只说一次，并且把「结果还在磁盘上」
-        // 说清楚：下一次工具调用一旦拿到 exec.agent，下一轮就会补投。
-        if (!missingAgentWarning) {
+        // 没有句柄就不消费（消费等于把结果丢在没有读者的地方）。只在确实有待投递消息时 warn，
+        // 并且只说一次；下一次工具调用一旦拿到 exec.agent，下一轮就会补投。
+        const deliverable = queues.some(queue =>
+          (messagesByQueue.get(queue) ?? []).some(message => isDeliverable(queue, message, skipByQueue.get(queue))),
+        )
+        if (deliverable && !missingAgentWarning) {
           missingAgentWarning = true
           logger?.warn?.('[spv] 本会话还没有会话句柄，结果暂不投递')
         }
@@ -379,7 +416,7 @@ export function startResultInjector({
         const skip = skipByQueue.get(queue)
         // 这个根的基线没读到（权限错误等）：本轮跳过它，下一轮重试，别的根继续。
         if (skip === undefined) continue
-        const messages = await readQueue(queue)
+        const messages = messagesByQueue.get(queue)
         if (messages === undefined) continue
         // 这一批里已经有真答复的 taskId：同一批的 synthetic 占位只消费、不注入。基线里的旧真 report
         // 不算：它永远不会被注入，不能让它把后来真正到达的 synthetic 永久压掉。
@@ -426,7 +463,7 @@ export function startResultInjector({
           const deliveredBefore = await fileExists(target)
           let consumed
           try {
-            // 先消费再注入：注入失败（会话刚好关闭）也不能让这条结果在下一轮被重新注入。
+            // 先消费再注入，让消费标记与注入共用同一次原子 rename；注入失败时再把文件搬回 outbox。
             consumed = await consume(queue.dirs, message)
           } catch (error) {
             // 一个坏文件不能饿死后面的结果：记一条 warn，继续处理下一条。
@@ -449,7 +486,12 @@ export function startResultInjector({
             inject(agent, formatResult(message, { read: target, settings }), message)
             // 只有真的交给了会话才算「回信到过」；注入抛错不记，否则一次结束会被误判成已通知。
           } catch (error) {
-            logger?.warn?.(`[spv] the result injector could not hand over ${nameOf(message)}: ${error?.message ?? error}`)
+            // 死句柄/会话刚关闭时注入会抛错；文件已进 read/，不搬回就等于静默吞掉这条结果。
+            const requeued = await requeueConsumed(message, target)
+            logger?.warn?.(
+              `[spv] the result injector could not hand over ${nameOf(message)}: ${error?.message ?? error}` +
+                (requeued ? '; requeued for the next tick' : '; kept the consumed copy'),
+            )
             continue
           }
           const recordRootNow = recordRootOf()

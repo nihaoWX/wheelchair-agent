@@ -517,6 +517,31 @@ async function testFirstDispatchSubspvRecordsTheSessionAgent() {
   }
 }
 
+/**
+ * 句柄记录不能依赖模型先调哪个工具：对 `defineSpvTools()` 返回的每个工具各起一份新状态，
+ * 用它作为**第一次**调用，断言 `exec.agent` 已被记下。以后新增工具会自动进入这个循环。
+ */
+async function testEveryToolRecordsTheFirstAgent() {
+  const box = await sandbox()
+  await withStateEnv(box, async () => {
+    const tools = defineSpvTools(undefined, { agent: undefined }, {})
+    assert.equal(tools.length, 7, 'the guarded tool table is the seven registered tools; update this count deliberately')
+    for (const tool of tools) {
+      const state = { agent: undefined }
+      const scoped = defineSpvTools(undefined, state, {}).find(item => item.name === tool.name)
+      assert.ok(scoped, `${tool.name} is registered`)
+      const agent = { id: `first-${tool.name}` }
+      try {
+        // 参数错误在执行体里抛，但包装层必须先发生；这里只关心句柄是否被记下。
+        await scoped.execute({}, { agent })
+      } catch {
+        // expected for tools with required arguments
+      }
+      assert.equal(state.agent, agent, `${tool.name} records the session agent on its first call`)
+    }
+  })
+}
+
 async function testToolDispatchAndWaitingNote() {
   const box = await sandbox()
   const p = await panel()
@@ -752,6 +777,7 @@ try {
   await testInboxBuffersInOrder()
   await testQuestionInjectionCarriesDeadline()
   await testFirstDispatchSubspvRecordsTheSessionAgent()
+  await testEveryToolRecordsTheFirstAgent()
   await testToolDispatchAndWaitingNote()
   await testToolSharesSlotBudgetAcrossDeployments()
   await testDispatchWritesNoFileWhenProjectResolutionFails()

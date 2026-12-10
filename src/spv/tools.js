@@ -82,9 +82,12 @@ function isActionable(message) {
  * `--thread/--kind/--since` 过滤影响：它就是磁盘上还躺着、注入器还没搬走的条数。
  */
 async function undeliveredCount(root) {
-  let count = 0
-  for (const queueRoot of [root, join(dirname(root), 'subspv')]) count += (await unreadMessages(dirsOf(queueRoot))).filter(isActionable).length
-  return count
+  // One broken outbox must not fail the whole status line: same contract as runningOf(). The count is a disk
+  // snapshot, so it also includes messages a restarted injector treats as baseline and never replays; a
+  // permanently stranded file can therefore keep the number > 0.
+  const counts = await Promise.all([root, join(dirname(root), 'subspv')].map(async queueRoot =>
+    (await unreadMessages(dirsOf(queueRoot)).catch(() => [])).filter(isActionable).length))
+  return counts.reduce((sum, count) => sum + count, 0)
 }
 
 /** `--since`：ISO 时间或 `2h` / `30m` / `1d` 这类相对时间，返回毫秒时间戳。 */
