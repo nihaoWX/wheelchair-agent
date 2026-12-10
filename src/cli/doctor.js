@@ -12,10 +12,13 @@ Usage:
   wheelchair-agent doctor --explain <id> [--basis-root <path>]
   wheelchair-agent doctor -h
 
-Every check cites where it came from: a file under INSTRUCTIONS/ and the operator sentence, copied verbatim
-into the check. The citation is provenance, not a run-time lookup — the sentence is never searched for, so
-editing INSTRUCTIONS cannot make a check stale or skip it. A check is PASS, FAIL or WARN purely from the code
-and local state it audits.
+Every check cites where it came from: an INSTRUCTIONS file (the root INSTRUCTIONS.md or a top-level
+INSTRUCTIONS/*.md document) and the operator sentence, copied verbatim into the check. The citation is
+provenance, not a run-time lookup — the sentence is never searched for, so rewording the prose cannot make a
+check stale or skip it. Structural declarations a check audits (tool names, hook event sets, …) are still read
+back from INSTRUCTIONS and compared, so deleting one can FAIL that check. The cited file (\`source.file\`) must
+exist as a real INSTRUCTIONS file, or the check FAILs with that provenance instead of reporting a result.
+Otherwise a check is PASS, FAIL or WARN from the code and local state it audits.
 
 Commands:
   (default)         run every check: PASS/FAIL/WARN <id> <finding> ← <file> "<quote>"
