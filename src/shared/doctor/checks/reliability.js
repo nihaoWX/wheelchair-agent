@@ -39,30 +39,41 @@ export const CHECKS = [
     },
   },
   {
-    id: 'box.two-states',
+    id: 'box.state-model',
     source: {
       file: 'INSTRUCTIONS/wca-box.md',
-      quote: '`wca-box`内每一条信息只有两种状态，解决和未解决。',
+      quote: '`wca-box`内不同分区的信息状态不同：解决/未解决/已读/auto，解决/未解决，待审/已处理。信息的状态就是任意其一，没有哪个状态属于哪个状态的子项。',
     },
-    describe: 'a mailbox entry is open (unresolved) or resolved, and any other state is refused',
+    describe: 'anomaly has open/read/resolved/auto, todo keeps open/resolved, and only open reminds',
     run(ctx) {
       const box = read(ctx, 'src/shared/box.js')
+      const tools = read(ctx, 'src/shared/box-tools.js')
+      const rust = read(ctx, 'crates/wca-core/src/mailbox.rs')
       const statuses = box.match(/const STATUSES = new Set\(\[([^\]]*)\]\)/)
-      if (!statuses) return fail('src/shared/box.js no longer declares the entry status set')
+      if (!statuses) return fail('src/shared/box.js no longer declares the status filter set')
       const values = [...statuses[1].matchAll(/'([^']+)'/g)].map(match => match[1])
-      for (const required of ['open', 'resolved']) {
+      for (const required of ['open', 'read', 'resolved', 'auto']) {
         if (!values.includes(required)) return fail(`the mailbox no longer accepts the ${required} state`)
       }
-      const states = values.filter(value => value !== 'all')
-      if (states.length !== 2) return fail(`the mailbox has ${states.length} states (${states.join(', ')}), not two`)
-      return pass('an entry is either open (unresolved) or resolved; `all` is only a list filter')
+      const manual = tools.match(/const RESOLVE_ENUM = \[([^\]]*)\]/)
+      if (!manual) return fail('src/shared/box-tools.js no longer separates the manual states from auto')
+      const writable = [...manual[1].matchAll(/'([^']+)'/g)].map(match => match[1])
+      if (writable.includes('auto')) return fail('wca_box_resolve can write auto, which is system-only')
+      for (const required of ['open', 'read', 'resolved']) {
+        if (!writable.includes(required)) return fail(`wca_box_resolve lost the ${required} state`)
+      }
+      if (!rust.includes('ANOMALY_STATUSES') || !rust.includes('TWO_STATUSES')) {
+        return fail('the Rust mailbox no longer declares per-section state sets')
+      }
+      if (!rust.includes('AUTO_EXPIRE_MS')) return fail('the seven-day auto-expiry sweep is gone from the Rust mailbox')
+      return pass('anomaly has four states, todo two, auto is system-only, and the expiry sweep is wired')
     },
   },
   {
     id: 'box.anomaly-kind',
     source: {
       file: 'INSTRUCTIONS/wca-box.md',
-      quote: '`wca-box`含`anomaly`，即异常信息是里面的一个分类，专门储存wheelchair-agent运行过程中各种异常。',
+      quote: '`anomaly`专门储存wheelchair-agent运行过程中各种异常。',
     },
     describe: 'anomaly is a mailbox kind and the reminder counts unresolved anomalies',
     run(ctx) {
@@ -76,7 +87,7 @@ export const CHECKS = [
     id: 'box.reminder-on-next-call',
     source: {
       file: 'INSTRUCTIONS/wca-box.md',
-      quote: 'anomaly只要有新的未解决信息，下一次spv或者subspv调用`wca-box`的时候就会返回提醒。',
+      quote: 'anomaly只要有新的`未解决`状态信息，下一次spv或者subspv调用`wca-box`的时候就会返回提醒。',
     },
     describe: 'wca_box_list asks for the reminder on every call, and the reminder only repeats new anomalies once',
     run(ctx) {
@@ -96,7 +107,7 @@ export const CHECKS = [
     id: 'box.crud',
     source: {
       file: 'INSTRUCTIONS/wca-box.md',
-      quote: 'spv或者subspv可以通过`wca-box`工具查看/搜索/编辑信息，给消息标记解决或者未解决。',
+      quote: 'spv或者subspv可以通过`wca-box`系列工具查看/搜索/编辑信息，给消息标记状态。',
     },
     describe: 'the mailbox tools can view, search, edit (resolve/reopen) entries',
     run(ctx) {

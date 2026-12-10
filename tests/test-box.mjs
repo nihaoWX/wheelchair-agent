@@ -4,8 +4,12 @@
  *
  * Covers the contract the ticket names:
  *   - the shell `src/shared/box.js` resolves `<data root>/wca-box` and never writes there itself;
- *   - `add` / `list` / `search` / `get` / `resolve` / `reopen` / `remind` / `stats` keep the shapes the
- *     Rust core documents, `resolve` and `reopen` are idempotent, and `search` is case-insensitive;
+ *   - `add` / `list` / `search` / `get` / `resolve` / `set` / `reopen` / `remind` / `stats` keep the shapes
+ *     the Rust core documents, `resolve` and `reopen` are idempotent, and `search` is case-insensitive;
+ *   - the per-section state model: anomaly open/read/resolved/auto, todo open/resolved, only open reminds,
+ *     manual writes refuse auto while auto can be corrected, and the seven-day sweep runs on list/remind;
+ *   - a later successful run of the same ticket settles its earlier anomalies as auto
+ *     (`src/spv/inbox/recoveries.js`), while a failure after that success stays open;
  *   - `remind` reports each new unresolved entry exactly once and advances the cursor; a resolved entry
  *     is not reported, and reopening it makes it report again;
  *   - a `detail` longer than 1 KB is truncated by the core and says how much it dropped;
@@ -42,8 +46,11 @@ import {
   resolveEntry,
   searchEntries,
   stats,
+  autoResolveTicket,
 } from '../src/shared/box.js'
 import { boxAddTool, boxListTool, boxResolveTool } from '../src/shared/box-tools.js'
+import { recordRecoveries, succeededTickets } from '../src/spv/inbox/recoveries.js'
+import { updateEntry } from '../src/spv/liveness/box-update.js'
 import { defineSpvTools } from '../src/spv/tools.js'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
@@ -186,6 +193,132 @@ async function testRemindOnce() {
   check('stats names both files', counts.box.endsWith('box.jsonl') && counts.cursor.endsWith('cursor.json'))
 }
 
+
+async function testStateModel() {
+  const box = await sandbox()
+  const root = box.root
+  const entry = await addEntry(root, { kind: KIND_ANOMALY, title: 'degraded', detail: 'see the log' })
+  const read = await resolveEntry(root, { id: entry.id, status: 'read', by: 'spv', note: 'seen, not acting' })
+  check('read is a stored state, not a resolved alias', read.entry.status === 'read' && read.entry.readNote === 'seen, not acting')
+  check('read disappears from the default open list', (await listEntries(root, {})).entries.length === 0)
+  check('the read filter finds it', (await listEntries(root, { status: 'read' })).entries[0]?.id === entry.id)
+  await assert.rejects(
+    () => resolveEntry(root, { id: entry.id, status: 'auto' }),
+    error => /system-managed/.test(error.message),
+    'a manual resolve must refuse auto',
+  )
+  check('the refused auto write left the entry read', (await getEntry(root, entry.id)).status === 'read')
+
+  const todo = await addEntry(root, { kind: 'todo', title: 'tidy the queue' })
+  await assert.rejects(() => resolveEntry(root, { id: todo.id, status: 'read' }), /no 'read' state/)
+  check('todo keeps the two-state model', (await resolveEntry(root, { id: todo.id })).entry.status === 'resolved')
+
+  // The system entry point settles only the anomalies that happened before the success.
+  const older = await addEntry(root, { kind: KIND_ANOMALY, title: 'failed once', ticket: 't-1', eventAt: '2026-01-01T00:00:00.000Z' })
+  const later = await addEntry(root, { kind: KIND_ANOMALY, title: 'failed later', ticket: 't-1', eventAt: '2026-01-05T00:00:00.000Z' })
+  const settled = await autoResolveTicket(root, {
+    ticket: 't-1',
+    before: '2026-01-03T00:00:00.000Z',
+    reason: 'ticket-succeeded',
+    now: '2026-01-04T00:00:00.000Z',
+  })
+  check('auto-ticket settles one earlier anomaly', settled.updated === 1 && settled.ids[0] === older.id, JSON.stringify(settled))
+  check('the later failure remains open', (await getEntry(root, later.id)).status === 'open')
+  const auto = await getEntry(root, older.id)
+  check('auto records its time and reason', auto.status === 'auto' && auto.autoReason === 'ticket-succeeded' && auto.autoAt === '2026-01-04T00:00:00.000Z')
+  check('auto-created by the system can be corrected', (await resolveEntry(root, { id: older.id, status: 'read' })).entry.status === 'read')
+
+  // Legacy lines (open/resolved only, no eventAt/read fields) still read and transition.
+  const legacyDir = join(root, 'wca-box')
+  const legacy = [
+    { id: 'box-legacy-open', kind: 'anomaly', status: 'open', title: 'old open', createdAt: '2026-01-01T00:00:00.000Z' },
+    { id: 'box-legacy-resolved', kind: 'anomaly', status: 'resolved', title: 'old resolved', resolvedAt: '2026-01-01T00:00:00.000Z', createdAt: '2026-01-01T00:00:00.000Z' },
+  ]
+  await writeFile(join(legacyDir, 'box.jsonl'), `${legacy.map(line => JSON.stringify(line)).join('\n')}\n`)
+  const legacyList = await listEntries(root, { status: 'all', now: '2026-01-02T00:00:00.000Z' })
+  check('legacy lines are read without a migration', legacyList.returned === 2 && legacyList.entries.some(line => line.id === 'box-legacy-resolved'))
+  check('a legacy open anomaly accepts read', (await resolveEntry(root, { id: 'box-legacy-open', status: 'read' })).entry.status === 'read')
+}
+
+async function testExpirySweep() {
+  const box = await sandbox()
+  const root = box.root
+  const old = await addEntry(root, { kind: KIND_ANOMALY, title: 'stale', now: '2026-01-01T00:00:00.000Z' })
+  const young = await addEntry(root, { kind: KIND_ANOMALY, title: 'fresh', now: '2026-01-09T00:00:00.000Z' })
+  const todo = await addEntry(root, { kind: 'todo', title: 'old todo', now: '2026-01-01T00:00:00.000Z' })
+  const read = await addEntry(root, { kind: KIND_ANOMALY, title: 'already read', now: '2026-01-01T00:00:00.000Z' })
+  await resolveEntry(root, { id: read.id, status: 'read' })
+
+  const listed = await listEntries(root, { status: 'all', now: '2026-01-10T00:00:00.000Z' })
+  const byId = id => listed.entries.find(entry => entry.id === id)
+  check('an eight-day-old anomaly is auto', byId(old.id)?.status === 'auto' && byId(old.id)?.autoReason === 'expired', JSON.stringify(byId(old.id)))
+  check('the expiry time is the read time', byId(old.id)?.autoAt === '2026-01-10T00:00:00.000Z')
+  check('a young anomaly is untouched', byId(young.id)?.status === 'open')
+  check('the sweep does not touch todo', byId(todo.id)?.status === 'open')
+  check('the sweep does not touch read', byId(read.id)?.status === 'read')
+
+  const report = await remind(root, { now: '2026-01-10T01:00:00.000Z' })
+  check('auto entries do not remind', report.new === 2 && report.unresolvedAnomalies === 1, JSON.stringify(report))
+  check('the reminder only names the fresh anomaly and the todo', report.entries.every(entry => entry.id !== old.id))
+
+  // The low-level retry updater accepts read and refuses auto, so the ladder cannot fake a system state.
+  // It resolves the legacy state root from the environment, so pin that at this sandbox for the calls.
+  const previousState = process.env.DSH_SUPERAGENT_STATE_DIR
+  process.env.DSH_SUPERAGENT_STATE_DIR = box.state
+  try {
+    const ladder = await addEntry(root, { kind: KIND_ANOMALY, title: 'ladder card' })
+    check('the retry updater can set read', (await updateEntry(root, { id: ladder.id, status: 'read' })) === true)
+    check('the retry updater refuses auto', (await updateEntry(root, { id: ladder.id, status: 'auto' })) === false)
+    check('the refused auto update did not change the entry', (await getEntry(root, ladder.id)).status === 'read')
+    check('reopening from the ladder clears read', (await updateEntry(root, { id: ladder.id, status: 'open' })) === true)
+    check('the reopened ladder card is open', (await getEntry(root, ladder.id)).status === 'open')
+  } finally {
+    if (previousState === undefined) delete process.env.DSH_SUPERAGENT_STATE_DIR
+    else process.env.DSH_SUPERAGENT_STATE_DIR = previousState
+  }
+}
+
+async function testRecoveries() {
+  const box = await sandbox()
+  const root = box.root
+  const older = await addEntry(root, { kind: KIND_ANOMALY, title: 'first failure', ticket: 't-ok', eventAt: '2026-01-01T00:00:00.000Z' })
+  const newer = await addEntry(root, { kind: KIND_ANOMALY, title: 'regression after success', ticket: 't-ok', eventAt: '2026-01-03T00:00:00.000Z' })
+  const failed = await addEntry(root, { kind: KIND_ANOMALY, title: 'still failing', ticket: 't-fail', eventAt: '2026-01-01T00:00:00.000Z' })
+  const blocked = await addEntry(root, { kind: KIND_ANOMALY, title: 'blocked is not success', ticket: 't-blocked', eventAt: '2026-01-01T00:00:00.000Z' })
+
+  const tickets = [
+    {
+      id: 't-ok',
+      assignments: [
+        { id: 'a1', state: 'ended', report: { state: 'failed', at: '2026-01-01T00:00:00.000Z' } },
+        { id: 'a2', state: 'ended', report: { state: 'ready', at: '2026-01-02T00:00:00.000Z' } },
+      ],
+    },
+    {
+      id: 't-fail',
+      assignments: [{ id: 'b1', state: 'ended', report: { state: 'failed', at: '2026-01-02T00:00:00.000Z' } }],
+    },
+    {
+      id: 't-blocked',
+      assignments: [{ id: 'c1', state: 'ended', report: { state: 'blocked', at: '2026-01-02T00:00:00.000Z' } }],
+    },
+    {
+      id: 't-running',
+      assignments: [{ id: 'd1', state: 'running', report: { state: 'ready', at: '2026-01-02T00:00:00.000Z' } }],
+    },
+  ]
+  check('only an ended success is a recovery candidate', succeededTickets(tickets).map(item => item.ticketId).join() === 't-ok', JSON.stringify(succeededTickets(tickets)))
+  const counts = await recordRecoveries({ tickets, dataRoot: root, now: '2026-01-04T00:00:00.000Z' })
+  check('one ticket is recovered', counts.tickets === 1 && counts.settled === 1, JSON.stringify(counts))
+  check('the anomaly before the success is auto', (await getEntry(root, older.id)).status === 'auto')
+  check('a later regression on the same ticket stays open', (await getEntry(root, newer.id)).status === 'open')
+  check('a still-failing ticket stays open', (await getEntry(root, failed.id)).status === 'open')
+  check('blocked does not settle an anomaly', (await getEntry(root, blocked.id)).status === 'open')
+
+  const again = await recordRecoveries({ tickets, dataRoot: root, now: '2026-01-05T00:00:00.000Z' })
+  check('a repeated success is idempotent', again.settled === 0 && again.tickets === 0, JSON.stringify(again))
+}
+
 async function testLongDetail() {
   const box = await sandbox()
   const root = box.root
@@ -314,6 +447,9 @@ try {
   await testAddListSearch()
   await testResolveIdempotent()
   await testRemindOnce()
+  await testStateModel()
+  await testExpirySweep()
+  await testRecoveries()
   await testLongDetail()
   await testCli()
   await testTools()

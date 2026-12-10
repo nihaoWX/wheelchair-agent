@@ -14,6 +14,7 @@ import { mergeDecision } from './gates.js'
 import { handleMergedPull } from './merge.js'
 import { scanFailures } from './failures.js'
 import { recordEndNotices } from './ends.js'
+import { recordRecoveries } from './recoveries.js'
 import { recordSilentNotices } from './silent.js'
 import { livenessRound } from '../liveness/round.js'
 import { readReplies } from '../replies.js'
@@ -518,6 +519,20 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
     log,
   })
   counts.ends = ends.notified
+  // 失败之后又成功：把同一工单更早的 open anomaly 标成 auto。与失败/结束扫描共用这一份工单详情；
+  // 出问题只记日志，绝不让收件箱轮询停掉。
+  try {
+    const recoveries = await recordRecoveries({
+      tickets: failures.tickets,
+      dataRoot,
+      now: new Date().toISOString(),
+      log,
+    })
+    counts.recoveries = recoveries.settled
+  } catch (error) {
+    counts.recoveries = 0
+    log(`warning: recovery scan failed: ${messageOf(error)}; retried next poll`)
+  }
   // waiting 不许静默：running 的 assignment 报了 waiting、摘要为空（或恰是 "No response requested."）、
   // 工单上又没有任何产出，就当作「空回复」像失败一样入库并回信。与结束扫描共用同一份详情和回信记录；
   // 出问题只记日志，绝不让收件箱轮询停掉。

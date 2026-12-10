@@ -113,8 +113,8 @@ function titleOf(task, waited) {
 }
 
 /** The open anomaly for this exact task, if one was recorded before (`searchEntries` then `addEntry`). */
-async function anomalyFor(dataRoot, { project, taskId }) {
-  const found = await searchEntries(dataRoot, { query: taskId, status: 'all' }).catch(() => ({ entries: [] }))
+async function anomalyFor(dataRoot, { project, taskId, now }) {
+  const found = await searchEntries(dataRoot, { query: taskId, status: 'all', now }).catch(() => ({ entries: [] }))
   return (found.entries ?? []).find(
     entry => entry.source === PENDING_SOURCE && entry.project === project && entry.ticket === taskId,
   )
@@ -173,10 +173,11 @@ export async function reportStalePending({
     const threshold = thresholdFor(task, thresholdMs)
     if (waited < threshold) continue
     try {
-      const existing = await anomalyFor(box, { project: wanted, taskId })
+      const existing = await anomalyFor(box, { project: wanted, taskId, now: stamp })
       if (existing !== undefined) {
-        if (existing.status === 'resolved') {
-          // The task was resolved before and is stuck again: reopen the same entry, never add a second.
+        if (existing.status !== 'open') {
+          // The task was handled before (read/resolved/auto) and is stuck again: reopen the same
+          // entry, never add a second.
           await reopenEntry(box, { id: existing.id, by: PENDING_SOURCE, note: `still pending (${triggeredBy})`, now: stamp })
           result.reopened.push(taskId)
         }
@@ -201,7 +202,7 @@ export async function reportStalePending({
   // project are touched; another project's stale task is its own host's business. This runs only on a
   // successful read: an unreadable queue tells us nothing about what stopped waiting.
   try {
-    const open = await listEntries(box, { kind: KIND_ANOMALY, status: 'open', project: wanted })
+    const open = await listEntries(box, { kind: KIND_ANOMALY, status: 'open', project: wanted, now: stamp })
     for (const entry of open.entries ?? []) {
       if (entry.source !== PENDING_SOURCE) continue
       const taskId = text(entry.ticket)

@@ -10,10 +10,13 @@
 //! read-modify-write always rewrites the whole file through a sibling temp file and one `rename`, so
 //! a reader never sees a half-written line and two concurrent `add`s cannot lose an entry.
 //!
-//! An entry has exactly two states, `open` and `resolved`; the classification (`kind`) is an open
-//! string because `anomaly` is only the first kind (`todo` and others come later). `detail` is
-//! clamped to [`DETAIL_LIMIT`] bytes with an explicit truncation note, so the reminder stays one
-//! screen while the original text is never silently lost: the note carries the original length.
+//! The state set depends on the section (`kind`). `anomaly` entries are `open`, `read`, `resolved`
+//! or `auto`; `todo` entries are `open` or `resolved`. The sets are disjoint — no state is a child of
+//! another — and `kind` itself stays an open string because the sections are a convention, not an
+//! enum. Only `open` reminds. `read`, `resolved` and `auto` all mean "handled, do not remind again";
+//! `auto` is system-managed and a caller may never set it directly. `detail` is clamped to
+//! [`DETAIL_LIMIT`] bytes with an explicit truncation note, so the reminder stays one screen while
+//! the original text is never silently lost: the note carries the original length.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -40,6 +43,14 @@ pub const LOCK_FILE: &str = "box.lock";
 pub const CURSOR_VERSION: u64 = 1;
 /// Longest `detail` stored, in bytes (the ticket's "单条正文建议 ≤ 1 KB").
 pub const DETAIL_LIMIT: usize = 1024;
+/// How long an open anomaly may sit untouched before a read marks it `auto`.
+pub const AUTO_EXPIRE_MS: f64 = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
+/// The states an `anomaly` entry may be in: only `open` reminds.
+pub const ANOMALY_STATUSES: &[&str] = &["open", "read", "resolved", "auto"];
+/// The states every other section (`todo`, ...) may be in.
+pub const TWO_STATUSES: &[&str] = &["open", "resolved"];
+/// The `auto` reason recorded by the lazy seven-day sweep.
+pub const AUTO_REASON_EXPIRED: &str = "expired";
 /// How long a lock file may stay untouched before it is treated as a crashed writer.
 pub const LOCK_STALE_MS: f64 = 30_000.0;
 /// How long a caller waits for the lock before failing with `busy`.
@@ -78,10 +89,16 @@ pub enum BoxOp {
         assignment: Option<String>,
         #[serde(default)]
         source: Option<String>,
+        /// When the underlying event happened, if it differs from the recording time (`createdAt`).
+        #[serde(default)]
+        event_at: Option<String>,
         #[serde(default)]
         now: Option<String>,
     },
     /// List entries; by default only open ones, newest first.
+    ///
+    /// Listing is a read of the mailbox, so it also applies the lazy expiry sweep first: an `anomaly`
+    /// entry older than [`AUTO_EXPIRE_MS`] with no agent action becomes `auto` before it is returned.
     List {
         #[serde(default)]
         kind: Option<String>,
@@ -91,6 +108,8 @@ pub enum BoxOp {
         project: Option<String>,
         #[serde(default)]
         limit: Option<f64>,
+        #[serde(default)]
+        now: Option<String>,
     },
     /// Case-insensitive substring match over `title` and `detail`.
     Search {
@@ -101,12 +120,19 @@ pub enum BoxOp {
         status: Option<String>,
         #[serde(default)]
         limit: Option<f64>,
+        #[serde(default)]
+        now: Option<String>,
     },
     /// One entry by id.
     Get { id: String },
-    /// Mark an entry resolved; resolving an already-resolved entry returns it unchanged.
+    /// Move an entry to any manual state (`open`/`read`/`resolved`); `resolved` is the default.
+    ///
+    /// The target must belong to the entry's section and may never be `auto`: only the system marks
+    /// an entry `auto`. Reaching the same state again returns the entry unchanged.
     Resolve {
         id: String,
+        #[serde(default)]
+        status: Option<String>,
         #[serde(default)]
         by: Option<String>,
         #[serde(default)]
@@ -114,7 +140,7 @@ pub enum BoxOp {
         #[serde(default)]
         now: Option<String>,
     },
-    /// Reopen a resolved entry; reopening an open one returns it unchanged.
+    /// Reopen an entry; reopening an already-open one returns it unchanged.
     ///
     /// A reopen also drops the id from the cursor, so the entry is a new unresolved message again:
     /// the next `remind` reports it once more.
@@ -124,6 +150,32 @@ pub enum BoxOp {
         by: Option<String>,
         #[serde(default)]
         note: Option<String>,
+        #[serde(default)]
+        now: Option<String>,
+    },
+    /// Move an entry between the manual states. This is the general form behind `resolve`/`reopen`;
+    /// a transition to `open` also forgets the reminder cursor id.
+    Set {
+        id: String,
+        status: String,
+        #[serde(default)]
+        by: Option<String>,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        now: Option<String>,
+    },
+    /// System-only: mark the open anomalies of one ticket `auto` after that ticket succeeded.
+    ///
+    /// `before` limits the transition to entries created at or before the successful report, so a
+    /// later regression on the same ticket still reminds. Callers never set `auto` by hand; this op
+    /// is the only way into the state.
+    AutoTicket {
+        ticket: String,
+        #[serde(default)]
+        before: Option<String>,
+        #[serde(default)]
+        reason: Option<String>,
         #[serde(default)]
         now: Option<String>,
     },
@@ -249,6 +301,7 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             ticket,
             assignment,
             source,
+            event_at,
             now,
         } => with_lock(root, || {
             add_entry(
@@ -262,6 +315,7 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
                     ticket: ticket.as_deref(),
                     assignment: assignment.as_deref(),
                     source: source.as_deref(),
+                    event_at: event_at.as_deref(),
                     now: now.as_deref(),
                 },
             )
@@ -271,44 +325,64 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             status,
             project,
             limit,
+            now,
         } => {
-            let entries = read_entries(root)?;
-            let selected = select(
-                &entries,
-                Select {
-                    kind: kind.as_deref(),
-                    status: Some(status_of(status.as_deref())?),
-                    project: project.as_deref(),
-                    query: None,
-                },
-            );
-            let selected = clamp(selected, *limit);
-            let returned = selected.as_array().map_or(0, Vec::len);
-            Ok(json!({ "entries": selected, "total": entries.len(), "returned": returned }))
+            let at = now_iso(now.as_deref())?;
+            let now_ms = parse_iso_ms(&at)
+                .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
+            let sweep = now.is_some();
+            with_lock(root, || {
+                if sweep {
+                    sweep_expired(root, now_ms, &at)?;
+                }
+                let entries = read_entries(root)?;
+                let selected = select(
+                    &entries,
+                    Select {
+                        kind: kind.as_deref(),
+                        status: Some(status_of(status.as_deref())?),
+                        project: project.as_deref(),
+                        query: None,
+                    },
+                );
+                let selected = clamp(selected, *limit);
+                let returned = selected.as_array().map_or(0, Vec::len);
+                Ok(json!({ "entries": selected, "total": entries.len(), "returned": returned }))
+            })
         }
         BoxOp::Search {
             query,
             kind,
             status,
             limit,
+            now,
         } => {
-            let entries = read_entries(root)?;
             let needle = query.to_lowercase();
             if needle.trim().is_empty() {
                 return Err(BoxError::invalid("search needs a non-empty query"));
             }
-            let selected = select(
-                &entries,
-                Select {
-                    kind: kind.as_deref(),
-                    status: Some(status_of(status.as_deref())?),
-                    project: None,
-                    query: Some(&needle),
-                },
-            );
-            let returned = selected.len();
-            let selected = clamp(selected, *limit);
-            Ok(json!({ "entries": selected, "query": query, "returned": returned }))
+            let at = now_iso(now.as_deref())?;
+            let now_ms = parse_iso_ms(&at)
+                .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
+            let sweep = now.is_some();
+            with_lock(root, || {
+                if sweep {
+                    sweep_expired(root, now_ms, &at)?;
+                }
+                let entries = read_entries(root)?;
+                let selected = select(
+                    &entries,
+                    Select {
+                        kind: kind.as_deref(),
+                        status: Some(status_of(status.as_deref())?),
+                        project: None,
+                        query: Some(&needle),
+                    },
+                );
+                let returned = selected.len();
+                let selected = clamp(selected, *limit);
+                Ok(json!({ "entries": selected, "query": query, "returned": returned }))
+            })
         }
         BoxOp::Get { id } => {
             let entries = read_entries(root)?;
@@ -316,11 +390,21 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
         }
         BoxOp::Resolve {
             id,
+            status,
             by,
             note,
             now,
         } => with_lock(root, || {
-            transition(root, Transition { id, by: by.as_deref(), note: note.as_deref(), now: now.as_deref(), resolve: true })
+            transition(
+                root,
+                Transition {
+                    id,
+                    status: status.as_deref().unwrap_or("resolved"),
+                    by: by.as_deref(),
+                    note: note.as_deref(),
+                    now: now.as_deref(),
+                },
+            )
         }),
         BoxOp::Reopen {
             id,
@@ -328,11 +412,61 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             note,
             now,
         } => with_lock(root, || {
-            transition(root, Transition { id, by: by.as_deref(), note: note.as_deref(), now: now.as_deref(), resolve: false })
+            transition(
+                root,
+                Transition {
+                    id,
+                    status: "open",
+                    by: by.as_deref(),
+                    note: note.as_deref(),
+                    now: now.as_deref(),
+                },
+            )
         }),
+        BoxOp::Set {
+            id,
+            status,
+            by,
+            note,
+            now,
+        } => with_lock(root, || {
+            transition(
+                root,
+                Transition {
+                    id,
+                    status,
+                    by: by.as_deref(),
+                    note: note.as_deref(),
+                    now: now.as_deref(),
+                },
+            )
+        }),
+        BoxOp::AutoTicket {
+            ticket,
+            before,
+            reason,
+            now,
+        } => {
+            let at = now_iso(now.as_deref())?;
+            with_lock(root, || {
+                auto_ticket(
+                    root,
+                    ticket,
+                    before.as_deref(),
+                    reason.as_deref(),
+                    &at,
+                )
+            })
+        }
         BoxOp::Remind { now } => with_lock(root, || {
+            let at = now_iso(now.as_deref())?;
+            let now_ms = parse_iso_ms(&at)
+                .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
+            if now.is_some() {
+                sweep_expired(root, now_ms, &at)?;
+            }
             let report = remind(root)?;
-            advance_cursor(root, &report, now.as_deref())?;
+            advance_cursor(root, &report, Some(&at))?;
             Ok(report)
         }),
         BoxOp::Stats => {
@@ -351,15 +485,16 @@ struct AddFields<'a> {
     ticket: Option<&'a str>,
     assignment: Option<&'a str>,
     source: Option<&'a str>,
+    event_at: Option<&'a str>,
     now: Option<&'a str>,
 }
 
 struct Transition<'a> {
     id: &'a str,
+    status: &'a str,
     by: Option<&'a str>,
     note: Option<&'a str>,
     now: Option<&'a str>,
-    resolve: bool,
 }
 
 struct Select<'a> {
@@ -381,7 +516,7 @@ fn now_iso(now: Option<&str>) -> Result<String, BoxError> {
         Some(text) if !text.trim().is_empty() => {
             let text = text.trim();
             // Keep the ISO shape the rest of the repository writes; a free-form value would sort wrong.
-            if text.len() < 20 || !text.ends_with('Z') {
+            if text.len() < 20 || !text.ends_with('Z') || parse_iso_ms(text).is_none() {
                 return Err(BoxError::invalid(format!(
                     "now must be an ISO timestamp ending in Z, got {}",
                     quote(text)
@@ -393,18 +528,83 @@ fn now_iso(now: Option<&str>) -> Result<String, BoxError> {
     }
 }
 
-/// Keep only `open`/`resolved`, or `all` for both; an omitted status means the default open view.
+/// Every status is a legal filter; `all` keeps the view unfiltered. An omitted status means open.
 fn status_of(status: Option<&str>) -> Result<&'static str, BoxError> {
     match status.map(str::trim).filter(|text| !text.is_empty()) {
         None => Ok("open"),
         Some("open") => Ok("open"),
+        Some("read") => Ok("read"),
         Some("resolved") => Ok("resolved"),
+        Some("auto") => Ok("auto"),
         Some("all") => Ok("all"),
         Some(other) => Err(BoxError::invalid(format!(
-            "status must be \"open\", \"resolved\" or \"all\", got {}",
+            "status must be \"open\", \"read\", \"resolved\", \"auto\" or \"all\", got {}",
             quote(other)
         ))),
     }
+}
+
+/// The states a section may be in. `anomaly` has the four-state model; every other section keeps
+/// the original two-state model, and an unknown section is treated as two-state (open string kind).
+fn statuses_for_kind(kind: &str) -> &'static [&'static str] {
+    if kind == "anomaly" {
+        ANOMALY_STATUSES
+    } else {
+        TWO_STATUSES
+    }
+}
+
+/// Milliseconds since the Unix epoch for an `YYYY-MM-DDTHH:MM:SS[.mmm]Z` stamp, or `None`.
+///
+/// This is deliberately strict about the shape the repository writes: the expiry sweep and the
+/// `before` filter must compare real instants, not strings. Only UTC (`Z`) is accepted.
+fn parse_iso_ms(text: &str) -> Option<f64> {
+    let core = text.strip_suffix('Z')?;
+    let (date, rest) = core.split_once('T')?;
+    let mut parts = date.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (clock, fraction) = match rest.split_once('.') {
+        Some((clock, fraction)) => (clock, Some(fraction)),
+        None => (rest, None),
+    };
+    let mut clock_parts = clock.split(':');
+    let hour: i64 = clock_parts.next()?.parse().ok()?;
+    let minute: i64 = clock_parts.next()?.parse().ok()?;
+    let second: i64 = clock_parts.next()?.parse().ok()?;
+    if clock_parts.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let milliseconds = match fraction {
+        None => 0_i64,
+        Some(fraction) => {
+            if fraction.is_empty() || fraction.len() > 9 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let mut padded = fraction.to_string();
+            while padded.len() < 3 {
+                padded.push('0');
+            }
+            padded[..3].parse().ok()?
+        }
+    };
+    let days = days_from_civil(year, month, day);
+    Some((days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000 + milliseconds) as f64)
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's civil-to-days).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let shifted_month = (i64::from(month) + 9) % 12;
+    let day_of_year = (153 * shifted_month + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 /// The id: a millisecond stamp plus 16 random hex digits, the same shape the queue ids use.
@@ -486,6 +686,9 @@ fn add_entry(root: &str, fields: AddFields<'_>) -> Result<Value, BoxError> {
             entry.insert(key.to_string(), Value::String(text));
         }
     }
+    if let Some(event_at) = non_empty(fields.event_at) {
+        entry.insert("eventAt".to_string(), Value::String(event_at));
+    }
     entry.insert("createdAt".to_string(), Value::String(created_at));
     let entry = Value::Object(entry);
     let mut entries = read_entries(root)?;
@@ -497,54 +700,208 @@ fn add_entry(root: &str, fields: AddFields<'_>) -> Result<Value, BoxError> {
 fn transition(root: &str, fields: Transition<'_>) -> Result<Value, BoxError> {
     let id = fields.id.trim();
     if id.is_empty() {
-        return Err(BoxError::invalid("resolve/reopen need the entry id"));
+        return Err(BoxError::invalid("resolve/reopen/set need the entry id"));
+    }
+    let wanted = fields.status.trim();
+    if wanted.is_empty() {
+        return Err(BoxError::invalid("resolve/reopen/set need a target status"));
+    }
+    if wanted == "auto" {
+        return Err(BoxError::invalid(
+            "auto is a system-managed state: only the mailbox itself marks an entry auto; choose open, read or resolved",
+        ));
     }
     let mut entries = read_entries(root)?;
     let index = entries
         .iter()
         .position(|entry| entry.get("id").map(util::js_string).as_deref() == Some(id))
         .ok_or_else(|| BoxError::missing(id))?;
-    let wanted = if fields.resolve { "resolved" } else { "open" };
     let current = entries[index]
         .get("status")
         .map(util::js_string)
         .unwrap_or_default();
     if current == wanted {
-        // Idempotent: an already-resolved entry comes back untouched, with no rewrite and no lock-held work.
+        // Idempotent: an entry already in the target state comes back untouched, with no rewrite.
         return Ok(json!({ "entry": entries[index], "changed": false }));
+    }
+    let kind = entries[index]
+        .get("kind")
+        .map(util::js_string)
+        .unwrap_or_default();
+    let allowed = statuses_for_kind(&kind);
+    if !allowed.contains(&wanted) {
+        return Err(BoxError::invalid(format!(
+            "{} entries have no {} state; allowed: {}",
+            quote(&kind),
+            quote(wanted),
+            allowed.join(", ")
+        )));
     }
     let at = now_iso(fields.now)?;
     let object = entries[index]
         .as_object_mut()
         .ok_or_else(|| BoxError::other("the stored entry is not a JSON object"))?;
-    object.insert("status".to_string(), Value::String(wanted.to_string()));
-    if fields.resolve {
-        object.insert("resolvedAt".to_string(), Value::String(at.clone()));
-        if let Some(by) = non_empty(fields.by) {
-            object.insert("resolvedBy".to_string(), Value::String(by));
-        }
-        if let Some(note) = non_empty(fields.note) {
-            object.insert("resolution".to_string(), Value::String(note));
-        }
-    } else {
-        object.insert("reopenedAt".to_string(), Value::String(at.clone()));
-        if let Some(by) = non_empty(fields.by) {
-            object.insert("reopenedBy".to_string(), Value::String(by));
-        }
-        if let Some(note) = non_empty(fields.note) {
-            object.insert("reopenNote".to_string(), Value::String(note));
-        }
-        // A reopened entry is open again: its resolution must not keep a stale timestamp around.
-        object.remove("resolvedAt");
-        object.remove("resolvedBy");
-        object.remove("resolution");
-    }
+    apply_status(object, wanted, &at, None, fields.by, fields.note);
     let entry = entries[index].clone();
     write_entries(root, &entries)?;
-    if !fields.resolve {
+    if wanted == "open" {
+        // A reopened entry is a new unresolved message again: the next remind reports it once more.
         forget_cursor_id(root, id)?;
     }
     Ok(json!({ "entry": entry, "changed": true }))
+}
+
+/// Write one manual or system state onto an entry, clearing every timestamp of the previous state.
+fn apply_status(
+    object: &mut Map<String, Value>,
+    status: &str,
+    at: &str,
+    reason: Option<&str>,
+    by: Option<&str>,
+    note: Option<&str>,
+) {
+    object.insert("status".to_string(), Value::String(status.to_string()));
+    for key in [
+        "resolvedAt",
+        "resolvedBy",
+        "resolution",
+        "readAt",
+        "readBy",
+        "readNote",
+        "autoAt",
+        "autoReason",
+    ] {
+        object.remove(key);
+    }
+    match status {
+        "resolved" => {
+            object.insert("resolvedAt".to_string(), Value::String(at.to_string()));
+            if let Some(by) = non_empty(by) {
+                object.insert("resolvedBy".to_string(), Value::String(by));
+            }
+            if let Some(note) = non_empty(note) {
+                object.insert("resolution".to_string(), Value::String(note));
+            }
+        }
+        "read" => {
+            object.insert("readAt".to_string(), Value::String(at.to_string()));
+            if let Some(by) = non_empty(by) {
+                object.insert("readBy".to_string(), Value::String(by));
+            }
+            if let Some(note) = non_empty(note) {
+                object.insert("readNote".to_string(), Value::String(note));
+            }
+        }
+        "auto" => {
+            object.insert("autoAt".to_string(), Value::String(at.to_string()));
+            object.insert(
+                "autoReason".to_string(),
+                Value::String(non_empty(reason).unwrap_or_else(|| "system".to_string())),
+            );
+        }
+        "open" => {
+            object.insert("reopenedAt".to_string(), Value::String(at.to_string()));
+            if let Some(by) = non_empty(by) {
+                object.insert("reopenedBy".to_string(), Value::String(by));
+            }
+            if let Some(note) = non_empty(note) {
+                object.insert("reopenNote".to_string(), Value::String(note));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Lazily sweep the anomaly section: an open anomaly untouched for [`AUTO_EXPIRE_MS`] becomes
+/// `auto`. A read path (`list`, `search`, `remind`) calls this only when the caller supplies a clock,
+/// so tests and replay tools with a simulated clock never expire fresh records by accident; the
+/// agent-facing tools and CLI always pass the real clock. No timer process exists.
+fn sweep_expired(root: &str, now_ms: f64, at: &str) -> Result<usize, BoxError> {
+    let mut entries = read_entries(root)?;
+    let mut changed = 0;
+    for entry in entries.iter_mut() {
+        if !(kind_is(entry, "anomaly") && status_is(entry, "open")) {
+            continue;
+        }
+        let created = entry
+            .get("createdAt")
+            .map(util::js_string)
+            .unwrap_or_default();
+        let Some(created_ms) = parse_iso_ms(&created) else {
+            continue;
+        };
+        if now_ms - created_ms < AUTO_EXPIRE_MS {
+            continue;
+        }
+        if let Some(object) = entry.as_object_mut() {
+            apply_status(object, "auto", at, Some(AUTO_REASON_EXPIRED), None, None);
+            changed += 1;
+        }
+    }
+    if changed > 0 {
+        write_entries(root, &entries)?;
+    }
+    Ok(changed)
+}
+
+/// System-only bulk transition: mark one ticket's open anomalies `auto` after it succeeded.
+///
+/// `before` keeps a later regression open: only anomalies created at or before the successful
+/// report are settled. A missing or unparseable `before` means "every open anomaly of the ticket".
+fn auto_ticket(
+    root: &str,
+    ticket: &str,
+    before: Option<&str>,
+    reason: Option<&str>,
+    at: &str,
+) -> Result<Value, BoxError> {
+    let ticket = ticket.trim();
+    if ticket.is_empty() {
+        return Err(BoxError::invalid("auto-ticket needs a non-empty ticket"));
+    }
+    let before_ms = match before.map(str::trim).filter(|text| !text.is_empty()) {
+        None => None,
+        Some(text) => Some(parse_iso_ms(text).ok_or_else(|| {
+            BoxError::invalid(format!(
+                "before must be an ISO timestamp ending in Z, got {}",
+                quote(text)
+            ))
+        })?),
+    };
+    let mut entries = read_entries(root)?;
+    let mut ids = Vec::new();
+    for entry in entries.iter_mut() {
+        if !(kind_is(entry, "anomaly") && status_is(entry, "open")) {
+            continue;
+        }
+        if entry.get("ticket").map(util::js_string).as_deref() != Some(ticket) {
+            continue;
+        }
+        if let Some(limit) = before_ms {
+            // Prefer the event time when the recorder stored it; `createdAt` is only the fallback for
+            // older entries. That keeps a failure recorded by a later poll comparable with the
+            // success that followed it.
+            let occurred = entry
+                .get("eventAt")
+                .or_else(|| entry.get("createdAt"))
+                .map(util::js_string)
+                .unwrap_or_default();
+            match parse_iso_ms(&occurred) {
+                Some(occurred_ms) if occurred_ms <= limit => {}
+                _ => continue,
+            }
+        }
+        let id = entry.get("id").map(util::js_string).unwrap_or_default();
+        if let Some(object) = entry.as_object_mut() {
+            apply_status(object, "auto", at, reason, None, None);
+            ids.push(Value::String(id));
+        }
+    }
+    let updated = ids.len();
+    if updated > 0 {
+        write_entries(root, &entries)?;
+    }
+    Ok(json!({ "updated": updated, "ids": ids, "status": "auto" }))
 }
 
 fn select(entries: &[Value], filter: Select<'_>) -> Vec<Value> {
@@ -621,7 +978,9 @@ fn find(entries: &[Value], id: &str) -> Option<Value> {
 
 fn stats(root: &str, entries: &[Value]) -> Value {
     let mut open = 0_u64;
+    let mut read = 0_u64;
     let mut resolved = 0_u64;
+    let mut auto = 0_u64;
     let mut by_kind = Map::new();
     let mut open_by_kind = Map::new();
     for entry in entries {
@@ -631,18 +990,31 @@ fn stats(root: &str, entries: &[Value]) -> Value {
             .entry(kind.clone())
             .or_insert_with(|| json!(0));
         *counter = json!(counter.as_u64().unwrap_or(0) + 1);
-        if status == "resolved" {
-            resolved += 1;
-            continue;
+        match status.as_str() {
+            "resolved" => {
+                resolved += 1;
+                continue;
+            }
+            "read" => {
+                read += 1;
+                continue;
+            }
+            "auto" => {
+                auto += 1;
+                continue;
+            }
+            // `open`, plus any legacy or unknown status, is unresolved for compatibility.
+            _ => open += 1,
         }
-        open += 1;
         let counter = open_by_kind.entry(kind).or_insert_with(|| json!(0));
         *counter = json!(counter.as_u64().unwrap_or(0) + 1);
     }
     json!({
         "total": entries.len(),
         "open": open,
+        "read": read,
         "resolved": resolved,
+        "auto": auto,
         "byKind": by_kind,
         "openByKind": open_by_kind,
         "dir": box_dir(root),

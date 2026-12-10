@@ -88,6 +88,15 @@ export function queueKind({ scope, spvQueueDir, subspvQueueDir } = {}) {
   return 'spv'
 }
 
+/** 失败事件本身的时刻：`endedAt` 优先，其次 report 的时间，最后工单的结束时间。 */
+function eventAtOf(assignment, ticket) {
+  for (const value of [assignment?.endedAt, assignment?.report?.at, ticket?.ended?.at]) {
+    const at = text(value)
+    if (Number.isFinite(Date.parse(at))) return new Date(at).toISOString()
+  }
+  return ''
+}
+
 /** 一张工单里所有需要通知的失败任务；纯函数，测试直接对着它写。 */
 export function failuresOf(ticket, { spvQueueDir, subspvQueueDir, log = () => {} } = {}) {
   const ticketId = text(ticket?.id)
@@ -137,6 +146,7 @@ export function failuresOf(ticket, { spvQueueDir, subspvQueueDir, log = () => {}
       thread,
       queue,
       queueId: text(scope.queueId),
+      eventAt: eventAtOf(assignment, ticket),
       title,
       detail,
       summary,
@@ -309,6 +319,7 @@ export async function recordFailures({
         ticket: notice.ticketId,
         assignment: notice.assignmentId,
         source: `${notice.queue}${notice.queueId === '' ? '' : `:${notice.queueId}`}`,
+        ...(notice.eventAt === '' ? {} : { eventAt: notice.eventAt }),
         now,
       })
     } catch (error) {
