@@ -8,15 +8,27 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { CHECKS, instructionFiles } from '../src/shared/doctor.js'
 import { findInstalledPreset } from '../src/shared/doctor/checks/agents.js'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const READ = (relative) => readFileSync(join(ROOT, relative), 'utf8')
+
+/** The engine's citation rule, so the CLI report is held to the same whitelist as the engine. */
+const CITABLE_FILES = instructionFiles(ROOT)
+function citationRejected(file) {
+  if (!CITABLE_FILES.has(file)) return true
+  try {
+    return !statSync(join(ROOT, file)).isFile()
+  } catch {
+    return true
+  }
+}
 
 function hasTools(files, names) {
   const source = files.map(relative => READ(relative)).join('\n')
@@ -87,8 +99,12 @@ try {
   assert.equal('stale' in report, false, 'the JSON report has no stale state')
   assert.equal('uncovered' in report, false, 'the JSON report has no coverage ledger')
   for (const row of report.checks) {
-    assert.match(row.source.file, /^INSTRUCTIONS(\.md|\/)/)
+    assert.ok(!citationRejected(row.source.file), `${row.id} cites ${row.source.file}, which the doctor would reject`)
     assert.ok(row.source.quote.length > 0)
+  }
+  // The static pass covers `project.mode` too, which the default report never reaches.
+  for (const check of CHECKS) {
+    assert.ok(!citationRejected(check.source.file), `${check.id} cites ${check.source.file}, which the doctor would reject`)
   }
 
   const human = doctor([])
