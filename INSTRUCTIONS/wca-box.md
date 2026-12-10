@@ -18,13 +18,6 @@
 - 信息存储：它底下的分区的存储可以分开存，分开存例如`anomaly`可以单独存一个jsonl或者db或者任何存储格式。
 - 权限：分为谁可访问 + 只读/可读写。
 
-### 为什么wca-box和可靠性相关
-
-我在实际的使用过程中（PR#104之前），发现如下问题
-- worker中断：worker因上游commandcode provider中断但是spv不知道，也就是工单停了却没任何信息。
-- spv遗忘：用户在spv会话里跟spv一次性交代太多事务spv有概率忽略一些东西
-- spv以为有worker在跑：spv以为前面派了worker然后停下来等待，但实际上没有，造成结果就是需要用户检查然后手动触发spv。
-
 ### wca-box分区：user-inbox
 
 - 信息状态：待审/已处理
@@ -46,6 +39,7 @@ anomaly只要有新的`未解决`状态信息，下一次spv或者subspv调用`w
 
 anomaly的优化点：
 - 同一个工单的异常合在一次anomaly信息里
+- 纯文档变更然后直接绕过ci提交main不会触发anomaly
 
 #### anomaly的自动resolve
 
