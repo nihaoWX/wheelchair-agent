@@ -263,6 +263,7 @@ fn entry_card(
     index: usize,
     section: Section,
     return_to: &str,
+    writable: bool,
     lang: Lang,
 ) -> Markup {
     let key = dom_key(&entry.id, index);
@@ -285,7 +286,8 @@ fn entry_card(
     let action_list = actions(section, &entry.status, lang);
     html! {
         article id=(item_id) class="wca-letter wca-box-entry" data-box-entry=(entry.id)
-            data-kind=(entry.kind) data-status=(entry.status) {
+            data-kind=(entry.kind) data-status=(entry.status)
+            data-stale=(if writable { "false" } else { "true" }) {
             div class="wca-letter-head" {
                 div class="wca-letter-origin" {
                     span class="wca-letter-glyph" { (glyph(section)) }
@@ -324,7 +326,7 @@ fn entry_card(
                 (detail_markup(entry, lang))
             }
             div class="wca-letter-foot" {
-                @if entry.actionable() && !action_list.is_empty() {
+                @if writable && entry.actionable() && !action_list.is_empty() {
                     form class="wca-box-action" method="post"
                         action=(format!("/box/{}/status", entry.id))
                         hx-post=(format!("/box/{}/status", entry.id))
@@ -345,6 +347,10 @@ fn entry_card(
                         }
                         p class="wca-form-error" id=(error_id) data-wca-form-error {}
                     }
+                } @else if !writable {
+                    span class="wca-hint" data-wca-stale-hint {
+                        (lang.text("box.stale.card"))
+                    }
                 } @else if !entry.actionable() {
                     span class="wca-hint" { (lang.text("box.badEntry")) }
                 }
@@ -353,13 +359,14 @@ fn entry_card(
     }
 }
 
-/// The whole Box page. `box_error` is the core's read error, rendered as a
-/// banner in the anomaly/todo sections; the inbox stays usable when only the
-/// box file is damaged.
+/// The whole Box page. `snapshot` is the core's list answer; its `stale`
+/// flag turns the page into a read-only view of an old snapshot. `box_error`
+/// is the core's read error, rendered as a banner in the anomaly/todo
+/// sections; the inbox stays usable when only the box file is damaged.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn box_page(
     items: &[Item],
-    entries: Option<&[Entry]>,
+    snapshot: Option<&box_view::Snapshot>,
     box_error: Option<&str>,
     section: Section,
     filters: &Filters,
@@ -368,8 +375,11 @@ pub(crate) fn box_page(
     lang: Lang,
     style: &str,
 ) -> Markup {
-    let loaded = entries.is_some();
-    let entries = entries.unwrap_or(&[]);
+    let loaded = snapshot.is_some();
+    let stale = snapshot.filter(|snapshot| snapshot.stale);
+    let entries = snapshot
+        .map(|snapshot| snapshot.entries.as_slice())
+        .unwrap_or(&[]);
     let anomaly_counts = box_view::counts(entries, Section::Anomaly);
     let todo_counts = box_view::counts(entries, Section::Todo);
     let section_counts = loaded.then_some([items.len(), anomaly_counts.all, todo_counts.all]);
@@ -397,6 +407,24 @@ pub(crate) fn box_page(
                         // Always present so a malformed status POST can put its
                         // message somewhere the user can see it.
                         div class="wca-box-banners" id="box-form-error" aria-live="polite" {}
+                        @if let Some(snapshot) = stale {
+                            div class="wca-box-banners" data-wca-stale="true" {
+                                p class="wca-settings-banner" data-tone="warning" {
+                                    span class="wca-settings-banner-text" {
+                                        @if snapshot.snapshot_at.trim().is_empty() {
+                                            (lang.text("box.stale.bannerNoTime"))
+                                        } @else {
+                                            (lang.format("box.stale.banner", &[
+                                                ("time", &stamp_label(&snapshot.snapshot_at, lang)),
+                                            ]))
+                                        }
+                                    }
+                                    a class="wca-btn" data-variant="outline" href=(return_to) {
+                                        (lang.text("refresh"))
+                                    }
+                                }
+                            }
+                        }
                         @if section == Section::Inbox {
                             (crate::render::inbox_section(items, filters, now, lang))
                         } @else {
@@ -431,7 +459,7 @@ pub(crate) fn box_page(
                             } @else {
                                 div class="wca-cards wca-box-cards" {
                                     @for (index, entry) in visible.iter().enumerate() {
-                                        (entry_card(entry, index, section, &return_to, lang))
+                                        (entry_card(entry, index, section, &return_to, stale.is_none(), lang))
                                     }
                                 }
                             }
@@ -514,6 +542,7 @@ mod tests {
             0,
             Section::Anomaly,
             "/?section=anomaly",
+            true,
             Lang::english(),
         )
         .into_string();
@@ -535,6 +564,7 @@ mod tests {
             0,
             Section::Todo,
             "/?section=todo",
+            true,
             Lang::english(),
         )
         .into_string();
@@ -554,6 +584,32 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_snapshot_is_banner_and_disables_actions() {
+        let snapshot = box_view::Snapshot {
+            entries: vec![entry("anomaly", "open", "t", "d")],
+            stale: true,
+            snapshot_at: "2026-11-30T10:00:00Z".to_string(),
+        };
+        let markup = box_page(
+            &[],
+            Some(&snapshot),
+            None,
+            Section::Anomaly,
+            &Filters::default(),
+            BoxFilter::Open,
+            Local::now(),
+            Lang::english(),
+            "fluid",
+        )
+        .into_string();
+        assert!(markup.contains("data-wca-stale=\"true\""));
+        assert!(markup.contains("The box lock is busy"));
+        assert!(markup.contains("data-wca-stale-hint"));
+        assert!(markup.contains("Status actions are paused"));
+        assert!(!markup.contains("wca-box-action"));
+    }
+
+    #[test]
     fn an_entry_without_an_id_renders_without_a_form() {
         let mut entry = entry("anomaly", "open", "t", "");
         entry.id.clear();
@@ -562,6 +618,7 @@ mod tests {
             3,
             Section::Anomaly,
             "/?section=anomaly",
+            true,
             Lang::english(),
         )
         .into_string();

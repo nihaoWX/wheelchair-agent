@@ -5,6 +5,7 @@ use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
 use serde_json::json;
 use tempfile::TempDir;
+use wca_core::mailbox;
 use wca_panel::auth::{cookie_name, cookie_value};
 use wca_panel::{router, AppState, PANEL_CSS};
 
@@ -1130,6 +1131,49 @@ async fn box_sections_filters_and_status_writes() {
         .await
         .unwrap();
     assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn box_stale_snapshot_is_flagged_and_read_only() {
+    let (base, _authority, dir, _state) = start().await;
+    let (client, cookie) = signed_in(&base).await;
+    // An open anomaly past the expiry window makes the core try the lock;
+    // a live lock makes it return the pre-lock snapshot as stale.
+    let file = dir.path().join("wca-box/box.jsonl");
+    let mut text = fs::read_to_string(&file).unwrap();
+    text.push_str(&format!(
+        "{}\n",
+        json!({
+            "id": "box-106-expired",
+            "kind": "anomaly",
+            "status": "open",
+            "title": "Expired candidate",
+            "detail": "Old enough that the sweep wants the lock.",
+            "project": "tools/wheelchair-agent",
+            "source": "spv",
+            "createdAt": "2020-01-01T00:00:00Z"
+        })
+    ));
+    fs::write(&file, text).unwrap();
+    let root = dir.path().to_str().unwrap();
+    fs::write(mailbox::lock_path(root), format!("{}\n", std::process::id())).unwrap();
+
+    let body = client
+        .get(format!("{base}/?section=anomaly&status=all"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("data-wca-stale=\"true\""));
+    assert!(body.contains("The box lock is busy"));
+    assert!(body.contains("Status actions are paused"));
+    assert!(body.contains("data-wca-stale-hint"));
+    assert!(body.contains("Expired candidate"));
+    assert!(!body.contains("wca-box-action"));
+    assert!(!body.contains("name=\"status\""));
 }
 
 #[tokio::test]

@@ -138,6 +138,17 @@ impl BoxFilter {
     }
 }
 
+/// One `BoxOp::List` answer. `stale` means the core could not take the box
+/// lock while checking for expired anomalies, so the entries are a snapshot
+/// taken just before the lock attempt; `snapshot_at` is when that snapshot was
+/// read. A stale snapshot must be shown as such, not as current truth.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub entries: Vec<Entry>,
+    pub stale: bool,
+    pub snapshot_at: String,
+}
+
 /// One entry as the panel needs it. Missing optional fields become empty
 /// strings so a hand-written line still renders; `status` keeps an unknown
 /// value verbatim instead of normalizing it.
@@ -150,9 +161,7 @@ pub struct Entry {
     pub detail: String,
     pub project: String,
     pub source: String,
-    pub thread: String,
     pub ticket: String,
-    pub assignment: String,
     pub created_at: String,
     pub updated_at: String,
     pub read_at: String,
@@ -236,12 +245,12 @@ impl Counts {
 
 /// Read every box entry through the core. A corrupt file is an error string
 /// (the caller renders it as a banner); an individual odd entry is tolerated.
-pub fn load(data_root: &Path) -> Result<Vec<Entry>, String> {
+pub fn load(data_root: &Path) -> Result<Snapshot, String> {
     // Do not create an empty `wca-box/` just because someone opened the panel:
     // the core's `run` starts with `create_dir_all`, so a missing store is a
     // legitimate empty section.
     if !data_root.join("wca-box").join("box.jsonl").exists() {
-        return Ok(Vec::new());
+        return Ok(Snapshot::default());
     }
     let root = data_root
         .to_str()
@@ -257,11 +266,24 @@ pub fn load(data_root: &Path) -> Result<Vec<Entry>, String> {
         },
     )
     .map_err(|error| format!("{}: {}", error.code, error.message))?;
+    parse_snapshot(&value)
+}
+
+/// Split one `BoxOp::List` answer into entries and its staleness metadata.
+fn parse_snapshot(value: &Value) -> Result<Snapshot, String> {
     let entries = value
         .get("entries")
         .and_then(Value::as_array)
         .ok_or_else(|| "wca-box returned no entry list".to_string())?;
-    Ok(entries.iter().filter_map(Entry::from_value).collect())
+    Ok(Snapshot {
+        entries: entries.iter().filter_map(Entry::from_value).collect(),
+        stale: value.get("stale").and_then(Value::as_bool).unwrap_or(false),
+        snapshot_at: value
+            .get("snapshotAt")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    })
 }
 
 impl Entry {
@@ -287,9 +309,7 @@ impl Entry {
             detail: text("detail"),
             project: text("project"),
             source: text("source"),
-            thread: text("thread"),
             ticket: text("ticket"),
-            assignment: text("assignment"),
             created_at: text("createdAt"),
             updated_at: text("updatedAt"),
             read_at: text("readAt"),
@@ -532,8 +552,48 @@ mod tests {
     #[test]
     fn a_missing_store_is_empty_and_is_not_created() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(load(dir.path()).unwrap().is_empty());
+        assert_eq!(load(dir.path()).unwrap(), Snapshot::default());
         assert!(!dir.path().join("wca-box").exists());
+    }
+
+    #[test]
+    fn load_reports_stale_when_an_expired_anomaly_cannot_be_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let box_dir = dir.path().join("wca-box");
+        std::fs::create_dir_all(&box_dir).unwrap();
+        std::fs::write(
+            box_dir.join("box.jsonl"),
+            "{\"id\":\"box-1\",\"kind\":\"anomaly\",\"status\":\"open\",\"title\":\"old\",\"createdAt\":\"2020-01-01T00:00:00Z\"}\n",
+        )
+        .unwrap();
+        let root = dir.path().to_str().unwrap();
+        std::fs::write(
+            mailbox::lock_path(root),
+            format!("{}\n", std::process::id()),
+        )
+        .unwrap();
+
+        let snapshot = load(dir.path()).unwrap();
+        assert!(snapshot.stale);
+        assert_eq!(snapshot.entries.len(), 1);
+        assert!(!snapshot.snapshot_at.is_empty());
+    }
+
+    #[test]
+    fn a_stale_list_keeps_its_snapshot_time() {
+        let stale = parse_snapshot(&serde_json::json!({
+            "entries": [{"id": "box-1", "kind": "anomaly", "status": "open"}],
+            "stale": true,
+            "snapshotAt": "2026-11-30T10:00:00Z"
+        }))
+        .unwrap();
+        assert!(stale.stale);
+        assert_eq!(stale.snapshot_at, "2026-11-30T10:00:00Z");
+        assert_eq!(stale.entries.len(), 1);
+
+        let fresh = parse_snapshot(&serde_json::json!({"entries": []})).unwrap();
+        assert!(!fresh.stale);
+        assert!(fresh.snapshot_at.is_empty());
     }
 
     #[test]

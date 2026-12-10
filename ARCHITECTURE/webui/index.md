@@ -388,7 +388,11 @@ Rust 面板的收件箱已对齐 `44d1cf3^`（退休 JS 版）的形态，这是
 
 ## Box 页的形态（`#145`）
 
-Rust 面板的第五页，三分区（收件箱 / 异常 / 待办）；`section` 与 `status` 写在 URL 里，刷新不丢。
-异常可 mark read / resolve / reopen，`auto` 只读；待办只有 resolve / reopen，不出现评论入口。
-每行显示标题、kind、状态、来源/项目、时间与可展开 detail；写路径全部经 `crates/wca-panel/src/box_view.rs`
-调 `wca-core::mailbox`（`BoxOp::Set`），面板不直接改 `wca-box/box.jsonl`。
+| 契约 | 值 |
+|---|---|
+| 页面数 | 5（Box/收件箱、设置、插口、项目、条目） |
+| 分区 | `inbox`、`anomaly`、`todo`；`section`/`status` 在 URL 里，刷新不丢 |
+| 异常状态 | `open`/`read`/`resolved`/`auto`；`auto` 是系统态，面板不能设成 auto，但 auto 行仍可改回 |
+| 待办状态 | `open`/`resolved`；两个分区都没有评论入口 |
+| 写路径 | 经 `crates/wca-panel/src/box_view.rs` 调 `wca-core::mailbox` 的 `BoxOp::Set`；只传 id + 目标状态，不携带快照 |
+| stale | 锁忙快照带 `stale`/`snapshotAt`：顶部横幅提示时间，状态按钮暂停；刷新后重读 |

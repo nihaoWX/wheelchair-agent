@@ -201,20 +201,20 @@ async fn index(
     // The inbox is the panel's primary page and must not wait on the box
     // lock (a writer may hold it for up to ten seconds). Its tab counts are
     // therefore omitted; the anomaly and todo pages load the box themselves.
-    let (entries, box_error) = if section == box_view::Section::Inbox {
+    let (snapshot, box_error) = if section == box_view::Section::Inbox {
         (None, None)
     } else {
         let data_root = state.data_root.clone();
         match tokio::task::spawn_blocking(move || box_view::load(&data_root)).await {
-            Ok(Ok(entries)) => (Some(entries), None),
+            Ok(Ok(snapshot)) => (Some(snapshot), None),
             Ok(Err(error)) => {
                 eprintln!("[panel] wca-box read failed: {error}");
-                (Some(Vec::new()), Some(error))
+                (Some(box_view::Snapshot::default()), Some(error))
             }
             Err(error) => {
                 let message = format!("wca-box read task failed: {error}");
                 eprintln!("[panel] {message}");
-                (Some(Vec::new()), Some(message))
+                (Some(box_view::Snapshot::default()), Some(message))
             }
         }
     };
@@ -223,7 +223,7 @@ async fn index(
         "GET /",
         box_render::box_page(
             &items,
-            entries.as_deref(),
+            snapshot.as_ref(),
             box_error.as_deref(),
             section,
             &filters,
