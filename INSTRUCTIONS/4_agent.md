@@ -28,6 +28,7 @@
 ### spv工具
 
 - `dispatch_worker`: spv直接派遣worker，派遣信息发送给orchestrator，orchestrator真正派遣worker。可以选择preset，preset指的是dsh的preset，内置有普通模式，创造模式等。
+- `message_worker`: spv发消息给worker，同理还是先中转orchestrator。
 - `message_subspv`: spv发消息给subspv。
 - `dispatch_subspv`: spv派遣subspv。
 - `queue_wca_status`: 获取worker，subspv状态
@@ -63,6 +64,7 @@
 
 新增的wheelchair_agent工具：
 - `dispatch_worker`：subspv派遣worker，机制和spv的`dispatch_worker`一样.
+- `message_worker`: 同spv的，会中转orchestrator。
 - `runtime_status`: 获取worker状态等，有点类似`queue_wca_status`但返回的信息不太一样。
 - `message_spv`: subspv发消息给spv。
 - `wca_box_list`：spv和subspv都可以用，作用同spv。

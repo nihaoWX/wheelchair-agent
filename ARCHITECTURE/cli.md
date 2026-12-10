@@ -48,7 +48,7 @@
 | `wheelchair-agent hook <events\|list\|add\|enable\|disable\|rm\|rename\|test\|log\|prompt>` | 插口表与脚本的读写；`prompt <事件>` 打印可复制的"叫 agent 加一条"提示词 | `import src/spv/hook.js` |
 | `wheelchair-agent where [--json]` | 这套安装把东西装到哪了（数据根、preset、wrapper、队列、日志） | `import src/shared/home.js` |
 | `wheelchair-agent check` | **运行时**健康：服务在跑吗、preset 能加载吗、`prepare` 在假环境里能跑通吗 | 见下 |
-| `wheelchair-agent doctor [--json] [--project <p>] [--basis-root <path>]` | **出处**检查：先定检查根——cwd 及祖先里的 `INSTRUCTIONS.md`，或显式 `--basis-root`（该目录必须含 `INSTRUCTIONS.md`）；找不到即 usage 错误 exit 2。有根后逐条按其 `source {file, quote}` 运行：出处只是标注，运行时**不**回读或匹配 INSTRUCTIONS，改措辞不会让检查变 stale、也不会跳过任何检查；每行末尾印 `← <file> "<原句>"`。`--list`/`-h` 不需要检查根。祖先里若有无关的 `INSTRUCTIONS.md` 会被当成检查根（规范要求向上找），在 `$HOME`、`/tmp` 下跑请显式 `--basis-root` | `import src/cli/doctor.js` → `src/shared/doctor.js` |
+| `wheelchair-agent doctor [--json] [--project <p>] [--basis-root <path>]` | **出处**检查：先定检查根——cwd 及祖先里的 `INSTRUCTIONS.md`，或显式 `--basis-root`（该目录必须含 `INSTRUCTIONS.md`）；找不到即 usage 错误 exit 2。有根后逐条按其 `source {file, quote}` 运行：原句只是标注，运行时**不**回读或匹配那句 quote，改措辞不会让检查变 stale、也不会跳过任何检查；但工具名/事件集合等结构声明仍会回读对应 INSTRUCTIONS 比对（删条目仍可能让该检查 FAIL），且 `source.file` 必须是真实存在的 INSTRUCTIONS 文件，否则该条直接 FAIL。每行末尾印 `← <file> "<原句>"`。`--list`/`-h` 不需要检查根。祖先里若有无关的 `INSTRUCTIONS.md` 会被当成检查根（规范要求向上找），在 `$HOME`、`/tmp` 下跑请显式 `--basis-root` | `import src/cli/doctor.js` → `src/shared/doctor.js` |
 | `wheelchair-agent --help` / `--version` | 用法与版本 | — |
 
 **没有 `result` 子命令**：worker 的 `reply` / `notice` 由 SPV 会话里的后台注入器

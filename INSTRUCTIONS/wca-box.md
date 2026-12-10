@@ -28,7 +28,7 @@
 
 ### wca-box分区：anomaly
 
-`anomaly`专门储存wheelchair-agent运行过程中各种异常。
+`anomaly`专门储存wheelchair-agent运行过程中各种异常。并且只能由系统增加信息，agent不可以添加信息，只能修改状态。
 - 信息状态：解决/未解决/已读/auto，agent只能标解决或已读，`auto`这个状态agent或者用户都不能标。
 - 权限：用户/spv/subspv都可以访问，也全部可以读写。
 - agent可改信息状态吗：可以，并且允许任意切换（将其他状态改成`auto`不行，但是把`auto`改成其他的是允许的）。
@@ -39,7 +39,6 @@ anomaly只要有新的`未解决`状态信息，下一次spv或者subspv调用`w
 
 anomaly的优化点：
 - 同一个工单的异常合在一次anomaly信息里
-- 纯文档变更然后直接绕过ci提交main不会触发anomaly
 
 #### anomaly的自动resolve
 
