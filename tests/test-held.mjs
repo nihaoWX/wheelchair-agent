@@ -28,6 +28,10 @@ import {
 const T0 = Date.parse('2026-01-01T00:00:00Z')
 const MIN = 60 * 1000
 const iso = ms => new Date(ms).toISOString()
+// Reads use a simulated post-event clock; the fixture's 2026-01 timestamps must not expire against
+// the real clock now that lazy sweep is always on.
+const READ_AT = iso(T0 + 6 * 24 * 60 * MIN)
+const listAt = (root, fields = {}) => listEntries(root, { ...fields, now: READ_AT })
 
 let passed = 0
 const ok = name => {
@@ -52,7 +56,7 @@ async function main() {
     const ledgerA = await readHeld(a)
     assert.equal(Object.keys(ledgerA.tasks).length, 1)
     assert.equal(ledgerA.tasks[first.record.id].nextAt, iso(T0 + HELD_PROBE_MS))
-    let boxes = (await listEntries(a)).entries
+    let boxes = (await listAt(a)).entries
     assert.equal(boxes.length, 1)
     assert.match(boxes[0].title, /^已挂起（provider-credit）：修复登录按钮/)
     assert.equal(boxes[0].status, 'open')
@@ -85,7 +89,7 @@ async function main() {
     assert.equal(record.releasedId, 'task-1')
     assert.equal(record.nextAt, null)
     // The held card is closed on success; it must not stay open promising an auto-release.
-    const releasedCardEntry = (await listEntries(a, { status: 'all' })).entries[0]
+    const releasedCardEntry = (await listAt(a, { status: 'all' })).entries[0]
     assert.match(releasedCardEntry.title, /^已释放（task-1）：/)
     assert.match(releasedCardEntry.detail, /已释放：task-1/)
     assert.doesNotMatch(releasedCardEntry.title, /已挂起|自动释放/)
@@ -148,7 +152,7 @@ async function main() {
     assert.equal(stoppedRecord.stopReason, 'operator stop')
     assert.equal(stoppedRecord.nextAt, null)
     assert.equal(stoppedRecord.stopRequested, true)
-    const stoppedCards = (await listEntries(d)).entries
+    const stoppedCards = (await listAt(d)).entries
     assert.equal(stoppedCards.length, 1)
     assert.match(stoppedCards[0].title, /^已停止（operator stop）：/)
     assert.match(stoppedCards[0].detail, /不会自动重试：operator stop/)
@@ -181,7 +185,7 @@ async function main() {
     const releasedE = (await readHeld(e)).tasks[heldE.record.id]
     assert.equal(releasedE.state, 'released')
     assert.equal(releasedE.releasedId, 'task-e')
-    const releasedCardE = (await listEntries(e, { status: 'all' })).entries[0]
+    const releasedCardE = (await listAt(e, { status: 'all' })).entries[0]
     assert.match(releasedCardE.title, /^已释放（task-e）：/)
     assert.match(releasedCardE.detail, /operator stop 请求时已释放/)
     assert.doesNotMatch(releasedCardE.title, /已挂起/)
@@ -195,7 +199,7 @@ async function main() {
     const later = await tickHeld({ dataRoot: c, now: iso(T0 + 25 * 60 * MIN + 20 * MIN), preflight: async () => ({ result: 'rate' }) })
     assert.equal(later.reminders, 0)
     assert.equal((await readHeld(c)).tasks[heldC.record.id].history.filter(item => item.event === 'reminder').length, 1)
-    const box = (await listEntries(c)).entries[0]
+    const box = (await listAt(c)).entries[0]
     assert.match(box.detail, /仍在挂起/)
     assert.match(box.detail, /provider-rate/)
     ok('reminder: one "still held" line after 24h, none on the next probe')
@@ -204,7 +208,7 @@ async function main() {
     record = (await readHeld(c)).tasks[heldC.record.id]
     assert.equal(record.state, 'stopped')
     assert.equal(record.stopReason, 'operator stop')
-    const stoppedBox = (await listEntries(c, { status: 'all' })).entries[0]
+    const stoppedBox = (await listAt(c, { status: 'all' })).entries[0]
     assert.match(stoppedBox.title, /已停止（operator stop）/)
     assert.doesNotMatch(stoppedBox.title, /已挂起|自动释放/, 'a stopped card must not promise an auto-release')
     assert.match(stoppedBox.detail, /不会自动重试：operator stop/)
@@ -263,7 +267,7 @@ async function main() {
     assert.match(authGate.note, /COMMANDCODE_API_KEY_2/)
     record = (await readHeld(authRoot)).tasks[authGate.id]
     assert.equal(record.reason, 'auth')
-    assert.match((await listEntries(authRoot)).entries[0].title, /已挂起（auth）/)
+    assert.match((await listAt(authRoot)).entries[0].title, /已挂起（auth）/)
     ok('auth gate: holds with a key-switch note instead of a balance note')
 
     // The acceptance case goes through `dispatch_worker.execute`, not just the gate: a credit verdict
@@ -458,7 +462,7 @@ async function main() {
       const after = (await readHeld(dataRoot)).tasks[held.record.id]
       assert.equal(after.state, 'releasing')
       assert.ok(after.history.some(item => item.event === 'abandoned'))
-      const notes = (await listEntries(dataRoot, { status: 'all' })).entries.filter(entry => entry.id === after.boxId)
+      const notes = (await listAt(dataRoot, { status: 'all' })).entries.filter(entry => entry.id === after.boxId)
       assert.equal(notes.length, 1)
       assert.match(notes[0].detail, /释放中断/)
       const second = await tickHeld({ dataRoot, now: iso(T0 + HELD_PROBE_MS + 12 * 60 * 1000), preflight: async () => ({ result: 'ok' }), release })

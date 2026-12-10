@@ -179,7 +179,7 @@ async function commandStats(root, argv, json) {
   if (json) return printJson({ ok: true, data: counts })
   process.stdout.write(`box: ${counts.box}\n`)
   process.stdout.write(`cursor: ${counts.cursor}\n`)
-  process.stdout.write(`open ${counts.open}, read ${counts.read ?? 0}, auto ${counts.auto ?? 0}, resolved ${counts.resolved}, total ${counts.total}\n`)
+  process.stdout.write(`open ${counts.open}, read ${counts.read ?? 0}, auto ${counts.auto ?? 0}, resolved ${counts.resolved}, unknown ${counts.unknown ?? 0}, total ${counts.total}\n`)
   for (const [kind, count] of Object.entries(counts.openByKind)) {
     process.stdout.write(`  open ${kind}: ${count}\n`)
   }

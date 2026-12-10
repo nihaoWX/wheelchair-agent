@@ -29,6 +29,10 @@ const T0 = Date.parse('2026-01-01T00:00:00Z')
 const MIN = 60 * 1000
 const CONFIG = { ladder: [1 * MIN, 5 * MIN, 15 * MIN], tail: 15 * MIN }
 const iso = ms => new Date(ms).toISOString()
+// Reads use a simulated post-event clock: the fixture's 2026-01 timestamps are far in the past, and the
+// lazy expiry sweep must not mistake them for wall-clock age.
+const READ_AT = iso(T0 + 6 * 24 * 60 * MIN)
+const listAt = (root, fields = {}) => listEntries(root, { ...fields, now: READ_AT })
 
 let passed = 0
 const ok = name => {
@@ -114,7 +118,7 @@ async function main() {
     assert.equal(record.rungs, 0)
     assert.equal(record.nextAt, iso(T0 + MIN + CONFIG.tail))
     assert.equal(record.history.at(-1).event, 'wait')
-    let entriesA = (await listEntries(a)).entries
+    let entriesA = (await listAt(a)).entries
     assert.equal(entriesA.length, 1)
     assert.equal(entriesA[0].status, 'open')
     assert.match(entriesA[0].title, /provider-credit/)
@@ -137,7 +141,7 @@ async function main() {
     assert.equal(record.state, 'retried')
     assert.equal(record.attempts, 2)
     assert.equal(record.nextAt, null)
-    entriesA = (await listEntries(a, { status: 'all' })).entries
+    entriesA = (await listAt(a, { status: 'all' })).entries
     assert.equal(entriesA.length, 1)
     assert.equal(entriesA[0].status, 'resolved')
     assert.match(entriesA[0].detail, /recovered after 2 attempts/)
@@ -213,10 +217,10 @@ async function main() {
     assert.equal(record.nextAt, iso(T0 + MIN + 15 * MIN))
     assert.equal(record.history.at(-1).event, 'host-wait')
     // One host-wait note, and no second one inside 24h.
-    const hostNotes = (await listEntries(c)).entries.filter(entry => entry.assignment === 'c1')
+    const hostNotes = (await listAt(c)).entries.filter(entry => entry.assignment === 'c1')
     assert.equal(hostNotes.length, 1)
     await dueTick(c, T0 + MIN + 15 * MIN, { ticket: runningTicket, postRetryImpl: async () => { postsC += 1 } })
-    assert.equal((await listEntries(c)).entries.filter(entry => entry.assignment === 'c1').length, 1)
+    assert.equal((await listAt(c)).entries.filter(entry => entry.assignment === 'c1').length, 1)
     assert.equal(postsC, 0)
     // The host restarts and a new assignment takes over.
     const recoveredC = await dueTick(c, T0 + MIN + 30 * MIN, {
@@ -272,7 +276,7 @@ async function main() {
     record = (await readRetries(d)).retries['t4:d1']
     assert.equal(record.stopReason, 'Only an open ticket can be retried, and only when its worker last reported failed or blocked')
     assert.equal(record.attempts, 1)
-    const cardsD = (await listEntries(d)).entries
+    const cardsD = (await listAt(d)).entries
     assert.equal(cardsD.length, 1)
     assert.equal(cardsD[0].status, 'open')
     assert.match(cardsD[0].detail, /不会自动重试：Only an open ticket can be retried/)
@@ -308,7 +312,7 @@ async function main() {
     const later = await dueTick(f, T0 + 25 * 60 * MIN + 16 * MIN, { ticket: ticketF, preflight: async () => ({ result: 'credit' }) })
     assert.equal(later.reminders, 0)
     assert.equal((await readRetries(f)).retries['t6:f1'].history.filter(item => item.event === 'reminder').length, 1)
-    const body = (await listEntries(f)).entries.find(item => item.assignment === 'f1')
+    const body = (await listAt(f)).entries.find(item => item.assignment === 'f1')
     assert.equal(typeof body?.detail, 'string')
     // Two credit probes fired by now (1m and 25h), so the reminder names attempt 2, not 0.
     assert.match(body.detail, /仍在重试中：第 2 次/)
@@ -330,12 +334,12 @@ async function main() {
       })
       assert.equal(tick.due, 1)
     }
-    const announced = (await listEntries(g, { status: 'all' })).entries
+    const announced = (await listAt(g, { status: 'all' })).entries
     assert.equal(announced.length, 1)
     assert.match(announced[0].title, /（重试中，下次 \d\d:\d\d）$/)
     assert.equal((await stopRetries({ dataRoot: g, ticketId: 't7', now: iso(T0 + 6 * MIN) })).stopped, 1)
     assert.equal((await readRetries(g)).retries['t7:g1'].stopReason, 'operator stop')
-    const gCards = (await listEntries(g, { status: 'all' })).entries
+    const gCards = (await listAt(g, { status: 'all' })).entries
     assert.equal(gCards.length, 1)
     assert.doesNotMatch(gCards[0].title, /重试中/, 'a stopped card must not claim it is retrying')
     assert.match(gCards[0].title, /不会自动重试/)
@@ -405,7 +409,7 @@ async function main() {
     await creditTick(T0 + MIN)
     await creditTick(T0 + 16 * MIN)
     await creditTick(T0 + 31 * MIN)
-    let cards = (await listEntries(i)).entries
+    let cards = (await listAt(i)).entries
     assert.equal(cards.length, 1)
     assert.equal(cards[0].status, 'open')
     assert.doesNotMatch(cards[0].title, /重试中/)
@@ -413,13 +417,13 @@ async function main() {
     assert.doesNotMatch(cards[0].detail, /第 3 次尝试/)
 
     await creditTick(T0 + 46 * MIN) // attempt 4
-    cards = (await listEntries(i)).entries
+    cards = (await listAt(i)).entries
     assert.equal(cards.length, 1)
     assert.match(cards[0].title, /（重试中，下次 \d\d:\d\d）$/)
     const injectedI = (await inboxFiles(i)).length
     assert.equal(injectedI, 1)
     await creditTick(T0 + 61 * MIN) // attempt 5
-    cards = (await listEntries(i)).entries
+    cards = (await listAt(i)).entries
     assert.equal(cards.length, 1)
     assert.equal((await inboxFiles(i)).length, injectedI)
     assert.match(cards[0].detail, /第 4 次尝试/)
@@ -434,7 +438,7 @@ async function main() {
       postRetryImpl: async () => ({ ok: true, status: 200 }),
     })
     assert.equal(successI.retried, 1)
-    cards = (await listEntries(i, { status: 'all' })).entries
+    cards = (await listAt(i, { status: 'all' })).entries
     assert.equal(cards.length, 1)
     assert.equal(cards[0].status, 'resolved')
     assert.match(cards[0].detail, /recovered after 6 attempts/)
@@ -454,7 +458,7 @@ async function main() {
       postRetryImpl: async () => ({ ok: false, status: 400, code: 'notRetryable', error: 'model_not_allowed' }),
     })
     assert.equal(refusedJ.stopped, 1)
-    const cardsJ = (await listEntries(j)).entries
+    const cardsJ = (await listAt(j)).entries
     assert.equal(cardsJ.length, 1)
     assert.equal(cardsJ[0].status, 'open')
     assert.match(cardsJ[0].detail, /不会自动重试：model_not_allowed/)
@@ -477,10 +481,10 @@ async function main() {
     await tickJ2(T0 + 16 * MIN)
     await tickJ2(T0 + 31 * MIN)
     await tickJ2(T0 + 46 * MIN) // attempt 4 announces the next time
-    let cardsJ2 = (await listEntries(j2)).entries
+    let cardsJ2 = (await listAt(j2)).entries
     assert.match(cardsJ2[0].title, /（重试中，下次 \d\d:\d\d）$/)
     await tickJ2(T0 + 61 * MIN) // attempt 5: provider ok, but the endpoint refuses
-    cardsJ2 = (await listEntries(j2)).entries
+    cardsJ2 = (await listAt(j2)).entries
     assert.equal(cardsJ2[0].status, 'open')
     assert.match(cardsJ2[0].title, /（不会自动重试）$/)
     assert.doesNotMatch(cardsJ2[0].title, /重试中/)
@@ -496,7 +500,7 @@ async function main() {
     assert.equal(authEnqueue.created, 0)
     assert.equal(authEnqueue.refused, 1)
     assert.deepEqual(Object.keys((await readRetries(l)).retries), [])
-    let cardsL = (await listEntries(l)).entries
+    let cardsL = (await listAt(l)).entries
     assert.equal(cardsL.length, 1)
     assert.equal(cardsL[0].status, 'open')
     assert.match(cardsL[0].title, /（不会自动重试）$/)
@@ -505,7 +509,7 @@ async function main() {
     assert.equal((await inboxFiles()).length, inboxBeforeL)
     const authAgain = await enqueueRetries({ tickets: [authTicket], dataRoot: l, now: iso(T0 + MIN), config: CONFIG })
     assert.equal(authAgain.refused, 0)
-    assert.equal((await listEntries(l)).entries.length, 1)
+    assert.equal((await listAt(l)).entries.length, 1)
     ok('enqueue: a dead key is a must-fail card, never a ladder, and never a second entry')
 
     // M: preflight auth (every slot 401/403) stops instead of waiting the tail forever.
@@ -525,7 +529,7 @@ async function main() {
     assert.equal(recordM.state, 'stopped')
     assert.equal(recordM.attempts, 1)
     assert.match(recordM.stopReason, /密钥无效/)
-    const cardsM = (await listEntries(m)).entries
+    const cardsM = (await listAt(m)).entries
     assert.equal(cardsM.length, 1)
     assert.match(cardsM[0].detail, /不会自动重试：密钥无效/)
     ok('auth preflight: a dead key stops the ladder with the must-fail note')
@@ -533,7 +537,7 @@ async function main() {
     // K: mutation assertion — the success branch is load-bearing. If `resolveRecovered` (and its
     // status write) were deleted, the card above would still be `open`, so this suite would fail.
     assert.equal((await readRetries(i)).retries['t8:i1'].state, 'retried')
-    assert.equal((await listEntries(i, { status: 'all' })).entries[0].status, 'resolved')
+    assert.equal((await listAt(i, { status: 'all' })).entries[0].status, 'resolved')
     ok('mutation guard: success must resolve the card (open status fails the suite)')
   } finally {
     await rm(base, { recursive: true, force: true })

@@ -248,9 +248,9 @@ async function writeCursor(path, { handled, seen }) {
 }
 
 /** 游标之外的第二道幂等：同一个 assignment 已经在信箱里（任何状态）就不再追加。 */
-async function alreadyInBox(root, notice) {
+async function alreadyInBox(root, notice, now) {
   try {
-    const found = await searchEntries(root, { query: notice.assignmentId, status: 'all' })
+    const found = await searchEntries(root, { query: notice.assignmentId, status: 'all', now })
     return (Array.isArray(found?.entries) ? found.entries : []).some(
       entry => entry?.ticket === notice.ticketId && entry?.assignment === notice.assignmentId,
     )
@@ -302,7 +302,7 @@ export async function recordFailures({
       counts.duplicates += 1
       continue
     }
-    if (await alreadyInBox(dataRoot, notice)) {
+    if (await alreadyInBox(dataRoot, notice, now)) {
       handled[notice.key] = { at: now, ticket: notice.ticketId, assignment: notice.assignmentId, source: notice.queue }
       dirty = true
       counts.duplicates += 1

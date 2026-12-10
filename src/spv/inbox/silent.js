@@ -194,8 +194,8 @@ async function writeCursor(path, { handled, seededAt }) {
  * 这条 waiting 的 anomaly 是否已经写过（投递失败重试、或游标丢失时用）。
  * 只认 `source: silent-waiting` + 同 ticket + 同 assignment，别的来源的同名工单不管。
  */
-async function anomalyFor(dataRoot, notice) {
-  const found = await searchEntries(dataRoot, { query: notice.assignmentId, status: 'all' }).catch(() => ({ entries: [] }))
+async function anomalyFor(dataRoot, notice, now) {
+  const found = await searchEntries(dataRoot, { query: notice.assignmentId, status: 'all', now }).catch(() => ({ entries: [] }))
   return (found.entries ?? []).find(
     entry => entry.source === SILENT_SOURCE && entry.ticket === notice.ticketId && entry.assignment === notice.assignmentId,
   )
@@ -203,7 +203,7 @@ async function anomalyFor(dataRoot, notice) {
 
 async function deliverSilentNotice(notice, { spvQueueDir, subspvQueueDir, now, log }) {
   // 先入库再投递：顺序与 #107 一致。入库失败就整条跳过，下一轮重来。
-  if ((await anomalyFor(notice.dataRoot, notice)) === undefined) {
+  if ((await anomalyFor(notice.dataRoot, notice, now)) === undefined) {
     await addEntry(notice.dataRoot, {
       kind: KIND_ANOMALY,
       title: notice.title,

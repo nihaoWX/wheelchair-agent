@@ -49,10 +49,10 @@ export function interruptionTitle(base, nextAt) {
 }
 
 /** The anomaly for one (ticket, assignment), preferring the open one, newest first. */
-export async function findCard({ dataRoot, ticketId, assignmentId, log = () => {} } = {}) {
+export async function findCard({ dataRoot, ticketId, assignmentId, now, log = () => {} } = {}) {
   if (typeof dataRoot !== 'string' || dataRoot === '' || assignmentId === undefined || assignmentId === null) return null
   try {
-    const listed = await listEntries(dataRoot, { status: 'all', limit: 2000 })
+    const listed = await listEntries(dataRoot, { status: 'all', limit: 2000, now })
     const entries = Array.isArray(listed?.entries) ? listed.entries : []
     const matches = entries
       .filter(entry => entry?.ticket === ticketId && entry?.assignment === assignmentId)
@@ -82,7 +82,7 @@ export async function ensureCard({
   now = new Date().toISOString(),
   log = () => {},
 } = {}) {
-  const existing = await findCard({ dataRoot, ticketId, assignmentId, log })
+  const existing = await findCard({ dataRoot, ticketId, assignmentId, now, log })
   if (existing !== null) return { id: existing.id, entry: existing, created: false }
   try {
     const entry = await addEntry(dataRoot, {

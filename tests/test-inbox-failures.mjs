@@ -12,7 +12,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { listEntries, remind } from '../src/shared/box.js'
+import { addEntry, getEntry, listEntries, remind } from '../src/shared/box.js'
 import { pollOnce } from '../src/spv/inbox.js'
 import { readItems } from '../src/spv/inbox/items.js'
 import { coreHint, mailboxOp } from '../src/shared/queue.js'
@@ -361,12 +361,70 @@ async function testInjectionFailureStaysOpen() {
   }
 }
 
+async function testRecoveryAfterFailure() {
+  const box = makeBox()
+  const restore = withEnv(box)
+  mkdirSync(join(box.queue, 'done'), { recursive: true })
+  writeFileSync(join(box.queue, 'done', 'q-alpha.json'), '{}')
+  mkdirSync(box.inbox, { recursive: true })
+  const recovered = await addEntry(box.data, {
+    kind: 'anomaly',
+    title: 'earlier failure on t9',
+    ticket: 't9',
+    eventAt: '2026-12-04T00:00:00.000Z',
+    now: '2026-12-04T00:00:00.000Z',
+  })
+  const failed = await addEntry(box.data, {
+    kind: 'anomaly',
+    title: 'earlier failure on t8',
+    ticket: 't8',
+    eventAt: '2026-12-04T00:00:00.000Z',
+    now: '2026-12-04T00:00:00.000Z',
+  })
+  const ticket = (id, report) => ({
+    id,
+    title: `Ticket ${id}`,
+    state: 'open',
+    updatedAt: '2026-12-05T05:00:00.000Z',
+    mandate: { basis: { scope: { queueId: 'q-alpha', project: 'tools/alpha', thread: 'alpha', source: 'spv_tools' } } },
+    assignments: [{ id: `${id}-assignment`, state: 'ended', endedAt: '2026-12-05T05:00:00.000Z', report }],
+  })
+  const details = {
+    t9: ticket('t9', { state: 'ready', summary: 'done', at: '2026-12-05T05:00:00.000Z' }),
+    t8: ticket('t8', { state: 'failed', summary: 'still broken', at: '2026-12-05T05:00:00.000Z' }),
+  }
+  const api = await fakeApi(box, {
+    open: [
+      { id: 't9', title: 'Ticket t9', state: 'open', ended: null, updatedAt: '2026-12-05T05:00:00.000Z' },
+      { id: 't8', title: 'Ticket t8', state: 'open', ended: null, updatedAt: '2026-12-05T05:00:00.000Z' },
+    ],
+    details,
+  })
+  try {
+    const first = await pollOnce({ root: box.inbox, projectsRoot: box.projects, gh: ghNeverCalled(box), dataRoot: box.data })
+    assert.equal(first.recoveries, 1, `the ready ticket settles its earlier anomaly: ${JSON.stringify(first)}`)
+    assert.equal((await getEntry(box.data, recovered.id)).status, 'auto', 'the earlier t9 anomaly is auto')
+    assert.equal((await getEntry(box.data, failed.id)).status, 'open', 'the failed t8 anomaly stays open')
+
+    const second = await pollOnce({ root: box.inbox, projectsRoot: box.projects, gh: ghNeverCalled(box), dataRoot: box.data })
+    assert.equal(second.recoveries, 0, `a second poll recovers nothing: ${JSON.stringify(second)}`)
+    assert.equal((await getEntry(box.data, recovered.id)).status, 'auto', 'the settled anomaly stays auto')
+    assert.equal((await getEntry(box.data, failed.id)).status, 'open', 'the failed anomaly stays open')
+    ok('a later ready report settles the earlier anomaly once, and a failed report never settles')
+  } finally {
+    await api.close()
+    restore()
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
 async function main() {
   probeMailbox()
   await testPureHelpers()
   await testSpvInjectionAndIdempotency()
   await testSubspvChannel()
   await testInjectionFailureStaysOpen()
+  await testRecoveryAfterFailure()
   console.log(`\n${PASS.length} passed`)
 }
 

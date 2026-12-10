@@ -67,8 +67,9 @@ export function boxListTool({ boxRoot }) {
       'advances the reminder cursor, so a new open entry is reported once. Only `open` reminds: `read`, ' +
       '`resolved` and `auto` are quiet. The default never lists handled entries. Pass `id` to read one entry, ' +
       '`query` for a case-insensitive substring, `kind`/`status`/`project`/`limit`/`all` to list entries (open by ' +
-      'default; `all` still honors them), or `json` for the full structured mailbox. This tool never writes: ' +
-      'record an entry with wca_box_add and close one with wca_box_resolve. Do not edit the mailbox files directly.',
+      'default; `all` still honors them), or `json` for the full structured mailbox. This tool never changes a ' +
+      'manual state: record an entry with wca_box_add and close one with wca_box_resolve. A read may settle an ' +
+      'expired anomaly to auto, so the box can change even when you only look. Do not edit the mailbox files directly.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -93,8 +94,6 @@ export function boxListTool({ boxRoot }) {
           text: { type: 'string', description: 'Summary or query result; JSON when `json` is set.' },
           new: { type: 'integer', description: 'Entries reported for the first time by this call.' },
           unresolvedAnomalies: { type: 'integer', description: 'Open anomalies in the whole box, not just this call.' },
-          read: { type: 'integer', description: 'Read entries (anomaly only).' },
-          auto: { type: 'integer', description: 'System-settled entries (anomaly only).' },
         },
       },
       render: (_args, value) => [{ type: 'text', text: value.text }],

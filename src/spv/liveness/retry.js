@@ -245,7 +245,7 @@ async function note({ dataRoot, record, line, now, log }) {
     }
   }
   try {
-    const found = await searchEntries(dataRoot, { query: record.assignmentId, status: 'all' })
+    const found = await searchEntries(dataRoot, { query: record.assignmentId, status: 'all', now })
     const matches = (Array.isArray(found?.entries) ? found.entries : [])
       .filter(entry => entry?.ticket === record.ticketId && entry?.assignment === record.assignmentId)
       .sort((left, right) => String(left.createdAt ?? '').localeCompare(String(right.createdAt ?? '')))
@@ -343,7 +343,7 @@ async function watchHostResume({ record, current, readError, at, nowMs, config, 
 /** The single anomaly for this record: adopt the one on record, or create the first one. */
 async function cardFor({ dataRoot, record, cause, at, log }) {
   if (typeof record.cardId === 'string' && record.cardId !== '') return record.cardId
-  const found = await findCard({ dataRoot, ticketId: record.ticketId, assignmentId: record.assignmentId, log })
+  const found = await findCard({ dataRoot, ticketId: record.ticketId, assignmentId: record.assignmentId, now: at, log })
   if (found !== null) {
     record.cardId = found.id
     record.baseTitle = stripRetrySuffix(found.title)
@@ -401,7 +401,7 @@ async function announceTick({ dataRoot, inboxRoot, record, cause, reason, at, lo
 
 /** Same card, resolved: `recovered after N attempts, <elapsed>`; no new anomaly and no injection. */
 async function resolveRecovered({ dataRoot, record, at, log }) {
-  const card = await findCard({ dataRoot, ticketId: record.ticketId, assignmentId: record.assignmentId, log })
+  const card = await findCard({ dataRoot, ticketId: record.ticketId, assignmentId: record.assignmentId, now: at, log })
   const cardId = card?.id ?? record.cardId ?? null
   if (cardId === null) return false
   record.cardId = cardId

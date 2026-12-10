@@ -240,6 +240,27 @@ async function testStateModel() {
   check('a legacy open anomaly accepts read', (await resolveEntry(root, { id: 'box-legacy-open', status: 'read' })).entry.status === 'read')
 }
 
+async function testUnknownStatus() {
+  const box = await sandbox()
+  const root = box.root
+  const dir = join(root, 'wca-box')
+  await mkdir(dir, { recursive: true })
+  const lines = [
+    { id: 'box-open', kind: 'anomaly', status: 'open', title: 'real open', createdAt: '2026-01-01T00:00:00.000Z' },
+    { id: 'box-done', kind: 'anomaly', status: 'done', title: 'legacy done', createdAt: '2026-01-01T00:00:00.000Z' },
+  ]
+  await writeFile(join(dir, 'box.jsonl'), `${lines.map(line => JSON.stringify(line)).join('\n')}\n`)
+  const counts = await stats(root)
+  check('an unknown status is not counted as open', counts.open === 1 && counts.unknown === 1, JSON.stringify(counts))
+  check('an unknown status is not in openByKind', counts.openByKind.anomaly === 1, JSON.stringify(counts.openByKind))
+  const listed = await listEntries(root, { status: 'open', now: '2026-01-02T00:00:00.000Z' })
+  check('list --status open matches only open', listed.returned === 1 && listed.entries[0].id === 'box-open', JSON.stringify(listed))
+  const reminded = await remind(root, { now: '2026-01-02T00:00:00.000Z' })
+  check('remind matches stats and list on unknown statuses', reminded.new === 1 && reminded.entries[0].id === 'box-open', JSON.stringify(reminded))
+  const all = await listEntries(root, { status: 'all', now: '2026-01-02T00:00:00.000Z' })
+  check('list --status all still shows the unknown line', all.returned === 2 && all.entries.some(entry => entry.id === 'box-done'), JSON.stringify(all))
+}
+
 async function testExpirySweep() {
   const box = await sandbox()
   const root = box.root
@@ -256,6 +277,18 @@ async function testExpirySweep() {
   check('a young anomaly is untouched', byId(young.id)?.status === 'open')
   check('the sweep does not touch todo', byId(todo.id)?.status === 'open')
   check('the sweep does not touch read', byId(read.id)?.status === 'read')
+
+  // No clock at all still sweeps: the read path falls back to the real clock, so a forgotten `now`
+  // cannot silently disable expiry. A separate sandbox keeps the simulated 2026 entries above out of it.
+  const noClockBox = await sandbox()
+  const realOld = await addEntry(noClockBox.root, {
+    kind: KIND_ANOMALY,
+    title: 'old against the real clock',
+    now: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
+  })
+  const noClock = await listEntries(noClockBox.root, { status: 'all' })
+  const realEntry = noClock.entries.find(entry => entry.id === realOld.id)
+  check('a read without an explicit clock still sweeps', realEntry?.status === 'auto' && realEntry?.autoReason === 'expired', JSON.stringify(realEntry))
 
   const report = await remind(root, { now: '2026-01-10T01:00:00.000Z' })
   check('auto entries do not remind', report.new === 2 && report.unresolvedAnomalies === 1, JSON.stringify(report))
@@ -285,6 +318,7 @@ async function testRecoveries() {
   const newer = await addEntry(root, { kind: KIND_ANOMALY, title: 'regression after success', ticket: 't-ok', eventAt: '2026-01-03T00:00:00.000Z' })
   const failed = await addEntry(root, { kind: KIND_ANOMALY, title: 'still failing', ticket: 't-fail', eventAt: '2026-01-01T00:00:00.000Z' })
   const blocked = await addEntry(root, { kind: KIND_ANOMALY, title: 'blocked is not success', ticket: 't-blocked', eventAt: '2026-01-01T00:00:00.000Z' })
+  const dropped = await addEntry(root, { kind: KIND_ANOMALY, title: 'dropped is success', ticket: 't-dropped', eventAt: '2026-01-01T00:00:00.000Z' })
 
   const tickets = [
     {
@@ -306,14 +340,23 @@ async function testRecoveries() {
       id: 't-running',
       assignments: [{ id: 'd1', state: 'running', report: { state: 'ready', at: '2026-01-02T00:00:00.000Z' } }],
     },
+    {
+      id: 't-dropped',
+      assignments: [{ id: 'e1', state: 'ended', report: { state: 'dropped', at: '2026-01-02T00:00:00.000Z' } }],
+    },
   ]
-  check('only an ended success is a recovery candidate', succeededTickets(tickets).map(item => item.ticketId).join() === 't-ok', JSON.stringify(succeededTickets(tickets)))
+  check(
+    'only ended ready/dropped assignments are recovery candidates (dropped is success)',
+    succeededTickets(tickets).map(item => item.ticketId).sort().join() === 't-dropped,t-ok',
+    JSON.stringify(succeededTickets(tickets)),
+  )
   const counts = await recordRecoveries({ tickets, dataRoot: root, now: '2026-01-04T00:00:00.000Z' })
-  check('one ticket is recovered', counts.tickets === 1 && counts.settled === 1, JSON.stringify(counts))
+  check('two tickets are recovered, including the dropped one', counts.tickets === 2 && counts.settled === 2, JSON.stringify(counts))
   check('the anomaly before the success is auto', (await getEntry(root, older.id)).status === 'auto')
   check('a later regression on the same ticket stays open', (await getEntry(root, newer.id)).status === 'open')
   check('a still-failing ticket stays open', (await getEntry(root, failed.id)).status === 'open')
   check('blocked does not settle an anomaly', (await getEntry(root, blocked.id)).status === 'open')
+  check('dropped settles the earlier anomaly as auto', (await getEntry(root, dropped.id)).status === 'auto')
 
   const again = await recordRecoveries({ tickets, dataRoot: root, now: '2026-01-05T00:00:00.000Z' })
   check('a repeated success is idempotent', again.settled === 0 && again.tickets === 0, JSON.stringify(again))
@@ -390,6 +433,18 @@ async function testTools() {
   check('the add tool is named wca_box_add', addTool.name === 'wca_box_add')
   check('the resolve tool is named wca_box_resolve', resolveTool.name === 'wca_box_resolve')
   check('the list tool cannot add', listTool.parameters.properties.add === undefined)
+  check(
+    'the list tool says a read can settle an expired anomaly to auto',
+    /never changes a manual state/.test(listTool.description) &&
+      /settle an expired anomaly to auto/.test(listTool.description) &&
+      !/never writes/.test(listTool.description),
+    listTool.description,
+  )
+  check(
+    'the list tool output schema declares no unused read/auto fields',
+    listTool.output.schema.properties.read === undefined && listTool.output.schema.properties.auto === undefined,
+    JSON.stringify(listTool.output.schema),
+  )
 
   const added = await addTool.execute({ kind: KIND_ANOMALY, title: 'dispatch failed', detail: 'queue locked' })
   check('the add tool reports what it added', added.text.includes('added box-'), JSON.stringify(added))
@@ -448,6 +503,7 @@ try {
   await testResolveIdempotent()
   await testRemindOnce()
   await testStateModel()
+  await testUnknownStatus()
   await testExpirySweep()
   await testRecoveries()
   await testLongDetail()

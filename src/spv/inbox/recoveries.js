@@ -11,7 +11,12 @@
  */
 import { autoResolveTicket } from '../../shared/box.js'
 
-/** 一次成功收尾的 report 状态；`blocked` 与 `failed` 都不算。 */
+/**
+ * 一次成功收尾的 report 状态；`blocked` 与 `failed` 都不算。
+ *
+ * `dropped` 算成功：它表示请求已经在别处/由更合适的执行者满足，任务不是失败，也不是被无限期挂起；
+ * 所以同一工单更早的失败记录可以结算成 `auto`。
+ */
 export const SUCCESS_REPORT_STATES = new Set(['ready', 'dropped'])
 
 function text(value) {

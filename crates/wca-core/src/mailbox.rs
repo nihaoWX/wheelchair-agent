@@ -330,11 +330,8 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             let at = now_iso(now.as_deref())?;
             let now_ms = parse_iso_ms(&at)
                 .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
-            let sweep = now.is_some();
             with_lock(root, || {
-                if sweep {
-                    sweep_expired(root, now_ms, &at)?;
-                }
+                sweep_expired(root, now_ms, &at)?;
                 let entries = read_entries(root)?;
                 let selected = select(
                     &entries,
@@ -364,11 +361,8 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             let at = now_iso(now.as_deref())?;
             let now_ms = parse_iso_ms(&at)
                 .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
-            let sweep = now.is_some();
             with_lock(root, || {
-                if sweep {
-                    sweep_expired(root, now_ms, &at)?;
-                }
+                sweep_expired(root, now_ms, &at)?;
                 let entries = read_entries(root)?;
                 let selected = select(
                     &entries,
@@ -462,9 +456,7 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             let at = now_iso(now.as_deref())?;
             let now_ms = parse_iso_ms(&at)
                 .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
-            if now.is_some() {
-                sweep_expired(root, now_ms, &at)?;
-            }
+            sweep_expired(root, now_ms, &at)?;
             let report = remind(root)?;
             advance_cursor(root, &report, Some(&at))?;
             Ok(report)
@@ -813,9 +805,8 @@ fn apply_status(
 }
 
 /// Lazily sweep the anomaly section: an open anomaly untouched for [`AUTO_EXPIRE_MS`] becomes
-/// `auto`. A read path (`list`, `search`, `remind`) calls this only when the caller supplies a clock,
-/// so tests and replay tools with a simulated clock never expire fresh records by accident; the
-/// agent-facing tools and CLI always pass the real clock. No timer process exists.
+/// `auto`. Every read path (`list`, `search`, `remind`) calls this with `now` or the real clock, so
+/// omitting `now` never silently disables expiry. No timer process exists.
 fn sweep_expired(root: &str, now_ms: f64, at: &str) -> Result<usize, BoxError> {
     let mut entries = read_entries(root)?;
     let mut changed = 0;
@@ -981,6 +972,7 @@ fn stats(root: &str, entries: &[Value]) -> Value {
     let mut read = 0_u64;
     let mut resolved = 0_u64;
     let mut auto = 0_u64;
+    let mut unknown = 0_u64;
     let mut by_kind = Map::new();
     let mut open_by_kind = Map::new();
     for entry in entries {
@@ -991,23 +983,19 @@ fn stats(root: &str, entries: &[Value]) -> Value {
             .or_insert_with(|| json!(0));
         *counter = json!(counter.as_u64().unwrap_or(0) + 1);
         match status.as_str() {
-            "resolved" => {
-                resolved += 1;
-                continue;
+            "open" => {
+                open += 1;
+                let counter = open_by_kind.entry(kind).or_insert_with(|| json!(0));
+                *counter = json!(counter.as_u64().unwrap_or(0) + 1);
             }
-            "read" => {
-                read += 1;
-                continue;
-            }
-            "auto" => {
-                auto += 1;
-                continue;
-            }
-            // `open`, plus any legacy or unknown status, is unresolved for compatibility.
-            _ => open += 1,
+            "resolved" => resolved += 1,
+            "read" => read += 1,
+            "auto" => auto += 1,
+            // A status outside both sections' state sets is not "open": `list`/`remind` match `open`
+            // exactly, so counting it here would make `stats` disagree with the other read paths. It
+            // is reported separately so the bad line is visible instead of silently unresolved.
+            _ => unknown += 1,
         }
-        let counter = open_by_kind.entry(kind).or_insert_with(|| json!(0));
-        *counter = json!(counter.as_u64().unwrap_or(0) + 1);
     }
     json!({
         "total": entries.len(),
@@ -1015,6 +1003,7 @@ fn stats(root: &str, entries: &[Value]) -> Value {
         "read": read,
         "resolved": resolved,
         "auto": auto,
+        "unknown": unknown,
         "byKind": by_kind,
         "openByKind": open_by_kind,
         "dir": box_dir(root),

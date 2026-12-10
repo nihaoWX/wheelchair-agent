@@ -152,7 +152,7 @@ export async function scanLiveness({
       if (boxId === null) {
         // Adopt the anomaly already on record for this assignment (the failure notice or an earlier
         // patrol) instead of adding a second one; create it only when there is none.
-        const existing = await findCard({ dataRoot, ticketId: item.ticketId, assignmentId: item.assignmentId, log })
+        const existing = await findCard({ dataRoot, ticketId: item.ticketId, assignmentId: item.assignmentId, now: at, log })
         let created = false
         if (existing?.id !== undefined && existing.id !== null) {
           boxId = existing.id
