@@ -82,6 +82,7 @@ export const COMMANDS = [
   ['node', ['tests/test-subspv-queue.mjs']],
   ['node', ['tests/test-subspv-consumer.mjs']],
   ['node', ['tests/test-subspv-host.mjs']],
+  ['node', ['tests/test-message-worker.mjs']],
   ['node', ['tests/test-tool-output.mjs']],
   ['node', ['tests/test-box.mjs']],
   ['node', ['tests/test-liveness.mjs']],
