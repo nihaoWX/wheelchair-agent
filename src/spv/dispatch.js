@@ -10,9 +10,10 @@
  *
  * 同一个队列也承载 `message_worker`：给**已经活着**的 ticket 发一条消息。消息任务和派活任务用同一种记录、
  * 同一种原子写入，superagent 侧不需要任何改动；区别只在写入前先查 open tickets，没人活着就一个字节都不写
- * （往空队列写会被 intake 当成新的 operator 请求，凭空创建 ticket）。消息的 id 由线程/票据 + attemptKey +
- * 正文决定，所以重试同一 attemptKey 天然只送达一次；dsh-superagent 对同 id 不同正文是静默丢弃，这里则在写之前
- * 就报错。消息写入不产生新的 hook 事件：它不是一次派活，hook 消费者不该被它触发。
+ * （往空队列写会被 intake 当成新的 operator 请求，凭空创建 ticket）。消息的 id 由线程/票据 + attemptKey 决定，
+ * 判重与写入在同一把 attempt 锁里完成，所以重试同一 attemptKey 天然只送达一次；dsh-superagent 对同 id 不同正文
+ * 是静默丢弃，这里则读到已存在的那条并比较正文，不同就报错。消息写入不产生新的 hook 事件：它不是一次派活，
+ * hook 消费者不该被它触发。
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { access, link, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
