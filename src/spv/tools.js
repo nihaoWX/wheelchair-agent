@@ -75,6 +75,21 @@ function isActionable(message) {
   return RESULT_KINDS.has(String(message.kind))
 }
 
+/**
+ * 一份部署里还没被注入器消费的结果：主 outbox 加上同一 stateDir 下的 subspv outbox。
+ *
+ * 两个 outbox 都可能压着结果；只报主队列会让「subspv 汇报永远送不到」看起来像 0 未读。这个数字不受
+ * `--thread/--kind/--since` 过滤影响：它就是磁盘上还躺着、注入器还没搬走的条数。
+ */
+async function undeliveredCount(root) {
+  // One broken outbox must not fail the whole status line: same contract as runningOf(). The count is a disk
+  // snapshot, so it also includes messages a restarted injector treats as baseline and never replays; a
+  // permanently stranded file can therefore keep the number > 0.
+  const counts = await Promise.all([root, join(dirname(root), 'subspv')].map(async queueRoot =>
+    (await unreadMessages(dirsOf(queueRoot)).catch(() => [])).filter(isActionable).length))
+  return counts.reduce((sum, count) => sum + count, 0)
+}
+
 /** `--since`：ISO 时间或 `2h` / `30m` / `1d` 这类相对时间，返回毫秒时间戳。 */
 function sinceOf(value) {
   const raw = String(value ?? '').trim()
@@ -234,10 +249,17 @@ function startSubspvHostOf(config) {
  *
  * 队列目录不存在不在挂载时报错——那时 superagent 可能只是还没启动，报错会挡住整个会话；改由每次调用报。
  *
- * `state` 是插件实例的共享状态：`dispatch_worker` 从 `exec.agent` 记下这个会话的 agent，注入器用
- * `getAgent()` 读它。会话没派过活之前是 undefined，注入器此时不会消费任何消息。
+ * `state` 是插件实例的共享状态：**任何**拿到 `exec.agent` 的工具调用都把它记下来（不只是
+ * `dispatch_worker`），注入器用 `getAgent()` 读它。会话还没调用过任何工具时是 undefined，注入器此时不消费
+ * 任何消息，但会留一条 warn，而不是静默把结果留在磁盘上。
  */
 export function defineSpvTools(root, state, config = {}) {
+  // The injector is driven by the session handle, so remembering it must not depend on which tool the model
+  // happens to call first. Every returned tool is wrapped once; a missing handle stays undefined.
+  const rememberAgent = exec => {
+    if (exec?.agent !== undefined && exec?.agent !== null) state.agent = exec.agent
+  }
+  const withAgent = tool => ({ ...tool, execute: (args, exec) => { rememberAgent(exec); return tool.execute(args, exec) } })
   // 信箱根与队列根不同源：它在数据根（`$WHEELCHAIR_AGENT_HOME` 或 `~/.wheelchair-agent`）下，
   // 与收件箱、work 记录一致。解析放成闭包，挂载时拿不到数据根也不该挡住整个会话。
   const boxTools = () => {
@@ -352,9 +374,6 @@ export function defineSpvTools(root, state, config = {}) {
             force: args.force === true,
             resolveEntry: () => target.entry ?? { project, queueDir: targetRoot, stateDir: dirname(targetRoot) },
           })
-          // The release is a real dispatch too: remember the session's agent so its result can be
-          // injected even when this was the first dispatch of the session.
-          if (exec?.agent) state.agent = exec.agent
           return {
             id: released.releasedId,
             thread,
@@ -364,8 +383,6 @@ export function defineSpvTools(root, state, config = {}) {
         }
         try {
           const record = await submitTask(dirsOf(targetRoot), { project, task, thread, preset })
-          // 记下会话的 agent：后台注入器靠它决定把结果投给谁。第一次派活之前没有会话可投。
-          if (exec?.agent) state.agent = exec.agent
           return {
             id: record.id,
             thread: record.thread,
@@ -427,7 +444,7 @@ export function defineSpvTools(root, state, config = {}) {
               'The result will arrive later by itself; do not wait for it.',
         }],
       },
-      async execute(args) {
+      async execute(args, exec) {
         const project = checkProject(args.project)
         const entry = resolveDeploymentEntry(project)
         const goal = checkTask(args.goal)
@@ -555,7 +572,7 @@ export function defineSpvTools(root, state, config = {}) {
         },
         render: (_args, value) => [{ type: 'text', text: `Buffered message ${value.id} for subspv "${value.project}".` }],
       },
-      async execute(args) {
+      async execute(args, exec) {
         const project = checkProject(args.project)
         const entry = resolveDeploymentEntry(project)
         const root = subspvRootOf({ project, entry })
@@ -567,7 +584,8 @@ export function defineSpvTools(root, state, config = {}) {
       name: 'queue_wca_status',
       description:
         'Summarize the dispatch queue without waiting. The default is one line per deployment: tasks waiting, ' +
-        'actionable unread results, and how many subspv tasks are running, plus at most three lines that need ' +
+        'actionable unread results, how many results are still undelivered (worker outbox + subspv outbox), ' +
+        'and how many subspv tasks are running, plus at most three lines that need ' +
         'attention (stale unread, unresolved worker failures, paused/down deployments). It never injects results ' +
         'and acknowledgements are not results: they are never listed, though the first scan reports how many it archived on the deployment line. This is the queue, not the mailbox: use ' +
         '`wca_box_list` for decisions and anomalies. Pass `unread` to list unread results (default 10, `limit` to ' +
@@ -649,7 +667,7 @@ export function defineSpvTools(root, state, config = {}) {
               items: {
                 type: 'object',
                 additionalProperties: false,
-                required: ['project', 'queueDir', 'pending', 'unread', 'running'],
+                required: ['project', 'queueDir', 'pending', 'unread', 'undelivered', 'running'],
                 properties: {
                   // dsh 的 schema 子集只接受单个 type 字符串（type 数组会让整个 preset mount 失败），
                   // 可空字段必须写成 oneOf。
@@ -657,6 +675,8 @@ export function defineSpvTools(root, state, config = {}) {
                   queueDir: { type: 'string' },
                   pending: { type: 'integer' },
                   unread: { type: 'integer' },
+                  // 主 outbox + subspv outbox 里还没被注入器消费的结果条数。
+                  undelivered: { type: 'integer' },
                   running: { type: 'integer' },
                   archived: { type: 'integer' },
                 },
@@ -693,7 +713,7 @@ export function defineSpvTools(root, state, config = {}) {
               : ''
             lines.push(
               `${name} (${group.queueDir}): ${group.pending} waiting, ${group.unread} unread actionable, ` +
-                `${group.running} running${archived}`,
+                `${group.undelivered} undelivered, ${group.running} running${archived}`,
             )
           }
           if (value.deployments.length === 0) {
@@ -731,7 +751,7 @@ export function defineSpvTools(root, state, config = {}) {
           }]
         },
       },
-      async execute(args) {
+      async execute(args, exec) {
         const thread = args.thread === undefined ? undefined : checkThread(args.thread)
         const project = args.project === undefined ? undefined : checkProject(args.project)
         const since = sinceOf(args.since)
@@ -812,6 +832,8 @@ export function defineSpvTools(root, state, config = {}) {
             queueDir: queue.root,
             pending: report.pending.length,
             unread: report.unread.length,
+            // 不受 --thread/--kind/--since 影响：磁盘上还没被注入器搬走的结果总数（含 subspv outbox）。
+            undelivered: await undeliveredCount(queue.root),
             running: await runningOf(queue.root),
             archived: archivedByProject.get(queue.project) ?? 0,
           })
@@ -873,7 +895,7 @@ export function defineSpvTools(root, state, config = {}) {
     },
     // 信箱工具（第 8 个工具族）：与 subspv 共用同一份定义，只是数据根在这里按本部署解析。
     ...boxTools(),
-  ]
+  ].map(withAgent)
 }
 
 /**

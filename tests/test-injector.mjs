@@ -6,7 +6,7 @@
  *   - 挂载时已在 outbox 里的旧结果既不消费也不注入（新会话不重放积压）；
  *   - 还没有 agent 时什么都不消费，agent 出现后补投；
  *   - reply / notice 注入一次，acknowledgement 永不消费；同一 tick 的两条结果都投递；
- *   - 先消费、再注入的顺序，以及「消费失败一次后下一轮仍能投递」；
+ *   - 先消费、再注入的顺序，「消费失败一次后下一轮仍能投递」，以及「注入失败（死句柄）后搬回 outbox 再投」；
  *   - 两个注入器抢同一批文件时每条只注入一次（靠 consumeMessage 的返回值去重）；
  *   - 同一个 `id` 被重发时只消费、不重复注入；
  *   - stop() 之后不再消费，包括停在一个已经读了一半的 tick 上。
@@ -152,6 +152,13 @@ async function testBaselineAndNoAgent() {
   let stop
   try {
     stop = q.start()
+    // 先让挂载基线读完：outbox 里只有更早会话的旧结果，它不是「待投递」消息，不该触发 warn。
+    await waitForTicks(q.state, 1)
+    assert.deepEqual(
+      q.state.warnings.filter(message => message.includes('本会话还没有会话句柄')),
+      [],
+      'an empty deliverable set does not warn just because the session has no handle yet',
+    )
     const early = outboxMessage('b-early.json', 'reply', '还没有会话时到达的答复', { ticketId: 'tk-1' })
     q.state.messages = [existing, early]
 
@@ -159,6 +166,12 @@ async function testBaselineAndNoAgent() {
     await waitForTicks(q.state, 3)
     assert.deepEqual(q.state.consumed, [], 'nothing may be consumed while no agent exists')
     assert.deepEqual(q.state.injected, [], 'nothing may be injected while no agent exists')
+    // 静默失败是这次要修的另一半：没有会话句柄时必须留一条 warn，但只留一条，不能每轮刷屏。
+    assert.deepEqual(
+      q.state.warnings.filter(message => message.includes('本会话还没有会话句柄')),
+      ['[spv] 本会话还没有会话句柄，结果暂不投递'],
+      'an injector without a session agent warns exactly once',
+    )
     assert.ok(q.state.messages.some(item => item.file === existing.file), 'the pre-existing result stays in the outbox')
 
     q.state.agent = { id: 'fake-agent' }
@@ -653,6 +666,69 @@ function testFormatResult() {
   assert.ok(!/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(cut), 'truncation leaves no lone low surrogate')
 }
 
+/**
+ * 死句柄：`inject` 抛错时消息已经被搬进 read/，不搬回就是静默丢消息。文件要被放回 outbox，
+ * 换一个活句柄后下一轮只投递一次。
+ */
+async function testFailedInjectionRequeues() {
+  const root = await mkdtemp(join(tmpdir(), 'wheelchair-agent-injector-dead-'))
+  const dirs = dirsOf(root)
+  const injected = []
+  const warnings = []
+  let agent = { id: 'dead' }
+  let reads = 0
+  let stop
+  try {
+    await ensureDirs(dirs)
+    stop = startResultInjector({
+      dirs,
+      getAgent: () => agent,
+      inject: (target, text, message) => {
+        if (target.id === 'dead') throw new Error('dead handle')
+        injected.push({ text, message })
+      },
+      logger: { warn: (...args) => warnings.push(args.join(' ')) },
+      intervalMs: INTERVAL_MS,
+      unread: async (dirsToRead, thread) => {
+        reads += 1
+        return unreadMessages(dirsToRead, thread)
+      },
+    })
+    await waitForAsync(() => reads > 0, 'the injector to take its baseline')
+    await writeMessage(dirs, {
+      id: 'dead-reply',
+      thread: 't1',
+      kind: 'reply',
+      text: '死句柄下到达的结果',
+      ticketId: 'tk-dead',
+    })
+
+    await waitForAsync(
+      () => warnings.some(line => line.includes('could not hand over dead-reply.json')),
+      'the failed hand-over',
+    )
+    assert.deepEqual(await readdir(dirs.read), [], 'a failed hand-over leaves no consumed copy behind')
+    assert.ok(
+      (await readdir(dirs.outbox)).includes('dead-reply.json'),
+      'the result is back in the outbox for the next tick',
+    )
+    assert.equal(injected.length, 0, 'the dead handle received nothing')
+
+    agent = { id: 'live' }
+    await waitForAsync(() => injected.length === 1, 'the requeued result on a live handle')
+    assert.match(injected[0].text, /死句柄下到达的结果/)
+    assert.deepEqual(await readdir(dirs.read), ['dead-reply.json'], 'the retry consumes the restored file once')
+    await waitForAsync(
+      async () => (await readdir(dirs.outbox)).filter(name => name.endsWith('.json')).length === 0,
+      'the outbox to drain',
+    )
+    assert.equal(injected.length, 1, 'the restored result is delivered exactly once')
+  } finally {
+    stop?.()
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
 /** stop() 之后不再消费、不再注入。 */
 async function testStop() {
   const q = fakeQueue()
@@ -688,6 +764,7 @@ try {
   await testStopWithInFlightTick()
   await testTwoConsumers()
   await testRealFilesystem()
+  await testFailedInjectionRequeues()
   await testDuplicateRedelivery()
   testFormatResult()
   testRememberDeferredKeyBoundsTheSet()

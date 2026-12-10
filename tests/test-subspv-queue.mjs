@@ -20,8 +20,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { formatResult } from '../src/spv/injector.js'
+import { formatResult, startResultInjector } from '../src/spv/injector.js'
 import { defineSpvTools } from '../src/spv/tools.js'
+import { unreadMessages } from '../src/spv/outbox.js'
 import { createSubspvMessage } from '../src/subspv/notify.js'
 import { dirsOf } from '../src/shared/queue.js'
 import { TASK_STATES, claimSubspvTask, dispatchSubspvTask, markSubspvTaskDone, readPendingTasks, writeTaskFile, promoteWaitingTasks } from '../src/shared/subspv/tasks.js'
@@ -92,6 +93,15 @@ async function withStateEnv(box, work) {
       else process.env[key] = value
     }
   }
+}
+
+async function waitUntil(predicate, label, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await predicate()) return
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.fail(`timed out waiting for ${label}`)
 }
 
 /** A panel that only knows the settings/state routes `ensureDispatchAllowed` touches. */
@@ -442,6 +452,96 @@ async function testQuestionInjectionCarriesDeadline() {
 
 // ---------------------------------------------------------------- tools
 
+/**
+ * Regression for the silent failure: a session whose very first tool call is `dispatch_subspv` used to
+ * leave the injector without `getAgent()`, so the subspv report was never consumed. Mount the injector
+ * first (like a live session), then dispatch and write a report; the report must arrive by itself.
+ */
+async function testFirstDispatchSubspvRecordsTheSessionAgent() {
+  const box = await sandbox()
+  const p = await panel()
+  let stop
+  try {
+    const added = await cli(box, ['deployment', 'add', 'tools/alpha', '--repo', 'nihaoWX/alpha', '--state-dir', box.state, '--queue-dir', box.queue, '--port', String(p.port)])
+    assert.equal(added.status, 0, added.stderr)
+    await withStateEnv(box, async () => {
+      const state = { agent: undefined }
+      const injected = []
+      const agent = { id: 'session-agent', followup() {} }
+      const tools = defineSpvTools(undefined, state, { stateDir: box.state, startSubspvHost: async () => ({ started: false }) })
+      const dispatch = tools.find(tool => tool.name === 'dispatch_subspv')
+      assert.ok(dispatch)
+      let baselineReads = 0
+      stop = startResultInjector({
+        queues: [{ root: box.root }],
+        getAgent: () => state.agent,
+        inject: (_agent, text, message) => injected.push({ text, message }),
+        logger: { warn() {} },
+        intervalMs: 20,
+        dataRoot: box.data,
+        unread: async (dirs, thread) => {
+          baselineReads += 1
+          return unreadMessages(dirs, thread)
+        },
+      })
+      // Let the injector take its mount baseline before the report exists; otherwise this would be the
+      // documented "old result at mount" case, not the bug being fixed.
+      await waitUntil(() => baselineReads > 0, 'the injector to take its baseline')
+
+      const dispatched = await dispatch.execute({
+        project: 'tools/alpha',
+        goal: 'prove the first dispatch keeps the session handle',
+        acceptance: 'the report arrives without another tool call',
+      }, { agent })
+      assert.equal(dispatched.state, 'queued-to-subspv')
+
+      const report = await subspvMessageSpv(box.root, {
+        kind: 'report',
+        body: 'subspv report arrived by itself',
+        taskId: dispatched.id,
+        thread: dispatched.thread,
+      })
+      assert.equal(report.released, true)
+
+      await waitUntil(() => injected.length === 1, 'the subspv report to be injected')
+      assert.match(injected[0].text, /subspv report arrived by itself/)
+      assert.equal(state.agent, agent, 'dispatch_subspv remembers the session agent')
+      await waitUntil(
+        async () => (await readdir(join(box.root, 'outbox', 'read')).catch(() => [])).length === 1,
+        'the report to be consumed',
+      )
+    })
+  } finally {
+    stop?.()
+    await p.close()
+  }
+}
+
+/**
+ * 句柄记录不能依赖模型先调哪个工具：对 `defineSpvTools()` 返回的每个工具各起一份新状态，
+ * 用它作为**第一次**调用，断言 `exec.agent` 已被记下。以后新增工具会自动进入这个循环。
+ */
+async function testEveryToolRecordsTheFirstAgent() {
+  const box = await sandbox()
+  await withStateEnv(box, async () => {
+    const tools = defineSpvTools(undefined, { agent: undefined }, {})
+    assert.equal(tools.length, 7, 'the guarded tool table is the seven registered tools; update this count deliberately')
+    for (const tool of tools) {
+      const state = { agent: undefined }
+      const scoped = defineSpvTools(undefined, state, {}).find(item => item.name === tool.name)
+      assert.ok(scoped, `${tool.name} is registered`)
+      const agent = { id: `first-${tool.name}` }
+      try {
+        // 参数错误在执行体里抛，但包装层必须先发生；这里只关心句柄是否被记下。
+        await scoped.execute({}, { agent })
+      } catch {
+        // expected for tools with required arguments
+      }
+      assert.equal(state.agent, agent, `${tool.name} records the session agent on its first call`)
+    }
+  })
+}
+
 async function testToolDispatchAndWaitingNote() {
   const box = await sandbox()
   const p = await panel()
@@ -572,10 +672,13 @@ async function testSubspvMessageBuffersThroughTool() {
     const added = await cli(box, ['deployment', 'add', 'tools/alpha', '--repo', 'nihaoWX/alpha', '--state-dir', box.state, '--queue-dir', box.queue, '--port', String(p.port)])
     assert.equal(added.status, 0, added.stderr)
     await withStateEnv(box, async () => {
-      const tools = defineSpvTools(join(box.state, 'spv'), {}, {})
+      const state = { agent: undefined }
+      const agent = { id: 'session-agent' }
+      const tools = defineSpvTools(join(box.state, 'spv'), state, {})
       const send = tools.find(tool => tool.name === 'message_subspv')
-      const first = await send.execute({ project: 'tools/alpha', body: 'context one' }, {})
-      const second = await send.execute({ project: 'tools/alpha', body: 'context two' }, {})
+      const first = await send.execute({ project: 'tools/alpha', body: 'context one' }, { agent })
+      const second = await send.execute({ project: 'tools/alpha', body: 'context two' }, { agent })
+      assert.equal(state.agent, agent, 'message_subspv remembers the session agent')
       assert.equal(first.buffered, true)
       assert.notEqual(first.id, second.id)
       const buffered = await readSpvMessages(box.root)
@@ -673,6 +776,8 @@ try {
   await testQuestionDeadlineAndExpiry()
   await testInboxBuffersInOrder()
   await testQuestionInjectionCarriesDeadline()
+  await testFirstDispatchSubspvRecordsTheSessionAgent()
+  await testEveryToolRecordsTheFirstAgent()
   await testToolDispatchAndWaitingNote()
   await testToolSharesSlotBudgetAcrossDeployments()
   await testDispatchWritesNoFileWhenProjectResolutionFails()

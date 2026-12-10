@@ -5,6 +5,7 @@
  *   - 两份部署各放一条回信，两条都被注入，各一次，顺序按项目稳定；
  *   - 两个部署里出现同名消息文件、同名 thread，也不会互相压掉（去重身份带队列根）；
  *   - 某份部署的队列目录不存在时不抛错、不刷日志，别的部署照常；
+ *   - 某个 subspv outbox 不可读（EACCES）时 status 仍返回，undelivered 只跳过出错的根；
  *   - `$SPV_QUEUE_DIR` 仍然只监听那一条，注册表不参与；
  *   - 会话运行期间新 `deployment add` 的部署会被接上，且第一次看到时取自己的基线（不重放积压）；
  *   - `spv_status` 注册表存在时按部署分组，`--project` 只报一份，条目缺失时报可执行的下一步；
@@ -14,7 +15,7 @@
  * 不碰真实 `~/.wheelchair-agent`，也不碰正在运行的服务。
  */
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { startResultInjector } from '../src/spv/injector.js'
@@ -118,8 +119,8 @@ function startInjector({ injected, warnings, agent = { followup() {} } }) {
   })
 }
 
-function statusTool() {
-  const tools = defineSpvTools(box.state, {}, {})
+function statusTool(state = {}) {
+  const tools = defineSpvTools(box.state, state, {})
   const tool = tools.find(item => item.name === 'queue_wca_status')
   assert.ok(tool, 'spv_status is registered')
   return tool
@@ -250,9 +251,20 @@ await test('spv_status groups by deployment and --project filters to one', async
     at: '2026-01-01T00:00:00.000Z',
   })
   await reply(beta, 'beta.json', { id: 'beta-3', kind: 'reply', thread: 'main', text: 'beta reply' })
+  // The subspv result stream is a sibling outbox; the deployment line must count it too.
+  await put(join(dirname(box.queueB), 'subspv', 'outbox', 'subspv-report.json'), {
+    id: 'subspv-report',
+    kind: 'report',
+    thread: 'main',
+    text: 'subspv report',
+    taskId: 'beta-task',
+  })
 
-  const status = statusTool()
-  const all = await status.execute({})
+  const state = { agent: undefined }
+  const agent = { id: 'status-agent' }
+  const status = statusTool(state)
+  const all = await status.execute({}, { agent })
+  assert.equal(state.agent, agent, 'queue_wca_status remembers the session agent')
   assert.ok(Array.isArray(all.deployments), 'grouped output has a deployments array')
   assert.deepEqual(all.deployments.map(item => item.project), ['tools/alpha', 'tools/beta', 'tools/gamma'])
   const alphaGroup = all.deployments.find(item => item.project === 'tools/alpha')
@@ -260,13 +272,16 @@ await test('spv_status groups by deployment and --project filters to one', async
   const gammaGroup = all.deployments.find(item => item.project === 'tools/gamma')
   assert.equal(alphaGroup.queueDir, box.queueA)
   assert.equal(alphaGroup.pending, 1)
+  assert.equal(alphaGroup.undelivered, 0)
   assert.equal(betaGroup.unread, 1)
+  assert.equal(betaGroup.undelivered, 2, 'main outbox (1) + subspv outbox (1)')
   assert.equal(gammaGroup.pending, 0)
   assert.equal(gammaGroup.unread, 0)
+  assert.equal(gammaGroup.undelivered, 0)
   const text = status.output.render({}, all)[0].text
-  assert.match(text, /tools\/alpha \(.*\): 1 waiting, 0 unread actionable, 0 running/)
-  assert.match(text, /tools\/gamma \(.*\): 0 waiting, 0 unread actionable, 0 running/)
-  assert.match(text, /tools\/beta \(.*\): 0 waiting, 1 unread actionable, 0 running/)
+  assert.match(text, /tools\/alpha \(.*\): 1 waiting, 0 unread actionable, 0 undelivered, 0 running/)
+  assert.match(text, /tools\/gamma \(.*\): 0 waiting, 0 unread actionable, 0 undelivered, 0 running/)
+  assert.match(text, /tools\/beta \(.*\): 0 waiting, 1 unread actionable, 2 undelivered, 0 running/)
   assert.ok(!text.includes('alpha-task'), 'default output does not list pending task bodies')
 
   const only = await status.execute({ project: 'tools/beta' })
@@ -276,6 +291,29 @@ await test('spv_status groups by deployment and --project filters to one', async
   assert.equal(only.unread.length, 1)
 
   await assert.rejects(() => status.execute({ project: 'tools/nope' }), /deployment add tools\/nope/)
+})
+
+await test('an unreadable subspv outbox does not make spv_status throw', async () => {
+  // root 会绕过 000 权限，这个用例只在普通用户下有意义（CI 与开发机都是）。
+  if (typeof process.getuid === 'function' && process.getuid() === 0) return
+  const alpha = await ensureQueue(box.queueA)
+  await rm(alpha.outbox, { recursive: true, force: true })
+  await mkdir(alpha.outbox, { recursive: true })
+  await rm(alpha.pending, { recursive: true, force: true })
+  await mkdir(alpha.pending, { recursive: true })
+  const subspv = await ensureQueue(join(dirname(box.queueA), 'subspv'))
+  await rm(subspv.outbox, { recursive: true, force: true })
+  await mkdir(subspv.outbox, { recursive: true })
+  await chmod(subspv.outbox, 0o000)
+  try {
+    const status = statusTool()
+    const value = await status.execute({ project: 'tools/alpha' })
+    assert.equal(value.deployments[0].undelivered, 0, 'a broken outbox contributes 0, not an exception')
+    const text = status.output.render({}, value)[0].text
+    assert.match(text, /tools\/alpha \(.*\): 0 waiting, 0 unread actionable, 0 undelivered, 0 running/)
+  } finally {
+    await chmod(subspv.outbox, 0o755)
+  }
 })
 
 await test('without a registry spv_status reports the missing registry instead of a queue', async () => {
