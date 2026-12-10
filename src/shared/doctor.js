@@ -11,6 +11,7 @@ export {
   DoctorError,
   collectRepoFiles,
   findCheck,
+  instructionFiles,
   readRepoFile,
   runChecks,
 } from './doctor/run.js'

@@ -17,12 +17,28 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { CHECKS, findCheck, runChecks } from '../src/shared/doctor.js'
+import { CHECKS, findCheck, instructionFiles, runChecks } from '../src/shared/doctor.js'
 import { findInstalledPreset } from '../src/shared/doctor/checks/agents.js'
 import { syncProfiles } from '../src/spv/profiles.js'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const READ = (relative) => readFileSync(join(ROOT, relative), 'utf8')
+
+/**
+ * The engine's citation rule, reused so the suite can never be looser than the doctor: `source.file` must be
+ * one of the files `instructionFiles()` returns and a regular file on disk. The old guard here was a second
+ * copy of the rule: it accepted any `^INSTRUCTIONS(\.md|/)` path that existed, so an `INSTRUCTIONS/sub/x.md`
+ * citation passed that guard while the doctor rejected it.
+ */
+const CITABLE_FILES = instructionFiles(ROOT)
+function citationRejected(file) {
+  if (!CITABLE_FILES.has(file)) return true
+  try {
+    return !statSync(join(ROOT, file)).isFile()
+  } catch {
+    return true
+  }
+}
 
 /** A throwaway dsh home: three of the four profiles exist, exactly like a checkout that missed wca-spv-web. */
 function makeContext(overrides = {}) {
@@ -184,24 +200,29 @@ try {
   assert.equal(report.ok, false)
   assert.equal(report.checks.length, 46, 'the check inventory changed; update the golden test deliberately')
 
-  // Every row cites the INSTRUCTIONS file and the operator sentence the check was written from.
-  // The cited file is a structural fact and must exist; the sentence is provenance, shown as the operator
+  // Every row cites one of the engine's INSTRUCTIONS files and the operator sentence the check was written
+  // from. The file is a structural fact and must exist; the sentence is provenance, shown as the operator
   // wrote it. It is deliberately not compared with the file: rewording INSTRUCTIONS is a documentation
   // edit, not a doctor failure, so one changed character must not turn the suite red.
   for (const row of report.checks) {
-    assert.match(row.source.file, /^INSTRUCTIONS(\.md|\/)/, `${row.id} names its INSTRUCTIONS file`)
-    const cited = join(ROOT, row.source.file)
-    assert.ok(existsSync(cited) && statSync(cited).isFile(), `${row.id} cites ${row.source.file}, which does not exist`)
+    assert.ok(!citationRejected(row.source.file), `${row.id} cites ${row.source.file}, which the doctor would reject`)
     assert.ok(row.source.quote.length > 0, `${row.id} carries its operator sentence`)
   }
 
-  // Every registered check, including the project-only one a full run does not execute, cites a real
-  // INSTRUCTIONS file. The engine turns a broken citation into a failing row; this static pass also covers
-  // `project.mode`, which the default 46-row report never reaches.
+  // Every registered check, including the project-only one a full run does not execute, cites one of the
+  // engine's INSTRUCTIONS files. The engine turns a broken citation into a failing row; this static pass also
+  // covers `project.mode`, which the default 46-row report never reaches.
   for (const check of CHECKS) {
-    assert.match(check.source.file, /^INSTRUCTIONS(\.md|\/)/, `${check.id} names its INSTRUCTIONS file`)
-    assert.ok(existsSync(join(ROOT, check.source.file)), `${check.id} cites ${check.source.file}, which does not exist`)
+    assert.ok(!citationRejected(check.source.file), `${check.id} cites ${check.source.file}, which the doctor would reject`)
   }
+
+  // The whitelist must be the engine's, not regex-plus-existsSync: this traversal spelling names a real file
+  // under INSTRUCTIONS/ that the old guard accepted while the engine does not list it. Reverting to that loose
+  // pair makes the last assertion pass instead of fail, so this probe is what keeps the two in step.
+  const traversal = 'INSTRUCTIONS/../INSTRUCTIONS/4_agent.md'
+  assert.ok(existsSync(join(ROOT, traversal)), 'the probe names a file that exists on disk')
+  assert.equal(CITABLE_FILES.has(traversal), false, 'the engine whitelist does not list the traversal spelling')
+  assert.equal(citationRejected(traversal), true, 'the suite rejects a citation the doctor rejects')
   const github = report.checks.find(item => item.id === 'deploy.github-repository')
   assert.equal(github.source.file, 'INSTRUCTIONS/audit.md')
   assert.match(github.source.quote, /worker在哪个subspv项目就是哪个仓/, 'the citation is the archived operator record')
