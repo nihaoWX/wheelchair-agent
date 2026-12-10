@@ -465,7 +465,7 @@ fn a_leftover_lock_is_reaped_after_its_writer_died() {
 fn the_op_tag_selects_the_variant_and_rejects_an_unknown_one() {
     assert!(matches!(
         request(json!({ "op": "stats", "root": "/tmp/x" })).unwrap().op,
-        BoxOp::Stats
+        BoxOp::Stats { now: None }
     ));
     let error = request(json!({ "op": "nope", "root": "/tmp/x" })).unwrap_err();
     assert!(error.to_string().contains("unknown variant"), "{error}");
@@ -691,7 +691,7 @@ fn auto_ticket_settles_only_earlier_open_anomalies_of_that_ticket() {
     let mut expected_ids = vec![json!(older), json!(recorded_late)];
     expected_ids.sort_by_key(|value| value.as_str().unwrap().to_string());
     assert_eq!(settled_ids, expected_ids);
-    let get = |id: &str| sandbox.run(json!({ "op": "get", "id": id }));
+    let get = |id: &str| sandbox.run(json!({ "op": "get", "id": id, "now": "2026-01-05T00:00:00.000Z" }));
     assert_eq!(get(&older)["status"], json!("auto"));
     assert_eq!(get(&recorded_late)["status"], json!("auto"));
     assert_eq!(get(&newer)["status"], json!("open"));

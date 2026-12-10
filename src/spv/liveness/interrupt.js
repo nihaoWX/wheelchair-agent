@@ -186,7 +186,7 @@ export async function mustFailCard({ dataRoot, cardId, reason, now = new Date().
     const base = stripRetrySuffix(entry?.title ?? '')
     const title = base === '' || base.endsWith('（不会自动重试）') ? base : `${base}（不会自动重试）`
     await appendEntryDetail(dataRoot, { id: cardId, line: `不会自动重试：${reason}`, now })
-    if (title !== '') await updateEntry(dataRoot, { id: cardId, title, status: 'open', now })
+    if (title !== '') await updateEntry(dataRoot, { id: cardId, title, status: 'open', by: 'liveness', now })
     return true
   } catch (error) {
     log(`warning: interruption: could not note the must-fail reason on ${cardId} (${messageOf(error)})`)

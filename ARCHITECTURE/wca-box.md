@@ -19,7 +19,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `box.jsonl` | 一行一条 JSON：`id`/`kind`/`status`/`title`，可选 `detail`/`project`/`thread`/`ticket`/`assignment`/`source`/`eventAt`，`createdAt`；`read` 加 `readAt`/`readBy`/`readNote`，`resolved` 加 `resolvedAt`/`resolvedBy`/`resolution`，`auto` 加 `autoAt`/`autoReason` |
+| `box.jsonl` | 一行一条 JSON：`id`/`kind`/`status`/`title`，可选 `detail`/`project`/`thread`/`ticket`/`assignment`/`source`/`eventAt`，`createdAt`；`read` 加 `readAt`/`readBy`/`readNote`，`resolved` 加 `resolvedAt`/`resolvedBy`/`resolution`，`auto` 加 `autoAt`/`autoReason`，reopen 加 `reopenedAt`/`reopenedBy`/`reopenNote` |
 | `cursor.json` | 提醒游标 `{version, updatedAt, ids}`，`ids` 是"已提醒过的条目 id → 提醒时间" |
 | `box.lock` | `O_EXCL` 跨进程锁，30 s 未动视为崩溃遗留、10 s 等不到以 `busy` 失败 |
 
@@ -44,14 +44,19 @@
 
 两个系统入口，agent 都没有直接写 `auto` 的路径：
 
-1. **过期**：`list`/`search`/`remind` 恒做一次懒清扫——`open` 且 `max(createdAt, reopenedAt)` 超过 7 天的
-   `anomaly` 改成 `auto`（`autoReason: "expired"`）。工具与 CLI 传当前时间，测试/回放传模拟时钟。无候选时
-   先无锁读、不写盘；只有存在过期候选才加锁重读并写。重开的条目从 `reopenedAt` 重新计时，不会被下一次读
-   立刻打回 `auto`。`get`/`stats` 是精确快照，不跑清扫。不跑定时器；`todo`、`read`/`resolved` 不动。
+1. **过期**：所有读（`list`/`search`/`get`/`stats`/`remind`，以及工具的 summary/json）恒做一次懒清扫——
+   `open` 且 `max(createdAt, reopenedAt)` 超过 7 天的 `anomaly` 改成 `auto`（`autoReason: "expired"`）。
+   工具与 CLI 传当前时间，测试/回放传模拟时钟。无候选时先无锁读、不写盘；只有存在过期候选才加锁重读并写。
+   候选存在但 `box.lock` 被占时，读**降级返回刚读到的旧快照**、不报 `busy`（下轮再扫），因为调用方把读失败
+   当"没有卡"，报错会让他们重复建卡。重开的条目从 `reopenedAt` 重新计时，不会被下一次读立刻打回 `auto`。
+   不跑定时器；`todo`、`read`/`resolved` 不动。
 2. **同一工单后成功**：收件箱轮询拿到工单详情后，`src/spv/inbox/recoveries.js` 找出 `ended` 且
    `report.state` 为 `ready`/`dropped` 的 assignment（`dropped` 表示请求已在别处满足，不是失败；因此算成功收尾），用最晚成功时间作 `before` 调核心 `auto-ticket`，只把
    更早的 open anomaly 改成 `auto`（`autoReason: "ticket-succeeded"`）。异常上的 `eventAt` 记失败发生时刻，
    所以同一轮才入库的旧失败也能结算，而成功后新出现的失败仍保持 open。`blocked`/`failed` 不结算。
+
+`pending-stale` 对同一张卡即使被标成 `read`/`resolved`/`auto` 也会重新 `reopen`：卡住的派单任务本身仍是唯一
+信号，`read`（知道但不处理）不构成永久静音；只有任务不再 `pending` 时才把卡 `resolve`。
 
 ## 表面
 

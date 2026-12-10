@@ -72,10 +72,11 @@ export async function appendEntryDetail(root, { id, line, now = new Date().toISO
 /**
  * Rewrite one entry's title / detail / status in place. Omitted fields keep their stored value; the
  * status may be `open`, `read` or `resolved` (the manual states; `auto` is system-only and is
- * rejected). Returns `false` for an unknown id so the caller can re-create the entry instead of
- * silently dropping the update.
+ * rejected); `by`/`note` are recorded on an `open` transition as `reopenedBy`/`reopenNote`, matching
+ * the core's reopen. Returns `false` for an unknown id so the caller can re-create the entry instead
+ * of silently dropping the update.
  */
-export async function updateEntry(root, { id, title, detail, status, now = new Date().toISOString() } = {}) {
+export async function updateEntry(root, { id, title, detail, status, by, note, now = new Date().toISOString() } = {}) {
   const box = typeof root === 'string' && root !== '' ? resolveBoxRoot({ home: root }) : resolveBoxRoot({})
   const dir = box.dir
   const file = join(dir, BOX_FILE)
@@ -123,6 +124,12 @@ export async function updateEntry(root, { id, title, detail, status, now = new D
         delete entry.readNote
         delete entry.autoAt
         delete entry.autoReason
+        // This writer bypasses the core, so it must carry the same reopen bookkeeping: expiry is
+        // measured from the newest of createdAt/reopenedAt, and a reopen without it would be
+        // expired again by the very next read.
+        entry.reopenedAt = now
+        if (by !== undefined && String(by) !== '') entry.reopenedBy = String(by)
+        if (note !== undefined && String(note) !== '') entry.reopenNote = String(note)
       }
       entry.updatedAt = now
       lines[index] = JSON.stringify(entry)

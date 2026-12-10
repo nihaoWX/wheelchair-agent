@@ -138,9 +138,9 @@ export async function searchEntries(root, fields = {}) {
   )
 }
 
-/** 取一条；不存在时 Rust 返回 `not_found`，错误带 `code`。 */
-export async function getEntry(root, id) {
-  return mailboxOp(request(root, { op: 'get', id: requiredText(id, 'id') }))
+/** 取一条；与其它读一样先做过期清扫（可传 `now`）；不存在时 Rust 返回 `not_found`，错误带 `code`。 */
+export async function getEntry(root, id, fields = {}) {
+  return mailboxOp(request(root, { op: 'get', id: requiredText(id, 'id'), ...(text(fields.now, 'now') === undefined ? {} : { now: fields.now }) }))
 }
 
 /**
@@ -218,7 +218,7 @@ export async function remind(root, fields = {}) {
   }
 }
 
-/** 只读计数：按状态（open/read/resolved/auto）与分类的分布，不推进游标。 */
+/** 计数：按状态（open/read/resolved/auto/unknown）与分类的分布；与其它读一样先清扫，不推进游标。 */
 export async function stats(root, fields = {}) {
   return mailboxOp(request(root, { op: 'stats', ...(fields.now === undefined ? {} : { now: fields.now }) }))
 }

@@ -250,7 +250,7 @@ async function testUnknownStatus() {
     { id: 'box-done', kind: 'anomaly', status: 'done', title: 'legacy done', createdAt: '2026-01-01T00:00:00.000Z' },
   ]
   await writeFile(join(dir, 'box.jsonl'), `${lines.map(line => JSON.stringify(line)).join('\n')}\n`)
-  const counts = await stats(root)
+  const counts = await stats(root, { now: '2026-01-02T00:00:00.000Z' })
   check('an unknown status is not counted as open', counts.open === 1 && counts.unknown === 1, JSON.stringify(counts))
   check('an unknown status is not in openByKind', counts.openByKind.anomaly === 1, JSON.stringify(counts.openByKind))
   const listed = await listEntries(root, { status: 'open', now: '2026-01-02T00:00:00.000Z' })
@@ -267,11 +267,17 @@ async function testUnknownStatus() {
 async function testArchitectureSweepWording() {
   const architecture = await readFile(join(REPO, 'ARCHITECTURE', 'wca-box.md'), 'utf8')
   check(
-    'the architecture says the sweep is always on and measures reopenedAt',
+    'the architecture says the sweep is always on and returns a snapshot when the lock is busy',
     architecture.includes('恒做一次懒清扫') &&
       architecture.includes('max(createdAt, reopenedAt)') &&
-      !architecture.includes('在调用方给出时钟'),
+      !architecture.includes('在调用方给出时钟') &&
+      architecture.includes('旧快照'),
     architecture.match(/1\. \*\*过期\*\*[^\n]*/)?.[0] ?? 'missing expiry paragraph',
+  )
+  check(
+    'the architecture lists the reopen fields',
+    architecture.includes('`reopenedAt`') && architecture.includes('`reopenedBy`') && architecture.includes('`reopenNote`'),
+    architecture.match(/box\.jsonl[^\n]*/)?.[0] ?? 'missing box.jsonl row',
   )
 }
 
@@ -284,7 +290,7 @@ async function testReopenResetsExpiry() {
   const untouched = await addEntry(root, { kind: KIND_ANOMALY, title: 'untouched old anomaly', now: created })
   await resolveEntry(root, { id: reopened.id, now: '2026-01-20T00:00:00.000Z' })
   await reopenEntry(root, { id: reopened.id, by: 'operator', now: '2026-01-31T00:00:00.000Z' })
-  const before = await getEntry(root, reopened.id)
+  const before = await getEntry(root, reopened.id, { now: '2026-01-31T12:00:00.000Z' })
   check('reopen records the new activity time', before.status === 'open' && before.reopenedAt === '2026-01-31T00:00:00.000Z', JSON.stringify(before))
 
   const listed = await listEntries(root, { status: 'all', now })
@@ -321,18 +327,63 @@ async function testReadFastPath() {
   await rm(lockFile)
 }
 
-async function testGetAndStatsAreSnapshots() {
+async function testBusySweepDegradesToSnapshot() {
+  const box = await sandbox()
+  const root = box.root
+  const now = '2026-02-01T00:00:00.000Z'
+  const entry = await addEntry(root, { kind: KIND_ANOMALY, title: 'expired while the lock is held', now: '2026-01-02T00:00:00.000Z' })
+  const lockFile = join(root, 'wca-box', 'box.lock')
+  await writeFile(lockFile, `${process.pid}\n`)
+  const started = Date.now()
+  const listed = await listEntries(root, { status: 'all', now })
+  const elapsed = Date.now() - started
+  check(
+    'a busy sweep returns the old snapshot instead of busy',
+    listed.entries[0]?.id === entry.id && listed.entries[0]?.status === 'open' && elapsed < 1000,
+    `${elapsed}ms ${JSON.stringify(listed)}`,
+  )
+  await rm(lockFile)
+  const swept = await listEntries(root, { status: 'all', now })
+  check('the next clean read sweeps the candidate', swept.entries[0]?.status === 'auto' && swept.entries[0]?.autoReason === 'expired', JSON.stringify(swept.entries[0]))
+}
+
+async function testGetAndStatsSweep() {
   const box = await sandbox()
   const root = box.root
   const created = '2026-01-02T00:00:00.000Z'
   const now = '2026-02-01T00:00:00.000Z'
-  const entry = await addEntry(root, { kind: KIND_ANOMALY, title: 'exact get sees the raw row', now: created })
-  const exact = await getEntry(root, entry.id)
-  check('an exact get does not run the expiry sweep', exact.status === 'open', JSON.stringify(exact))
-  const counted = await stats(root)
-  check('stats does not run the expiry sweep', counted.open === 1, JSON.stringify(counted))
-  const listed = await listEntries(root, { status: 'all', now })
-  check('a list then settles the same entry', listed.entries[0]?.status === 'auto', JSON.stringify(listed.entries[0]))
+  const entry = await addEntry(root, { kind: KIND_ANOMALY, title: 'exact get runs the same sweep', now: created })
+  const early = await getEntry(root, entry.id, { now: '2026-01-03T00:00:00.000Z' })
+  check('an exact get before expiry still sees open', early.status === 'open', JSON.stringify(early))
+  const exact = await getEntry(root, entry.id, { now })
+  check('an exact get settles the expired entry', exact.status === 'auto' && exact.autoReason === 'expired', JSON.stringify(exact))
+  const counted = await stats(root, { now })
+  check('stats runs the same sweep', counted.open === 0 && counted.auto === 1, JSON.stringify(counted))
+}
+
+async function testUpdateReopenResetsExpiry() {
+  const box = await sandbox()
+  const root = box.root
+  const previousState = process.env.DSH_SUPERAGENT_STATE_DIR
+  process.env.DSH_SUPERAGENT_STATE_DIR = box.state
+  try {
+    const old = await addEntry(root, { kind: KIND_ANOMALY, title: 'old ladder card', now: '2026-01-02T00:00:00.000Z' })
+    check(
+      'the ladder reopens an old card with reopenedAt and reopenedBy',
+      (await updateEntry(root, { id: old.id, status: 'open', by: 'liveness', now: '2026-01-31T00:00:00.000Z' })) === true,
+    )
+    const reopened = await getEntry(root, old.id, { now: '2026-02-01T00:00:00.000Z' })
+    check(
+      'the ladder reopen is what expiry measures from',
+      reopened.status === 'open' && reopened.reopenedAt === '2026-01-31T00:00:00.000Z' && reopened.reopenedBy === 'liveness',
+      JSON.stringify(reopened),
+    )
+    const listed = await listEntries(root, { status: 'all', now: '2026-02-01T00:00:00.000Z' })
+    check('the old ladder card stays open after a read', listed.entries[0]?.status === 'open', JSON.stringify(listed.entries[0]))
+  } finally {
+    if (previousState === undefined) delete process.env.DSH_SUPERAGENT_STATE_DIR
+    else process.env.DSH_SUPERAGENT_STATE_DIR = previousState
+  }
 }
 
 async function testExpirySweep() {
@@ -531,8 +582,8 @@ async function testTools() {
     listTool.description,
   )
   check(
-    'the list tool documents that exact id reads and stats do not sweep',
-    /An exact `id` read and `stats`/.test(listTool.description) && /summary\/list\/search paths \(and `json` output\)/.test(listTool.description),
+    'the list tool says every read, including exact id and stats, sweeps',
+    listTool.description.includes('every read, including an exact') && listTool.description.includes('`stats`/`json` counts'),
     listTool.description,
   )
   check(
@@ -602,7 +653,9 @@ try {
   await testArchitectureSweepWording()
   await testReopenResetsExpiry()
   await testReadFastPath()
-  await testGetAndStatsAreSnapshots()
+  await testBusySweepDegradesToSnapshot()
+  await testGetAndStatsSweep()
+  await testUpdateReopenResetsExpiry()
   await testExpirySweep()
   await testRecoveries()
   await testLongDetail()

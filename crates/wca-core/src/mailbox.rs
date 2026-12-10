@@ -124,7 +124,11 @@ pub enum BoxOp {
         now: Option<String>,
     },
     /// One entry by id.
-    Get { id: String },
+    Get {
+        id: String,
+        #[serde(default)]
+        now: Option<String>,
+    },
     /// Move an entry to any manual state (`open`/`read`/`resolved`); `resolved` is the default.
     ///
     /// The target must belong to the entry's section and may never be `auto`: only the system marks
@@ -184,8 +188,11 @@ pub enum BoxOp {
         #[serde(default)]
         now: Option<String>,
     },
-    /// Counts by state and kind, plus where the box lives.
-    Stats,
+    /// Counts by state and kind, plus where the box lives. Sweeps like every other read.
+    Stats {
+        #[serde(default)]
+        now: Option<String>,
+    },
 }
 
 /// A box failure as an envelope code/message pair.
@@ -372,8 +379,11 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             let selected = clamp(selected, *limit);
             Ok(json!({ "entries": selected, "query": query, "returned": returned }))
         }
-        BoxOp::Get { id } => {
-            let entries = read_entries(root)?;
+        BoxOp::Get { id, now } => {
+            let at = now_iso(now.as_deref())?;
+            let now_ms = parse_iso_ms(&at)
+                .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
+            let entries = sweep_if_needed(root, now_ms, &at)?;
             find(&entries, id).ok_or_else(|| BoxError::missing(id))
         }
         BoxOp::Resolve {
@@ -458,8 +468,11 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             advance_cursor(root, &report, Some(&at))?;
             Ok(report)
         }),
-        BoxOp::Stats => {
-            let entries = read_entries(root)?;
+        BoxOp::Stats { now } => {
+            let at = now_iso(now.as_deref())?;
+            let now_ms = parse_iso_ms(&at)
+                .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
+            let entries = sweep_if_needed(root, now_ms, &at)?;
             Ok(stats(root, &entries))
         }
     }
@@ -832,20 +845,29 @@ fn has_expired_anomaly(entries: &[Value], now_ms: f64) -> bool {
 ///
 /// A plain read must not contend for `box.lock`: the common case has no expired anomaly, so it takes
 /// one lock-free read and returns. Only when that read finds a candidate do we take the lock, re-read
-/// under it (double check), and write. This keeps concurrent readers from turning into `busy`.
+/// under it (double check), and write. If a writer holds the lock, the single-attempt lock returns
+/// the snapshot we already read: a read must not turn into `busy` (callers would create a second card).
 fn sweep_if_needed(root: &str, now_ms: f64, at: &str) -> Result<Vec<Value>, BoxError> {
-    let entries = read_entries(root)?;
-    if !has_expired_anomaly(&entries, now_ms) {
-        return Ok(entries);
+    let snapshot = read_entries(root)?;
+    if !has_expired_anomaly(&snapshot, now_ms) {
+        return Ok(snapshot);
     }
-    with_lock(root, || {
+    // A read must not fail or block for 10 s just because a writer holds the lock: if the
+    // candidate is still there, return the snapshot we already read and let the next read sweep.
+    // The callers treat a read failure as "no card", so a busy read here would let them create a
+    // second card; returning stale data closes that window.
+    match with_lock_timeout(root, 0.0, || {
         let entries = read_entries(root)?;
         if !has_expired_anomaly(&entries, now_ms) {
             return Ok(entries);
         }
         sweep_expired(root, now_ms, at)?;
         read_entries(root)
-    })
+    }) {
+        Ok(entries) => Ok(entries),
+        Err(error) if error.code == "busy" => Ok(snapshot),
+        Err(error) => Err(error),
+    }
 }
 
 /// Lazily sweep the anomaly section: an open anomaly untouched for [`AUTO_EXPIRE_MS`] becomes
@@ -1256,6 +1278,11 @@ fn write_text_atomic(path: &str, text: &str) -> Result<(), BoxError> {
 
 /// Run `work` while holding `box.lock`; the lock is released on every exit path.
 fn with_lock<T>(root: &str, work: impl FnOnce() -> Result<T, BoxError>) -> Result<T, BoxError> {
+    with_lock_timeout(root, LOCK_TIMEOUT_MS, work)
+}
+
+/// Like [`with_lock`], but waits at most `timeout_ms` (0 = one attempt).
+fn with_lock_timeout<T>(root: &str, timeout_ms: f64, work: impl FnOnce() -> Result<T, BoxError>) -> Result<T, BoxError> {
     let path = lock_path(root);
     let parent = Path::new(&path)
         .parent()
@@ -1281,7 +1308,7 @@ fn with_lock<T>(root: &str, work: impl FnOnce() -> Result<T, BoxError>) -> Resul
             }
             Err(error) if util::errno_name(&error) == Some("EEXIST") => {
                 reap_stale(&path);
-                if started.elapsed() >= Duration::from_millis(LOCK_TIMEOUT_MS as u64) {
+                if started.elapsed() >= Duration::from_millis(timeout_ms as u64) {
                     return Err(BoxError::busy(&path, started.elapsed().as_millis()));
                 }
                 std::thread::sleep(Duration::from_millis(LOCK_RETRY_MS));

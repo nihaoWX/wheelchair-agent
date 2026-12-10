@@ -587,6 +587,36 @@ async function testStalePendingSurvivesExpirySweep() {
   assert.equal(still?.status, 'open', 'the entry is still open')
 }
 
+async function testStalePendingReopensRead() {
+  const box = await sandbox()
+  const task = makeTask(1)
+  await writeTaskFile(box.root, task)
+  const at = Date.parse(task.createdAt) + PENDING_STALE_MS + 60_000
+  await reportStalePending({
+    root: box.root,
+    project: 'tools/alpha',
+    dataRoot: box.data,
+    now: at,
+    staleMs: PENDING_STALE_MS,
+    logger: quiet,
+  })
+  const entry = (await listEntries(box.data, { status: 'all', now: new Date(at).toISOString() })).entries.find(item => item.ticket === 'task-0001')
+  assert.ok(entry, 'the first pass records the anomaly')
+  await resolveEntry(box.data, { id: entry.id, status: 'read', by: 'operator', now: new Date(at + 1000).toISOString() })
+  const second = await reportStalePending({
+    root: box.root,
+    project: 'tools/alpha',
+    dataRoot: box.data,
+    now: at + 2000,
+    staleMs: PENDING_STALE_MS,
+    logger: quiet,
+  })
+  assert.deepEqual(second.reopened, ['task-0001'], 'a read entry is reopened: the stuck task is still the signal')
+  const reopened = (await listEntries(box.data, { status: 'all', now: new Date(at + 3000).toISOString() })).entries.find(item => item.ticket === 'task-0001')
+  assert.equal(reopened?.status, 'open', 'the reopened read entry is open again')
+  assert.equal(reopened?.reopenedBy, PENDING_SOURCE, 'the reopen is attributed to pending-stale')
+}
+
 async function testMalformedThresholdFallsBackWhenCalledDirectly() {
   const box = await sandbox()
   const task = makeTask(2)
@@ -1070,6 +1100,7 @@ try {
   await testFreshPendingIsNotReported()
   await testStalePendingReportedOnceAndResolved()
   await testStalePendingSurvivesExpirySweep()
+  await testStalePendingReopensRead()
   await testMalformedThresholdFallsBackWhenCalledDirectly()
   await testPollReportsStalePending()
   await testResolvedStalePendingReopens()
