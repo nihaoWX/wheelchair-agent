@@ -196,11 +196,17 @@ impl Entry {
         }
     }
 
-    /// A one-string answer to "who recorded this": the raw writer tag, with a
-    /// hint when the tag is the shared tool marker (both spv and subspv write
-    /// `wca_box_add`, so that tag alone cannot identify the caller).
+    /// A one-string answer to "who recorded this": the raw writer tag. For
+    /// the shared tool marker (`wca_box_add`, written by both spv and subspv)
+    /// the renderer substitutes a label that says it cannot identify the caller.
     pub fn source_label(&self) -> &str {
         self.source.trim()
+    }
+
+    /// True for the one tag that spv and subspv share, so the panel can show
+    /// that the tag alone does not identify the caller.
+    pub fn is_shared_tool_source(&self) -> bool {
+        self.source_label() == "wca_box_add"
     }
 }
 

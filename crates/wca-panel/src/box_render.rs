@@ -275,6 +275,8 @@ fn entry_card(
     };
     let source = if entry.source_label().is_empty() {
         lang.text("box.sourceUnknown").to_string()
+    } else if entry.is_shared_tool_source() {
+        lang.text("box.sourceTool").to_string()
     } else {
         entry.source_label().to_string()
     };
@@ -305,8 +307,13 @@ fn entry_card(
                     (stamp_label(entry.display_time(), lang))
                 }
                 @if let Some((key, value)) = state_at {
-                    span class="wca-tag" data-tone=(status_tone(&entry.status)) {
+                    span class="wca-tag" data-at=(key) data-tone=(status_tone(&entry.status)) {
                         (lang.text(key)) " " (stamp_label(value, lang))
+                    }
+                }
+                @if section == Section::Anomaly && !entry.ticket.trim().is_empty() {
+                    span class="wca-tag" data-tone="neutral" {
+                        (lang.text("box.ticket")) " " (entry.ticket.trim())
                     }
                 }
                 @if !entry.auto_reason.trim().is_empty() {
@@ -387,6 +394,9 @@ pub(crate) fn box_page(
                     }
                     div class="wca-feature-body" {
                         (section_tabs(section, section_counts, lang))
+                        // Always present so a malformed status POST can put its
+                        // message somewhere the user can see it.
+                        div class="wca-box-banners" id="box-form-error" aria-live="polite" {}
                         @if section == Section::Inbox {
                             (crate::render::inbox_section(items, filters, now, lang))
                         } @else {
@@ -432,6 +442,17 @@ pub(crate) fn box_page(
         },
         lang,
     )
+}
+
+/// The page-level error fragment used when a status POST cannot be tied to a
+/// row (malformed form, missing section). It replaces the contents of
+/// `#box-form-error`.
+pub(crate) fn form_error_banner(message: &str) -> Markup {
+    html! {
+        p class="wca-settings-banner" data-tone="error" {
+            span class="wca-settings-banner-text" { (message) }
+        }
+    }
 }
 
 #[cfg(test)]

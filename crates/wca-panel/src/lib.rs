@@ -118,12 +118,13 @@ fn page_error(title: &str, message: &str, lang: Lang) -> Response {
 }
 
 /// The DOM key the htmx error response targets. The form carries the same key
-/// the card used, so hand-edited ids and duplicate ids stay addressable.
-fn form_target(value: Option<&str>, id: &str) -> String {
-    value
+/// the card used, so hand-edited ids and duplicate ids stay addressable. When
+/// the form is missing or malformed there is no row to target; the caller
+/// falls back to the page-level banner.
+fn card_error_target(form: &BTreeMap<String, String>) -> Option<String> {
+    form.get("target")
         .filter(|value| box_render::valid_key(value))
-        .map(str::to_string)
-        .unwrap_or_else(|| box_render::path_key(id))
+        .map(|value| format!("#box-error-{value}"))
 }
 
 fn request_lang(headers: &HeaderMap, query: Option<&HashMap<String, String>>) -> Lang {
@@ -241,7 +242,6 @@ async fn box_status(
     RawForm(body): RawForm,
 ) -> Response {
     let htmx = is_htmx(&headers);
-    let target = form_target(None, &id);
     let form = match parse_form(&body) {
         Ok(form) => form,
         Err(message) => {
@@ -250,19 +250,15 @@ async fn box_status(
                 let mut response = html_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "POST /box/{id}/status",
-                    pages::review_error(&message),
+                    box_render::form_error_banner(&message),
                 );
-                set_hx(
-                    &mut response,
-                    Some(&format!("#box-error-{target}")),
-                    Some("innerHTML"),
-                );
+                set_hx(&mut response, Some("#box-form-error"), Some("innerHTML"));
                 return response;
             }
             return page_error(lang.text("error.badForm"), &message, lang);
         }
     };
-    let target = form_target(form.get("target").map(String::as_str), &id);
+    let target = card_error_target(&form);
     let lang = form_lang(&form, &headers);
     let section = match form.get("section").map(String::as_str) {
         Some("anomaly") => box_view::Section::Anomaly,
@@ -273,13 +269,9 @@ async fn box_status(
                 let mut response = html_response(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "POST /box/{id}/status",
-                    pages::review_error(&message),
+                    box_render::form_error_banner(&message),
                 );
-                set_hx(
-                    &mut response,
-                    Some(&format!("#box-error-{target}")),
-                    Some("innerHTML"),
-                );
+                set_hx(&mut response, Some("#box-form-error"), Some("innerHTML"));
                 return response;
             }
             return html_response(
@@ -334,14 +326,15 @@ async fn box_status(
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             if htmx {
-                let mut response = html_response(
-                    status_code,
-                    "POST /box/{id}/status",
-                    pages::review_error(&error.message),
-                );
+                let markup = if target.is_some() {
+                    pages::review_error(&error.message)
+                } else {
+                    box_render::form_error_banner(&error.message)
+                };
+                let mut response = html_response(status_code, "POST /box/{id}/status", markup);
                 set_hx(
                     &mut response,
-                    Some(&format!("#box-error-{target}")),
+                    Some(target.as_deref().unwrap_or("#box-form-error")),
                     Some("innerHTML"),
                 );
                 response

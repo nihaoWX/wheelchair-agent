@@ -385,3 +385,10 @@ Rust 面板的收件箱已对齐 `44d1cf3^`（退休 JS 版）的形态，这是
 - **Markdown**：`crates/wca-panel/src/markdown.rs` 是零依赖子集（标题/段落/强调/行内代码/围栏代码/列表/引用/
   分隔线/链接），**原始 HTML 一律转义**、图片与表格不渲染、链接只允许 `http(s)` 且带
   `rel="noopener noreferrer"`；深度上限 24/16 防递归耗尽。`PR body` 不再以原文漏进卡片。
+
+## Box 页的形态（`#145`）
+
+Rust 面板的第五页，三分区（收件箱 / 异常 / 待办）；`section` 与 `status` 写在 URL 里，刷新不丢。
+异常可 mark read / resolve / reopen，`auto` 只读；待办只有 resolve / reopen，不出现评论入口。
+每行显示标题、kind、状态、来源/项目、时间与可展开 detail；写路径全部经 `crates/wca-panel/src/box_view.rs`
+调 `wca-core::mailbox`（`BoxOp::Set`），面板不直接改 `wca-box/box.jsonl`。

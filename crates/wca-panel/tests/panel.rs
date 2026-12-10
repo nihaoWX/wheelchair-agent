@@ -146,6 +146,7 @@ fn fixture() -> (TempDir, std::path::PathBuf) {
             "detail": long_detail,
             "project": "tools/wheelchair-agent",
             "source": "spv",
+            "ticket": "t-123",
             "createdAt": &box_now
         }),
         json!({
@@ -870,6 +871,7 @@ async fn box_sections_filters_and_status_writes() {
     assert!(body.contains("box-100-open"));
     assert!(body.contains("tools/wheelchair-agent"));
     assert!(body.contains("Source: spv"));
+    assert!(body.contains("Ticket t-123"));
     // Todo entries and unknown statuses stay out of the default anomaly view.
     assert!(!body.contains("Ship the Box view"));
     assert!(!body.contains("Hand edited"));
@@ -928,6 +930,10 @@ async fn box_sections_filters_and_status_writes() {
     assert!(all.contains("Hand edited"));
     assert!(all.contains("data-status=\"pending\""));
     assert!(all.contains("PENDING"));
+    // Each state's own timestamp is rendered, not just the created time.
+    assert!(all.contains("data-at=\"box.at.read\""));
+    assert!(all.contains("data-at=\"box.at.resolved\""));
+    assert!(all.contains("data-at=\"box.at.auto\""));
 
     let todo = client
         .get(format!("{base}/?section=todo"))
@@ -939,7 +945,8 @@ async fn box_sections_filters_and_status_writes() {
         .await
         .unwrap();
     assert!(todo.contains("Ship the Box view"));
-    assert!(todo.contains("Source: wca_box_add"));
+    // The shared tool marker says outright that it cannot tell spv from subspv.
+    assert!(todo.contains("Source: wca_box_add (spv/subspv)"));
     assert!(!todo.contains("Worker stalled"));
     // Todo has no read state.
     assert!(!todo.contains("Mark read"));
@@ -1123,6 +1130,79 @@ async fn box_sections_filters_and_status_writes() {
         .await
         .unwrap();
     assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn box_empty_sections_use_their_own_copy() {
+    let (base, _authority, dir, _state) = start().await;
+    let (client, cookie) = signed_in(&base).await;
+    fs::write(dir.path().join("wca-box/box.jsonl"), "").unwrap();
+
+    let anomaly = client
+        .get(format!("{base}/?section=anomaly"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(anomaly.contains("No runtime anomalies."));
+
+    let todo = client
+        .get(format!("{base}/?section=todo"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(todo.contains("No todo items."));
+}
+
+#[tokio::test]
+async fn box_status_failures_target_the_page_banner() {
+    let (base, _authority, _dir, _state) = start().await;
+    let (client, cookie) = signed_in(&base).await;
+
+    let page = client
+        .get(format!("{base}/?section=todo"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("id=\"box-form-error\""));
+
+    // A form without a section cannot target its row; the response must land
+    // in the page-level banner instead of a nonexistent row id.
+    let no_section = client
+        .post(format!("{base}/box/box-104-todo/status"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("x-wca-request", "1")
+        .header("HX-Request", "true")
+        .form(&[("status", "resolved")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_section.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        no_section
+            .headers()
+            .get("hx-retarget")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "#box-form-error"
+    );
+    assert!(no_section
+        .text()
+        .await
+        .unwrap()
+        .contains("Status not changed"));
 }
 
 #[tokio::test]

@@ -16,7 +16,8 @@
  *    covered by `render_webui_into`, every copied module's imports are covered by `render_into`,
  *    and every listed source exists.
  * G5 HARNESS stays a snapshot: `PROGRESS.md` ≤9KB, `ARCHITECTURE.md` ≤10KB, the decisions index
- *    ≤6KB, and each thematic decisions book ≤12KB.
+ *    ≤6KB, and each thematic decisions book ≤12KB; the Box page contract is recorded where the
+ *    layout and webui indexes point.
  * G6 no retired tool name comes back as a code string: the pre-rename names are gone from the
  *    runtime sources and presets, so a stale caller fails here with file:line instead of at use.
  *
@@ -438,6 +439,19 @@ function docBudgetErrors() {
 
 check('G5 PROGRESS, ARCHITECTURE and the decisions books stay inside their byte budgets', () => {
   const errors = docBudgetErrors()
+  if (errors.length > 0) throw new Error(`\n${errors.join('\n')}`)
+})
+
+check('G5 the Box page contract is recorded in HARNESS', () => {
+  const layout = readFileSync('ARCHITECTURE/layout.md', 'utf8')
+  const webui = readFileSync('ARCHITECTURE/webui/index.md', 'utf8')
+  const errors = []
+  if (!layout.includes('五页 SSR') || !layout.includes('三处状态')) {
+    errors.push('ARCHITECTURE/layout.md still describes four pages / two written states')
+  }
+  if (!webui.includes('## Box 页的形态')) {
+    errors.push('ARCHITECTURE/webui/index.md has no Box page contract section')
+  }
   if (errors.length > 0) throw new Error(`\n${errors.join('\n')}`)
 })
 
