@@ -8,15 +8,27 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { CHECKS, instructionFiles } from '../src/shared/doctor.js'
 import { findInstalledPreset } from '../src/shared/doctor/checks/agents.js'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const READ = (relative) => readFileSync(join(ROOT, relative), 'utf8')
+
+/** The engine's citation rule, so the CLI report is held to the same whitelist as the engine. */
+const CITABLE_FILES = instructionFiles(ROOT)
+function citationRejected(file) {
+  if (!CITABLE_FILES.has(file)) return true
+  try {
+    return !statSync(join(ROOT, file)).isFile()
+  } catch {
+    return true
+  }
+}
 
 function hasTools(files, names) {
   const source = files.map(relative => READ(relative)).join('\n')
@@ -87,8 +99,12 @@ try {
   assert.equal('stale' in report, false, 'the JSON report has no stale state')
   assert.equal('uncovered' in report, false, 'the JSON report has no coverage ledger')
   for (const row of report.checks) {
-    assert.match(row.source.file, /^INSTRUCTIONS(\.md|\/)/)
+    assert.ok(!citationRejected(row.source.file), `${row.id} cites ${row.source.file}, which the doctor would reject`)
     assert.ok(row.source.quote.length > 0)
+  }
+  // The static pass covers `project.mode` too, which the default report never reaches.
+  for (const check of CHECKS) {
+    assert.ok(!citationRejected(check.source.file), `${check.id} cites ${check.source.file}, which the doctor would reject`)
   }
 
   const human = doctor([])
@@ -120,6 +136,22 @@ try {
   assert.equal(help.status, 0)
   assert.match(help.stdout, /doctor — verify that INSTRUCTIONS still tells the truth/)
   assert.match(help.stdout, /spv\.tool-set/, '-h keeps the full check list')
+  assert.match(
+    help.stdout,
+    /an INSTRUCTIONS file \(the root INSTRUCTIONS\.md or a top-level/,
+    '-h names the citation whitelist the engine enforces',
+  )
+  assert.match(
+    help.stdout,
+    /Structural declarations a check audits .* are still read\s+back from INSTRUCTIONS and compared/s,
+    '-h says structural declarations are still read back, not that every verdict is code-only',
+  )
+  assert.match(
+    help.stdout,
+    /The cited file \(`source\.file`\) must\s+exist as a real INSTRUCTIONS file, or the check FAILs/s,
+    '-h states the missing-citation guard',
+  )
+  assert.doesNotMatch(help.stdout, /purely from the code and local state/, 'the old false claim is gone')
 
   assert.equal(doctor(['--explain', 'no.such.check']).status, 2, 'an unknown check id is a usage error (exit 2)')
   assert.equal(doctor(['--json', '--list']).status, 2, '--json and --list are exclusive')

@@ -58,12 +58,15 @@ export function readRepoFile(root, relative) {
 }
 
 /**
- * The files a check may cite: the root `INSTRUCTIONS.md` plus the markdown docs under `INSTRUCTIONS/`.
+ * The files a check may cite: the root `INSTRUCTIONS.md` plus the top-level markdown docs under
+ * `INSTRUCTIONS/`.
  *
  * Read from the checkout, so removing a document turns every check that cites it into a failure instead of
- * leaving a citation to a file that is no longer there.
+ * leaving a citation to a file that is no longer there. Exported because the test suite's citation guard must
+ * use this same whitelist: its regex-and-existsSync copy was looser than the engine, so an existing
+ * `INSTRUCTIONS/sub/x.md` passed that guard while the doctor rejected it.
  */
-function instructionFiles(root) {
+export function instructionFiles(root) {
   const files = new Set(['INSTRUCTIONS.md'])
   try {
     for (const entry of readdirSync(join(root, 'INSTRUCTIONS'))) {
