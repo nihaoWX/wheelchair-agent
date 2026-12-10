@@ -1,5 +1,5 @@
 /**
- * SPV preset 的自定义工具（dispatch_worker / dispatch_subspv / message_subspv /
+ * SPV preset 的自定义工具（dispatch_worker / dispatch_subspv / message_subspv / message_worker /
  * queue_wca_status / wca_box_list / wca_box_add / wca_box_resolve），外加把结果推进会话的后台注入器。
  *
  * 这是**工具插件**（`ctx.tools.register`），不是斜杠命令：用户希望 SPV 这个 agent 自己调用它们来派活，所以它们必须出现在
@@ -12,6 +12,7 @@
  *   dispatch_worker   确保该部署在跑，写 pending/，立刻返回 id/thread/project
  *   dispatch_subspv   把任务写进某个部署的 subspv 队列，返回 id/thread
  *   message_subspv    给某个部署的 subspv 留一条消息，下次唤醒时送达
+ *   message_worker    给该线程/票据上**已经活着**的 worker 发消息；没人活着就报错且不写队列
  *   queue_wca_status  非阻塞：pending 里还没取走的任务 + 已到但未读的消息
  *   wca_box_list / wca_box_add / wca_box_resolve  读写共享信箱
  *
@@ -46,7 +47,7 @@ import {
   checkTask,
   checkThread,
   ensureDeploymentStarted,
-  ensureDispatchAllowed,
+  ensureDispatchAllowed, messageWorker,
   submitTask,
 } from './dispatch.js'
 import { probe, serviceDown, deploymentState } from './health.js'
@@ -262,9 +263,10 @@ export function defineSpvTools(root, state, config = {}) {
   const withAgent = tool => ({ ...tool, execute: (args, exec) => { rememberAgent(exec); return tool.execute(args, exec) } })
   // 信箱根与队列根不同源：它在数据根（`$WHEELCHAIR_AGENT_HOME` 或 `~/.wheelchair-agent`）下，
   // 与收件箱、work 记录一致。解析放成闭包，挂载时拿不到数据根也不该挡住整个会话。
-  const boxTools = () => {
+  // message_worker 和队列写入口（dispatch.js）是同一份实现，因此和信箱工具一起挂在这一处。
+  const localTools = () => {
     const boxRoot = () => resolveBoxRoot(config).root
-    return [boxListTool({ boxRoot }), boxAddTool({ boxRoot }), boxResolveTool({ boxRoot })]
+    return [messageWorker(config), boxListTool({ boxRoot }), boxAddTool({ boxRoot }), boxResolveTool({ boxRoot })]
   }
   return [
     {
@@ -893,8 +895,8 @@ export function defineSpvTools(root, state, config = {}) {
         }
       },
     },
-    // 信箱工具（第 8 个工具族）：与 subspv 共用同一份定义，只是数据根在这里按本部署解析。
-    ...boxTools(),
+    // 本宿主本地挂载的工具：共享信箱三件套 + message_worker（队列写入口只有 dispatch.js 一份）。
+    ...localTools(),
   ].map(withAgent)
 }
 

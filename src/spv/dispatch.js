@@ -7,15 +7,24 @@
  * `wheelchair-agent prepare --project <project>`；prepare 的项目身份来自部署，不再经过执行环境变量。
  * 可选的 `preset` 同样随 spread 进入 meta（`trigger.meta.preset`），由 superagent 决定 worker 跑哪个 dsh
  * agent preset；省略时 superagent 用自己的默认值。
+ *
+ * 同一个队列也承载 `message_worker`：给**已经活着**的 ticket 发一条消息。消息任务和派活任务用同一种记录、
+ * 同一种原子写入，superagent 侧不需要任何改动；区别只在写入前先查 open tickets，没人活着就一个字节都不写
+ * （往空队列写会被 intake 当成新的 operator 请求，凭空创建 ticket）。消息的 id 由线程/票据 + attemptKey +
+ * 正文决定，所以重试同一 attemptKey 天然只送达一次；dsh-superagent 对同 id 不同正文是静默丢弃，这里则在写之前
+ * 就报错。消息写入不产生新的 hook 事件：它不是一次派活，hook 消费者不该被它触发。
  */
-import { randomUUID } from 'node:crypto'
-import { mkdir, rename, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { access, mkdir, readdir, rename, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
 import { writeHookSpoolEvent } from '../shared/hooks.js'
+import { dirsOf } from '../shared/queue.js'
 import { listDeployments, PROJECT_PATTERN } from '../shared/deployments.js'
 import { DEFAULT_ACTOR_NAME, DEFAULT_SOURCE, ensureAllowed, ensureExecutorPrepare } from './deployment-policy.js'
 import { deploymentState } from './health.js'
+import { openTickets } from './liveness/tickets.js'
+import { resolveRoot, resolveRoots } from './paths.js'
 import { deploymentUrl, runDeploymentService } from './service-instance.js'
 
 /**
@@ -123,10 +132,7 @@ export async function submitTask(dirs, { project, task, thread, preset, source =
   }
   // 省略时不要留下 `preset: undefined`：下游按 `trigger.meta.preset` 取值，缺省即用 superagent 的默认 preset。
   if (preset !== undefined) record.preset = preset
-  await mkdir(dirs.pending, { recursive: true })
-  const temporary = join(dirs.pending, `.${id}.tmp`)
-  await writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, { encoding: 'utf8', mode: 0o644 })
-  await rename(temporary, join(dirs.pending, `${id}.json`))
+  await writeTaskRecord(dirs, record)
   // 任务已经原子落盘（core path 完成），spool 只是额外副作用：写不进去也不影响派活，writer 永不抛。
   writeHookSpoolEvent(
     'spv.dispatch',
@@ -141,6 +147,496 @@ export async function submitTask(dirs, { project, task, thread, preset, source =
     { eventId: `dispatch:${record.id}` },
   )
   return record
+}
+
+/**
+ * 任务文件唯一的落盘实现：先写点开头的临时文件，再 `rename` 到 `pending/<id>.json`。
+ * `submitTask`（派活）与 `submitMessage`（发消息）共用它，两条路径的原子性没有第二份实现。
+ */
+async function writeTaskRecord(dirs, record) {
+  await mkdir(dirs.pending, { recursive: true })
+  const temporary = join(dirs.pending, `.${record.id}.tmp`)
+  await writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, { encoding: 'utf8', mode: 0o644 })
+  await rename(temporary, join(dirs.pending, `${record.id}.json`))
+}
+
+/** 消息任务 id 的前缀；正文摘要也进文件名，所以同 attempt 不同正文在磁盘上可区分。 */
+const MESSAGE_PREFIX = 'msg-'
+/** 消息正文与任务正文同一上限。 */
+const MESSAGE_TEXT_LIMIT = TASK_LIMIT
+/** attemptKey 形状：可作文件名/日志键；允许调用方用业务键，不强制 UUID。 */
+const ATTEMPT_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
+/** ticket id 形状：dsh-superagent 的 id 是 hex，这里只要求一个 URL/日志安全的短词。 */
+const TICKET_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
+/** 等 orchestrator 从 `pending/` 取走消息的上限；超时只报告状态，绝不重写文件。 */
+const MESSAGE_CONSUME_TIMEOUT_MS = 5000
+const MESSAGE_POLL_MS = 100
+/** dsh-superagent 的 Thread key 形如 `spv:<thread>`，与 `src/superagent/spv.js` 的 `threadOf` 一致。 */
+const THREAD_KEY_PREFIX = 'spv:'
+
+/** 校验消息正文并返回去空白后的文本；空文本不是一条可投递的消息。 */
+function checkMessageText(value) {
+  const message = String(value ?? '').trim()
+  if (message === '') {
+    throw new Error(
+      'text is required: message_worker delivers one message to a worker that is already live, so the text ' +
+        'must say what the worker should know or do now. To start new work, use dispatch_worker or ' +
+        'dispatch_subspv instead.',
+    )
+  }
+  if (message.length > MESSAGE_TEXT_LIMIT) {
+    throw new Error(
+      `text is ${message.length} characters, over the ${MESSAGE_TEXT_LIMIT} limit. A message is a correction, ` +
+        'constraint or decision for a live worker: keep it to the point, or point the worker at a file that ' +
+        'carries the detail.',
+    )
+  }
+  return message
+}
+
+/** 校验可选的 ticket 并返回规范形式；省略/空串返回 `undefined`。 */
+function checkTicket(value) {
+  const ticket = String(value ?? '').trim()
+  if (ticket === '') return undefined
+  if (!TICKET_PATTERN.test(ticket)) {
+    throw new Error(
+      `invalid ticket ${JSON.stringify(ticket)}: pass the exact id shown by queue_wca_status or the ticket ` +
+        'list, e.g. "9cb9b595a9413290caa8385a91c3b9b9". Omit it to address every live ticket on the thread.',
+    )
+  }
+  return ticket
+}
+
+/** 校验可选的 attemptKey 并返回规范形式；省略/空串返回 `undefined`（调用方会生成一次性键）。 */
+function checkAttemptKey(value) {
+  const attemptKey = String(value ?? '').trim()
+  if (attemptKey === '') return undefined
+  if (!ATTEMPT_KEY_PATTERN.test(attemptKey)) {
+    throw new Error(
+      `invalid attemptKey ${JSON.stringify(attemptKey)}: use 1-128 characters from A-Z a-z 0-9 . _ : -, ` +
+        'starting with a letter or digit. Reuse the same value to retry the same message exactly once, or ' +
+        'omit it and every call is a new message.',
+    )
+  }
+  return attemptKey
+}
+
+function digestOf(...parts) {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex')
+}
+
+/**
+ * 一次投递尝试的稳定摘要。它同时进文件名与返回的接受键：同一地址（thread/ticket）+ 同一 attemptKey
+ * 永远得到同一摘要，重试因此能在写之前就发现。
+ */
+function attemptDigest({ thread, ticket, attemptKey }) {
+  return digestOf('message-attempt', thread, ticket ?? null, attemptKey).slice(0, 16)
+}
+
+/**
+ * 消息任务的 id：`msg-<attempt>-<body>`。
+ *
+ * dsh-superagent 以 Trigger id（`spv:<queueId>`，queueId 就是文件名去掉 `.json`）去重；同 id 换正文会被
+ * **静默丢弃**（intake.ts:23 的 duplicate 分支）。所以正文摘要必须进 id：任一字节变化都得到新 id。
+ * 反过来，同一 attemptKey + 同一正文 = 同一 id，重试只在第一次真正入队。
+ */
+function messageIdOf({ thread, ticket, attemptKey, text }) {
+  return `${MESSAGE_PREFIX}${attemptDigest({ thread, ticket, attemptKey })}-${digestOf('message-text', text).slice(0, 16)}`
+}
+
+/** `pending/` 这类目录可能还没建；不存在就是空列表，其余错误照旧抛出。 */
+async function namesIn(directory) {
+  try {
+    return await readdir(directory)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return []
+    throw error
+  }
+}
+
+async function fileExists(file) {
+  try {
+    await access(file)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 写一条消息任务，并在同一 attempt 已存在时返回已有文件而不是再写一次。
+ *
+ * 判定完全基于队列目录：`pending/` 里还有 = 待消费；`done/` 里（含 `.bad`）= 已被 orchestrator 取走。
+ * 同 attempt 前缀但正文摘要不同 → 调用方重用了 attemptKey 却改了内容，直接报错；若照写，dsh-superagent
+ * 会用一个不同的 id 真的投递第二次，"重试一次"就变成"发了两条"。
+ */
+export async function submitMessage(dirs, { project, thread, ticket, text, attemptKey, source = 'spv_tools' }) {
+  const attempt = attemptDigest({ thread, ticket, attemptKey })
+  const id = messageIdOf({ thread, ticket, attemptKey, text })
+  const [pending, done] = await Promise.all([namesIn(dirs.pending), namesIn(dirs.done)])
+  const wanted = `${id}.json`
+  const attempts = [...pending, ...done].filter(name => name.startsWith(`${MESSAGE_PREFIX}${attempt}-`))
+  const duplicate = attempts.some(name => name === wanted || name === `${wanted}.bad`)
+  if (attempts.length > 0 && !duplicate) {
+    throw new Error(
+      `attemptKey ${JSON.stringify(attemptKey)} was already used on thread "${thread}"` +
+        `${ticket === undefined ? '' : ` for ticket ${ticket}`} with different text; retry the original ` +
+        'message byte-for-byte, or use a new attemptKey for a new message. Nothing was queued.',
+    )
+  }
+  const record = {
+    id,
+    thread,
+    text,
+    at: new Date().toISOString(),
+    source,
+    actor: ACTOR,
+  }
+  if (project !== undefined) record.project = project
+  if (ticket !== undefined) record.ticket = ticket
+  if (!duplicate) await writeTaskRecord(dirs, record)
+  return { record, duplicate }
+}
+
+/**
+ * `pending/` 里的文件被 orchestrator 改名进 `done/` 就是消费完成的唯一可靠信号；文件凭空消失也算消费
+ * （可能有别的清理者），但不把"还在 pending"说成成功。
+ */
+async function messageConsumption(dirs, id) {
+  if (await fileExists(join(dirs.pending, `${id}.json`))) return 'pending'
+  if (await fileExists(join(dirs.done, `${id}.json`))) return 'delivered'
+  return 'missing'
+}
+
+async function waitForMessageConsumption(dirs, id, { timeoutMs, pollMs }) {
+  const deadline = Date.now() + Math.max(0, timeoutMs)
+  for (;;) {
+    const state = await messageConsumption(dirs, id)
+    if (state !== 'pending') return state
+    if (Date.now() >= deadline) return 'pending'
+    await new Promise(resolve => setTimeout(resolve, Math.max(10, pollMs)))
+  }
+}
+
+/** 一个 ticket 的 Thread key 列表；兼容 `threads: [{key}]` 与 `threads: ["spv:x"]` 两种投影。 */
+function threadKeysOf(ticket) {
+  const threads = Array.isArray(ticket?.threads) ? ticket.threads : []
+  const keys = threads
+    .map(thread => (typeof thread === 'string' ? thread : thread?.key))
+    .filter(key => typeof key === 'string' && key !== '')
+  if (keys.length === 0 && typeof ticket?.thread === 'string' && ticket.thread !== '') keys.push(ticket.thread)
+  return keys
+}
+
+/** ticket 上的 spv 线程名（去掉 `spv:` 前缀）；没有则空列表。 */
+function spvThreadsOf(ticket) {
+  return threadKeysOf(ticket)
+    .filter(key => key.startsWith(THREAD_KEY_PREFIX))
+    .map(key => key.slice(THREAD_KEY_PREFIX.length))
+}
+
+/** 一份部署的 open tickets；HTTP 或注入实现失败都只记为 problem，让调用方报"没有活 ticket"的完整原因。 */
+async function probeTarget(target, openTicketsImpl) {
+  const list = typeof openTicketsImpl === 'function' ? openTicketsImpl : openTickets
+  try {
+    const listed = await list({ port: target.port, project: target.project })
+    return {
+      ...target,
+      tickets: Array.isArray(listed?.tickets) ? listed.tickets : [],
+      problem: typeof listed?.error === 'string' ? listed.error : undefined,
+    }
+  } catch (error) {
+    return { ...target, tickets: [], problem: error?.message ?? String(error) }
+  }
+}
+
+function targetName(target) {
+  return target.project === undefined || target.project === '' ? target.root : target.project
+}
+
+function whereOf(probed) {
+  return probed
+    .map(target => {
+      const port = target.port === null || target.port === undefined ? 'no port' : `port ${target.port}`
+      return `${targetName(target)} (${port}${target.problem === undefined ? '' : `; ${target.problem}`})`
+    })
+    .join('; ')
+}
+
+function noLiveError({ thread, ticket, probed }) {
+  const subject = ticket === undefined ? `thread "${thread}"` : `ticket ${ticket}`
+  return new Error(
+    `there is no live worker (没有在跑的 worker) for ${subject}: no running, queued or waiting ticket ` +
+      `matched in ${probed.length} deployment${probed.length === 1 ? '' : 's'} (${whereOf(probed)}). ` +
+      'Nothing was queued: a message into an empty queue would create a ticket nobody asked for, or resume ' +
+      'an ended one. Dispatch a worker on that thread first, or pass the id of a live ticket.',
+  )
+}
+
+/**
+ * 解析消息该投给哪份部署、哪些 ticket。
+ *
+ * 调用方没有任何 project 参数，所以唯一可信的来源是各部署 registry 条目 + 各自的 open tickets：
+ *   - 给了 ticket：它必须活着，且只能属于一份部署；
+ *   - 只给 thread：该线程上所有活 ticket 都收到（广播）；若同一线程在多份部署里都有活 ticket，则拒绝猜，
+ *     要求用 ticket 指定（写错项目比报错代价高）。
+ * 返回的 `thread` 是最终写进队列的线程名（ticket 模式未传 thread 时取自 ticket 自身）。
+ */
+async function routeMessage({ targets, thread, ticket, openTicketsImpl }) {
+  const list = typeof targets === 'function' ? await targets() : targets
+  if (!Array.isArray(list) || list.length === 0) {
+    throw new Error(
+      'message_worker found no deployment to deliver to: the deployment registry has no queue. Run ' +
+        '"wheelchair-agent deployment list" and start the deployment that owns the worker, then retry. ' +
+        'Nothing was queued.',
+    )
+  }
+  const probed = await Promise.all(list.map(target => probeTarget(target, openTicketsImpl)))
+  if (ticket !== undefined) {
+    const found = []
+    for (const target of probed) {
+      const live = target.tickets.find(item => String(item?.id ?? '') === ticket)
+      if (live !== undefined) found.push({ target, ticket: live })
+    }
+    if (found.length === 0) throw noLiveError({ ticket, probed })
+    if (found.length > 1) {
+      throw new Error(
+        `ticket ${ticket} is live in ${found.length} deployments (${found.map(item => targetName(item.target)).join(', ')}); ` +
+          'a ticket belongs to one orchestrator, so this is unexpected. Nothing was queued; retry after the ' +
+          'duplicate deployment is removed.',
+      )
+    }
+    const { target, ticket: live } = found[0]
+    const threads = spvThreadsOf(live)
+    if (thread !== undefined && !threads.includes(thread)) {
+      throw new Error(
+        `ticket ${ticket} is not subscribed to thread "${thread}" (its spv threads: ${threads.join(', ') || 'none'}); ` +
+          'a message is delivered through a thread, so choose one the ticket actually watches. Nothing was queued.',
+      )
+    }
+    if (thread === undefined && threads.length !== 1) {
+      throw new Error(
+        `ticket ${ticket} watches ${threads.length === 0 ? 'no spv thread' : `several spv threads (${threads.join(', ')})`}; ` +
+          'pass "thread" to choose which one the message is written on. Nothing was queued.',
+      )
+    }
+    return { target, thread: thread ?? threads[0], tickets: [String(live.id)] }
+  }
+  const matches = []
+  for (const target of probed) {
+    const live = target.tickets.filter(item => threadKeysOf(item).includes(`${THREAD_KEY_PREFIX}${thread}`))
+    if (live.length > 0) matches.push({ target, tickets: live.map(item => String(item.id)) })
+  }
+  if (matches.length === 0) throw noLiveError({ thread, probed })
+  if (matches.length > 1) {
+    const listed = matches
+      .map(match => `${targetName(match.target)} [${match.tickets.join(', ')}]`)
+      .join('; ')
+    throw new Error(
+      `thread "${thread}" has live workers in ${matches.length} deployments (${listed}); pass "ticket" so the ` +
+        'message goes to exactly one of them. Nothing was queued.',
+    )
+  }
+  return { target: matches[0].target, thread, tickets: matches[0].tickets }
+}
+
+/**
+ * 投递一条消息的完整流程：校验 → 解析活 ticket → （注册部署）补 deployment policy → 原子写入 → 等消费。
+ *
+ * `resolveTargets`/`openTickets` 可注入：测试用它绕开 socket；生产路径分别来自
+ * `src/spv/tools.js`（registry 全量）与 `src/subspv/tools.js`（本部署的 sub-spv 项目）。
+ */
+async function deliverMessage({
+  targets,
+  thread,
+  ticket,
+  text,
+  attemptKey,
+  source,
+  openTickets: openTicketsImpl,
+  consumeTimeoutMs = MESSAGE_CONSUME_TIMEOUT_MS,
+  pollMs = MESSAGE_POLL_MS,
+}) {
+  const message = checkMessageText(text)
+  const routed = await routeMessage({ targets, thread, ticket, openTicketsImpl })
+  const attempt = attemptKey ?? randomUUID().replaceAll('-', '')
+  const dirs = dirsOf(routed.target.root)
+  let note
+  if (routed.target.entry !== null && routed.target.entry !== undefined) {
+    const admitted = await ensureDispatchAllowed({ entry: routed.target.entry })
+    note = admitted.note
+  }
+  const { record, duplicate } = await submitMessage(dirs, {
+    project: routed.target.project === '' ? undefined : routed.target.project,
+    thread: routed.thread,
+    ticket,
+    text: message,
+    attemptKey: attempt,
+    source,
+  })
+  const consumption = await waitForMessageConsumption(dirs, record.id, {
+    timeoutMs: consumeTimeoutMs,
+    pollMs,
+  })
+  const consumed = consumption !== 'pending'
+  return {
+    id: record.id,
+    thread: routed.thread,
+    project: routed.target.project ?? '',
+    tickets: routed.tickets,
+    dedupeKey: attempt,
+    consumed,
+    state: consumed ? 'consumed' : 'queued',
+    duplicate,
+    ...(note === undefined ? {} : { note }),
+  }
+}
+
+/**
+ * 两个宿主给自己的部署列表：SPV 查注册表里的每一份部署；subspv 只查自己绑定的项目。
+ * `config.messageTargets` 是测试/嵌入方的显式覆盖（也是唯一不经过注册表的路径）。
+ */
+function messageTargetsFor(config, { project }) {
+  if (typeof config?.messageTargets === 'function') return config.messageTargets()
+  if (project !== undefined) {
+    const root = resolveRoot(config, { project })
+    const entry = deploymentForQueue(root, { env: config?.env })
+    return [{ project, root, entry, port: entry?.port ?? null }]
+  }
+  return resolveRoots(config).map(({ project: name, root }) => {
+    const entry = deploymentForQueue(root, { env: config?.env })
+    return { project: name ?? entry?.project ?? '', root, entry, port: entry?.port ?? null }
+  })
+}
+
+/**
+ * 一个宿主可直接放进工具表的 `message_worker`。
+ *
+ * `config` 与 dispatch_worker 用的是同一份（queueDir / env / registry），`project` 只有 subspv 传：
+ * 它把可投递范围限定到本宿主绑定的 worker 部署。超时与 openTickets 也走 config，测试才能不碰 socket。
+ */
+export function messageWorker(config = {}, { project, source = 'spv_tools' } = {}) {
+  if (project !== undefined && String(project).trim() === '') {
+    throw new Error(
+      'message_worker needs the subspv project: start the host with WHEELCHAIR_SUBSPV_PROJECT set, or pass ' +
+        'project/stateDir config',
+    )
+  }
+  return messageWorkerTool({
+    resolveTargets: () => messageTargetsFor(config, { project }),
+    openTickets: config.openTickets,
+    consumeTimeoutMs: config.messageConsumeTimeoutMs,
+    pollMs: config.messagePollMs,
+    source,
+  })
+}
+
+/**
+ * `message_worker` 的工具定义，SPV 与 subspv 共用；两个宿主只负责给自己的部署列表。
+ *
+ * 这里的描述就是模型看到的接口说明：它必须讲清"只发给活 ticket、没人就报错"与 attemptKey 的语义，
+ * 否则模型会把消息当成一次异步派活，或者用空队列凭空造 ticket。
+ */
+export function messageWorkerTool({
+  resolveTargets,
+  source = 'spv_tools',
+  openTickets: openTicketsImpl,
+  consumeTimeoutMs,
+  pollMs,
+} = {}) {
+  if (typeof resolveTargets !== 'function') throw new Error('messageWorkerTool needs resolveTargets()')
+  return {
+    name: 'message_worker',
+    description:
+      'Deliver one message to worker tickets that are already live on a thread. Use it for a correction, an ' +
+      'extra constraint, a decision or a heads-up; use dispatch_worker / dispatch_subspv to start new work, ' +
+      'and expect results to arrive by themselves instead of reporting them here.\n\n' +
+      'The message is written as a task into the deployment queue and delivered by the orchestrator as a ' +
+      'mentioned human message: every live ticket (running, queued or waiting) on the thread receives the same ' +
+      'input in one broadcast. A running worker gets it as a steer; a queued or idle one gets it on its next ' +
+      'round. Pass "ticket" to address exactly one ticket; pass only "thread" to broadcast, and the result lists ' +
+      'the ticket ids it went to.\n\n' +
+      'Nothing is written unless the orchestrator reports a live ticket: with no live worker the call fails, ' +
+      'because a message into an empty queue would create a ticket nobody asked for and could resume an ended ' +
+      'one. A thread that is live in more than one deployment also fails; pass "ticket" then.\n\n' +
+      'For retries pass the same "attemptKey": the same queued message (same id) is not written again, and the ' +
+      'original id is returned. Reusing an attemptKey with different text is rejected instead of being silently ' +
+      'dropped by the duplicate-id check. Omitting attemptKey generates a fresh one per call, so two calls with ' +
+      'the same text are two messages.\n\n' +
+      'After writing, the call briefly waits to see the orchestrator consume the file and says so; "queued" means ' +
+      'it is still waiting in pending/, not that it was lost.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['text'],
+      properties: {
+        text: {
+          type: 'string',
+          description: 'The message for the worker(s): what changed, what to do now, or which decision was made.',
+        },
+        thread: {
+          type: 'string',
+          description: 'Thread whose live worker(s) receive it; defaults to "main" when no ticket is given. Must be an spv thread the ticket watches.',
+        },
+        ticket: {
+          type: 'string',
+          description: 'Exact live ticket id. Prefer this over thread to address one worker; when given, thread may be omitted.',
+        },
+        attemptKey: {
+          type: 'string',
+          description: 'Stable retry key for this message; same key + same text delivers once, same key + different text is rejected. Omit for a new message each call.',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id', 'thread', 'tickets', 'dedupeKey', 'consumed', 'state'],
+        properties: {
+          id: { type: 'string' },
+          thread: { type: 'string' },
+          project: { type: 'string', description: 'Deployment project; empty when the queue root is an explicit override with no registry entry.' },
+          tickets: { type: 'array', items: { type: 'string' }, description: 'Live ticket ids that received the message.' },
+          dedupeKey: { type: 'string', description: 'The attemptKey used (generated when the caller omitted it).' },
+          consumed: { type: 'boolean', description: 'True once the orchestrator moved the file out of pending/.' },
+          state: { type: 'string', enum: ['consumed', 'queued'] },
+          duplicate: { type: 'boolean', description: 'True when this attemptKey had already been queued and nothing new was written.' },
+          note: { type: 'string' },
+        },
+      },
+      render: (_args, value) => {
+        const recipients = value.tickets.length === 1
+          ? `ticket ${value.tickets[0]}`
+          : `${value.tickets.length} tickets (${value.tickets.join(', ')})`
+        const head = value.duplicate
+          ? `Message ${value.id} was already queued with attemptKey "${value.dedupeKey}"; nothing new was written.`
+          : `Queued message ${value.id} on thread "${value.thread}" for ${recipients}` +
+            `${value.project === '' ? '' : ` in ${value.project}`}.`
+        const tail = value.consumed
+          ? 'The orchestrator has consumed it, so the worker(s) will see it.'
+          : 'It is still in pending/ after the wait, so the orchestrator has not consumed it yet; do not resend ' +
+            'it (the same attemptKey returns this same message).'
+        return [{ type: 'text', text: `${head}${value.note === undefined ? '' : ` Note: ${value.note}.`} ${tail}` }]
+      },
+    },
+    async execute(args = {}) {
+      const ticket = checkTicket(args.ticket)
+      const hasThread = String(args.thread ?? '').trim() !== ''
+      const thread = hasThread ? checkThread(args.thread) : ticket === undefined ? 'main' : undefined
+      return deliverMessage({
+        targets: resolveTargets,
+        thread,
+        ticket,
+        text: args.text,
+        attemptKey: checkAttemptKey(args.attemptKey),
+        source,
+        openTickets: openTicketsImpl,
+        consumeTimeoutMs,
+        pollMs,
+      })
+    },
+  }
 }
 
 /** How long a freshly started instance may take to answer its health endpoint. */

@@ -132,6 +132,8 @@ Knowledge base — stores API docs, official tutorials, literature, etc. for its
 - `dispatch_subspv` — wake a subspv with one goal. It plans the work, dispatches its own workers, reviews and
   merges, and reports back once. This is the normal way to move a project forward.
 - `message_subspv` — answer a subspv, or give it context it will read when it next wakes.
+- `message_worker` — send one live worker a correction, extra constraint or decision. It refuses to write when
+  nobody is running on that thread, because a message into an empty queue would create a ticket nobody asked for.
 - `queue_wca_status` — the dispatch queue: workers and subspvs still running, and tasks not picked up yet.
 - `wca_box_list` — the mailbox, read-only. Read it first in every round: it returns unresolved `anomaly` entries
   before anything else. A worker that failed or ended silently is supposed to surface here, not vanish.

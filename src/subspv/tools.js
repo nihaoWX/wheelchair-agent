@@ -1,6 +1,6 @@
 /**
  * The subspv-side tools: one wrapper around the task queue, one around the SPV channel, and the
- * shared worker-dispatch / mailbox tools.
+ * shared worker-dispatch, worker-message and mailbox tools.
  *
  * These objects are deliberately dsh-independent (plain JSON Schema, no `@deepseek-ai/dsh-tools`
  * import): `src/spv/subspv-tools.js` mounts them into a live session, while the queue tests call
@@ -17,6 +17,7 @@ import {
   checkThread,
   ensureDeploymentStarted,
   ensureDispatchAllowed,
+  messageWorker,
   submitTask,
 } from '../spv/dispatch.js'
 import { probe, serviceDown } from '../spv/health.js'
@@ -271,6 +272,7 @@ export function defineSubspvTools({ root, project, config } = {}) {
         return dispatchWorker(config, { project: targetProject, task, thread, preset })
       },
     },
+    messageWorker(config, { project: boundProject, source: 'subspv_tools' }),
     ...boxTools(),
   ]
 }
