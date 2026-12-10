@@ -4,6 +4,10 @@
 
 # 待办
 
+## subspv做完事情后report spv没有收到和subspv没有挂hindsight
+
+PR#142（cb66b9e）是由subspv完成的，它声称调用了report，但是我在spv会话里没看到信息注入。我看了hindsight的上下文，发现它没挂hindsight。
+
 ## worker中断问题没有解决
 
 截至到commit id`e4ea210d`, `Command Code returned no answer text or tool call and reported a token-limit...`这个中断仍然会发生。其实这个中断常发生在command code上游压力大才断的，重试多几次就行了。

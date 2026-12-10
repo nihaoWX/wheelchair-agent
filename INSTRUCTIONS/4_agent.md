@@ -19,11 +19,11 @@
 - 3. subspv有它对应项目的总览上下文并且比spv详细，但不等于subspv决策上一定比spv更对：比如subspv会知道这个项目历史有什么变化（举个例子就是具体到某个分析或者某个函数），知道这个项目最细节的构建方向（`ARCHITECTURE`）。但是既然这样的话，spv也可以通过当场阅读HARNESS做到，为什么我一定要分一个subspv出来呢，我认为spv的上下文和注意力是有限的（虽然在压缩策略2中使用了billion context，但是太多项目的上下文涌入可能会有损伤注意力的嫌疑），毕竟spv不止管理一个项目，要是全部都读一遍HARNESS可能会不太好（当然必要情况下spv是可以读的，会损伤注意力也只是我的猜测，可能平时低频读读还是没什么大问题），所以这样想的话，这个职责只能落到subspv上。subspv虽然有更细节的上下文，但是不意味着决策层面比spv更对，理论上我感觉是无法区分的，但是为了agent协作更干净，我还是默认spv的决策最优先。
 - 4. subspv可以在适当范围内调用`dispatch_worker`派worker：比如spv吩咐subspv一个项目的小目标，那么subspv可以自行在这个范围内派worker。
 - 5. subspv和spv之间可以互发消息，但是subspv尽量少发消息给spv：subspv少发消息打扰spv，符合上述的原则。
-- 6. spv派subspv可以抄superagent的工作机制(但是不要抄orchestrator)：可以给spv弄一个`dispatch_subspv`，然后仿照superagent的模式搞一个那种工单机制，就只是模仿这个superagent的信息流转机制而已，不要模仿orchestrator那边，不然派一个subspv还要再中转一个subspv的orchestrator，没必要。感觉这样会清晰点，当然这个是我们自己的设计，跟superagent的原生工作规则没有任何交集。
+- 6. 做一个`仿superagent派单系统后端`给spv派subspv这个过程：spv派subspv可以抄superagent的工作机制(但是不要抄orchestrator)。给spv弄一个`dispatch_subspv`，然后仿照superagent的模式搞一个那种工单机制，就只是模仿这个superagent的信息流转机制而已，不要模仿orchestrator那边，不然派一个subspv还要再中转一个subspv的orchestrator，没必要。感觉这样会清晰点，当然这个是我们自己的设计，跟superagent的原生工作规则没有任何交集。
 
 ## spv
 
-在普通dsh会话的工具列表之上增加spv工具，skill和其他新增工具均与普通dsh一样正常加载
+在普通dsh会话的工具列表之上增加spv工具，skill和其他新增具均与普通dsh一样正常加载
 
 ### spv工具
 
@@ -52,14 +52,14 @@
 
 截至到`PR#98`之前，subspv这个概念还没出现。我发现一个问题就是spv->orchestrator->worker它的模式跟直接派一个能派子子agent的子agent没啥太大区别。问题如下：
 - orchestrator有点摆设，它目前也就是一个传话筒，没有发挥一个subspv项目(在subspv概念出现之前这个叫orchestrator项目，现在已经弃用)的"小领导"的感觉，不过这个定位是合理的，因为superagent本来就这么设计，我在上面讲了我不改它而是直接给一个subspv做妥协。
-- spv同时推进多任务能力存疑以及用户体验略有中断：spv我目前暂时没真的实测过让它同时帮我管多个项目，比如说帮我推进一个研究项目，同时基于我上面说的`基于实践的开发loop`，同时也要去同步完善一些工具。但是我为什么说存疑呢，因为spv有点太像是派出一个能派子子agent的子agent这种模式，这种模式的特点就是spv承担了subspv项目的规划和思考大头。spv过度（注意是过度噢）承担思考和规划大头必然导致上下文用不过来。比如我举一个例子，这里有一个研究项目要推进，用户跟spv讨论后，spv派单，orchestrator传话，然后工单结束，spv验收结果。这一套下来spv用了很多次req，前面关于某个或者某几个开发项目的信息会被新信息淹没，虽然spv装了billio，可能不会忘记，但是根源上解决还是少新增信息。假设此时用户还想说回前面的关于某个开发项目的话题，用户感觉上会有断续，因为肉眼看到信息被淹没了。
+- spv同时推进多任务能力存疑以及用户体验略有中断：spv我目前暂时没真的实测过让它同时帮我管多个项目，比如说帮我推进一个研究项目，同时基于我上面说的`基于实践的开发loop`，同时也要去同步完善一些工具。但是我为什么说存疑呢，因为spv有点太像是派出一个能派子子agent的子agent这种模式，这种模式的特点就是spv承担了subspv项目的规划和思考大头。spv过度（注意是过度噢）承担思考和规划大头必然导致上下文用不过来。比如我举一个例子，这里有一个研究项目要推进，用户跟spv讨论后，spv派单，orchestrator传话，然后工单结束，spv验收结果。这一套下来spv用了很多次req，前面关于某个或者某几个开发项目的信息会被新信息淹没，虽然spv装了billion，可能不会忘记，但是根源上解决还是少新增信息。假设此时用户还想说回前面的关于某个开发项目的话题，用户感觉上会有断续，因为肉眼看到信息被淹没了。
 所以我思考后感觉解决的核心就是将spv的思考和规划外包一部分到subspv。
 
 ### subspv的配置
 
 会话与权限：
 - subspv会话只有一个：因为有billion，不过建议还是定期更换，但是更换不等于普通地换一个会话，我后面再想怎么做，现在（2026-12-04）暂时不考虑.
-- subspv可读写和完全权限：跟spv基本一致，也就只有我们自定义的wheelchair-agent工具略有不同。
+- subspv可读写和完全权限：跟spv基本一致，部分dsh原生工具和我们自定义的wheelchair-agent工具略有不同。
 
 新增的wheelchair_agent工具：
 - `dispatch_worker`：subspv派遣worker，机制和spv的`dispatch_worker`一样.
@@ -118,4 +118,9 @@ agent在开发wheelchair-agent的时候用户会叫agent帮忙修改一下系统
 
 目前正在用的记忆就是hindsight，上下文管理用的是billion-context
 - spv和subspv给hindsight完全功能，含读写记忆(也就是给hindsight全部工具)。worker和orchestrator只读（只给hindsight的读工具不给写的工具）。4种agent它们派的subagent先不动，它的现状就是我们虽然给spv/subspv/orchestrator/worker挂了hindsight，但是subagent还是是没挂上hindsight的，不过我感觉这个问题不大，没挂就没挂。
-- 4种agent全部挂billion-context·
+- 4种agent全部挂billion-context
+
+### billion-context配置
+
+billion的作者提议如果感觉压缩太频繁可以`compress.nudgeGrowthTokens=100000`, 我在web端修改的时候改了这个`compress.tierNudgeTokens`也会同步修改，就直接默认算了。
+`compress.preserveRecentMessages`作者提议3就行了，也就是默认设置。
