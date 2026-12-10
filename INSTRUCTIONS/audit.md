@@ -4,6 +4,10 @@
 
 # 待办
 
+## wca-box的user-inbox不用放anomaly的信息
+
+截至到PR#143之前，用户的收件箱会记录失败信息，可以取消了。
+
 ## subspv做完事情后report spv没有收到和subspv没有挂hindsight
 
 PR#142（cb66b9e）是由subspv完成的，它声称调用了report，但是我在spv会话里没看到信息注入。我看了hindsight的上下文，发现它没挂hindsight。

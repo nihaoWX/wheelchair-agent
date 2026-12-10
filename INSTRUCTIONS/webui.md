@@ -1,7 +1,7 @@
 # webui
 
 - 分别部署superagent会有很多个端口（截止到`PR#41`之前语境都是webui端口绑定superagent），我平时是需要用到webui的，但是我几乎不用各个端口下的superagent webui，换言之，我想要看的东西基本上不取决于superagent，所以我在想我们的wheelchair-agent service open的含义应该就仅仅开一个面板，这个面板的端口不属于任何一个superagent进程，它是独立的。
-- 下面webui的视觉效果我很难描述，仅说我满意的commit id；但是webui的功能我将在下面描述
+- 下面webui的视觉效果我很难描述，仅说我满意的commit id或者PR，它们仅代表一个版本的锚点，这些commit id和PR当时不一定是修的webui；但是webui的功能我将在下面描述
 
 ## 项目
 
@@ -14,9 +14,13 @@
 - spv项目绑定了什么subspv项目
 - spv项目下正在跑什么worker或者说工单（类似于superagent的webui的'概览'）
 
-## 收件箱
+## Box
 
-其实就是`wca-box`的`user-inbox`
+这个就是`wca-box`的webui可视化界面。
+可以查看不同分区各类信息的情况
+- `user-inbox`，就是以前的收件箱，用户可以通过或者有问题。
+- `anomaly`，可查看失败信息以及它们的状态，但是与`user-inbox`不同，它不能被用户评论或者其他的，用户只能标记`解决`/`未解决`/`已读`。
+- `todo`，可以查看信息是谁记的，spv还是哪个仓的subspv，也可以查看信息状态，同理用户只能标记状态`解决`/`未解决`，而不能评论。
 
 ### 机制
 
@@ -24,9 +28,9 @@
 
 - 通过允许用户写通过理由，有问题可以直接说问题，有问题的信件评论后会将信息注入spv或者subspv，取决于这个信息当时是谁完成的。
 
-### 收件箱webui
+### Box的webui
 
-有点难以描述，参考`Commit 35be1f5`，我感觉现在就挺好
+有点难以描述，参考`Commit 35be1f5`这个时间点的收件箱状态。
 
 ## 设置
 
