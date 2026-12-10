@@ -1,10 +1,13 @@
-//! The SSR panel: inbox, settings, hooks and projects.
+//! The SSR panel: the Box (inbox, anomaly and todo), settings, hooks and projects.
 //!
 //! The panel is a separate local process from the dsh webui. Its data plane is
 //! the existing JSON files; settings validation is delegated to `wca-core`.
-//! The only writes are one settings save and one review entry.
+//! The writes are one settings save, one inbox review entry, and one
+//! `wca-box` status transition.
 
 pub mod auth;
+pub mod box_render;
+pub mod box_view;
 mod copy;
 mod credential;
 mod filters;
@@ -114,6 +117,15 @@ fn page_error(title: &str, message: &str, lang: Lang) -> Response {
     )
 }
 
+/// The DOM key the htmx error response targets. The form carries the same key
+/// the card used, so hand-edited ids and duplicate ids stay addressable.
+fn form_target(value: Option<&str>, id: &str) -> String {
+    value
+        .filter(|value| box_render::valid_key(value))
+        .map(str::to_string)
+        .unwrap_or_else(|| box_render::path_key(id))
+}
+
 fn request_lang(headers: &HeaderMap, query: Option<&HashMap<String, String>>) -> Lang {
     let explicit = query
         .and_then(|query| query.get("lang"))
@@ -173,19 +185,174 @@ async fn index(
 ) -> Response {
     let lang = request_lang(&headers, Some(&query));
     let (style, _, _) = shell_settings(&state.data_root);
-    match read_items(&state.inbox_root) {
-        Ok(items) => html_response(
-            StatusCode::OK,
-            "GET /",
-            render::index_page(
-                &items,
-                Local::now(),
-                lang,
-                &style,
-                &filters::Filters::parse(&query, &items),
-            ),
+    let section = box_view::Section::parse(query.get("section").map(String::as_str));
+    let items = if section == box_view::Section::Inbox {
+        match read_items(&state.inbox_root) {
+            Ok(items) => items,
+            Err(error) => return server_error(error, lang),
+        }
+    } else {
+        // A broken inbox must not take the anomaly/todo sections down with it.
+        read_items(&state.inbox_root).unwrap_or_default()
+    };
+    let filters = filters::Filters::parse(&query, &items);
+    let box_filter = box_view::BoxFilter::parse(section, query.get("status").map(String::as_str));
+    // The inbox is the panel's primary page and must not wait on the box
+    // lock (a writer may hold it for up to ten seconds). Its tab counts are
+    // therefore omitted; the anomaly and todo pages load the box themselves.
+    let (entries, box_error) = if section == box_view::Section::Inbox {
+        (None, None)
+    } else {
+        let data_root = state.data_root.clone();
+        match tokio::task::spawn_blocking(move || box_view::load(&data_root)).await {
+            Ok(Ok(entries)) => (Some(entries), None),
+            Ok(Err(error)) => {
+                eprintln!("[panel] wca-box read failed: {error}");
+                (Some(Vec::new()), Some(error))
+            }
+            Err(error) => {
+                let message = format!("wca-box read task failed: {error}");
+                eprintln!("[panel] {message}");
+                (Some(Vec::new()), Some(message))
+            }
+        }
+    };
+    html_response(
+        StatusCode::OK,
+        "GET /",
+        box_render::box_page(
+            &items,
+            entries.as_deref(),
+            box_error.as_deref(),
+            section,
+            &filters,
+            box_filter,
+            Local::now(),
+            lang,
+            &style,
         ),
-        Err(error) => server_error(error, lang),
+    )
+}
+
+async fn box_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    RawForm(body): RawForm,
+) -> Response {
+    let htmx = is_htmx(&headers);
+    let target = form_target(None, &id);
+    let form = match parse_form(&body) {
+        Ok(form) => form,
+        Err(message) => {
+            let lang = request_lang(&headers, None);
+            if htmx {
+                let mut response = html_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "POST /box/{id}/status",
+                    pages::review_error(&message),
+                );
+                set_hx(
+                    &mut response,
+                    Some(&format!("#box-error-{target}")),
+                    Some("innerHTML"),
+                );
+                return response;
+            }
+            return page_error(lang.text("error.badForm"), &message, lang);
+        }
+    };
+    let target = form_target(form.get("target").map(String::as_str), &id);
+    let lang = form_lang(&form, &headers);
+    let section = match form.get("section").map(String::as_str) {
+        Some("anomaly") => box_view::Section::Anomaly,
+        Some("todo") => box_view::Section::Todo,
+        _ => {
+            let message = lang.text("box.statusFailed").to_string();
+            if htmx {
+                let mut response = html_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "POST /box/{id}/status",
+                    pages::review_error(&message),
+                );
+                set_hx(
+                    &mut response,
+                    Some(&format!("#box-error-{target}")),
+                    Some("innerHTML"),
+                );
+                return response;
+            }
+            return html_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "POST /box/{id}/status",
+                pages::error_page(lang.text("box.statusFailed"), &message, lang),
+            );
+        }
+    };
+    let status = form.get("status").map(String::as_str).unwrap_or_default();
+    let return_to = form
+        .get("return_to")
+        .and_then(|value| box_view::safe_return(value))
+        .map(str::to_string)
+        .unwrap_or_else(|| match section {
+            box_view::Section::Anomaly => "/?section=anomaly".to_string(),
+            box_view::Section::Todo => "/?section=todo".to_string(),
+            box_view::Section::Inbox => "/".to_string(),
+        });
+    let data_root = state.data_root.clone();
+    let target_id = id.clone();
+    let target_status = status.to_string();
+    let result = tokio::task::spawn_blocking(move || {
+        box_view::set_status(&data_root, section, &target_id, &target_status)
+    })
+    .await;
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => Err(wca_core::mailbox::BoxError::invalid(format!(
+            "the box write task failed: {error}"
+        ))),
+    };
+    match result {
+        Ok(()) => {
+            if htmx {
+                // The status is also reflected in the section and filter counts,
+                // which live outside this row, so repaint the whole page.
+                let mut response = StatusCode::NO_CONTENT.into_response();
+                response
+                    .headers_mut()
+                    .insert("hx-refresh", HeaderValue::from_static("true"));
+                response
+            } else {
+                Redirect::to(&return_to).into_response()
+            }
+        }
+        Err(error) => {
+            let status_code = match error.code.as_str() {
+                "not_found" => StatusCode::NOT_FOUND,
+                "invalid_request" => StatusCode::UNPROCESSABLE_ENTITY,
+                "busy" => StatusCode::CONFLICT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            if htmx {
+                let mut response = html_response(
+                    status_code,
+                    "POST /box/{id}/status",
+                    pages::review_error(&error.message),
+                );
+                set_hx(
+                    &mut response,
+                    Some(&format!("#box-error-{target}")),
+                    Some("innerHTML"),
+                );
+                response
+            } else {
+                html_response(
+                    status_code,
+                    "POST /box/{id}/status",
+                    pages::error_page(lang.text("box.statusFailed"), &error.message, lang),
+                )
+            }
+        }
     }
 }
 
@@ -557,6 +724,7 @@ pub fn router(state: AppState) -> Router {
         .route("/items/{id}", get(item_page))
         .route("/items/{id}/body", get(item_body))
         .route("/items/{id}/review", post(review_submit))
+        .route("/box/{id}/status", post(box_status))
         .route("/assets/panel.css", get(panel_css))
         .route("/assets/tokens.css", get(tokens_css))
         .route("/assets/panel.js", get(panel_js))

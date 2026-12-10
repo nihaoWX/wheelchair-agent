@@ -249,7 +249,7 @@ pub(crate) fn nav(active: &str, lang: Lang) -> Markup {
         nav class="wca-nav" aria-label=(lang.text("nav.aria")) {
             span class="wca-nav-label" { (lang.text("nav.features")) }
             div class="wca-tabs" role="tablist" {
-                (tab("nav.inbox", "/", "inbox"))
+                (tab("nav.box", "/", "box"))
                 (tab("nav.settings", "/settings", "settings"))
                 (tab("nav.hooks", "/hooks", "hooks"))
                 (tab("nav.projects", "/projects", "projects"))
@@ -582,6 +582,47 @@ fn inbox_filters(
     }
 }
 
+/// The inbox half of the Box page: status filters, day groups and the review
+/// cards. The same markup is used by the standalone `index_page` helper and by
+/// `box_render::box_page`, so the review interaction cannot drift between them.
+pub(crate) fn inbox_section(
+    items: &[Item],
+    filters: &Filters,
+    now: DateTime<Local>,
+    lang: Lang,
+) -> Markup {
+    let view = filters.view(items, now);
+    let grouped = groups(view.items.iter().copied(), lang);
+    html! {
+        (inbox_filters(items, filters, &view, now, lang))
+        @if view.items.is_empty() {
+            @if items.is_empty() {
+                p class="wca-empty" { (lang.text("inbox.empty")) }
+            } @else {
+                p class="wca-empty" { (lang.text("filter.empty")) }
+            }
+        } @else {
+            div class="wca-days" {
+                @for (key, label, entries) in &grouped {
+                    section class="wca-day" data-day=(key) aria-label=(label) {
+                        div class="wca-day-rail" {
+                            span class="wca-day-label" { (label) }
+                        }
+                        div class="wca-cards" {
+                            @for item in entries {
+                                (card(item, lang))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Inbox-only convenience used by the unit tests. The HTTP route renders the
+/// full three-section page through `box_render::box_page`.
+#[cfg(test)]
 pub(crate) fn index_page(
     items: &[Item],
     now: DateTime<Local>,
@@ -589,49 +630,16 @@ pub(crate) fn index_page(
     style: &str,
     filters: &Filters,
 ) -> Markup {
-    let view = filters.view(items, now);
-    let grouped = groups(view.items.iter().copied(), lang);
-    document(
-        html! {
-            div class="wca-page" data-wca-style=(style) {
-                (head("wheelchair-agent", lang.text("panel.subtitle")))
-                (nav("inbox", lang))
-                section class="wca-feature" {
-                    div class="wca-feature-head" {
-                        div class="wca-feature-heading" {
-                            h2 class="wca-feature-title" { (lang.text("feature.inbox.title")) }
-                            p class="wca-feature-desc" { (lang.text("feature.inbox.description")) }
-                        }
-                    }
-                    div class="wca-feature-body" {
-                        (inbox_filters(items, filters, &view, now, lang))
-                        @if view.items.is_empty() {
-                            @if items.is_empty() {
-                                p class="wca-empty" { (lang.text("inbox.empty")) }
-                            } @else {
-                                p class="wca-empty" { (lang.text("filter.empty")) }
-                            }
-                        } @else {
-                            div class="wca-days" {
-                                @for (key, label, entries) in &grouped {
-                                    section class="wca-day" data-day=(key) aria-label=(label) {
-                                        div class="wca-day-rail" {
-                                            span class="wca-day-label" { (label) }
-                                        }
-                                        div class="wca-cards" {
-                                            @for item in entries {
-                                                (card(item, lang))
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
+    crate::box_render::box_page(
+        items,
+        None,
+        None,
+        crate::box_view::Section::Inbox,
+        filters,
+        crate::box_view::BoxFilter::Open,
+        now,
         lang,
+        style,
     )
 }
 
@@ -640,7 +648,7 @@ pub fn item_page(item: &Item, data_root: &Path, lang: Lang, style: &str) -> Mark
         html! {
             div class="wca-page" data-wca-style=(style) {
                 (head("wheelchair-agent", lang.text("panel.subtitle")))
-                (nav("inbox", lang))
+                (nav("box", lang))
                 section class="wca-feature" {
                     div class="wca-feature-head" {
                         div class="wca-feature-heading" {
@@ -670,7 +678,7 @@ pub fn not_found_page(lang: Lang, style: &str) -> Markup {
         html! {
             div class="wca-page" data-wca-style=(style) {
                 (head("wheelchair-agent", lang.text("panel.subtitle")))
-                (nav("inbox", lang))
+                (nav("box", lang))
                 section class="wca-feature" {
                     div class="wca-feature-head" {
                         div class="wca-feature-heading" {

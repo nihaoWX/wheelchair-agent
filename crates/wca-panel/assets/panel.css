@@ -542,6 +542,63 @@
 				font-size: 12px;
 				line-height: 18px;
 			}
+			/* Box: anomaly/todo entries reuse the letter card; the only write is a status form. */
+			.wca-box-sections { padding-top: 2px; }
+			.wca-box-banners { display: flex; flex-direction: column; gap: 8px; padding: 0 2px 4px; }
+			.wca-box-filters .wca-filter-row { justify-content: space-between; }
+			.wca-box-cards { padding-top: 10px; }
+			.wca-box-entry { --wca-spine: var(--dsw-alias-label-tertiary); }
+			.wca-box-entry[data-kind="anomaly"] {
+				--wca-spine: var(--dsw-alias-state-warn-primary);
+				--wca-tint: var(--dsw-alias-state-warn-primary);
+			}
+			.wca-box-entry[data-kind="todo"] {
+				--wca-spine: var(--dsw-alias-state-business-primary);
+				--wca-tint: var(--dsw-alias-state-business-primary);
+			}
+			.wca-box-entry[data-status="read"] {
+				--wca-spine: var(--dsw-alias-link);
+				--wca-tint: var(--dsw-alias-link);
+			}
+			.wca-box-entry[data-status="resolved"] {
+				--wca-spine: var(--dsw-alias-state-success-primary);
+				--wca-tint: var(--dsw-alias-state-success-primary);
+			}
+			.wca-box-entry[data-status="auto"] {
+				--wca-spine: var(--dsw-alias-label-dimmed);
+				--wca-tint: var(--dsw-alias-label-tertiary);
+			}
+			.wca-box-entry .wca-letter-head { align-items: flex-start; }
+			.wca-box-preview {
+				margin: 0;
+				color: var(--dsw-alias-label-secondary);
+				font-size: 13px;
+				line-height: 20px;
+				white-space: pre-wrap;
+				overflow-wrap: anywhere;
+			}
+			.wca-box-detail {
+				margin: 0;
+				padding: 8px 10px;
+				border-radius: 6px;
+				background: var(--dsw-alias-bg-module-platform);
+				color: var(--dsw-alias-label-secondary);
+				font-size: 13px;
+				line-height: 20px;
+				white-space: pre-wrap;
+				overflow-wrap: anywhere;
+			}
+			.wca-box-action { margin: 0; width: 100%; display: flex; flex-direction: column; gap: 6px; }
+			.wca-box-action .wca-actions { justify-content: flex-end; }
+			.wca-hint { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+			.wca-status-pill[data-tone="info"] {
+				color: var(--dsw-alias-link);
+				--wca-pill: color-mix(in srgb, var(--dsw-alias-link) 12%, transparent);
+			}
+			.wca-status-pill[data-tone="neutral"] {
+				color: var(--dsw-alias-label-secondary);
+				--wca-pill: var(--dsw-alias-bg-module-platform);
+			}
 			.wca-open {
 				width: fit-content;
 				color: var(--dsw-alias-link);
