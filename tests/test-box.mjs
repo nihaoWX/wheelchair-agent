@@ -51,6 +51,7 @@ import {
 import { boxAddTool, boxListTool, boxResolveTool } from '../src/shared/box-tools.js'
 import { recordRecoveries, succeededTickets } from '../src/spv/inbox/recoveries.js'
 import { updateEntry } from '../src/spv/liveness/box-update.js'
+import { ensureCard, mustFailCard } from '../src/spv/liveness/interrupt.js'
 import { defineSpvTools } from '../src/spv/tools.js'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
@@ -368,6 +369,7 @@ async function testUpdateReopenResetsExpiry() {
   process.env.DSH_SUPERAGENT_STATE_DIR = box.state
   try {
     const old = await addEntry(root, { kind: KIND_ANOMALY, title: 'old ladder card', now: '2026-01-02T00:00:00.000Z' })
+    await resolveEntry(root, { id: old.id, now: '2026-01-20T00:00:00.000Z' })
     check(
       'the ladder reopens an old card with reopenedAt and reopenedBy',
       (await updateEntry(root, { id: old.id, status: 'open', by: 'liveness', now: '2026-01-31T00:00:00.000Z' })) === true,
@@ -380,6 +382,118 @@ async function testUpdateReopenResetsExpiry() {
     )
     const listed = await listEntries(root, { status: 'all', now: '2026-02-01T00:00:00.000Z' })
     check('the old ladder card stays open after a read', listed.entries[0]?.status === 'open', JSON.stringify(listed.entries[0]))
+  } finally {
+    if (previousState === undefined) delete process.env.DSH_SUPERAGENT_STATE_DIR
+    else process.env.DSH_SUPERAGENT_STATE_DIR = previousState
+  }
+}
+
+
+async function testStaleReadsAreMarked() {
+  const box = await sandbox()
+  const root = box.root
+  const created = '2026-01-02T00:00:00.000Z'
+  const now = '2026-02-01T00:00:00.000Z'
+  const entry = await addEntry(root, { kind: KIND_ANOMALY, title: 'stale snapshot candidate', now: created })
+  const lockFile = join(root, 'wca-box', 'box.lock')
+  await writeFile(lockFile, `${process.pid}\n`)
+  const listed = await listEntries(root, { status: 'all', now })
+  check(
+    'a busy list carries stale and snapshotAt',
+    listed.stale === true && typeof listed.snapshotAt === 'string' && listed.entries[0]?.status === 'open',
+    JSON.stringify(listed),
+  )
+  const got = await getEntry(root, entry.id, { now })
+  check('a busy get is marked stale', got.stale === true && got.snapshotAt === now, JSON.stringify(got))
+  const missing = await getEntry(root, 'box-stale-missing', { now })
+  check(
+    'a busy get does not claim not_found',
+    missing.stale === true && missing.id === 'box-stale-missing' && missing.snapshotAt === now,
+    JSON.stringify(missing),
+  )
+  const searched = await searchEntries(root, { query: 'stale', status: 'all', now })
+  check('a busy search is marked stale', searched.stale === true && searched.entries[0]?.id === entry.id, JSON.stringify(searched))
+  const counted = await stats(root, { now })
+  check('busy stats are marked stale', counted.stale === true && counted.snapshotAt === now, JSON.stringify(counted))
+  const report = await remind(root, { now })
+  check(
+    'busy remind degrades to the cursor snapshot instead of throwing',
+    report.stale === true && report.snapshotAt === now && Array.isArray(report.entries),
+    JSON.stringify(report),
+  )
+  await rm(lockFile)
+  const swept = await listEntries(root, { status: 'all', now })
+  check(
+    'after the lock is released the same read sweeps and has no stale',
+    swept.stale !== true && swept.entries[0]?.status === 'auto' && swept.entries[0]?.autoReason === 'expired',
+    JSON.stringify(swept),
+  )
+  const next = await remind(root, { now })
+  check('a clean remind has no stale marker', next.stale !== true, JSON.stringify(next))
+}
+
+async function testStaleCallSitesDoNotCreateCards() {
+  const box = await sandbox()
+  const root = box.root
+  const created = '2026-01-02T00:00:00.000Z'
+  const now = '2026-02-01T00:00:00.000Z'
+  await addEntry(root, { kind: KIND_ANOMALY, title: 'unrelated expired candidate', now: created })
+  const lockFile = join(root, 'wca-box', 'box.lock')
+  await writeFile(lockFile, `${process.pid}\n`)
+  const skipped = await ensureCard({ dataRoot: root, ticketId: 't-stale', assignmentId: 'a-stale', title: 'x', now })
+  check('a stale snapshot makes ensureCard skip creation', skipped.stale === true && skipped.id === null, JSON.stringify(skipped))
+  const all = await listEntries(root, { status: 'all', now })
+  check('the stale call site created no second card', all.entries.length === 1, JSON.stringify(all.entries))
+  await rm(lockFile)
+  const made = await ensureCard({ dataRoot: root, ticketId: 't-stale', assignmentId: 'a-stale', title: 'x', now })
+  check('after the lock is released the same call creates the card', made.created === true && made.id !== null, JSON.stringify(made))
+}
+
+async function testUpdateOpenIsNoOp() {
+  const box = await sandbox()
+  const root = box.root
+  const previousState = process.env.DSH_SUPERAGENT_STATE_DIR
+  process.env.DSH_SUPERAGENT_STATE_DIR = box.state
+  try {
+    const file = join(root, 'wca-box', 'box.jsonl')
+    const entry = await addEntry(root, { kind: KIND_ANOMALY, title: 'already open', now: '2026-01-02T00:00:00.000Z' })
+    const before = await readFile(file, 'utf8')
+    const result = await updateEntry(root, { id: entry.id, status: 'open', by: 'liveness', now: '2026-02-01T00:00:00.000Z' })
+    const after = await readFile(file, 'utf8')
+    check('updateEntry to the current state writes nothing', result === true && before === after, `${before} -> ${after}`)
+  } finally {
+    if (previousState === undefined) delete process.env.DSH_SUPERAGENT_STATE_DIR
+    else process.env.DSH_SUPERAGENT_STATE_DIR = previousState
+  }
+}
+
+async function testMustFailCardEndToEnd() {
+  const box = await sandbox()
+  const root = box.root
+  const previousState = process.env.DSH_SUPERAGENT_STATE_DIR
+  process.env.DSH_SUPERAGENT_STATE_DIR = box.state
+  try {
+    const entry = await addEntry(root, { kind: KIND_ANOMALY, title: 'must-fail card', now: '2026-01-02T00:00:00.000Z' })
+  check('the card is reported once before the reopen', (await remind(root, { now: '2026-01-03T00:00:00.000Z' })).new === 1)
+  await updateEntry(root, { id: entry.id, status: 'read', now: '2026-01-04T00:00:00.000Z' })
+  check(
+    'mustFailCard reopens the card end to end',
+    (await mustFailCard({ dataRoot: root, cardId: entry.id, reason: 'terminal failure', now: '2026-01-05T00:00:00.000Z' })) === true,
+  )
+  const raw = (await readFile(join(root, 'wca-box', 'box.jsonl'), 'utf8'))
+    .trim()
+    .split('\n')
+    .map(line => JSON.parse(line))
+    .find(item => item.id === entry.id)
+  check(
+    'mustFailCard wrote reopenedAt and reopenedBy to box.jsonl',
+    raw?.status === 'open' && raw?.reopenedAt === '2026-01-05T00:00:00.000Z' && raw?.reopenedBy === 'liveness',
+    JSON.stringify(raw),
+  )
+    check(
+      'the reopened must-fail card is a new reminder again',
+      (await remind(root, { now: '2026-01-06T00:00:00.000Z' })).new === 1,
+    )
   } finally {
     if (previousState === undefined) delete process.env.DSH_SUPERAGENT_STATE_DIR
     else process.env.DSH_SUPERAGENT_STATE_DIR = previousState
@@ -603,6 +717,20 @@ async function testTools() {
   check('a second list does not repeat the reminder', again.new === 0 && again.unresolvedAnomalies === 1, JSON.stringify(again))
   check('a bare list shows the unresolved entry', again.text.includes('dispatch failed'), again.text)
 
+  const lockFile = join(box.root, 'wca-box', 'box.lock')
+  await writeFile(lockFile, `${process.pid}\n`)
+  const busyStart = Date.now()
+  const busy = await listTool.execute({ json: true })
+  const busyElapsed = Date.now() - busyStart
+  check('a busy list tool returns a stale answer instead of throwing', typeof busy.text === 'string' && busy.text.includes('"stale": true'), busy.text)
+  check('a busy list tool does not wait for the lock', busyElapsed < 1000, `elapsed ${busyElapsed}ms`)
+  const busyIdStart = Date.now()
+  const busyId = await listTool.execute({ id })
+  const busyIdElapsed = Date.now() - busyIdStart
+  check('a busy id lookup returns a stale warning instead of throwing', busyId.text.includes('stale snapshot'), busyId.text)
+  check('a busy id lookup does not wait for the lock', busyIdElapsed < 1000, `elapsed ${busyIdElapsed}ms`)
+  await rm(lockFile)
+
   const described = await listTool.execute({ id })
   check('the id branch prints the detail', described.text.includes('queue locked'), described.text)
   const queried = await listTool.execute({ query: 'QUEUE' })
@@ -656,6 +784,10 @@ try {
   await testBusySweepDegradesToSnapshot()
   await testGetAndStatsSweep()
   await testUpdateReopenResetsExpiry()
+  await testStaleReadsAreMarked()
+  await testStaleCallSitesDoNotCreateCards()
+  await testUpdateOpenIsNoOp()
+  await testMustFailCardEndToEnd()
   await testExpirySweep()
   await testRecoveries()
   await testLongDetail()

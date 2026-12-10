@@ -109,11 +109,16 @@ export function boxListTool({ boxRoot }) {
           listEntries(root, { kind: KIND_ANOMALY, status: 'open', now }),
           stats(root),
         ])
+        const stale =
+          report.stale === true || listed.stale === true || anomalies.stale === true || totals.stale === true
+        const snapshotAt =
+          report.snapshotAt ?? listed.snapshotAt ?? anomalies.snapshotAt ?? totals.snapshotAt ?? null
         return {
           text: JSON.stringify(
             {
               new: report.new,
               unresolvedAnomalies: report.unresolvedAnomalies,
+              ...(stale ? { stale: true, snapshotAt } : {}),
               unresolved: totals.open,
               read: totals.read ?? 0,
               resolved: totals.resolved,
@@ -133,10 +138,23 @@ export function boxListTool({ boxRoot }) {
         }
       }
       const parts = []
+      if (report?.stale === true) {
+        parts.push(`wca-box is busy: this reminder is a stale snapshot (${report.snapshotAt ?? 'unknown'}); retry the next call`)
+      }
       if (args.id !== undefined) {
         const entry = await getEntry(root, String(args.id))
-        const body = entry.detail === undefined ? '' : `\n${entry.detail}`
-        parts.push(`${entry.id}  [${entry.kind}] ${entry.status}  ${entry.title}${body}`)
+        if (entry?.stale === true) {
+          parts.push(
+            `wca-box is busy: this id lookup is a stale snapshot (${entry.snapshotAt ?? 'unknown'}); retry the next call`,
+          )
+          if (entry.kind !== undefined) {
+            const body = entry.detail === undefined ? '' : `\n${entry.detail}`
+            parts.push(`${entry.id}  [${entry.kind}] ${entry.status}  ${entry.title}${body}`)
+          }
+        } else {
+          const body = entry.detail === undefined ? '' : `\n${entry.detail}`
+          parts.push(`${entry.id}  [${entry.kind}] ${entry.status}  ${entry.title}${body}`)
+        }
       } else if (args.query !== undefined) {
         const found = await searchEntries(root, {
           query: String(args.query),
@@ -145,7 +163,11 @@ export function boxListTool({ boxRoot }) {
           limit: args.limit,
           now,
         })
-        parts.push(describeEntries(found.entries, `no entry matches ${JSON.stringify(args.query)}`))
+        if (found?.stale === true) {
+          parts.push(`wca-box is busy: this search is a stale snapshot (${found.snapshotAt ?? 'unknown'}); retry the next call`)
+        } else {
+          parts.push(describeEntries(found.entries, `no entry matches ${JSON.stringify(args.query)}`))
+        }
       } else if (
         args.list === true ||
         args.all === true ||
@@ -161,8 +183,12 @@ export function boxListTool({ boxRoot }) {
           limit: args.limit ?? 20,
           now,
         })
-        parts.push(describeEntries(listed.entries, 'no matching entry'))
-        parts.push(`${listed.returned} of ${listed.total}`)
+        if (listed?.stale === true) {
+          parts.push(`wca-box is busy: this list is a stale snapshot (${listed.snapshotAt ?? 'unknown'}); retry the next call`)
+        } else {
+          parts.push(describeEntries(listed.entries, 'no matching entry'))
+          parts.push(`${listed.returned} of ${listed.total}`)
+        }
       } else {
         // 裸调用是「现在还有什么没解决」：一行总数、少量 anomaly，再加这次新出现的提醒。
         const lines = []
@@ -171,6 +197,9 @@ export function boxListTool({ boxRoot }) {
           listEntries(root, { kind: KIND_ANOMALY, status: 'open', limit: SHOW_ANOMALIES, now }),
           stats(root),
         ])
+        if (report?.stale === true || anomalies?.stale === true || totals?.stale === true) {
+          parts.push(`wca-box is busy: this answer is a stale snapshot; retry the next call`)
+        }
         lines.push(`unresolved=${totals.open} (${report.unresolvedAnomalies} anomalies)`)
         for (const entry of anomalies.entries) {
           lines.push(`  ${entry.id}  [${entry.kind}] ${entry.status}  ${entry.title}`)

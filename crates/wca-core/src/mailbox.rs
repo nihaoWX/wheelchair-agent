@@ -337,9 +337,9 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             let at = now_iso(now.as_deref())?;
             let now_ms = parse_iso_ms(&at)
                 .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
-            let entries = sweep_if_needed(root, now_ms, &at)?;
+            let swept = sweep_if_needed(root, now_ms, &at)?;
             let selected = select(
-                &entries,
+                &swept.entries,
                 Select {
                     kind: kind.as_deref(),
                     status: Some(status_of(status.as_deref())?),
@@ -349,7 +349,9 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             );
             let selected = clamp(selected, *limit);
             let returned = selected.as_array().map_or(0, Vec::len);
-            Ok(json!({ "entries": selected, "total": entries.len(), "returned": returned }))
+            let mut out = json!({ "entries": selected, "total": swept.entries.len(), "returned": returned });
+            mark_stale(&mut out, &swept, &at);
+            Ok(out)
         }
         BoxOp::Search {
             query,
@@ -365,9 +367,9 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             let at = now_iso(now.as_deref())?;
             let now_ms = parse_iso_ms(&at)
                 .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
-            let entries = sweep_if_needed(root, now_ms, &at)?;
+            let swept = sweep_if_needed(root, now_ms, &at)?;
             let selected = select(
-                &entries,
+                &swept.entries,
                 Select {
                     kind: kind.as_deref(),
                     status: Some(status_of(status.as_deref())?),
@@ -377,14 +379,25 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             );
             let returned = selected.len();
             let selected = clamp(selected, *limit);
-            Ok(json!({ "entries": selected, "query": query, "returned": returned }))
+            let mut out = json!({ "entries": selected, "query": query, "returned": returned });
+            mark_stale(&mut out, &swept, &at);
+            Ok(out)
         }
         BoxOp::Get { id, now } => {
             let at = now_iso(now.as_deref())?;
             let now_ms = parse_iso_ms(&at)
                 .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
-            let entries = sweep_if_needed(root, now_ms, &at)?;
-            find(&entries, id).ok_or_else(|| BoxError::missing(id))
+            let swept = sweep_if_needed(root, now_ms, &at)?;
+            match find(&swept.entries, id) {
+                Some(mut entry) => {
+                    mark_stale(&mut entry, &swept, &at);
+                    Ok(entry)
+                }
+                // The snapshot may predate the entry: say "stale", not "missing", so the caller
+                // retries instead of creating a duplicate.
+                None if swept.stale => Ok(json!({ "id": id, "stale": true, "snapshotAt": at })),
+                None => Err(BoxError::missing(id)),
+            }
         }
         BoxOp::Resolve {
             id,
@@ -456,24 +469,39 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
                 )
             })
         }
-        BoxOp::Remind { now } => with_lock(root, || {
+        BoxOp::Remind { now } => {
             let at = now_iso(now.as_deref())?;
             let now_ms = parse_iso_ms(&at)
                 .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
-            let entries = read_entries(root)?;
-            if has_expired_anomaly(&entries, now_ms) {
-                sweep_expired(root, now_ms, &at)?;
+            match with_lock_timeout(root, 0.0, || {
+                let entries = read_entries(root)?;
+                if has_expired_anomaly(&entries, now_ms) {
+                    sweep_expired(root, now_ms, &at)?;
+                }
+                let report = remind(root)?;
+                advance_cursor(root, &report, Some(&at))?;
+                Ok(report)
+            }) {
+                Ok(report) => Ok(report),
+                Err(error) if error.code == "busy" => {
+                    // Do not fail the whole `wca_box_list` because a writer holds the lock: report
+                    // the cursor as it stands and mark the answer stale so the caller retries.
+                    let mut report = remind(root)?;
+                    report["stale"] = json!(true);
+                    report["snapshotAt"] = json!(at);
+                    Ok(report)
+                }
+                Err(error) => Err(error),
             }
-            let report = remind(root)?;
-            advance_cursor(root, &report, Some(&at))?;
-            Ok(report)
-        }),
+        }
         BoxOp::Stats { now } => {
             let at = now_iso(now.as_deref())?;
             let now_ms = parse_iso_ms(&at)
                 .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
-            let entries = sweep_if_needed(root, now_ms, &at)?;
-            Ok(stats(root, &entries))
+            let swept = sweep_if_needed(root, now_ms, &at)?;
+            let mut out = stats(root, &swept.entries);
+            mark_stale(&mut out, &swept, &at);
+            Ok(out)
         }
     }
 }
@@ -846,11 +874,32 @@ fn has_expired_anomaly(entries: &[Value], now_ms: f64) -> bool {
 /// A plain read must not contend for `box.lock`: the common case has no expired anomaly, so it takes
 /// one lock-free read and returns. Only when that read finds a candidate do we take the lock, re-read
 /// under it (double check), and write. If a writer holds the lock, the single-attempt lock returns
-/// the snapshot we already read: a read must not turn into `busy` (callers would create a second card).
-fn sweep_if_needed(root: &str, now_ms: f64, at: &str) -> Result<Vec<Value>, BoxError> {
+/// the snapshot we already read, marked `stale`, so callers retry instead of treating it as current.
+struct Swept {
+    entries: Vec<Value>,
+    stale: bool,
+    snapshot_at: Option<String>,
+}
+
+/// Mark a response that came from the pre-lock snapshot: the caller cannot tell "no card" from
+/// "stale snapshot" otherwise, and the liveness callers use this to retry instead of creating a card.
+fn mark_stale(out: &mut Value, swept: &Swept, at: &str) {
+    if !swept.stale {
+        return;
+    }
+    if let Some(object) = out.as_object_mut() {
+        object.insert("stale".to_string(), json!(true));
+        object.insert(
+            "snapshotAt".to_string(),
+            json!(swept.snapshot_at.clone().unwrap_or_else(|| at.to_string())),
+        );
+    }
+}
+
+fn sweep_if_needed(root: &str, now_ms: f64, at: &str) -> Result<Swept, BoxError> {
     let snapshot = read_entries(root)?;
     if !has_expired_anomaly(&snapshot, now_ms) {
-        return Ok(snapshot);
+        return Ok(Swept { entries: snapshot, stale: false, snapshot_at: None });
     }
     // A read must not fail or block for 10 s just because a writer holds the lock: if the
     // candidate is still there, return the snapshot we already read and let the next read sweep.
@@ -859,20 +908,24 @@ fn sweep_if_needed(root: &str, now_ms: f64, at: &str) -> Result<Vec<Value>, BoxE
     match with_lock_timeout(root, 0.0, || {
         let entries = read_entries(root)?;
         if !has_expired_anomaly(&entries, now_ms) {
-            return Ok(entries);
+            return Ok(Swept { entries, stale: false, snapshot_at: None });
         }
         sweep_expired(root, now_ms, at)?;
-        read_entries(root)
+        Ok(Swept { entries: read_entries(root)?, stale: false, snapshot_at: None })
     }) {
-        Ok(entries) => Ok(entries),
-        Err(error) if error.code == "busy" => Ok(snapshot),
+        Ok(swept) => Ok(swept),
+        Err(error) if error.code == "busy" => Ok(Swept {
+            entries: snapshot,
+            stale: true,
+            snapshot_at: Some(at.to_string()),
+        }),
         Err(error) => Err(error),
     }
 }
 
 /// Lazily sweep the anomaly section: an open anomaly untouched for [`AUTO_EXPIRE_MS`] becomes
-/// `auto`. Every read path (`list`, `search`, `remind`) calls this with `now` or the real clock, so
-/// omitting `now` never silently disables expiry. No timer process exists.
+/// `auto`. Every read path (`list`, `search`, `get`, `stats`, `remind`) calls this with `now` or the
+/// real clock, so omitting `now` never silently disables expiry. No timer process exists.
 fn sweep_expired(root: &str, now_ms: f64, at: &str) -> Result<usize, BoxError> {
     let mut entries = read_entries(root)?;
     let mut changed = 0;

@@ -153,6 +153,9 @@ export async function scanLiveness({
         // Adopt the anomaly already on record for this assignment (the failure notice or an earlier
         // patrol) instead of adding a second one; create it only when there is none.
         const existing = await findCard({ dataRoot, ticketId: item.ticketId, assignmentId: item.assignmentId, now: at, log })
+        // A stale snapshot cannot prove the card is absent; retry this item next round instead of
+        // creating a duplicate.
+        if (existing?.stale === true) continue
         let created = false
         if (existing?.id !== undefined && existing.id !== null) {
           boxId = existing.id

@@ -251,11 +251,15 @@ async function writeCursor(path, { handled, seen }) {
 async function alreadyInBox(root, notice, now) {
   try {
     const found = await searchEntries(root, { query: notice.assignmentId, status: 'all', now })
-    return (Array.isArray(found?.entries) ? found.entries : []).some(
-      entry => entry?.ticket === notice.ticketId && entry?.assignment === notice.assignmentId,
-    )
+    if (found?.stale === true) return { stale: true, present: false }
+    return {
+      stale: false,
+      present: (Array.isArray(found?.entries) ? found.entries : []).some(
+        entry => entry?.ticket === notice.ticketId && entry?.assignment === notice.assignmentId,
+      ),
+    }
   } catch {
-    return false
+    return { stale: false, present: false }
   }
 }
 
@@ -302,7 +306,11 @@ export async function recordFailures({
       counts.duplicates += 1
       continue
     }
-    if (await alreadyInBox(dataRoot, notice, now)) {
+    const boxed = await alreadyInBox(dataRoot, notice, now)
+    // A stale snapshot cannot prove absence: leave this notice unhandled so the next poll retries,
+    // instead of creating a duplicate.
+    if (boxed.stale) continue
+    if (boxed.present) {
       handled[notice.key] = { at: now, ticket: notice.ticketId, assignment: notice.assignmentId, source: notice.queue }
       dirty = true
       counts.duplicates += 1

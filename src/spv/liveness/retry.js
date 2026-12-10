@@ -344,6 +344,8 @@ async function watchHostResume({ record, current, readError, at, nowMs, config, 
 async function cardFor({ dataRoot, record, cause, at, log }) {
   if (typeof record.cardId === 'string' && record.cardId !== '') return record.cardId
   const found = await findCard({ dataRoot, ticketId: record.ticketId, assignmentId: record.assignmentId, now: at, log })
+  // Stale snapshot: do not create a second card; the next liveness round retries.
+  if (found?.stale === true) return null
   if (found !== null) {
     record.cardId = found.id
     record.baseTitle = stripRetrySuffix(found.title)

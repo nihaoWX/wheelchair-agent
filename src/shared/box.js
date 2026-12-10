@@ -210,6 +210,7 @@ export async function remind(root, fields = {}) {
   )
   // Rust 保证字段齐全；这里补齐默认值，免得调用方对 undefined 做判断。
   return {
+    ...report,
     new: report.new ?? 0,
     unresolvedAnomalies: report.unresolvedAnomalies ?? 0,
     byKind: report.byKind ?? {},

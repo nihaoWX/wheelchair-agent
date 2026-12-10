@@ -196,14 +196,21 @@ async function writeCursor(path, { handled, seededAt }) {
  */
 async function anomalyFor(dataRoot, notice, now) {
   const found = await searchEntries(dataRoot, { query: notice.assignmentId, status: 'all', now }).catch(() => ({ entries: [] }))
-  return (found.entries ?? []).find(
-    entry => entry.source === SILENT_SOURCE && entry.ticket === notice.ticketId && entry.assignment === notice.assignmentId,
-  )
+  if (found?.stale === true) return { stale: true, entry: undefined }
+  return {
+    stale: false,
+    entry: (found.entries ?? []).find(
+      entry => entry.source === SILENT_SOURCE && entry.ticket === notice.ticketId && entry.assignment === notice.assignmentId,
+    ),
+  }
 }
 
 async function deliverSilentNotice(notice, { spvQueueDir, subspvQueueDir, now, log }) {
   // 先入库再投递：顺序与 #107 一致。入库失败就整条跳过，下一轮重来。
-  if ((await anomalyFor(notice.dataRoot, notice, now)) === undefined) {
+  const existing = await anomalyFor(notice.dataRoot, notice, now)
+  // 旧快照不能证明没有卡：本轮不投递也不记游标，下一轮重试，否则会重复建卡。
+  if (existing.stale) throw new Error('wca-box is busy: retry the silent notice next poll')
+  if (existing.entry === undefined) {
     await addEntry(notice.dataRoot, {
       kind: KIND_ANOMALY,
       title: notice.title,

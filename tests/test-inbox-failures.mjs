@@ -16,7 +16,7 @@ import { addEntry, getEntry, listEntries, remind } from '../src/shared/box.js'
 import { pollOnce } from '../src/spv/inbox.js'
 import { readItems } from '../src/spv/inbox/items.js'
 import { coreHint, mailboxOp } from '../src/shared/queue.js'
-import { failuresOf, safeSummary } from '../src/spv/inbox/failures.js'
+import { failuresOf, recordFailures, safeSummary } from '../src/spv/inbox/failures.js'
 
 const PASS = []
 function ok(name) {
@@ -422,6 +422,50 @@ async function testRecoveryAfterFailure() {
   }
 }
 
+
+async function testStaleBoxDoesNotMarkOrDuplicate() {
+  const box = makeBox()
+  const restore = withEnv(box)
+  try {
+    mkdirSync(box.inbox, { recursive: true })
+    await addEntry(box.data, { kind: 'anomaly', title: 'unrelated expired candidate', now: '2026-01-01T00:00:00.000Z' })
+    mkdirSync(join(box.data, 'wca-box'), { recursive: true })
+    writeFileSync(join(box.data, 'wca-box', 'box.lock'), `${process.pid}\n`)
+    const now = '2026-02-01T00:00:00.000Z'
+    const started = Date.now()
+    const busy = await recordFailures({
+      tickets: [failedTicket()],
+      dataRoot: box.data,
+      inboxRoot: box.inbox,
+      spvQueueDir: box.queue,
+      subspvQueueDir: box.subspv,
+      log: () => {},
+      now,
+    })
+    assert.ok(Date.now() - started < 1000, 'a stale snapshot returns without waiting for the writer lock')
+    assert.equal(busy.recorded, 0, 'a stale snapshot records nothing')
+    assert.equal(busy.injected, 0, 'and injects nothing')
+    assert.equal((await listEntries(box.data, { status: 'all', now })).entries.length, 1, 'no anomaly is created from the stale snapshot')
+    rmSync(join(box.data, 'wca-box', 'box.lock'))
+    const retry = await recordFailures({
+      tickets: [failedTicket()],
+      dataRoot: box.data,
+      inboxRoot: box.inbox,
+      spvQueueDir: box.queue,
+      subspvQueueDir: box.subspv,
+      log: () => {},
+      now,
+    })
+    assert.equal(retry.recorded, 2, `the retry records both failures: ${JSON.stringify(retry)}`)
+    assert.equal(retry.injected, 2, 'and injects both notices')
+    assert.equal((await listEntries(box.data, { status: 'all', now })).entries.length, 3, 'the trigger plus two failures')
+    ok('a stale box snapshot makes the failure scan retry instead of marking or duplicating it')
+  } finally {
+    restore()
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
 async function main() {
   probeMailbox()
   await testPureHelpers()
@@ -429,6 +473,7 @@ async function main() {
   await testSubspvChannel()
   await testInjectionFailureStaysOpen()
   await testRecoveryAfterFailure()
+  await testStaleBoxDoesNotMarkOrDuplicate()
   console.log(`\n${PASS.length} passed`)
 }
 

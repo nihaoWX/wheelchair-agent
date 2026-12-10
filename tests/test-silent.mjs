@@ -18,7 +18,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { listEntries } from '../src/shared/box.js'
+import { addEntry, listEntries } from '../src/shared/box.js'
 import { readSpvMessages } from '../src/shared/subspv/messages.js'
 import {
   isSilentSummary,
@@ -302,12 +302,62 @@ async function testSecondIdempotency() {
   }
 }
 
+
+async function testStaleBoxDoesNotCreateOrDeliver() {
+  const box = makeBox()
+  const restore = withEnv(box)
+  try {
+    await recordSilentNotices({
+      tickets: [ticket({ id: 't0', assignments: [waiting('old')] })],
+      dataRoot: box.data,
+      spvQueueDir: box.queue,
+      subspvQueueDir: box.subspv,
+      replies: { replies: {} },
+      log: () => {},
+    })
+    await addEntry(box.data, { kind: 'anomaly', title: 'unrelated expired candidate', now: '2026-01-01T00:00:00.000Z' })
+    mkdirSync(join(box.data, 'wca-box'), { recursive: true })
+    writeFileSync(join(box.data, 'wca-box', 'box.lock'), `${process.pid}\n`)
+    const started = Date.now()
+    const busy = await recordSilentNotices({
+      tickets: [ticket({ id: 't1', assignments: [waiting('a1')] })],
+      dataRoot: box.data,
+      spvQueueDir: box.queue,
+      subspvQueueDir: box.subspv,
+      replies: { replies: {} },
+      log: () => {},
+    })
+    assert.ok(Date.now() - started < 1000, 'a stale snapshot returns without waiting for the writer lock')
+    assert.equal(busy.notified, 0, 'a stale snapshot does not deliver')
+    assert.equal(busy.failed, 1, 'it is retried next poll, not marked handled')
+    assert.equal((await anomalies(box)).length, 1, 'it creates no anomaly from the stale snapshot')
+    assert.equal(spvReplies(box).length, 0, 'it sends no letter')
+    rmSync(join(box.data, 'wca-box', 'box.lock'))
+    const retry = await recordSilentNotices({
+      tickets: [ticket({ id: 't1', assignments: [waiting('a1')] })],
+      dataRoot: box.data,
+      spvQueueDir: box.queue,
+      subspvQueueDir: box.subspv,
+      replies: { replies: {} },
+      log: () => {},
+    })
+    assert.equal(retry.notified, 1, 'the next poll after the lock is released delivers')
+    assert.equal((await anomalies(box)).length, 2, 'and creates exactly one anomaly')
+    assert.equal(spvReplies(box).length, 1, 'and exactly one letter')
+    ok('a stale box snapshot makes the silent notice retry instead of duplicating it')
+  } finally {
+    restore()
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
 async function main() {
   testPredicate()
   await testSeedingThenPositives()
   await testNegativesAndReplySuppression()
   await testSubspvDirection()
   await testSecondIdempotency()
+  await testStaleBoxDoesNotCreateOrDeliver()
   console.log(`\n${PASS.length} checks passed`)
 }
 

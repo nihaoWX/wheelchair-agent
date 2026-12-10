@@ -58,7 +58,11 @@ export async function findCard({ dataRoot, ticketId, assignmentId, now, log = ()
       .filter(entry => entry?.ticket === ticketId && entry?.assignment === assignmentId)
       .sort((left, right) => String(left.createdAt ?? '').localeCompare(String(right.createdAt ?? '')))
     const open = matches.filter(entry => entry.status === 'open')
-    return open[open.length - 1] ?? matches[matches.length - 1] ?? null
+    const found = open[open.length - 1] ?? matches[matches.length - 1]
+    // A stale snapshot may predate the card: return a marker, not null, so the caller does not
+    // create a second card; a card already visible in the snapshot is still safe to adopt.
+    if (found === undefined && listed?.stale === true) return { stale: true, snapshotAt: listed.snapshotAt }
+    return found ?? null
   } catch (error) {
     log(`warning: interruption: cannot list wca-box (${messageOf(error)})`)
     return null
@@ -83,6 +87,7 @@ export async function ensureCard({
   log = () => {},
 } = {}) {
   const existing = await findCard({ dataRoot, ticketId, assignmentId, now, log })
+  if (existing?.stale === true) return { id: null, entry: null, created: false, stale: true }
   if (existing !== null) return { id: existing.id, entry: existing, created: false }
   try {
     const entry = await addEntry(dataRoot, {
