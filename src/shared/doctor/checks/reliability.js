@@ -41,7 +41,7 @@ export const CHECKS = [
   {
     id: 'box.two-states',
     source: {
-      file: 'INSTRUCTIONS/reliability.md',
+      file: 'INSTRUCTIONS/wca-box.md',
       quote: '`wca-box`内每一条信息只有两种状态，解决和未解决。',
     },
     describe: 'a mailbox entry is open (unresolved) or resolved, and any other state is refused',
@@ -61,7 +61,7 @@ export const CHECKS = [
   {
     id: 'box.anomaly-kind',
     source: {
-      file: 'INSTRUCTIONS/reliability.md',
+      file: 'INSTRUCTIONS/wca-box.md',
       quote: '`wca-box`含`anomaly`，即异常信息是里面的一个分类，专门储存wheelchair-agent运行过程中各种异常。',
     },
     describe: 'anomaly is a mailbox kind and the reminder counts unresolved anomalies',
@@ -75,7 +75,7 @@ export const CHECKS = [
   {
     id: 'box.reminder-on-next-call',
     source: {
-      file: 'INSTRUCTIONS/reliability.md',
+      file: 'INSTRUCTIONS/wca-box.md',
       quote: 'anomaly只要有新的未解决信息，下一次spv或者subspv调用`wca-box`的时候就会返回提醒。',
     },
     describe: 'wca_box_list asks for the reminder on every call, and the reminder only repeats new anomalies once',
@@ -95,7 +95,7 @@ export const CHECKS = [
   {
     id: 'box.crud',
     source: {
-      file: 'INSTRUCTIONS/reliability.md',
+      file: 'INSTRUCTIONS/wca-box.md',
       quote: 'spv或者subspv可以通过`wca-box`工具查看/搜索/编辑信息，给消息标记解决或者未解决。',
     },
     describe: 'the mailbox tools can view, search, edit (resolve/reopen) entries',
