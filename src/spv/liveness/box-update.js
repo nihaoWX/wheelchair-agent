@@ -19,6 +19,7 @@ import { resolveBoxRoot } from '../../shared/box.js'
 
 const LOCK_FILE = 'box.lock'
 const BOX_FILE = 'box.jsonl'
+const CURSOR_FILE = 'cursor.json'
 const LOCK_STALE_MS = 30_000
 const LOCK_TIMEOUT_MS = 10_000
 const LOCK_RETRY_MS = 10
@@ -71,19 +72,24 @@ export async function appendEntryDetail(root, { id, line, now = new Date().toISO
 
 /**
  * Rewrite one entry's title / detail / status in place. Omitted fields keep their stored value; the
- * status may only be `open` or `resolved` (the two the core knows). Returns `false` for an unknown
- * id so the caller can re-create the entry instead of silently dropping the update.
+ * status may be `open`, `read` or `resolved` (the manual states; `auto` is system-only and is
+ * rejected); `by`/`note` are recorded on an `open` transition as `reopenedBy`/`reopenNote`, and the
+ * id is dropped from the reminder cursor, matching the core's reopen. A transition to the state the
+ * entry already has is a no-op (no `reopenedAt` bump, no rewrite), also matching the core. Returns
+ * `false` for an unknown id so the caller can re-create the entry instead of silently dropping the
+ * update.
  */
-export async function updateEntry(root, { id, title, detail, status, now = new Date().toISOString() } = {}) {
+export async function updateEntry(root, { id, title, detail, status, by, note, now = new Date().toISOString() } = {}) {
   const box = typeof root === 'string' && root !== '' ? resolveBoxRoot({ home: root }) : resolveBoxRoot({})
   const dir = box.dir
   const file = join(dir, BOX_FILE)
   if (id === undefined || id === null || String(id) === '') return false
-  if (status !== undefined && status !== 'open' && status !== 'resolved') return false
+  if (status !== undefined && status !== 'open' && status !== 'read' && status !== 'resolved') return false
   return withBoxLock(dir, async () => {
     const lines = await readLines(file)
     if (lines === null) return false
     let found = false
+    let reopened = false
     for (let index = lines.length - 1; index >= 0; index -= 1) {
       const body = lines[index].trim()
       if (body === '') continue
@@ -94,16 +100,56 @@ export async function updateEntry(root, { id, title, detail, status, now = new D
         continue
       }
       if (String(entry?.id ?? '') !== String(id)) continue
-      if (title !== undefined) entry.title = String(title)
-      if (detail !== undefined) entry.detail = clampDetail(detail)
-      if (status === 'resolved') {
-        entry.status = 'resolved'
-        entry.resolvedAt = now
-      } else if (status === 'open') {
-        entry.status = 'open'
-        delete entry.resolvedAt
-        delete entry.resolvedBy
-        delete entry.resolution
+      let changed = false
+      if (title !== undefined) {
+        entry.title = String(title)
+        changed = true
+      }
+      if (detail !== undefined) {
+        entry.detail = clampDetail(detail)
+        changed = true
+      }
+      const previous = entry.status
+      if (status !== undefined && status !== previous) {
+        if (status === 'resolved') {
+          entry.status = 'resolved'
+          entry.resolvedAt = now
+          delete entry.readAt
+          delete entry.readBy
+          delete entry.readNote
+          delete entry.autoAt
+          delete entry.autoReason
+        } else if (status === 'read') {
+          entry.status = 'read'
+          entry.readAt = now
+          delete entry.resolvedAt
+          delete entry.resolvedBy
+          delete entry.resolution
+          delete entry.autoAt
+          delete entry.autoReason
+        } else if (status === 'open') {
+          entry.status = 'open'
+          delete entry.resolvedAt
+          delete entry.resolvedBy
+          delete entry.resolution
+          delete entry.readAt
+          delete entry.readBy
+          delete entry.readNote
+          delete entry.autoAt
+          delete entry.autoReason
+          // This writer bypasses the core, so it must carry the same reopen bookkeeping: expiry is
+          // measured from the newest of createdAt/reopenedAt, and a reopen without it would be
+          // expired again by the very next read.
+          reopened = true
+          entry.reopenedAt = now
+          if (by !== undefined && String(by) !== '') entry.reopenedBy = String(by)
+          if (note !== undefined && String(note) !== '') entry.reopenNote = String(note)
+        }
+        changed = true
+      }
+      if (!changed) {
+        found = true
+        return true
       }
       entry.updatedAt = now
       lines[index] = JSON.stringify(entry)
@@ -112,8 +158,37 @@ export async function updateEntry(root, { id, title, detail, status, now = new D
     }
     if (!found) return false
     await writeEntries(dir, file, lines)
+    if (reopened) await forgetCursorId(dir, String(id), now)
     return true
   })
+}
+
+/**
+ * Drop one id from `cursor.json` after a reopen. The core does this so a reopened entry is a new
+ * reminder again; this direct writer must match, or a reopened card stays silent in `remind` until
+ * the cursor is rebuilt.
+ */
+async function forgetCursorId(dir, id, now) {
+  const file = join(dir, CURSOR_FILE)
+  let raw
+  try {
+    raw = await readFile(file, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return
+    throw error
+  }
+  let payload
+  try {
+    payload = JSON.parse(raw)
+  } catch {
+    return
+  }
+  const ids = payload?.ids
+  if (ids === null || typeof ids !== 'object' || !Object.prototype.hasOwnProperty.call(ids, id)) return
+  delete ids[id]
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
+  await writeFile(temporary, `${JSON.stringify({ ...payload, ids, updatedAt: now }, null, 2)}\n`, { mode: 0o644 })
+  await rename(temporary, file)
 }
 
 async function readLines(file) {

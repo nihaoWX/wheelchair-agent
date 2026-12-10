@@ -137,7 +137,7 @@ Only these exist for you; there is no generic "notify" tool, because `wca-box` c
 - `wca_box_add` — record one to-do, anomaly, or the decision you took after a `question` timed out.
 - `wca_box_resolve` — close an entry (a to-do done, an anomaly understood). Reopen it if it comes back.
 
-A `wca-box` entry has two states only: open or resolved. Keep an anomaly short, and keep small annoyances out of it.
+A `wca-box` entry is open, read, resolved or auto (todo: open or resolved); only open reminds. Keep an anomaly short, and keep small annoyances out of it.
 
 # YOUR WORKFLOW
 

@@ -4,10 +4,10 @@ const USAGE = `wheelchair-agent wca-box — the spv/subspv mailbox (pending work
 
 Usage:
   wheelchair-agent wca-box add --kind <kind> --title <text> [--detail <text|@file>] [--project P] [--thread T] [--ticket T]
-  wheelchair-agent wca-box list [--kind <kind>] [--status open|resolved|all] [--project P] [--limit N] [--json]
-  wheelchair-agent wca-box search <query> [--kind <kind>] [--status open|resolved|all] [--limit N] [--json]
+  wheelchair-agent wca-box list [--kind <kind>] [--status open|read|resolved|auto|all] [--project P] [--limit N] [--json]
+  wheelchair-agent wca-box search <query> [--kind <kind>] [--status open|read|resolved|auto|all] [--limit N] [--json]
   wheelchair-agent wca-box get <id> [--json]
-  wheelchair-agent wca-box resolve <id> [--by <who>] [--note <text>]
+  wheelchair-agent wca-box resolve <id> [--status open|read|resolved] [--by <who>] [--note <text>]
   wheelchair-agent wca-box reopen <id> [--by <who>] [--note <text>]
   wheelchair-agent wca-box remind [--json]
   wheelchair-agent wca-box stats [--json]
@@ -18,7 +18,7 @@ wca-box/cursor.json (the reminder cursor). Every write goes through the Rust cor
 Options:
   --json            print the core envelope instead of the one-line-per-entry view
   --kind <kind>     open string; "anomaly" is the first convention, others are allowed
-  --status <s>      open (default), resolved, or all
+  --status <s>      open (default), read, resolved, auto, or all
   --limit <n>       at most n entries (list/search)
   --detail <text>   free text; "@file" reads the file; the core truncates past 1 KB and says so`
 
@@ -67,8 +67,7 @@ function printJson(envelope) {
 }
 
 function printEntry(entry) {
-  const state = entry.status === 'resolved' ? 'resolved' : 'open'
-  process.stdout.write(`${entry.id}  ${state.padEnd(8)}  [${entry.kind}] ${entry.title}\n`)
+  process.stdout.write(`${entry.id}  ${String(entry.status).padEnd(8)}  [${entry.kind}] ${entry.title}\n`)
 }
 
 async function detailText(value) {
@@ -96,7 +95,7 @@ const ADD_FLAGS = {
 }
 const LIST_FLAGS = { '--kind': 'kind', '--status': 'status', '--project': 'project', '--limit': 'limit' }
 const SEARCH_FLAGS = { '--kind': 'kind', '--status': 'status', '--limit': 'limit' }
-const RESOLVE_FLAGS = { '--by': 'by', '--note': 'note' }
+const RESOLVE_FLAGS = { '--status': 'status', '--by': 'by', '--note': 'note' }
 
 async function commandAdd(root, argv, json) {
   const parsed = parse(argv, ADD_FLAGS)
@@ -114,6 +113,7 @@ async function commandList(root, argv, json) {
   const result = await listEntries(root, {
     ...parsed,
     ...(parsed.limit === undefined ? {} : { limit: Number(parsed.limit) }),
+    now: new Date().toISOString(),
   })
   if (json) return printJson({ ok: true, data: result })
   for (const entry of result.entries) printEntry(entry)
@@ -129,6 +129,7 @@ async function commandSearch(root, argv, json) {
     query,
     ...parsed,
     ...(parsed.limit === undefined ? {} : { limit: Number(parsed.limit) }),
+    now: new Date().toISOString(),
   })
   if (json) return printJson({ ok: true, data: result })
   for (const entry of result.entries) printEntry(entry)
@@ -159,7 +160,7 @@ async function commandTransition(root, argv, json, resolve) {
 async function commandRemind(root, argv, json) {
   const parsed = parse(argv, {})
   const { remind, reminderText } = await load('src', 'shared', 'box.js')
-  const report = await remind(root)
+  const report = await remind(root, { now: new Date().toISOString() })
   if (json) return printJson({ ok: true, data: report })
   if (report.new === 0) {
     process.stdout.write('no new entries\n')
@@ -178,7 +179,7 @@ async function commandStats(root, argv, json) {
   if (json) return printJson({ ok: true, data: counts })
   process.stdout.write(`box: ${counts.box}\n`)
   process.stdout.write(`cursor: ${counts.cursor}\n`)
-  process.stdout.write(`open ${counts.open}, resolved ${counts.resolved}, total ${counts.total}\n`)
+  process.stdout.write(`open ${counts.open}, read ${counts.read ?? 0}, auto ${counts.auto ?? 0}, resolved ${counts.resolved}, unknown ${counts.unknown ?? 0}, total ${counts.total}\n`)
   for (const [kind, count] of Object.entries(counts.openByKind)) {
     process.stdout.write(`  open ${kind}: ${count}\n`)
   }

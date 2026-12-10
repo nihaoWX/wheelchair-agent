@@ -113,5 +113,10 @@
     "lines": 190,
     "exports": 14,
     "reason": "per-project subspv host: paths, port, overlay and the role-prompt choice the overlay carries"
+  },
+  "src/shared/box.js": {
+    "lines": 160,
+    "exports": 13,
+    "reason": "the mailbox shell carries the system-only auto transition beside the manual states"
   }
 }

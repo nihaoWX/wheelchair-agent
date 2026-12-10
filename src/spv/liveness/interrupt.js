@@ -49,16 +49,20 @@ export function interruptionTitle(base, nextAt) {
 }
 
 /** The anomaly for one (ticket, assignment), preferring the open one, newest first. */
-export async function findCard({ dataRoot, ticketId, assignmentId, log = () => {} } = {}) {
+export async function findCard({ dataRoot, ticketId, assignmentId, now, log = () => {} } = {}) {
   if (typeof dataRoot !== 'string' || dataRoot === '' || assignmentId === undefined || assignmentId === null) return null
   try {
-    const listed = await listEntries(dataRoot, { status: 'all', limit: 2000 })
+    const listed = await listEntries(dataRoot, { status: 'all', limit: 2000, now })
     const entries = Array.isArray(listed?.entries) ? listed.entries : []
     const matches = entries
       .filter(entry => entry?.ticket === ticketId && entry?.assignment === assignmentId)
       .sort((left, right) => String(left.createdAt ?? '').localeCompare(String(right.createdAt ?? '')))
     const open = matches.filter(entry => entry.status === 'open')
-    return open[open.length - 1] ?? matches[matches.length - 1] ?? null
+    const found = open[open.length - 1] ?? matches[matches.length - 1]
+    // A stale snapshot may predate the card: return a marker, not null, so the caller does not
+    // create a second card; a card already visible in the snapshot is still safe to adopt.
+    if (found === undefined && listed?.stale === true) return { stale: true, snapshotAt: listed.snapshotAt }
+    return found ?? null
   } catch (error) {
     log(`warning: interruption: cannot list wca-box (${messageOf(error)})`)
     return null
@@ -82,7 +86,8 @@ export async function ensureCard({
   now = new Date().toISOString(),
   log = () => {},
 } = {}) {
-  const existing = await findCard({ dataRoot, ticketId, assignmentId, log })
+  const existing = await findCard({ dataRoot, ticketId, assignmentId, now, log })
+  if (existing?.stale === true) return { id: null, entry: null, created: false, stale: true }
   if (existing !== null) return { id: existing.id, entry: existing, created: false }
   try {
     const entry = await addEntry(dataRoot, {
@@ -186,7 +191,7 @@ export async function mustFailCard({ dataRoot, cardId, reason, now = new Date().
     const base = stripRetrySuffix(entry?.title ?? '')
     const title = base === '' || base.endsWith('（不会自动重试）') ? base : `${base}（不会自动重试）`
     await appendEntryDetail(dataRoot, { id: cardId, line: `不会自动重试：${reason}`, now })
-    if (title !== '') await updateEntry(dataRoot, { id: cardId, title, status: 'open', now })
+    if (title !== '') await updateEntry(dataRoot, { id: cardId, title, status: 'open', by: 'liveness', now })
     return true
   } catch (error) {
     log(`warning: interruption: could not note the must-fail reason on ${cardId} (${messageOf(error)})`)

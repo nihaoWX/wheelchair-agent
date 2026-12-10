@@ -6,10 +6,12 @@
  * 一个 `wca-box` 请求，经 `src/shared/queue.js` 的 `mailboxOp()` 过 Rust；JS 侧从不直接读写这两个文件。
  *
  * 语义（与 Rust 侧一致，测试对着它写）：
- *   - 每条信息只有两种状态：`open`（未解决）与 `resolved`（已解决）；
- *   - `kind` 是开放字符串，`anomaly` 只是第一个约定值，`todo` 等以后再说；
+ *   - 状态按分区（`kind`）不同：`anomaly` 是 `open` / `read` / `resolved` / `auto`，`todo` 是
+ *     `open` / `resolved`；两组互斥，没有父子关系。只有 `open` 会提醒，其余都表示"已处理"；
+ *   - `auto` 是系统状态：agent 只能把 `auto` 改成别的状态，不能把任何状态改成 `auto`；
+ *   - `kind` 是开放字符串，`anomaly` 与 `todo` 是当前约定值；
  *   - `detail` 超过 1 KB 由 Rust 截断并在正文末尾注明原始长度；
- *   - `remind` 返回"自上次游标以来新增的未解决条目"，并推进游标；没有新的就是 `{ new: 0 }`。
+ *   - `remind` 返回"自上次游标以来新增的 open 条目"，并推进游标；没有新的就是 `{ new: 0 }`。
  *
  * 这个模块同时被 CLI（`wheelchair-agent wca-box …`）、`wca_box_list` / `wca_box_add` / `wca_box_resolve` 工具和以后接
  * worker 失败的自动入库复用，所以里面的函数不带任何 `process.exit`，错误一律抛出（带 `code`）。
@@ -26,7 +28,9 @@ export const DETAIL_LIMIT = 1024
 /** 约定分类：运行期异常。其余分类是开放字符串，这里只给出常用值。 */
 export const KIND_ANOMALY = 'anomaly'
 
-const STATUSES = new Set(['open', 'resolved', 'all'])
+const STATUSES = new Set(['open', 'read', 'resolved', 'auto', 'all'])
+/** `wca_box_resolve` 可写的手工状态；`auto` 只能由系统写入。 */
+const MANUAL_STATUSES = new Set(['open', 'read', 'resolved'])
 
 function text(value, name) {
   if (value === undefined || value === null) return undefined
@@ -43,7 +47,18 @@ function requiredText(value, name) {
 function status(value) {
   if (value === undefined || value === null) return undefined
   if (typeof value !== 'string' || !STATUSES.has(value)) {
-    throw new TypeError(`status must be "open", "resolved" or "all", got ${JSON.stringify(value)}`)
+    throw new TypeError(`status must be "open", "read", "resolved", "auto" or "all", got ${JSON.stringify(value)}`)
+  }
+  return value
+}
+
+function manualStatus(value) {
+  if (value === undefined || value === null) return undefined
+  if (value === 'auto') {
+    throw new TypeError('wca_box_resolve cannot set status "auto": it is a system-managed state; choose open, read or resolved')
+  }
+  if (typeof value !== 'string' || !MANUAL_STATUSES.has(value)) {
+    throw new TypeError(`status must be "open", "read" or "resolved", got ${JSON.stringify(value)}`)
   }
   return value
 }
@@ -88,6 +103,7 @@ export async function addEntry(root, fields = {}) {
     ...(text(fields.ticket, 'ticket') === undefined ? {} : { ticket: fields.ticket }),
     ...(text(fields.assignment, 'assignment') === undefined ? {} : { assignment: fields.assignment }),
     ...(text(fields.source, 'source') === undefined ? {} : { source: fields.source }),
+    ...(text(fields.eventAt, 'eventAt') === undefined ? {} : { eventAt: fields.eventAt }),
     ...(text(fields.now, 'now') === undefined ? {} : { now: fields.now }),
   }
   return mailboxOp(request(root, op))
@@ -102,6 +118,7 @@ export async function listEntries(root, fields = {}) {
       ...(status(fields.status) === undefined ? {} : { status: fields.status }),
       ...(text(fields.project, 'project') === undefined ? {} : { project: fields.project }),
       ...(limit(fields.limit) === undefined ? {} : { limit: fields.limit }),
+      ...(text(fields.now, 'now') === undefined ? {} : { now: fields.now }),
     }),
   )
 }
@@ -116,23 +133,49 @@ export async function searchEntries(root, fields = {}) {
       ...(text(fields.kind, 'kind') === undefined ? {} : { kind: fields.kind }),
       ...(status(fields.status) === undefined ? {} : { status: fields.status }),
       ...(limit(fields.limit) === undefined ? {} : { limit: fields.limit }),
+      ...(text(fields.now, 'now') === undefined ? {} : { now: fields.now }),
     }),
   )
 }
 
-/** 取一条；不存在时 Rust 返回 `not_found`，错误带 `code`。 */
-export async function getEntry(root, id) {
-  return mailboxOp(request(root, { op: 'get', id: requiredText(id, 'id') }))
+/** 取一条；与其它读一样先做过期清扫（可传 `now`）；不存在时 Rust 返回 `not_found`，错误带 `code`。 */
+export async function getEntry(root, id, fields = {}) {
+  return mailboxOp(request(root, { op: 'get', id: requiredText(id, 'id'), ...(text(fields.now, 'now') === undefined ? {} : { now: fields.now }) }))
 }
 
-/** 标记为已解决；已解决再 resolve 返回原样（幂等）。 */
+/**
+ * 手工改状态：默认 `resolved`，也接受 `open` 或 `read`；目标状态相同则原样返回（幂等）。
+ *
+ * `auto` 被明确拒绝：它只能由系统（过期清扫、工单后续成功）写入；但把 `auto` 改成别的状态是允许的。
+ */
 export async function resolveEntry(root, fields = {}) {
+  const target = manualStatus(fields.status) ?? 'resolved'
   return mailboxOp(
     request(root, {
       op: 'resolve',
       id: requiredText(fields.id, 'id'),
+      status: target,
       ...(text(fields.by, 'by') === undefined ? {} : { by: fields.by }),
       ...(text(fields.note, 'note') === undefined ? {} : { note: fields.note }),
+      ...(text(fields.now, 'now') === undefined ? {} : { now: fields.now }),
+    }),
+  )
+}
+
+/**
+ * 系统专用：同一工单后来成功时，把它更早的 open anomaly 标成 `auto`。
+ *
+ * `before` 是成功报告的时间，只有不晚于它的异常才被结算，之后新出现的回归仍然会提醒。这个函数不暴露
+ * 给工具或 CLI——agent 没有写 `auto` 的入口，只有收件箱的成功收尾会调用它。
+ */
+export async function autoResolveTicket(root, fields = {}) {
+  const ticket = requiredText(fields.ticket, 'ticket')
+  return mailboxOp(
+    request(root, {
+      op: 'auto-ticket',
+      ticket,
+      ...(text(fields.before, 'before') === undefined ? {} : { before: fields.before }),
+      ...(text(fields.reason, 'reason') === undefined ? {} : { reason: fields.reason }),
       ...(text(fields.now, 'now') === undefined ? {} : { now: fields.now }),
     }),
   )
@@ -167,6 +210,7 @@ export async function remind(root, fields = {}) {
   )
   // Rust 保证字段齐全；这里补齐默认值，免得调用方对 undefined 做判断。
   return {
+    ...report,
     new: report.new ?? 0,
     unresolvedAnomalies: report.unresolvedAnomalies ?? 0,
     byKind: report.byKind ?? {},
@@ -175,7 +219,7 @@ export async function remind(root, fields = {}) {
   }
 }
 
-/** 只读计数：当前未解决/已解决总数与按分类的分布，不推进游标。 */
+/** 计数：按状态（open/read/resolved/auto/unknown）与分类的分布；与其它读一样先清扫，不推进游标。 */
 export async function stats(root, fields = {}) {
   return mailboxOp(request(root, { op: 'stats', ...(fields.now === undefined ? {} : { now: fields.now }) }))
 }

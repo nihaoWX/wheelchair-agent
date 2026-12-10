@@ -88,6 +88,15 @@ export function queueKind({ scope, spvQueueDir, subspvQueueDir } = {}) {
   return 'spv'
 }
 
+/** 失败事件本身的时刻：`endedAt` 优先，其次 report 的时间，最后工单的结束时间。 */
+function eventAtOf(assignment, ticket) {
+  for (const value of [assignment?.endedAt, assignment?.report?.at, ticket?.ended?.at]) {
+    const at = text(value)
+    if (Number.isFinite(Date.parse(at))) return new Date(at).toISOString()
+  }
+  return ''
+}
+
 /** 一张工单里所有需要通知的失败任务；纯函数，测试直接对着它写。 */
 export function failuresOf(ticket, { spvQueueDir, subspvQueueDir, log = () => {} } = {}) {
   const ticketId = text(ticket?.id)
@@ -137,6 +146,7 @@ export function failuresOf(ticket, { spvQueueDir, subspvQueueDir, log = () => {}
       thread,
       queue,
       queueId: text(scope.queueId),
+      eventAt: eventAtOf(assignment, ticket),
       title,
       detail,
       summary,
@@ -238,14 +248,18 @@ async function writeCursor(path, { handled, seen }) {
 }
 
 /** 游标之外的第二道幂等：同一个 assignment 已经在信箱里（任何状态）就不再追加。 */
-async function alreadyInBox(root, notice) {
+async function alreadyInBox(root, notice, now) {
   try {
-    const found = await searchEntries(root, { query: notice.assignmentId, status: 'all' })
-    return (Array.isArray(found?.entries) ? found.entries : []).some(
-      entry => entry?.ticket === notice.ticketId && entry?.assignment === notice.assignmentId,
-    )
+    const found = await searchEntries(root, { query: notice.assignmentId, status: 'all', now })
+    if (found?.stale === true) return { stale: true, present: false }
+    return {
+      stale: false,
+      present: (Array.isArray(found?.entries) ? found.entries : []).some(
+        entry => entry?.ticket === notice.ticketId && entry?.assignment === notice.assignmentId,
+      ),
+    }
   } catch {
-    return false
+    return { stale: false, present: false }
   }
 }
 
@@ -292,7 +306,11 @@ export async function recordFailures({
       counts.duplicates += 1
       continue
     }
-    if (await alreadyInBox(dataRoot, notice)) {
+    const boxed = await alreadyInBox(dataRoot, notice, now)
+    // A stale snapshot cannot prove absence: leave this notice unhandled so the next poll retries,
+    // instead of creating a duplicate.
+    if (boxed.stale) continue
+    if (boxed.present) {
       handled[notice.key] = { at: now, ticket: notice.ticketId, assignment: notice.assignmentId, source: notice.queue }
       dirty = true
       counts.duplicates += 1
@@ -309,6 +327,7 @@ export async function recordFailures({
         ticket: notice.ticketId,
         assignment: notice.assignmentId,
         source: `${notice.queue}${notice.queueId === '' ? '' : `:${notice.queueId}`}`,
+        ...(notice.eventAt === '' ? {} : { eventAt: notice.eventAt }),
         now,
       })
     } catch (error) {

@@ -3,9 +3,13 @@
 ## 定义
 
 - **谁用**：spv 与 subspv，共用一个信箱；worker、orchestrator、面板都不进这个信箱。
-- **存什么**：待办与运行期异常。`kind` 是**开放字符串**，`anomaly` 只是第一个约定值（`todo` 等以后再加），
-  任何一层都不许把它枚举死。
-- **状态只有两个**：`open`（未解决）/ `resolved`（已解决）。没有"处理中"。
+- **存什么**：待办与运行期异常。`kind` 是**开放字符串**，`anomaly` 与 `todo` 是当前两个约定分区，任何一层
+  都不许把 `kind` 枚举死。
+- **状态按分区不同**（互斥，没有父子关系）：`anomaly` 是 `open` / `read` / `resolved` / `auto`；`todo` 是
+  `open` / `resolved`。只有 `open` 提醒；`read`（知道了但不动）、`resolved`（处理了）、`auto`（系统处理了）
+  都不提醒，都算"已处理"。
+- **`auto` 是系统状态**：agent 只能把 `auto` 改成别的状态（纠错口），不能把任何状态改成 `auto`。入口只有
+  过期清扫与"同一工单后成功"。
 - **分工**：数据面全在 Rust（`crates/wca-core/src/mailbox.rs`，子命令 `wca-box`）。JS 只做参数整形与展示，
   **从不直接读写**这两个文件。
 
@@ -15,7 +19,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `box.jsonl` | 一行一条 JSON：`id`/`kind`/`status`/`title`，可选 `detail`/`project`/`thread`/`ticket`/`assignment`/`source`，`createdAt`；解决时加 `resolvedAt`/`resolvedBy`/`resolution` |
+| `box.jsonl` | 一行一条 JSON：`id`/`kind`/`status`/`title`，可选 `detail`/`project`/`thread`/`ticket`/`assignment`/`source`/`eventAt`，`createdAt`；`read` 加 `readAt`/`readBy`/`readNote`，`resolved` 加 `resolvedAt`/`resolvedBy`/`resolution`，`auto` 加 `autoAt`/`autoReason`，reopen 加 `reopenedAt`/`reopenedBy`/`reopenNote` |
 | `cursor.json` | 提醒游标 `{version, updatedAt, ids}`，`ids` 是"已提醒过的条目 id → 提醒时间" |
 | `box.lock` | `O_EXCL` 跨进程锁，30 s 未动视为崩溃遗留、10 s 等不到以 `busy` 失败 |
 
@@ -23,28 +27,46 @@
 
 ## 提醒语义（游标是 id 表，不是时间戳）
 
-只要有新的未解决 `anomaly`，下一次 spv/subspv 调用 `wca_box_list` 就先拿到提醒——这是信箱存在的理由。
+只要有新的 open 条目（`anomaly` 或 `todo`），下一次 spv/subspv 调用 `wca_box_list` 就先拿到提醒——这是信箱
+存在的理由。`read`/`resolved`/`auto` 一律不进提醒。
 
-- `remind` 返回游标里没有的 open 条目（`new`），随即把它们记进游标：**每条只报一次**。
+- `remind` 返回游标里没有的 **open** 条目（`new`），随即把它们记进游标：**每条只报一次**。
 - `unresolvedAnomalies` 是**整个信箱**里 open 的 `anomaly` 条数，与游标无关；`new` 才是本次增量。
-  所以"还有未解决的 anomaly"看前者 > 0，而"这次要不要提醒"看前者剩余中有没有新的。
-- 已报过的条目 `resolve` 再 `reopen`：`reopen` 会把 id 从游标里删掉，它重新变成"新"，下次再报一次。
-- 首次报之前就 resolve、之后 `reopen`：报一次（id 从未进游标）。
+- 已报过的条目改状态再回到 `open`：回到 open 时会把 id 从游标里删掉，它重新变成"新"，下次再报一次。
+- 首次报之前就 `read`/`resolved`，之后回到 `open`：报一次（id 从未进游标）。
 - 提醒正文（`reminderText`）只在 `new > 0` 时出现；没有新条目不重复唠叨，但 `unresolvedAnomalies`
   仍然如实反映信箱里还开着多少条 anomaly。
 - `cursor.json` 损坏或版本不符：重放一次，而不是丢掉提醒。
 - `detail` 截断到 1 KB 并注明 `…[truncated N bytes of M]`，一条异常不能撑爆提醒。
-- 默认列表最多 10 行：一行 `unresolved=N (M anomalies)`、最多 5 条 open anomaly，其余用 `--all`/`--json`；resolved 不进默认输出。
+- 默认列表最多 10 行：一行 `unresolved=N (M anomalies)`、最多 5 条 open anomaly，其余用 `--all`/`--json`；处理过的条目不进默认输出。
+
+## 自动解决（`auto`）
+
+两个系统入口，agent 都没有直接写 `auto` 的路径：
+
+1. **过期**：所有读（`list`/`search`/`get`/`stats`/`remind`，以及工具的 summary/json）恒做一次懒清扫——
+   `open` 且 `max(createdAt, reopenedAt)` 超过 7 天的 `anomaly` 改成 `auto`（`autoReason: "expired"`）。
+   工具与 CLI 传当前时间，测试/回放传模拟时钟。无候选时先无锁读、不写盘；只有存在过期候选才加锁重读并写。
+   候选存在但 `box.lock` 被占时，读**降级返回刚读到的旧快照**、不报 `busy`（下轮再扫），因为调用方把读失败
+   当"没有卡"，报错会让他们重复建卡。重开的条目从 `reopenedAt` 重新计时，不会被下一次读立刻打回 `auto`。
+   不跑定时器；`todo`、`read`/`resolved` 不动。
+2. **同一工单后成功**：收件箱轮询拿到工单详情后，`src/spv/inbox/recoveries.js` 找出 `ended` 且
+   `report.state` 为 `ready`/`dropped` 的 assignment（`dropped` 表示请求已在别处满足，不是失败；因此算成功收尾），用最晚成功时间作 `before` 调核心 `auto-ticket`，只把
+   更早的 open anomaly 改成 `auto`（`autoReason: "ticket-succeeded"`）。异常上的 `eventAt` 记失败发生时刻，
+   所以同一轮才入库的旧失败也能结算，而成功后新出现的失败仍保持 open。`blocked`/`failed` 不结算。
+
+`pending-stale` 对同一张卡即使被标成 `read`/`resolved`/`auto` 也会重新 `reopen`：卡住的派单任务本身仍是唯一
+信号，`read`（知道但不处理）不构成永久静音；只有任务不再 `pending` 时才把卡 `resolve`。
 
 ## 表面
 
 | 层 | 位置 | 说明 |
 |---|---|---|
-| Rust | `crates/wca-core/src/mailbox.rs` + `main.rs` 的 `wca-box` | op：`add`/`list`/`search`/`get`/`resolve`/`reopen`/`remind`/`stats` |
-| 壳 | `src/shared/box.js` | `resolveBoxRoot`（`migrate:false`，只解析路径）、`addEntry`/`listEntries`/`remind`/`reminderText` 等 |
-| 工具 | `src/shared/box-tools.js` | `wca_box_list`（先 `remind`，默认只给 unresolved 计数 + 少量 anomaly；`all`/`json` 才展开）、`wca_box_add`（写一条）、`wca_box_resolve`（解决/重开）；spv 与 subspv 共用一份定义 |
+| Rust | `crates/wca-core/src/mailbox.rs` + `main.rs` 的 `wca-box` | op：`add`/`list`/`search`/`get`/`resolve`/`set`/`reopen`/`remind`/`stats`，以及系统专用的 `auto-ticket` |
+| 壳 | `src/shared/box.js` | `resolveBoxRoot`（`migrate:false`，只解析路径）、`addEntry`/`listEntries`/`resolveEntry`/`autoResolveTicket`/`remind`/`reminderText` 等 |
+| 工具 | `src/shared/box-tools.js` | `wca_box_list`（先 `remind`，默认只给 open 计数 + 少量 anomaly；`all`/`json` 才展开）、`wca_box_add`（写一条）、`wca_box_resolve`（`resolved` 默认，可 `read`/`open`；拒绝 `auto`）；spv 与 subspv 共用一份定义 |
 | 注册 | `src/spv/tools.js`（spv 表）、`src/spv/subspv-tools.js`（subspv 表） | |
-| CLI | `src/cli/box.js` | `wheelchair-agent wca-box add\|list\|search\|get\|resolve\|reopen\|remind\|stats`，`--json` 打核心信封 |
+| CLI | `src/cli/box.js` | `wheelchair-agent wca-box add\|list\|search\|get\|resolve\|reopen\|remind\|stats`，`resolve/list/search` 的 `--status` 认新状态，`--json` 打核心信封 |
 | 跨界 | `src/shared/queue.js` 的 `coreOp()` → `mailboxOp()` | 保持 `runCore([…])` 只有 5 个调用点（`tests/test-guards.mjs`） |
 
 ## worker 失败 → anomaly → 注入派单方（`#107`，`src/spv/inbox/failures.js`）
@@ -96,6 +118,8 @@ assignment 仍是 `running`（结束归 `ends.js`），`report.state === 'waitin
 ## 不做什么
 
 - **不做部署隔离**：信箱在数据根下，一个数据根一个信箱。
+- **暂不合并同一工单的多条 anomaly**：现有失败去重、重试卡认领、结束通知都以 `ticket+assignment` 为键，
+  在写入时合并会破坏这些查询（一个 assignment 找不到自己的卡）；留作下一单，先保证状态模型正确。
 - **不解析 `subspv/inbox/` 里的失败**：subspv 派的失败写成同一份 `kind: failure` 收件箱信
   （`source: subspv:<queueId>`）。该目录现在由 `deliverSpvInbox()` 消费，但只消费 `#116` 的结束通知。
 

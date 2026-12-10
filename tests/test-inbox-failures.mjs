@@ -12,11 +12,11 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { listEntries, remind } from '../src/shared/box.js'
+import { addEntry, getEntry, listEntries, remind } from '../src/shared/box.js'
 import { pollOnce } from '../src/spv/inbox.js'
 import { readItems } from '../src/spv/inbox/items.js'
 import { coreHint, mailboxOp } from '../src/shared/queue.js'
-import { failuresOf, safeSummary } from '../src/spv/inbox/failures.js'
+import { failuresOf, recordFailures, safeSummary } from '../src/spv/inbox/failures.js'
 
 const PASS = []
 function ok(name) {
@@ -361,12 +361,119 @@ async function testInjectionFailureStaysOpen() {
   }
 }
 
+async function testRecoveryAfterFailure() {
+  const box = makeBox()
+  const restore = withEnv(box)
+  mkdirSync(join(box.queue, 'done'), { recursive: true })
+  writeFileSync(join(box.queue, 'done', 'q-alpha.json'), '{}')
+  mkdirSync(box.inbox, { recursive: true })
+  // Keep the seeded failure recent relative to the poll's real clock: the lazy sweep must not turn it
+  // into `auto` before the recovery pass gets to compare the ready report's time against it.
+  const earlier = new Date(Date.now() - 60 * 60 * 1000).toISOString()
+  const readyAt = new Date().toISOString()
+  const recovered = await addEntry(box.data, {
+    kind: 'anomaly',
+    title: 'earlier failure on t9',
+    ticket: 't9',
+    eventAt: earlier,
+    now: earlier,
+  })
+  const failed = await addEntry(box.data, {
+    kind: 'anomaly',
+    title: 'earlier failure on t8',
+    ticket: 't8',
+    eventAt: earlier,
+    now: earlier,
+  })
+  const ticket = (id, report) => ({
+    id,
+    title: `Ticket ${id}`,
+    state: 'open',
+    updatedAt: readyAt,
+    mandate: { basis: { scope: { queueId: 'q-alpha', project: 'tools/alpha', thread: 'alpha', source: 'spv_tools' } } },
+    assignments: [{ id: `${id}-assignment`, state: 'ended', endedAt: readyAt, report }],
+  })
+  const details = {
+    t9: ticket('t9', { state: 'ready', summary: 'done', at: readyAt }),
+    t8: ticket('t8', { state: 'failed', summary: 'still broken', at: readyAt }),
+  }
+  const api = await fakeApi(box, {
+    open: [
+      { id: 't9', title: 'Ticket t9', state: 'open', ended: null, updatedAt: readyAt },
+      { id: 't8', title: 'Ticket t8', state: 'open', ended: null, updatedAt: readyAt },
+    ],
+    details,
+  })
+  try {
+    const first = await pollOnce({ root: box.inbox, projectsRoot: box.projects, gh: ghNeverCalled(box), dataRoot: box.data })
+    assert.equal(first.recoveries, 1, `the ready ticket settles its earlier anomaly: ${JSON.stringify(first)}`)
+    assert.equal((await getEntry(box.data, recovered.id)).status, 'auto', 'the earlier t9 anomaly is auto')
+    assert.equal((await getEntry(box.data, failed.id)).status, 'open', 'the failed t8 anomaly stays open')
+
+    const second = await pollOnce({ root: box.inbox, projectsRoot: box.projects, gh: ghNeverCalled(box), dataRoot: box.data })
+    assert.equal(second.recoveries, 0, `a second poll recovers nothing: ${JSON.stringify(second)}`)
+    assert.equal((await getEntry(box.data, recovered.id)).status, 'auto', 'the settled anomaly stays auto')
+    assert.equal((await getEntry(box.data, failed.id)).status, 'open', 'the failed anomaly stays open')
+    ok('a later ready report settles the earlier anomaly once, and a failed report never settles')
+  } finally {
+    await api.close()
+    restore()
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
+
+async function testStaleBoxDoesNotMarkOrDuplicate() {
+  const box = makeBox()
+  const restore = withEnv(box)
+  try {
+    mkdirSync(box.inbox, { recursive: true })
+    await addEntry(box.data, { kind: 'anomaly', title: 'unrelated expired candidate', now: '2026-01-01T00:00:00.000Z' })
+    mkdirSync(join(box.data, 'wca-box'), { recursive: true })
+    writeFileSync(join(box.data, 'wca-box', 'box.lock'), `${process.pid}\n`)
+    const now = '2026-02-01T00:00:00.000Z'
+    const started = Date.now()
+    const busy = await recordFailures({
+      tickets: [failedTicket()],
+      dataRoot: box.data,
+      inboxRoot: box.inbox,
+      spvQueueDir: box.queue,
+      subspvQueueDir: box.subspv,
+      log: () => {},
+      now,
+    })
+    assert.ok(Date.now() - started < 1000, 'a stale snapshot returns without waiting for the writer lock')
+    assert.equal(busy.recorded, 0, 'a stale snapshot records nothing')
+    assert.equal(busy.injected, 0, 'and injects nothing')
+    assert.equal((await listEntries(box.data, { status: 'all', now })).entries.length, 1, 'no anomaly is created from the stale snapshot')
+    rmSync(join(box.data, 'wca-box', 'box.lock'))
+    const retry = await recordFailures({
+      tickets: [failedTicket()],
+      dataRoot: box.data,
+      inboxRoot: box.inbox,
+      spvQueueDir: box.queue,
+      subspvQueueDir: box.subspv,
+      log: () => {},
+      now,
+    })
+    assert.equal(retry.recorded, 2, `the retry records both failures: ${JSON.stringify(retry)}`)
+    assert.equal(retry.injected, 2, 'and injects both notices')
+    assert.equal((await listEntries(box.data, { status: 'all', now })).entries.length, 3, 'the trigger plus two failures')
+    ok('a stale box snapshot makes the failure scan retry instead of marking or duplicating it')
+  } finally {
+    restore()
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
 async function main() {
   probeMailbox()
   await testPureHelpers()
   await testSpvInjectionAndIdempotency()
   await testSubspvChannel()
   await testInjectionFailureStaysOpen()
+  await testRecoveryAfterFailure()
+  await testStaleBoxDoesNotMarkOrDuplicate()
   console.log(`\n${PASS.length} passed`)
 }
 

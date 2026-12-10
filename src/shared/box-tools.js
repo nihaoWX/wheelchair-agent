@@ -27,7 +27,10 @@ import {
   stats,
 } from './box.js'
 
-const STATE_ENUM = ['open', 'resolved', 'all']
+/** Listing is a read: every state is a legal filter. */
+const STATE_ENUM = ['open', 'read', 'resolved', 'auto', 'all']
+/** Writing is manual: `auto` is system-only and never appears here. */
+const RESOLVE_ENUM = ['open', 'read', 'resolved']
 
 /** Turn the core's `{entries,total,returned}` into the few lines a model needs. */
 function describeEntries(entries, empty) {
@@ -61,11 +64,13 @@ export function boxListTool({ boxRoot }) {
     description:
       'Read the wheelchair-agent mailbox shared by spv and subspv. The default is a short summary: how many ' +
       'entries are unresolved, how many of those are anomalies, and at most five open anomaly lines. It also ' +
-      'advances the reminder cursor, so a new unresolved anomaly is reported once. The default never lists ' +
-      'resolved entries. Pass `id` to read one entry, `query` for a case-insensitive substring, `kind`/`status`/' +
-      '`project`/`limit`/`all` to list entries (open by default; `all` still honors them), or `json` for the full ' +
-      'structured mailbox. This tool never writes: record an entry with wca_box_add and close one with ' +
-      'wca_box_resolve. Do not edit the mailbox files directly.',
+      'advances the reminder cursor, so a new open entry is reported once. Only `open` reminds: `read`, ' +
+      '`resolved` and `auto` are quiet. The default never lists handled entries. Pass `id` to read one entry, ' +
+      '`query` for a case-insensitive substring, `kind`/`status`/`project`/`limit`/`all` to list entries (open by ' +
+      'default; `all` still honors them), or `json` for the full structured mailbox. This tool never changes a ' +
+      'manual state: record an entry with wca_box_add and close one with wca_box_resolve. A read may settle an ' +
+      'expired anomaly to auto, so the box can change even when you only look: every read, including an exact ' +
+      '`id` lookup and the `stats`/`json` counts, runs the same expiry sweep. Do not edit the mailbox files directly.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -74,8 +79,8 @@ export function boxListTool({ boxRoot }) {
         query: { type: 'string', description: 'Case-insensitive substring of title or detail.' },
         list: { type: 'boolean', description: 'List open entries instead of the summary.' },
         all: { type: 'boolean', description: 'List up to `limit` entries (open by default) instead of the summary.' },
-        kind: { type: 'string', description: 'Only entries of this kind, e.g. "anomaly"; any string is accepted.' },
-        status: { type: 'string', enum: STATE_ENUM, description: 'open (default), resolved, or all.' },
+        kind: { type: 'string', description: 'Only entries of this kind, e.g. "anomaly" or "todo"; any string is accepted.' },
+        status: { type: 'string', enum: STATE_ENUM, description: 'open (default), read, resolved, auto, or all.' },
         project: { type: 'string', description: 'Only entries recorded for this project (list form).' },
         limit: { type: 'integer', description: 'At most this many entries (1-200; the core caps it).' },
         json: { type: 'boolean', description: 'Return the full mailbox report (entries plus counts) as JSON.' },
@@ -96,20 +101,29 @@ export function boxListTool({ boxRoot }) {
     },
     async execute(args = {}) {
       const root = boxRoot()
-      const report = await remind(root)
+      const now = new Date().toISOString()
+      const report = await remind(root, { now })
       if (args.json === true) {
         const [listed, anomalies, totals] = await Promise.all([
-          listEntries(root, { status: 'all' }),
-          listEntries(root, { kind: KIND_ANOMALY, status: 'open' }),
+          listEntries(root, { status: 'all', now }),
+          listEntries(root, { kind: KIND_ANOMALY, status: 'open', now }),
           stats(root),
         ])
+        const stale =
+          report.stale === true || listed.stale === true || anomalies.stale === true || totals.stale === true
+        const snapshotAt =
+          report.snapshotAt ?? listed.snapshotAt ?? anomalies.snapshotAt ?? totals.snapshotAt ?? null
         return {
           text: JSON.stringify(
             {
               new: report.new,
               unresolvedAnomalies: report.unresolvedAnomalies,
+              ...(stale ? { stale: true, snapshotAt } : {}),
               unresolved: totals.open,
+              read: totals.read ?? 0,
               resolved: totals.resolved,
+              auto: totals.auto ?? 0,
+              unknown: totals.unknown ?? 0,
               total: listed.total,
               returned: listed.entries.length,
               truncated: listed.total > listed.entries.length,
@@ -124,18 +138,36 @@ export function boxListTool({ boxRoot }) {
         }
       }
       const parts = []
+      if (report?.stale === true) {
+        parts.push(`wca-box is busy: this reminder is a stale snapshot (${report.snapshotAt ?? 'unknown'}); retry the next call`)
+      }
       if (args.id !== undefined) {
         const entry = await getEntry(root, String(args.id))
-        const body = entry.detail === undefined ? '' : `\n${entry.detail}`
-        parts.push(`${entry.id}  [${entry.kind}] ${entry.status}  ${entry.title}${body}`)
+        if (entry?.stale === true) {
+          parts.push(
+            `wca-box is busy: this id lookup is a stale snapshot (${entry.snapshotAt ?? 'unknown'}); retry the next call`,
+          )
+          if (entry.kind !== undefined) {
+            const body = entry.detail === undefined ? '' : `\n${entry.detail}`
+            parts.push(`${entry.id}  [${entry.kind}] ${entry.status}  ${entry.title}${body}`)
+          }
+        } else {
+          const body = entry.detail === undefined ? '' : `\n${entry.detail}`
+          parts.push(`${entry.id}  [${entry.kind}] ${entry.status}  ${entry.title}${body}`)
+        }
       } else if (args.query !== undefined) {
         const found = await searchEntries(root, {
           query: String(args.query),
           kind: args.kind,
           status: args.status,
           limit: args.limit,
+          now,
         })
-        parts.push(describeEntries(found.entries, `no entry matches ${JSON.stringify(args.query)}`))
+        if (found?.stale === true) {
+          parts.push(`wca-box is busy: this search is a stale snapshot (${found.snapshotAt ?? 'unknown'}); retry the next call`)
+        } else {
+          parts.push(describeEntries(found.entries, `no entry matches ${JSON.stringify(args.query)}`))
+        }
       } else if (
         args.list === true ||
         args.all === true ||
@@ -149,17 +181,25 @@ export function boxListTool({ boxRoot }) {
           status: args.status ?? (args.all === true ? 'all' : 'open'),
           project: args.project,
           limit: args.limit ?? 20,
+          now,
         })
-        parts.push(describeEntries(listed.entries, 'no matching entry'))
-        parts.push(`${listed.returned} of ${listed.total}`)
+        if (listed?.stale === true) {
+          parts.push(`wca-box is busy: this list is a stale snapshot (${listed.snapshotAt ?? 'unknown'}); retry the next call`)
+        } else {
+          parts.push(describeEntries(listed.entries, 'no matching entry'))
+          parts.push(`${listed.returned} of ${listed.total}`)
+        }
       } else {
         // 裸调用是「现在还有什么没解决」：一行总数、少量 anomaly，再加这次新出现的提醒。
         const lines = []
         if (report.new > 0) lines.push(`new since last look: ${report.new}`)
         const [anomalies, totals] = await Promise.all([
-          listEntries(root, { kind: KIND_ANOMALY, status: 'open', limit: SHOW_ANOMALIES }),
+          listEntries(root, { kind: KIND_ANOMALY, status: 'open', limit: SHOW_ANOMALIES, now }),
           stats(root),
         ])
+        if (report?.stale === true || anomalies?.stale === true || totals?.stale === true) {
+          parts.push(`wca-box is busy: this answer is a stale snapshot; retry the next call`)
+        }
         lines.push(`unresolved=${totals.open} (${report.unresolvedAnomalies} anomalies)`)
         for (const entry of anomalies.entries) {
           lines.push(`  ${entry.id}  [${entry.kind}] ${entry.status}  ${entry.title}`)
@@ -228,26 +268,32 @@ export function boxAddTool({ boxRoot }) {
   }
 }
 
-/** `wca_box_resolve`: close (or reopen) one entry. Idempotent, so a repeated call is not an error. */
+/**
+ * `wca_box_resolve`: move one entry between the manual states. Idempotent, so a repeated call is not
+ * an error. `resolved` is the default; `read` means "seen, not acting"; `open` re-arms the reminder.
+ * `auto` is deliberately absent — only the system settles an entry automatically.
+ */
 export function boxResolveTool({ boxRoot }) {
   return {
     name: 'wca_box_resolve',
     description:
-      'Close an entry in the wheelchair-agent mailbox (or reopen it with reopen:true). Marking an ' +
-      'already-resolved entry resolved again is not an error and changes nothing. The anomaly reminder counts ' +
-      'only unresolved entries, so the next `wca_box_list` call stops reporting this one. The cursor remembers ' +
-      'ids already reported, so reopening an entry that was already reported does not report it again; reopening ' +
-      'one that was resolved before its first report does. Pass note to record why. Use wca_box_list to find the ' +
-      'id first.',
+      'Change the state of one entry in the wheelchair-agent mailbox. The default status is resolved; pass ' +
+      'status:"read" for "seen, not acting", status:"open" to reopen, or reopen:true (same as status:"open"). ' +
+      'Returning an entry to open re-arms the reminder. Auto is a system state and cannot be set here, but an ' +
+      'entry the system marked auto can be moved back to open/read/resolved. Marking an entry in the state it ' +
+      'already has is not an error and changes nothing. Only open entries remind, so the next `wca_box_list` ' +
+      'call stops reporting a read or resolved one. Pass note to record why (readNote for read, resolution for ' +
+      'resolved). Use wca_box_list to find the id first.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['id'],
       properties: {
         id: { type: 'string', description: 'The entry id from wca_box_list or the CLI.' },
-        by: { type: 'string', description: 'Who resolves it, e.g. "spv" or "subspv:<project>".' },
-        note: { type: 'string', description: 'Why; stored on the entry as the resolution text.' },
-        reopen: { type: 'boolean', description: 'Reopen instead of resolve.' },
+        status: { type: 'string', enum: RESOLVE_ENUM, description: 'resolved (default), read, or open.' },
+        by: { type: 'string', description: 'Who changes it, e.g. "spv" or "subspv:<project>".' },
+        note: { type: 'string', description: 'Why; stored as readNote or resolution.' },
+        reopen: { type: 'boolean', description: 'Same as status:"open"; a status argument wins.' },
       },
     },
     output: {
@@ -266,13 +312,14 @@ export function boxResolveTool({ boxRoot }) {
       const root = boxRoot()
       const id = String(args.id ?? '').trim()
       if (id === '') throw new Error('wca_box_resolve needs an id')
-      const result = args.reopen === true
-        ? await reopenEntry(root, { id, by: args.by, note: args.note })
-        : await resolveEntry(root, { id, by: args.by, note: args.note })
+      const result = args.status !== undefined
+        ? await resolveEntry(root, { id, status: args.status, by: args.by, note: args.note })
+        : args.reopen === true
+          ? await reopenEntry(root, { id, by: args.by, note: args.note })
+          : await resolveEntry(root, { id, by: args.by, note: args.note })
       const entry = result.entry
-      const verb = entry.status === 'resolved' ? 'resolved' : 'open'
       return {
-        text: `${entry.id} is ${verb}${result.changed ? '' : ' (unchanged)'}  [${entry.kind}] ${entry.title}`,
+        text: `${entry.id} is ${entry.status}${result.changed ? '' : ' (unchanged)'}  [${entry.kind}] ${entry.title}`,
         changed: result.changed,
       }
     },

@@ -507,7 +507,7 @@ async function testStalePendingReportedOnceAndResolved() {
     logger: quiet,
   })
   assert.deepEqual(first.reported, ['task-0001'], 'a task older than the threshold is reported')
-  const open = await listEntries(box.data, { kind: 'anomaly', status: 'open' })
+  const open = await listEntries(box.data, { kind: 'anomaly', status: 'open', now: new Date(now).toISOString() })
   assert.equal(open.entries.length, 1, 'exactly one anomaly')
   const entry = open.entries[0]
   assert.equal(entry.source, PENDING_SOURCE, 'the anomaly names its source')
@@ -532,7 +532,7 @@ async function testStalePendingReportedOnceAndResolved() {
     })
     assert.deepEqual(again.reported, [], `round ${round + 1} adds nothing`)
   }
-  const stillOne = await listEntries(box.data, { kind: 'anomaly', status: 'all' })
+  const stillOne = await listEntries(box.data, { kind: 'anomaly', status: 'all', now: new Date(now).toISOString() })
   assert.equal(stillOne.entries.length, 1, 'four checks still leave exactly one anomaly')
 
   // The task reaches a consumer and is claimed: it is no longer pending, so the anomaly is resolved.
@@ -540,8 +540,81 @@ async function testStalePendingReportedOnceAndResolved() {
   await claimSubspvTask(box.root, task.id, { now: new Date(now).toISOString() })
   const cleared = await reportStalePending({ root: box.root, project: 'tools/alpha', dataRoot: box.data, now: now + 5000, logger: quiet })
   assert.deepEqual(cleared.resolved, ['task-0001'], 'the finished task resolves its anomaly')
-  const after = await listEntries(box.data, { kind: 'anomaly', status: 'open' })
+  const after = await listEntries(box.data, { kind: 'anomaly', status: 'open', now: new Date(now).toISOString() })
   assert.equal(after.entries.length, 0, 'no open anomaly is left behind')
+}
+
+async function testStalePendingSurvivesExpirySweep() {
+  const box = await sandbox()
+  const task = makeTask(1)
+  await writeTaskFile(box.root, task)
+  const created = Date.parse(task.createdAt)
+  const firstAt = created + PENDING_STALE_MS + 60_000
+  const first = await reportStalePending({
+    root: box.root,
+    project: 'tools/alpha',
+    dataRoot: box.data,
+    now: firstAt,
+    staleMs: PENDING_STALE_MS,
+    logger: quiet,
+  })
+  assert.deepEqual(first.reported, ['task-0001'], 'the stuck task is reported first')
+  const late = firstAt + 8 * 24 * 60 * 60 * 1000
+  const second = await reportStalePending({
+    root: box.root,
+    project: 'tools/alpha',
+    dataRoot: box.data,
+    now: late,
+    staleMs: PENDING_STALE_MS,
+    logger: quiet,
+  })
+  assert.deepEqual(second.reported, [], 'the expired anomaly is reopened, not reported a second time')
+  assert.deepEqual(second.reopened, ['task-0001'], 'the sweep-then-reopen pass is visible once')
+  const entry = (await listEntries(box.data, { status: 'all', now: new Date(late).toISOString() })).entries.find(item => item.ticket === 'task-0001')
+  assert.equal(entry?.status, 'open', 'the reopened anomaly stays open after the next read')
+  assert.equal(entry?.reopenedAt, new Date(late).toISOString(), 'the reopen is what expiry now measures from')
+  const third = await reportStalePending({
+    root: box.root,
+    project: 'tools/alpha',
+    dataRoot: box.data,
+    now: late + 1000,
+    staleMs: PENDING_STALE_MS,
+    logger: quiet,
+  })
+  assert.deepEqual(third.reopened, [], 'the next round does not reopen again')
+  assert.deepEqual(third.reported, [], 'and does not report again')
+  const still = (await listEntries(box.data, { status: 'all', now: new Date(late + 1000).toISOString() })).entries.find(item => item.ticket === 'task-0001')
+  assert.equal(still?.status, 'open', 'the entry is still open')
+}
+
+async function testStalePendingReopensRead() {
+  const box = await sandbox()
+  const task = makeTask(1)
+  await writeTaskFile(box.root, task)
+  const at = Date.parse(task.createdAt) + PENDING_STALE_MS + 60_000
+  await reportStalePending({
+    root: box.root,
+    project: 'tools/alpha',
+    dataRoot: box.data,
+    now: at,
+    staleMs: PENDING_STALE_MS,
+    logger: quiet,
+  })
+  const entry = (await listEntries(box.data, { status: 'all', now: new Date(at).toISOString() })).entries.find(item => item.ticket === 'task-0001')
+  assert.ok(entry, 'the first pass records the anomaly')
+  await resolveEntry(box.data, { id: entry.id, status: 'read', by: 'operator', now: new Date(at + 1000).toISOString() })
+  const second = await reportStalePending({
+    root: box.root,
+    project: 'tools/alpha',
+    dataRoot: box.data,
+    now: at + 2000,
+    staleMs: PENDING_STALE_MS,
+    logger: quiet,
+  })
+  assert.deepEqual(second.reopened, ['task-0001'], 'a read entry is reopened: the stuck task is still the signal')
+  const reopened = (await listEntries(box.data, { status: 'all', now: new Date(at + 3000).toISOString() })).entries.find(item => item.ticket === 'task-0001')
+  assert.equal(reopened?.status, 'open', 'the reopened read entry is open again')
+  assert.equal(reopened?.reopenedBy, PENDING_SOURCE, 'the reopen is attributed to pending-stale')
 }
 
 async function testMalformedThresholdFallsBackWhenCalledDirectly() {
@@ -587,7 +660,7 @@ async function testPollReportsStalePending() {
     })
     assert.deepEqual(result.tasks.map(entry => entry.id), ['task-0001', 'task-0002'], 'the parked task is still not fed')
     assert.deepEqual(result.stale.reported, ['task-0003'], 'but the poll reports it as stuck')
-    const open = await listEntries(box.data, { kind: 'anomaly', status: 'open' })
+    const open = await listEntries(box.data, { kind: 'anomaly', status: 'open', now: new Date(parkedAt + PENDING_STALE_MS + 60_000).toISOString() })
     assert.equal(open.entries.length, 1, 'exactly one anomaly for the stuck task')
     assert.equal(open.entries[0].ticket, 'task-0003')
     assert.match(open.entries[0].detail, /triggered-by: consumer-poll/, 'the consumer poll names itself')
@@ -604,8 +677,9 @@ async function testPollReportsStalePending() {
     // That first poll also fed the two wakeable tasks and, on their round end, promoted task-0003 out of
     // `pending/`: the wait is over, so resolving the anomaly is the other half of the same contract.
     assert.deepEqual(second.stale.resolved, ['task-0003'], 'the promoted task closes its anomaly')
-    assert.equal((await listEntries(box.data, { kind: 'anomaly', status: 'open' })).entries.length, 0)
-    assert.equal((await listEntries(box.data, { kind: 'anomaly', status: 'all' })).entries.length, 1)
+    const after = new Date(parkedAt + PENDING_STALE_MS + 3000).toISOString()
+    assert.equal((await listEntries(box.data, { kind: 'anomaly', status: 'open', now: after })).entries.length, 0)
+    assert.equal((await listEntries(box.data, { kind: 'anomaly', status: 'all', now: after })).entries.length, 1)
   })
   // A task of another project is that project's host's business (its own poll or `subspv status`);
   // this host's box must not fill with another project's queue.
@@ -632,12 +706,12 @@ async function testResolvedStalePendingReopens() {
   assert.deepEqual(first.reported, ['task-0005'])
   // An operator resolved it by hand while the task is still stuck: a later check reopens the same entry
   // instead of recording a second anomaly for the same task.
-  const { entries } = await listEntries(box.data, { kind: 'anomaly', status: 'open' })
+  const { entries } = await listEntries(box.data, { kind: 'anomaly', status: 'open', now: new Date(now).toISOString() })
   await resolveEntry(box.data, { id: entries[0].id, by: 'test', note: 'looked at it' })
   const again = await reportStalePending({ root: box.root, project: 'tools/alpha', dataRoot: box.data, now: now + 1000, logger: quiet })
   assert.deepEqual(again.reported, [], 'a resolved-but-still-stuck task is not a new anomaly')
   assert.deepEqual(again.reopened, ['task-0005'], 'the existing entry is reopened')
-  const all = await listEntries(box.data, { kind: 'anomaly', status: 'all' })
+  const all = await listEntries(box.data, { kind: 'anomaly', status: 'all', now: new Date(now + 1000).toISOString() })
   assert.equal(all.entries.length, 1, 'still exactly one entry')
   assert.equal(all.entries[0].status, 'open', 'and it is open again')
 }
@@ -655,7 +729,7 @@ async function testAnotherProjectsStaleTaskIsNotTouched() {
     logger: quiet,
   })
   assert.deepEqual(result.reported, ['task-0002'], 'only this project\'s task is reported')
-  assert.equal((await listEntries(box.data, { kind: 'anomaly' })).entries.length, 1)
+  assert.equal((await listEntries(box.data, { kind: 'anomaly', now: new Date(created + PENDING_STALE_MS + 60_000).toISOString() })).entries.length, 1)
 }
 
 // A `waiting-slot` task is a legal backlog, not a stuck one: it uses the long fuse, its title says so,
@@ -678,7 +752,7 @@ async function testWaitingSlotUsesItsOwnWordingAndFuse() {
   const long = created + PENDING_WAITING_STALE_MS + 60_000
   const reported = await reportStalePending({ root: box.root, project: 'tools/alpha', dataRoot: box.data, now: long, logger: quiet })
   assert.deepEqual(reported.reported, ['task-0001'], 'a queue that has not moved for six hours is reported')
-  const open = await listEntries(box.data, { kind: 'anomaly', status: 'open' })
+  const open = await listEntries(box.data, { kind: 'anomaly', status: 'open', now: new Date(long).toISOString() })
   assert.equal(open.entries.length, 1)
   assert.match(open.entries[0].title, /has waited its slot for 6h/, 'the title says it is waiting its slot, not unaware')
   assert.doesNotMatch(open.entries[0].title, /unconsumed/, 'a waiting-slot task is never called unconsumed')
@@ -695,7 +769,7 @@ async function testUnreadableQueueResolvesNothing() {
   const created = Date.parse(task.createdAt)
   const first = await reportStalePending({ root: box.root, project: 'tools/alpha', dataRoot: box.data, now: created + PENDING_STALE_MS + 60_000, logger: quiet })
   assert.deepEqual(first.reported, ['task-0001'])
-  assert.equal((await listEntries(box.data, { kind: 'anomaly', status: 'open' })).entries.length, 1)
+  assert.equal((await listEntries(box.data, { kind: 'anomaly', status: 'open', now: new Date(created + PENDING_STALE_MS + 60_000).toISOString() })).entries.length, 1)
 
   const pendingDir = join(box.root, 'pending')
   await chmod(pendingDir, 0o000)
@@ -711,7 +785,7 @@ async function testUnreadableQueueResolvesNothing() {
     assert.equal(blind.unreadable, true, 'the pass says the queue could not be read')
     assert.deepEqual(blind.reported, [], 'nothing is reported from a queue it could not read')
     assert.deepEqual(blind.resolved, [], 'and nothing is resolved: that would be a false "fixed"')
-    assert.equal((await listEntries(box.data, { kind: 'anomaly', status: 'open' })).entries.length, 1, 'the anomaly stays open')
+    assert.equal((await listEntries(box.data, { kind: 'anomaly', status: 'open', now: new Date(created + 2 * PENDING_STALE_MS).toISOString() })).entries.length, 1, 'the anomaly stays open')
     assert.ok(warned.some(line => /cannot read the pending queue/.test(line)), `the warning names the queue: ${warned.join(' | ')}`)
   } finally {
     await chmod(pendingDir, 0o755)
@@ -798,7 +872,7 @@ async function testLivenessRoundReportsWhenTheHostIsDown() {
   // The two wakeable tasks are genuinely unconsumed; task-0003 is a legal `waiting-slot` backlog and keeps
   // its long fuse, so the round must not call it stuck either.
   assert.deepEqual(first.stalePending.reported.sort(), ['task-0001', 'task-0002'], 'the round reports the tasks nothing consumed')
-  const open = await listEntries(box.data, { kind: 'anomaly', status: 'open' })
+  const open = await listEntries(box.data, { kind: 'anomaly', status: 'open', now: new Date(parkedAt + PENDING_STALE_MS + 60_000).toISOString() })
   assert.equal(open.entries.length, 2, 'one anomaly per stuck task, opened by the round')
   assert.deepEqual(open.entries.map(entry => entry.ticket).sort(), ['task-0001', 'task-0002'])
   for (const entry of open.entries) {
@@ -815,7 +889,7 @@ async function testLivenessRoundReportsWhenTheHostIsDown() {
     log: () => {},
   })
   assert.deepEqual(second.stalePending.reported, [], 'a second round adds no second anomaly')
-  assert.equal((await listEntries(box.data, { kind: 'anomaly', status: 'all' })).entries.length, 2)
+  assert.equal((await listEntries(box.data, { kind: 'anomaly', status: 'all', now: new Date(parkedAt + PENDING_STALE_MS + 3000).toISOString() })).entries.length, 2)
 }
 
 // ---------------------------------------------------------------- questions
@@ -1025,6 +1099,8 @@ try {
   await testStalePendingThreshold()
   await testFreshPendingIsNotReported()
   await testStalePendingReportedOnceAndResolved()
+  await testStalePendingSurvivesExpirySweep()
+  await testStalePendingReopensRead()
   await testMalformedThresholdFallsBackWhenCalledDirectly()
   await testPollReportsStalePending()
   await testResolvedStalePendingReopens()

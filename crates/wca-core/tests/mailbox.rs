@@ -1,5 +1,5 @@
-//! `wca-box` coverage: the two-state entry model, the open-kind classification, the reminder cursor,
-//! and the concurrency guarantees the mailbox claims (one writer wins, no line is ever half-written).
+//! `wca-box` coverage: the per-section state model, the open-kind classification, the reminder
+//! cursor, the lazy auto sweep, and the concurrency guarantees the mailbox claims.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -465,7 +465,7 @@ fn a_leftover_lock_is_reaped_after_its_writer_died() {
 fn the_op_tag_selects_the_variant_and_rejects_an_unknown_one() {
     assert!(matches!(
         request(json!({ "op": "stats", "root": "/tmp/x" })).unwrap().op,
-        BoxOp::Stats
+        BoxOp::Stats { now: None }
     ));
     let error = request(json!({ "op": "nope", "root": "/tmp/x" })).unwrap_err();
     assert!(error.to_string().contains("unknown variant"), "{error}");
@@ -480,6 +480,280 @@ fn now_must_be_an_iso_timestamp() {
     assert_eq!(error.code, "invalid_request");
     let entry = sandbox.run(json!({ "op": "add", "kind": "anomaly", "title": "x", "now": "2026-01-01T00:00:00.000Z" }));
     assert_eq!(entry["createdAt"], json!("2026-01-01T00:00:00.000Z"));
+}
+
+#[test]
+fn anomaly_has_four_states_and_auto_is_system_only() {
+    let sandbox = Sandbox::new();
+    let id = add(&sandbox, "anomaly", "degraded")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // read is a real state with its own evidence: it is not "resolved" with a note.
+    let read = sandbox.run(json!({
+        "op": "resolve",
+        "id": id,
+        "status": "read",
+        "by": "agent",
+        "note": "acknowledged, not acting",
+        "now": "2026-01-02T03:04:05.000Z",
+    }));
+    assert_eq!(read["entry"]["status"], json!("read"));
+    assert_eq!(read["entry"]["readAt"], json!("2026-01-02T03:04:05.000Z"));
+    assert_eq!(read["entry"]["readBy"], json!("agent"));
+    assert_eq!(read["entry"]["readNote"], json!("acknowledged, not acting"));
+    assert!(read["entry"].get("resolvedAt").is_none());
+
+    // The agent may not write auto by hand.
+    let error = sandbox.run_err(json!({ "op": "resolve", "id": id, "status": "auto" }));
+    assert_eq!(error.code, "invalid_request");
+    assert!(error.message.contains("system-managed"), "{}", error.message);
+
+    // set is the general manual form; open re-arms the reminder.
+    let reopened = sandbox.run(json!({ "op": "set", "id": id, "status": "open" }));
+    assert_eq!(reopened["entry"]["status"], json!("open"));
+    assert!(reopened["entry"].get("readAt").is_none());
+
+    // auto is reachable only through the system op, and the agent may correct it afterwards.
+    let auto = sandbox.run(json!({ "op": "add", "kind": "anomaly", "title": "ticket failed", "ticket": "t-1", "now": "2026-01-02T00:00:00.000Z" }));
+    let auto_id = auto["id"].as_str().unwrap().to_string();
+    sandbox.run(json!({
+        "op": "auto-ticket",
+        "ticket": "t-1",
+        "reason": "ticket-succeeded",
+        "now": "2026-01-03T00:00:00.000Z",
+    }));
+    let stored = sandbox.run(json!({ "op": "get", "id": auto_id }));
+    assert_eq!(stored["status"], json!("auto"));
+    assert_eq!(stored["autoReason"], json!("ticket-succeeded"));
+    let corrected = sandbox.run(json!({ "op": "set", "id": auto_id, "status": "read" }));
+    assert_eq!(corrected["entry"]["status"], json!("read"));
+
+    // todo keeps the two-state model: read does not exist there.
+    let todo = add(&sandbox, "todo", "cleanup")["id"].as_str().unwrap().to_string();
+    let error = sandbox.run_err(json!({ "op": "set", "id": todo, "status": "read" }));
+    assert_eq!(error.code, "invalid_request");
+    assert!(error.message.contains("todo"), "{}", error.message);
+    assert!(error.message.contains("no 'read' state"), "{}", error.message);
+}
+
+#[test]
+fn only_open_reminds_and_a_handled_entry_stays_quiet() {
+    let sandbox = Sandbox::new();
+    let id = add(&sandbox, "anomaly", "noisy")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let first = sandbox.run(json!({ "op": "remind" }));
+    assert_eq!(first["new"], json!(1));
+
+    sandbox.run(json!({ "op": "set", "id": id, "status": "read" }));
+    let quiet = sandbox.run(json!({ "op": "remind" }));
+    assert_eq!(quiet["new"], json!(0));
+    assert_eq!(quiet["unresolvedAnomalies"], json!(0));
+
+    // open again means unresolved again, even though the cursor reported the id before.
+    sandbox.run(json!({ "op": "set", "id": id, "status": "open" }));
+    let again = sandbox.run(json!({ "op": "remind" }));
+    assert_eq!(again["new"], json!(1));
+    assert_eq!(again["unresolvedAnomalies"], json!(1));
+}
+
+#[test]
+fn expired_anomalies_become_auto_on_the_next_read() {
+    let sandbox = Sandbox::new();
+    let old = sandbox.run(json!({
+        "op": "add",
+        "kind": "anomaly",
+        "title": "stale failure",
+        "now": "2026-01-01T00:00:00.000Z",
+    }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let young = sandbox.run(json!({
+        "op": "add",
+        "kind": "anomaly",
+        "title": "fresh failure",
+        "now": "2026-01-09T00:00:00.000Z",
+    }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let read = add(&sandbox, "anomaly", "already read")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sandbox.run(json!({ "op": "set", "id": read, "status": "read" }));
+    let todo = sandbox.run(json!({
+        "op": "add",
+        "kind": "todo",
+        "title": "old todo",
+        "now": "2026-01-01T00:00:00.000Z",
+    }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let listed = sandbox.run(json!({
+        "op": "list",
+        "status": "all",
+        "now": "2026-01-10T00:00:00.000Z",
+    }));
+    let by_id = |id: &str| {
+        listed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == json!(id))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(by_id(&old)["status"], json!("auto"));
+    assert_eq!(by_id(&old)["autoReason"], json!("expired"));
+    assert_eq!(by_id(&old)["autoAt"], json!("2026-01-10T00:00:00.000Z"));
+    assert_eq!(by_id(&young)["status"], json!("open"));
+    assert_eq!(by_id(&read)["status"], json!("read"), "read is already handled");
+    assert_eq!(by_id(&todo)["status"], json!("open"), "the sweep is anomaly-only");
+
+    let report = sandbox.run(json!({ "op": "remind", "now": "2026-01-10T00:00:00.000Z" }));
+    assert_eq!(report["new"], json!(2), "only the fresh anomaly and the todo remind");
+    assert_eq!(report["unresolvedAnomalies"], json!(1));
+}
+
+#[test]
+fn auto_ticket_settles_only_earlier_open_anomalies_of_that_ticket() {
+    let sandbox = Sandbox::new();
+    let older = sandbox.run(json!({
+        "op": "add",
+        "kind": "anomaly",
+        "title": "failure one",
+        "ticket": "t-1",
+        "now": "2026-01-01T00:00:00.000Z",
+    }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let newer = sandbox.run(json!({
+        "op": "add",
+        "kind": "anomaly",
+        "title": "failure two",
+        "ticket": "t-1",
+        "now": "2026-01-05T00:00:00.000Z",
+    }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Recorded after the success, but the failure itself happened before it: the event time wins.
+    let recorded_late = sandbox.run(json!({
+        "op": "add",
+        "kind": "anomaly",
+        "title": "failure recorded by a later poll",
+        "ticket": "t-1",
+        "eventAt": "2026-01-02T00:00:00.000Z",
+        "now": "2026-01-06T00:00:00.000Z",
+    }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let other = sandbox.run(json!({
+        "op": "add",
+        "kind": "anomaly",
+        "title": "other ticket",
+        "ticket": "t-2",
+        "now": "2026-01-01T00:00:00.000Z",
+    }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let todo = sandbox.run(json!({
+        "op": "add",
+        "kind": "todo",
+        "title": "same ticket but a todo",
+        "ticket": "t-1",
+        "now": "2026-01-01T00:00:00.000Z",
+    }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let settled = sandbox.run(json!({
+        "op": "auto-ticket",
+        "ticket": "t-1",
+        "before": "2026-01-03T00:00:00.000Z",
+        "reason": "ticket-succeeded",
+        "now": "2026-01-04T00:00:00.000Z",
+    }));
+    assert_eq!(settled["updated"], json!(2));
+    let mut settled_ids = settled["ids"].as_array().unwrap().clone();
+    settled_ids.sort_by_key(|value| value.as_str().unwrap().to_string());
+    let mut expected_ids = vec![json!(older), json!(recorded_late)];
+    expected_ids.sort_by_key(|value| value.as_str().unwrap().to_string());
+    assert_eq!(settled_ids, expected_ids);
+    let get = |id: &str| sandbox.run(json!({ "op": "get", "id": id, "now": "2026-01-05T00:00:00.000Z" }));
+    assert_eq!(get(&older)["status"], json!("auto"));
+    assert_eq!(get(&recorded_late)["status"], json!("auto"));
+    assert_eq!(get(&newer)["status"], json!("open"));
+    assert_eq!(get(&other)["status"], json!("open"));
+    assert_eq!(get(&todo)["status"], json!("open"));
+
+    // Without before, the remaining open anomaly of the ticket settles too; nothing else changes.
+    let settled = sandbox.run(json!({ "op": "auto-ticket", "ticket": "t-1", "now": "2026-01-05T01:00:00.000Z" }));
+    assert_eq!(settled["updated"], json!(1));
+    assert_eq!(get(&newer)["status"], json!("auto"));
+    assert_eq!(get(&other)["status"], json!("open"));
+    assert_eq!(get(&todo)["status"], json!("open"));
+}
+
+#[test]
+fn legacy_two_state_lines_are_still_readable() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(mailbox::box_dir(&sandbox.root_text())).unwrap();
+    let lines = [
+        json!({
+            "id": "box-legacy-open",
+            "kind": "anomaly",
+            "status": "open",
+            "title": "old open anomaly",
+            "detail": "",
+            "createdAt": "2025-01-01T00:00:00.000Z",
+        }),
+        json!({
+            "id": "box-legacy-resolved",
+            "kind": "anomaly",
+            "status": "resolved",
+            "title": "old resolved anomaly",
+            "detail": "",
+            "resolvedAt": "2025-01-01T00:00:00.000Z",
+            "createdAt": "2025-01-01T00:00:00.000Z",
+        }),
+        json!({
+            "id": "box-legacy-todo",
+            "kind": "todo",
+            "status": "open",
+            "title": "old todo",
+            "createdAt": "2025-01-01T00:00:00.000Z",
+        }),
+    ];
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    fs::write(sandbox.box_file(), text).unwrap();
+
+    let listed = sandbox.run(json!({
+        "op": "list",
+        "status": "all",
+        "now": "2025-01-02T00:00:00.000Z",
+    }));
+    assert_eq!(listed["returned"], json!(3));
+    let resolved = sandbox.run(json!({ "op": "get", "id": "box-legacy-resolved" }));
+    assert_eq!(resolved["status"], json!("resolved"));
+
+    // The old open anomaly accepts the new read state without a migration.
+    let read = sandbox.run(json!({ "op": "set", "id": "box-legacy-open", "status": "read" }));
+    assert_eq!(read["entry"]["status"], json!("read"));
+    let report = sandbox.run(json!({ "op": "remind", "now": "2025-01-02T00:00:00.000Z" }));
+    assert_eq!(report["new"], json!(1), "the todo is still the only open entry");
+    assert_eq!(report["unresolvedAnomalies"], json!(0));
 }
 
 #[test]

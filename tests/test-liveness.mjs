@@ -208,7 +208,7 @@ async function patrolChecks() {
   assert.equal(first.injected, 1)
   assert.equal(first.planes.orchestrator.state, 'stale')
 
-  const boxes = await listEntries(dataRoot)
+  const boxes = await listEntries(dataRoot, { now: new Date(now).toISOString() })
   assert.equal(boxes.entries.length, 1)
   const anomaly = boxes.entries[0]
   assert.equal(anomaly.title, 'worker 掉了（interrupt）：Alpha / a1')
@@ -228,14 +228,14 @@ async function patrolChecks() {
   const second = await scanLiveness({ entry, dataRoot, inboxRoot, now: new Date(now).toISOString(), config: { staleMs: 30 * MIN, sessionIdleMs: 24 * 60 * MIN }, deps: deps(null) })
   assert.equal(second.recorded, 0)
   assert.equal(second.duplicates, 1)
-  assert.equal((await listEntries(dataRoot)).entries.length, 1)
+  assert.equal((await listEntries(dataRoot, { now: new Date(now).toISOString() })).entries.length, 1)
   assert.equal((await readdir(inboxRoot)).filter(name => name.endsWith('.json')).length, 1)
 
   tickets = [{ ...ticket, updatedAt: new Date(now).toISOString(), assignments: [{ id: 'a1', state: 'running', startedAt: new Date(now).toISOString() }] }]
   const recovered = await scanLiveness({ entry, dataRoot, inboxRoot, now: new Date(now).toISOString(), config: { staleMs: 30 * MIN, sessionIdleMs: 24 * 60 * MIN }, deps: deps(99) })
   assert.equal(recovered.stale.length, 0)
   assert.equal(recovered.recorded, 0)
-  assert.equal((await listEntries(dataRoot)).entries.length, 1)
+  assert.equal((await listEntries(dataRoot, { now: new Date(now).toISOString() })).entries.length, 1)
   // A credit failure named in the session log puts the class in the anomaly title, next to the
   // safeSummary-truncated ticket title (acceptance: cause class + raw summary).
   const root2 = await tempDir('wca-liveness-credit-')
@@ -268,7 +268,7 @@ async function patrolChecks() {
   })
   assert.equal(credit.stale.length, 1)
   assert.equal(credit.stale[0].cause, 'provider-credit')
-  assert.equal((await listEntries(data2)).entries[0].title, 'worker 掉了（provider-credit）：Beta / b1')
+  assert.equal((await listEntries(data2, { now: new Date(now).toISOString() })).entries[0].title, 'worker 掉了（provider-credit）：Beta / b1')
 
   // M4: with the default 24h session window the session plane is `running`; a fresh log that names a
   // provider cause must still classify the stale assignment (read the tail whenever it is readable).
@@ -301,7 +301,7 @@ async function patrolChecks() {
   assert.equal(fresh.planes.session.state, 'running')
   assert.equal(fresh.stale.length, 1)
   assert.equal(fresh.stale[0].cause, 'provider-credit')
-  assert.equal((await listEntries(data3)).entries[0].title, 'worker 掉了（provider-credit）：Fresh log / c1')
+  assert.equal((await listEntries(data3, { now: new Date(now).toISOString() })).entries[0].title, 'worker 掉了（provider-credit）：Fresh log / c1')
   ok('patrol: reports once, stays quiet on the next poll, and does not re-report after recovery')
 }
 
@@ -353,7 +353,7 @@ async function crashChecks() {
     config: one.config,
     deps: { ...baseDeps, afterBox: async () => { throw new Error('crash after the box write') } },
   })
-  assert.equal((await listEntries(one.data)).entries.length, 1)
+  assert.equal((await listEntries(one.data, { now: new Date(one.now).toISOString() })).entries.length, 1)
   assert.equal(await noticesOf(one.inbox), 0)
   assert.equal((await readFile(join(one.data, 'records', 'liveness.json'), 'utf8')).includes('"injected": false'), true)
   const resumed = await scanLiveness({
@@ -365,7 +365,7 @@ async function crashChecks() {
     config: one.config,
     deps: baseDeps,
   })
-  assert.equal((await listEntries(one.data)).entries.length, 1)
+  assert.equal((await listEntries(one.data, { now: new Date(one.now).toISOString() })).entries.length, 1)
   assert.equal(await noticesOf(one.inbox), 1)
   assert.ok(resumed.injected >= 1)
   ok('cursor: a crash after the box write leaves one card and the next poll injects it once')
@@ -383,7 +383,7 @@ async function crashChecks() {
     deps: { ...baseDeps, afterInject: async () => { throw new Error('crash after the injection') } },
   })
   assert.equal(injected.injectionFailed, 1)
-  assert.equal((await listEntries(two.data)).entries.length, 1)
+  assert.equal((await listEntries(two.data, { now: new Date(two.now).toISOString() })).entries.length, 1)
   assert.equal(await noticesOf(two.inbox), 1)
   const again = await scanLiveness({
     entry: two.entry,
@@ -394,7 +394,7 @@ async function crashChecks() {
     config: two.config,
     deps: baseDeps,
   })
-  assert.equal((await listEntries(two.data)).entries.length, 1)
+  assert.equal((await listEntries(two.data, { now: new Date(two.now).toISOString() })).entries.length, 1)
   assert.equal(await noticesOf(two.inbox), 2)
   assert.ok(again.injected >= 1)
   ok('cursor: a crash after the injection re-injects (at-least-once notice, one box entry)')
