@@ -5,8 +5,8 @@
  * Two layers:
  *   - the golden run over the real checkout must report exactly the one known INSTRUCTIONS discrepancy
  *     (the missing wca-spv-web profile; HEAD already documents the two hook events, so that check passes).
- *     The tool sets are pinned to the operator's seven/six names, so a tree that has not renamed them fails
- *     too. If a real drift is "fixed" in the code or the document, this test is the place that says so;
+ *     The tool sets are pinned to the authoritative code-side registered names, so a tree that has not renamed
+ *     them fails too. If a real drift is "fixed" in the code or the document, this test is the place that says so;
  *   - every family is mutated in memory (never on disk) and its check must react: the hook event set, the spv
  *     tool set, the wca-spv-web profile and the reminder gate; a reworded or deleted INSTRUCTIONS sentence is
  *     provenance only, so the run stays identical and no check is skipped.
@@ -161,13 +161,15 @@ function hasTools(files, names) {
   return names.every(name => source.includes(`name: '${name}'`))
 }
 
-const SPV_RENAMED = hasTools(['src/spv/tools.js', 'src/shared/box-tools.js'], [
-  'dispatch_worker', 'dispatch_subspv', 'message_subspv', 'queue_wca_status',
+// The test's independent oracle: the authoritative code-side registered-name list for each role; update it when a tool changes.
+const SPV_RENAMED = hasTools(['src/spv/tools.js', 'src/spv/dispatch.js', 'src/shared/box-tools.js'], [
+  'dispatch_worker', 'dispatch_subspv', 'message_subspv', 'message_worker', 'queue_wca_status',
   'wca_box_list', 'wca_box_add', 'wca_box_resolve',
 ])
-const SUBSPV_RENAMED = hasTools(['src/subspv/tools.js', 'src/shared/box-tools.js'], [
-  'dispatch_worker', 'message_spv', 'runtime_status', 'wca_box_list', 'wca_box_add', 'wca_box_resolve',
-])
+const SUBSPV_RENAMED = hasTools(
+  ['src/subspv/tools.js', 'src/spv/subspv-tools.js', 'src/spv/dispatch.js', 'src/shared/box-tools.js'],
+  ['dispatch_worker', 'message_spv', 'message_worker', 'runtime_status', 'wca_box_list', 'wca_box_add', 'wca_box_resolve'],
+)
 /**
  * The upstream preset the replica is compared with. `subspv.preset-verbatim` resolves it from the installed
  * dsh (this machine, CI, any checkout); a box with no global dsh install reports it as a finding, so the golden
