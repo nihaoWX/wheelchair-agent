@@ -120,6 +120,22 @@ try {
   assert.equal(help.status, 0)
   assert.match(help.stdout, /doctor — verify that INSTRUCTIONS still tells the truth/)
   assert.match(help.stdout, /spv\.tool-set/, '-h keeps the full check list')
+  assert.match(
+    help.stdout,
+    /an INSTRUCTIONS file \(the root INSTRUCTIONS\.md or a top-level/,
+    '-h names the citation whitelist the engine enforces',
+  )
+  assert.match(
+    help.stdout,
+    /Structural declarations a check audits .* are still read\s+back from INSTRUCTIONS and compared/s,
+    '-h says structural declarations are still read back, not that every verdict is code-only',
+  )
+  assert.match(
+    help.stdout,
+    /The cited file \(`source\.file`\) must\s+exist as a real INSTRUCTIONS file, or the check FAILs/s,
+    '-h states the missing-citation guard',
+  )
+  assert.doesNotMatch(help.stdout, /purely from the code and local state/, 'the old false claim is gone')
 
   assert.equal(doctor(['--explain', 'no.such.check']).status, 2, 'an unknown check id is a usage error (exit 2)')
   assert.equal(doctor(['--json', '--list']).status, 2, '--json and --list are exclusive')
