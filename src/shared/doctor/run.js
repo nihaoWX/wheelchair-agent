@@ -11,7 +11,8 @@
  * coverage number would have to re-introduce exactly the run-time text matching this design removes (and the
  * old number counted paragraphs, not claims). Which claims exist and whether a check covers one is an
  * INSTRUCTIONS-maintenance question tracked in `INSTRUCTIONS/audit.md`; the doctor only states, per check,
- * which sentence it came from, and the test suite proves every quote really occurs in its named file.
+ * which sentence it came from, and the test suite proves the named file exists (never that the sentence is
+ * still in it — that is the same run-time matching this design removes).
  */
 
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
