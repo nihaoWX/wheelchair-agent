@@ -10,7 +10,7 @@ superagent 的原设计就是「一份部署 = 一个仓库」——`deployment.
 |---|---|---|
 | 一份部署 | 一个 dsh profile + 一个 stateDir + 一个面板端口 + 一个 orchestrator 主会话 + 一份收件箱 watcher + 一份 wheelchair-agent 安装（preset / webui / core） | `~/.dsh/profiles/<profile>`、`<stateDir>` |
 | 部署的身份 | 一个项目名 `tools/<name>` 或 `research/<name>`，**一个项目一份部署** | 注册表 `~/.wheelchair-agent/deployments.json` |
-| spv | 普通 dsh 会话 + spv 工具（`dispatch_worker` / `dispatch_subspv` / `message_subspv` / `queue_wca_status` / `wca_box_list` / `wca_box_add` / `wca_box_resolve`），cwd = 管理所有仓库的顶层目录 | `~/bioagentforge`（可配 `SPV_PROJECTS_ROOT`），**不是部署** |
+| spv | 普通 dsh 会话 + spv 工具（`dispatch_worker` / `dispatch_subspv` / `message_subspv` / `message_worker` / `queue_wca_status` / `wca_box_list` / `wca_box_add` / `wca_box_resolve`），cwd = 管理所有仓库的顶层目录 | `~/bioagentforge`（可配 `SPV_PROJECTS_ROOT`），**不是部署** |
 
 由此退休两件旧设计：
 

@@ -7,7 +7,7 @@
 
 superagent 的 orchestrator 只做一次判断（trigger → assess → ticket → launch），规划与思考全压在 spv 身上，
 所以 spv 的上下文会被项目细节淹没。subspv 就是为了把这层思考接过来：**一项目一个会话**、与 spv 权限基本一致
-（完全权限），**只差**我们自己注册的一套工具（`message_spv` / `runtime_status` / `dispatch_worker` / `wca_box_*`）；它只能被 `dispatch_subspv` 唤醒，工作完不得唤醒
+（完全权限），**只差**我们自己注册的一套工具（`message_spv` / `runtime_status` / `dispatch_worker` / `message_worker` / `wca_box_*`）；它只能被 `dispatch_subspv` 唤醒，工作完不得唤醒
 自己；worker 交付的 PR 由它自己审查合并，合并结果照常进用户收件箱并注明"由 subspv 合并"。
 
 不改 superagent 的 orchestrator 是硬约束（`INSTRUCTIONS.md`「dsh-superagent能不改就不改」），所以这一层

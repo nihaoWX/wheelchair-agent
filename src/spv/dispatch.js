@@ -15,7 +15,7 @@
  * 就报错。消息写入不产生新的 hook 事件：它不是一次派活，hook 消费者不该被它触发。
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { access, mkdir, readdir, rename, writeFile } from 'node:fs/promises'
+import { access, link, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
 import { writeHookSpoolEvent } from '../shared/hooks.js'
@@ -234,23 +234,122 @@ function attemptDigest({ thread, ticket, attemptKey }) {
 }
 
 /**
- * 消息任务的 id：`msg-<attempt>-<body>`。
+ * 消息任务的 id：`msg-<attempt>`，每次 attempt 只有一个文件。
  *
  * dsh-superagent 以 Trigger id（`spv:<queueId>`，queueId 就是文件名去掉 `.json`）去重；同 id 换正文会被
- * **静默丢弃**（intake.ts:23 的 duplicate 分支）。所以正文摘要必须进 id：任一字节变化都得到新 id。
- * 反过来，同一 attemptKey + 同一正文 = 同一 id，重试只在第一次真正入队。
+ * **静默丢弃**（intake.ts:23 的 duplicate 分支）。这里靠**独占创建**保证同 id 永不换正文：文件只在不存在时
+ * 创建，已存在就读取原文比较——同一 attemptKey 重试只会拿到同一条，改了正文则在写之前报错。
+ * （正文摘要不进 id：它区分不了并发同 key 的两条不同正文，反而会让两条都入队；见 `submitMessage`。）
  */
-function messageIdOf({ thread, ticket, attemptKey, text }) {
-  return `${MESSAGE_PREFIX}${attemptDigest({ thread, ticket, attemptKey })}-${digestOf('message-text', text).slice(0, 16)}`
+function messageIdOf({ thread, ticket, attemptKey }) {
+  return `${MESSAGE_PREFIX}${attemptDigest({ thread, ticket, attemptKey })}`
 }
 
-/** `pending/` 这类目录可能还没建；不存在就是空列表，其余错误照旧抛出。 */
-async function namesIn(directory) {
+/**
+ * 消息任务的独占写入：完整临时文件 + `link` 到 `pending/<id>.json`。
+ *
+ * `link` 是原子的「不存在才创建」；同 id 已存在时抛 EEXIST，调用方据此判断这条消息已经入过队。不能用
+ * `rename`（`writeTaskRecord` 那种）：它会覆盖，两个并发写者就会把同一条消息的正文互相替换。
+ * 临时文件名带随机后缀：同 id 的并发写者各写各的临时文件，只有一条能 link 成功。
+ */
+async function writeNewTaskRecord(dirs, record) {
+  await mkdir(dirs.pending, { recursive: true })
+  const temporary = join(dirs.pending, `.${record.id}.${randomUUID()}.tmp`)
+  await writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, { encoding: 'utf8', mode: 0o644 })
+  let created = true
   try {
-    return await readdir(directory)
+    await link(temporary, join(dirs.pending, `${record.id}.json`))
   } catch (error) {
-    if (error?.code === 'ENOENT') return []
-    throw error
+    if (error?.code !== 'EEXIST') throw error
+    created = false
+  } finally {
+    await rm(temporary, { force: true }).catch(() => {})
+  }
+  return created
+}
+
+/** 读回同 id 的消息记录（pending、done、或被隔离的 `.bad`）；没有就是 null。 */
+async function readMessageRecord(dirs, id) {
+  const files = [
+    join(dirs.pending, `${id}.json`),
+    join(dirs.done, `${id}.json`),
+    join(dirs.done, `${id}.json.bad`),
+  ]
+  for (const file of files) {
+    let body
+    try {
+      body = await readFile(file, 'utf8')
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') continue
+      throw new Error(
+        `could not read the deployment queue to verify message ${id} (${error?.code ?? 'unknown error'}); ` +
+          'use the same attemptKey to retry safely.',
+      )
+    }
+    try {
+      return JSON.parse(body)
+    } catch {
+      continue
+    }
+  }
+  return null
+}
+
+/** 队列写入的系统错误不带内部路径：调用方只需要知道“没写进去”与错误类别。 */
+function queueWriteFailure(error) {
+  const code = typeof error?.code === 'string' ? error.code : 'unknown error'
+  return new Error(`could not write the message into the deployment queue (${code}). Nothing was queued.`)
+}
+
+/**
+ * 每个 attempt 一把文件锁，序列化“判重 + 写入”这一整段。
+ *
+ * 只靠“写前扫描”有 TOCTOU：两个并发写者都扫到空目录，于是各写一条同 attemptKey 的消息。独占创建
+ * （`writeNewTaskRecord`）只挡住“文件还在 pending/”的那一小段——文件被 orchestrator 取走进 done/ 之后，
+ * 后来的写者又能创建同名文件。锁覆盖整段判定，所以同一 attemptKey 永远只有第一条被写入。
+ *
+ * 锁放在队列根的 `.message-locks/<attempt>`（watcher 只读 pending/，不会看见它）。写者崩溃会留下空锁，
+ * 超过 60s 视为废弃；正在写的锁最多等 2s 再报错。
+ */
+async function withAttemptLock(dirs, attempt, run) {
+  const lockRoot = join(dirs.pending, '..', '.message-locks')
+  await mkdir(lockRoot, { recursive: true })
+  const lock = join(lockRoot, attempt)
+  const deadline = Date.now() + 2_000
+  for (;;) {
+    let handle
+    try {
+      handle = await open(lock, 'wx', 0o644)
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw queueWriteFailure(error)
+      if (await staleLock(lock)) {
+        await rm(lock, { force: true })
+        continue
+      }
+      if (Date.now() > deadline) {
+        throw new Error(
+          'another message_worker call with this attemptKey is still writing; retry shortly. Nothing was queued.',
+        )
+      }
+      await new Promise(resolve => setTimeout(resolve, 5))
+      continue
+    }
+    try {
+      return await run()
+    } finally {
+      await handle.close().catch(() => {})
+      await rm(lock, { force: true }).catch(() => {})
+    }
+  }
+}
+
+async function staleLock(lock) {
+  try {
+    return Date.now() - (await stat(lock)).mtimeMs > 60_000
+  } catch (error) {
+    // 锁刚被持有者删掉：下一轮重新抢，不算错误。
+    if (error?.code === 'ENOENT') return true
+    throw queueWriteFailure(error)
   }
 }
 
@@ -258,32 +357,21 @@ async function fileExists(file) {
   try {
     await access(file)
     return true
-  } catch {
-    return false
+  } catch (error) {
+    if (error?.code === 'ENOENT') return false
+    throw error
   }
 }
 
 /**
- * 写一条消息任务，并在同一 attempt 已存在时返回已有文件而不是再写一次。
+ * 写一条消息任务；同一次 attempt 只存在一个文件。
  *
- * 判定完全基于队列目录：`pending/` 里还有 = 待消费；`done/` 里（含 `.bad`）= 已被 orchestrator 取走。
- * 同 attempt 前缀但正文摘要不同 → 调用方重用了 attemptKey 却改了内容，直接报错；若照写，dsh-superagent
- * 会用一个不同的 id 真的投递第二次，"重试一次"就变成"发了两条"。
+ * 判重与写入在 `withAttemptLock` 里串行完成：同一 attemptKey 的并发调用，第二个进来时第一个的文件已经在
+ * pending/ 或 done/ 里，读到后就按正文判断——相同 = duplicate，不同 = 直接报错。文件本身用独占 link 创建
+ * （`writeNewTaskRecord`），所以即便有别的写者绕过锁，也不会覆盖已存在的那条。
  */
 export async function submitMessage(dirs, { project, thread, ticket, text, attemptKey, source = 'spv_tools' }) {
-  const attempt = attemptDigest({ thread, ticket, attemptKey })
-  const id = messageIdOf({ thread, ticket, attemptKey, text })
-  const [pending, done] = await Promise.all([namesIn(dirs.pending), namesIn(dirs.done)])
-  const wanted = `${id}.json`
-  const attempts = [...pending, ...done].filter(name => name.startsWith(`${MESSAGE_PREFIX}${attempt}-`))
-  const duplicate = attempts.some(name => name === wanted || name === `${wanted}.bad`)
-  if (attempts.length > 0 && !duplicate) {
-    throw new Error(
-      `attemptKey ${JSON.stringify(attemptKey)} was already used on thread "${thread}"` +
-        `${ticket === undefined ? '' : ` for ticket ${ticket}`} with different text; retry the original ` +
-        'message byte-for-byte, or use a new attemptKey for a new message. Nothing was queued.',
-    )
-  }
+  const id = messageIdOf({ thread, ticket, attemptKey })
   const record = {
     id,
     thread,
@@ -294,18 +382,55 @@ export async function submitMessage(dirs, { project, thread, ticket, text, attem
   }
   if (project !== undefined) record.project = project
   if (ticket !== undefined) record.ticket = ticket
-  if (!duplicate) await writeTaskRecord(dirs, record)
-  return { record, duplicate }
+  return withAttemptLock(dirs, attemptDigest({ thread, ticket, attemptKey }), async () => {
+    const existing = await readMessageRecord(dirs, id)
+    if (existing !== null) {
+      if (existing.text === text) return { record: existing, duplicate: true }
+      throw new Error(
+        `attemptKey ${JSON.stringify(attemptKey)} was already used on thread "${thread}"` +
+          `${ticket === undefined ? '' : ` for ticket ${ticket}`} with different text; retry the original ` +
+          'message byte-for-byte, or use a new attemptKey for a new message. Nothing was queued.',
+      )
+    }
+    let created
+    try {
+      created = await writeNewTaskRecord(dirs, record)
+    } catch (error) {
+      throw queueWriteFailure(error)
+    }
+    if (created) return { record, duplicate: false }
+    // 锁外写者抢先创建了同一 id：读回它的记录再判断，不再重复投递。
+    const raced = await readMessageRecord(dirs, id)
+    if (raced === null) {
+      throw new Error(
+        `message ${id} was created and then vanished before it could be verified. Nothing new was queued; ` +
+          'retry with a fresh attemptKey.',
+      )
+    }
+    if (raced.text === text) return { record: raced, duplicate: true }
+    throw new Error(
+      `attemptKey ${JSON.stringify(attemptKey)} was already used on thread "${thread}" with different text; ` +
+        'Nothing was queued.',
+    )
+  })
 }
 
 /**
- * `pending/` 里的文件被 orchestrator 改名进 `done/` 就是消费完成的唯一可靠信号；文件凭空消失也算消费
- * （可能有别的清理者），但不把"还在 pending"说成成功。
+ * `pending/` 里的文件被 orchestrator 改名进 `done/` 就是“它把文件取走了”的唯一可靠信号；被隔离的
+ * `done/<id>.json.bad` 也算取走（不会再投递，但也不在 pending 里等）。文件凭空消失同样算取走（可能有别的
+ * 清理者），但不把“还在 pending”说成成功。目录读失败（权限/IO）按“还不知道”处理：宁可报 queued，
+ * 也不要把一个没被取走的文件说成 consumed。
  */
 async function messageConsumption(dirs, id) {
-  if (await fileExists(join(dirs.pending, `${id}.json`))) return 'pending'
-  if (await fileExists(join(dirs.done, `${id}.json`))) return 'delivered'
-  return 'missing'
+  try {
+    if (await fileExists(join(dirs.pending, `${id}.json`))) return 'pending'
+    for (const file of [join(dirs.done, `${id}.json`), join(dirs.done, `${id}.json.bad`)]) {
+      if (await fileExists(file)) return 'delivered'
+    }
+    return 'missing'
+  } catch {
+    return 'pending'
+  }
 }
 
 async function waitForMessageConsumption(dirs, id, { timeoutMs, pollMs }) {
@@ -499,6 +624,14 @@ async function deliverMessage({
 function messageTargetsFor(config, { project }) {
   if (typeof config?.messageTargets === 'function') return config.messageTargets()
   if (project !== undefined) {
+    if (String(project).trim() === '') {
+      // 构造期不能抛：subspv 的整张工具表由 defineSubspvTools 一次性挂载，一个工具在挂载时抛错会让
+      // message_spv / runtime_status / wca_box_* 一起消失。判空因此挪到调用期（和 dispatch_worker 一致）。
+      throw new Error(
+        'message_worker needs the subspv project: start the host with WHEELCHAIR_SUBSPV_PROJECT set, or pass ' +
+          'project/stateDir config',
+      )
+    }
     const root = resolveRoot(config, { project })
     const entry = deploymentForQueue(root, { env: config?.env })
     return [{ project, root, entry, port: entry?.port ?? null }]
@@ -516,12 +649,6 @@ function messageTargetsFor(config, { project }) {
  * 它把可投递范围限定到本宿主绑定的 worker 部署。超时与 openTickets 也走 config，测试才能不碰 socket。
  */
 export function messageWorker(config = {}, { project, source = 'spv_tools' } = {}) {
-  if (project !== undefined && String(project).trim() === '') {
-    throw new Error(
-      'message_worker needs the subspv project: start the host with WHEELCHAIR_SUBSPV_PROJECT set, or pass ' +
-        'project/stateDir config',
-    )
-  }
   return messageWorkerTool({
     resolveTargets: () => messageTargetsFor(config, { project }),
     openTickets: config.openTickets,
@@ -563,8 +690,8 @@ export function messageWorkerTool({
       'original id is returned. Reusing an attemptKey with different text is rejected instead of being silently ' +
       'dropped by the duplicate-id check. Omitting attemptKey generates a fresh one per call, so two calls with ' +
       'the same text are two messages.\n\n' +
-      'After writing, the call briefly waits to see the orchestrator consume the file and says so; "queued" means ' +
-      'it is still waiting in pending/, not that it was lost.',
+      'After writing, the call briefly waits to see the orchestrator take the file out of pending/ and says so; ' +
+      '"queued" means it is still there, not that it was lost.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -599,7 +726,7 @@ export function messageWorkerTool({
           project: { type: 'string', description: 'Deployment project; empty when the queue root is an explicit override with no registry entry.' },
           tickets: { type: 'array', items: { type: 'string' }, description: 'Live ticket ids that received the message.' },
           dedupeKey: { type: 'string', description: 'The attemptKey used (generated when the caller omitted it).' },
-          consumed: { type: 'boolean', description: 'True once the orchestrator moved the file out of pending/.' },
+          consumed: { type: 'boolean', description: 'True once the orchestrator moved the file out of pending/; this does not prove the ticket accepted it.' },
           state: { type: 'string', enum: ['consumed', 'queued'] },
           duplicate: { type: 'boolean', description: 'True when this attemptKey had already been queued and nothing new was written.' },
           note: { type: 'string' },
@@ -614,8 +741,8 @@ export function messageWorkerTool({
           : `Queued message ${value.id} on thread "${value.thread}" for ${recipients}` +
             `${value.project === '' ? '' : ` in ${value.project}`}.`
         const tail = value.consumed
-          ? 'The orchestrator has consumed it, so the worker(s) will see it.'
-          : 'It is still in pending/ after the wait, so the orchestrator has not consumed it yet; do not resend ' +
+          ? 'The orchestrator took it out of the queue; delivery to the worker is its next step.'
+          : 'It is still in pending/ after the wait, so the orchestrator has not taken it yet; do not resend ' +
             'it (the same attemptKey returns this same message).'
         return [{ type: 'text', text: `${head}${value.note === undefined ? '' : ` Note: ${value.note}.`} ${tail}` }]
       },

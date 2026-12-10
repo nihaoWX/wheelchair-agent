@@ -8,7 +8,7 @@
  * attemptKey, refuse an attemptKey whose text changed, and report consumption instead of assuming it.
  */
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, readFile, rename, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -88,7 +88,7 @@ async function singleTicketChecks() {
   assert.equal(result.state, 'queued')
   assert.equal(result.consumed, false)
   assert.equal(result.duplicate, false)
-  assert.match(result.id, /^msg-[0-9a-f]{16}-[0-9a-f]{16}$/)
+  assert.match(result.id, /^msg-[0-9a-f]{16}$/, 'the id names the attempt, not the body')
   assert.match(result.dedupeKey, /^[0-9a-f]{32}$/, 'a generated attempt key is stable-shaped')
 
   const [name] = await pending(root)
@@ -181,8 +181,16 @@ async function dedupeChecks() {
   assert.equal(duplicateAfterConsume.state, 'consumed')
   assert.equal((await pending(root)).length, 0)
 
-  // Same key with different text must fail before writing: dsh-superagent would silently drop the
-  // second id only if the id were the same, and here the id genuinely differs.
+  // A quarantined record (`done/<id>.json.bad`) was also taken out of the queue; the retry must report
+  // that, not "missing" (the orchestrator quarantines what it cannot read).
+  await rename(join(root, 'done', `${first.id}.json`), join(root, 'done', `${first.id}.json.bad`))
+  const quarantined = await tool.execute({ text: 'only once', attemptKey: 'attempt-1' })
+  assert.equal(quarantined.duplicate, true)
+  assert.equal(quarantined.consumed, true)
+  assert.equal(quarantined.state, 'consumed')
+
+  // Same key with different text must fail instead of writing a second file: the id is claimed by the
+  // first writer, so the retry reads that record, sees different text, and reports the conflict.
   await assert.rejects(
     () => tool.execute({ text: 'changed text', attemptKey: 'attempt-1' }),
     /already used on thread "main"/,
@@ -216,6 +224,55 @@ async function consumptionChecks() {
   assert.equal(result.consumed, true)
   assert.equal(result.state, 'consumed')
   ok('consumption: a rename into done/ is reported as consumed while the tool waits')
+}
+
+async function concurrencyChecks() {
+  const root = await queueRoot()
+  const tool = toolOver(root, [ticket('a', ['spv:main'])])
+  // Two writers claim the same attemptKey at once with different text: exactly one file, and the loser
+  // reports the conflict instead of delivering a second message.
+  const settled = await Promise.allSettled([
+    tool.execute({ text: 'left', attemptKey: 'race-1' }),
+    tool.execute({ text: 'right', attemptKey: 'race-1' }),
+  ])
+  const fulfilled = settled.filter(item => item.status === 'fulfilled')
+  const rejected = settled.filter(item => item.status === 'rejected')
+  assert.equal(fulfilled.length, 1, 'one concurrent writer wins the attemptKey')
+  assert.equal(rejected.length, 1)
+  assert.match(rejected[0].reason.message, /already used on thread "main"/)
+  const names = await pending(root)
+  assert.equal(names.length, 1, 'the raced attemptKey produced exactly one message file')
+  const raced = JSON.parse(await readFile(join(root, 'pending', names[0]), 'utf8'))
+  assert.ok(['left', 'right'].includes(raced.text), 'the file holds one writer\'s complete record')
+  assert.equal(raced.id, fulfilled[0].value.id)
+
+  // The same text racing itself is a duplicate, not a conflict: both calls report the same id.
+  const sameRoot = await queueRoot()
+  const same = toolOver(sameRoot, [ticket('a', ['spv:main'])])
+  const both = await Promise.all([
+    same.execute({ text: 'twice', attemptKey: 'race-2' }),
+    same.execute({ text: 'twice', attemptKey: 'race-2' }),
+  ])
+  assert.equal(both[0].id, both[1].id)
+  assert.equal((await pending(sameRoot)).length, 1)
+  ok('concurrency: exclusive create makes one message per attemptKey; the losing writer reports a conflict')
+}
+
+async function writeFailureChecks() {
+  const root = await tempDir('wca-mw-write-')
+  // `pending/` exists as a file, so creating the directory fails. The tool must say nothing was queued
+  // without leaking the queue path it was writing to (a bare EACCES/EEXIST would do both wrong).
+  await writeFile(join(root, 'pending'), 'not a directory\n', 'utf8')
+  const tool = messageWorkerTool({
+    resolveTargets: () => [{ project: 'tools/demo', root, entry: null, port: 41000 }],
+    openTickets: async () => ({ tickets: [ticket('a', ['spv:main'])] }),
+    consumeTimeoutMs: 20,
+    pollMs: 5,
+  })
+  const failure = await tool.execute({ text: 'hello' }).catch(error => error)
+  assert.match(failure.message, /Nothing was queued/)
+  assert.equal(failure.message.includes(root), false, 'no internal queue path leaks')
+  ok('write failure: reports nothing was queued and does not leak the queue path')
 }
 
 async function hostWiringChecks() {
@@ -270,6 +327,8 @@ async function main() {
   await ticketChecks()
   await dedupeChecks()
   await consumptionChecks()
+  await concurrencyChecks()
+  await writeFailureChecks()
   await hostWiringChecks()
 
   for (const dir of TEMPS) await rm(dir, { recursive: true, force: true })
