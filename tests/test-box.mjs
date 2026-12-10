@@ -259,6 +259,80 @@ async function testUnknownStatus() {
   check('remind matches stats and list on unknown statuses', reminded.new === 1 && reminded.entries[0].id === 'box-open', JSON.stringify(reminded))
   const all = await listEntries(root, { status: 'all', now: '2026-01-02T00:00:00.000Z' })
   check('list --status all still shows the unknown line', all.returned === 2 && all.entries.some(entry => entry.id === 'box-done'), JSON.stringify(all))
+  const tool = await boxListTool({ boxRoot: () => root }).execute({ json: true })
+  const payload = JSON.parse(tool.text)
+  check('the json branch counts unknown statuses', payload.unknown === 1 && payload.total === 2, tool.text)
+}
+
+async function testArchitectureSweepWording() {
+  const architecture = await readFile(join(REPO, 'ARCHITECTURE', 'wca-box.md'), 'utf8')
+  check(
+    'the architecture says the sweep is always on and measures reopenedAt',
+    architecture.includes('恒做一次懒清扫') &&
+      architecture.includes('max(createdAt, reopenedAt)') &&
+      !architecture.includes('在调用方给出时钟'),
+    architecture.match(/1\. \*\*过期\*\*[^\n]*/)?.[0] ?? 'missing expiry paragraph',
+  )
+}
+
+async function testReopenResetsExpiry() {
+  const box = await sandbox()
+  const root = box.root
+  const created = '2026-01-02T00:00:00.000Z'
+  const now = '2026-02-01T00:00:00.000Z'
+  const reopened = await addEntry(root, { kind: KIND_ANOMALY, title: 'reopened old anomaly', now: created })
+  const untouched = await addEntry(root, { kind: KIND_ANOMALY, title: 'untouched old anomaly', now: created })
+  await resolveEntry(root, { id: reopened.id, now: '2026-01-20T00:00:00.000Z' })
+  await reopenEntry(root, { id: reopened.id, by: 'operator', now: '2026-01-31T00:00:00.000Z' })
+  const before = await getEntry(root, reopened.id)
+  check('reopen records the new activity time', before.status === 'open' && before.reopenedAt === '2026-01-31T00:00:00.000Z', JSON.stringify(before))
+
+  const listed = await listEntries(root, { status: 'all', now })
+  const byId = id => listed.entries.find(entry => entry.id === id)
+  check('an old anomaly reopened yesterday stays open', byId(reopened.id)?.status === 'open', JSON.stringify(byId(reopened.id)))
+  check('an old anomaly with no reopen still expires', byId(untouched.id)?.status === 'auto' && byId(untouched.id)?.autoReason === 'expired', JSON.stringify(byId(untouched.id)))
+
+  const report = await remind(root, { now })
+  check('the reopened anomaly reminds again', report.new === 1 && report.entries[0]?.id === reopened.id, JSON.stringify(report))
+}
+
+async function testReadFastPath() {
+  const box = await sandbox()
+  const root = box.root
+  const now = '2026-01-02T00:00:00.000Z'
+  const entry = await addEntry(root, { kind: KIND_ANOMALY, title: 'fresh, no sweep needed', now })
+  const boxFile = join(root, 'wca-box', 'box.jsonl')
+  const lockFile = join(root, 'wca-box', 'box.lock')
+  const before = await readFile(boxFile, 'utf8')
+  // A live foreign lock: the no-candidate fast path must not even try to take it, or it would wait
+  // for the 10s lock timeout and fail with `busy`.
+  await writeFile(lockFile, `${process.pid}\n`)
+  const started = Date.now()
+  const listed = await listEntries(root, { status: 'all', now })
+  const elapsed = Date.now() - started
+  check(
+    'a read with no expired candidate does not contend for box.lock',
+    listed.returned === 1 && listed.entries[0].id === entry.id && elapsed < 1000,
+    `${elapsed}ms ${JSON.stringify(listed)}`,
+  )
+  check('a lock-free read does not rewrite the box', (await readFile(boxFile, 'utf8')) === before)
+  const concurrent = await Promise.all(Array.from({ length: 8 }, () => listEntries(root, { status: 'all', now })))
+  check('concurrent lock-free reads all succeed', concurrent.every(result => result.returned === 1), JSON.stringify(concurrent.map(result => result.returned)))
+  await rm(lockFile)
+}
+
+async function testGetAndStatsAreSnapshots() {
+  const box = await sandbox()
+  const root = box.root
+  const created = '2026-01-02T00:00:00.000Z'
+  const now = '2026-02-01T00:00:00.000Z'
+  const entry = await addEntry(root, { kind: KIND_ANOMALY, title: 'exact get sees the raw row', now: created })
+  const exact = await getEntry(root, entry.id)
+  check('an exact get does not run the expiry sweep', exact.status === 'open', JSON.stringify(exact))
+  const counted = await stats(root)
+  check('stats does not run the expiry sweep', counted.open === 1, JSON.stringify(counted))
+  const listed = await listEntries(root, { status: 'all', now })
+  check('a list then settles the same entry', listed.entries[0]?.status === 'auto', JSON.stringify(listed.entries[0]))
 }
 
 async function testExpirySweep() {
@@ -349,6 +423,22 @@ async function testRecoveries() {
     'only ended ready/dropped assignments are recovery candidates (dropped is success)',
     succeededTickets(tickets).map(item => item.ticketId).sort().join() === 't-dropped,t-ok',
     JSON.stringify(succeededTickets(tickets)),
+  )
+  const ordered = succeededTickets([
+    {
+      id: 't-order',
+      ended: { at: '2026-01-01T00:00:00.000Z' },
+      assignments: [{ state: 'ended', endedAt: '2026-01-03T00:00:00.000Z', report: { state: 'ready', at: '2026-01-02T00:00:00.000Z' } }],
+    },
+    { id: 't-report-only', assignments: [{ state: 'ended', report: { state: 'ready', at: '2026-01-02T00:00:00.000Z' } }] },
+    { id: 't-ticket-end', ended: { at: '2026-01-03T00:00:00.000Z' }, assignments: [{ state: 'ended', report: { state: 'ready' } }] },
+  ])
+  check(
+    'success time uses endedAt, then report.at, then the ticket end',
+    ordered.find(item => item.ticketId === 't-order')?.at === '2026-01-03T00:00:00.000Z' &&
+      ordered.find(item => item.ticketId === 't-report-only')?.at === '2026-01-02T00:00:00.000Z' &&
+      ordered.find(item => item.ticketId === 't-ticket-end')?.at === '2026-01-03T00:00:00.000Z',
+    JSON.stringify(ordered),
   )
   const counts = await recordRecoveries({ tickets, dataRoot: root, now: '2026-01-04T00:00:00.000Z' })
   check('two tickets are recovered, including the dropped one', counts.tickets === 2 && counts.settled === 2, JSON.stringify(counts))
@@ -441,6 +531,11 @@ async function testTools() {
     listTool.description,
   )
   check(
+    'the list tool documents that exact id reads and stats do not sweep',
+    /An exact `id` read and `stats`/.test(listTool.description) && /summary\/list\/search paths \(and `json` output\)/.test(listTool.description),
+    listTool.description,
+  )
+  check(
     'the list tool output schema declares no unused read/auto fields',
     listTool.output.schema.properties.read === undefined && listTool.output.schema.properties.auto === undefined,
     JSON.stringify(listTool.output.schema),
@@ -504,6 +599,10 @@ try {
   await testRemindOnce()
   await testStateModel()
   await testUnknownStatus()
+  await testArchitectureSweepWording()
+  await testReopenResetsExpiry()
+  await testReadFastPath()
+  await testGetAndStatsAreSnapshots()
   await testExpirySweep()
   await testRecoveries()
   await testLongDetail()

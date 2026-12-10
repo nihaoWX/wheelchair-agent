@@ -69,7 +69,9 @@ export function boxListTool({ boxRoot }) {
       '`query` for a case-insensitive substring, `kind`/`status`/`project`/`limit`/`all` to list entries (open by ' +
       'default; `all` still honors them), or `json` for the full structured mailbox. This tool never changes a ' +
       'manual state: record an entry with wca_box_add and close one with wca_box_resolve. A read may settle an ' +
-      'expired anomaly to auto, so the box can change even when you only look. Do not edit the mailbox files directly.',
+      'expired anomaly to auto, so the box can change even when you only look. An exact `id` read and `stats` ' +
+      'are snapshots and do not run the expiry sweep; the summary/list/search paths (and `json` output) do. ' +
+      'Do not edit the mailbox files directly.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -117,6 +119,7 @@ export function boxListTool({ boxRoot }) {
               read: totals.read ?? 0,
               resolved: totals.resolved,
               auto: totals.auto ?? 0,
+              unknown: totals.unknown ?? 0,
               total: listed.total,
               returned: listed.entries.length,
               truncated: listed.total > listed.entries.length,

@@ -44,9 +44,10 @@
 
 两个系统入口，agent 都没有直接写 `auto` 的路径：
 
-1. **过期**：`list`/`search`/`remind` 在调用方给出时钟（`now`）时，读取前做一次懒清扫——`open` 且
-   `createdAt` 超过 7 天的 `anomaly` 改成 `auto`（`autoReason: "expired"`）。工具与 CLI 总是传当前时间；
-   测试/回放传模拟时钟，避免把刚写入的记录误判成过期。不跑定时器；`todo`、`read`/`resolved` 不动。
+1. **过期**：`list`/`search`/`remind` 恒做一次懒清扫——`open` 且 `max(createdAt, reopenedAt)` 超过 7 天的
+   `anomaly` 改成 `auto`（`autoReason: "expired"`）。工具与 CLI 传当前时间，测试/回放传模拟时钟。无候选时
+   先无锁读、不写盘；只有存在过期候选才加锁重读并写。重开的条目从 `reopenedAt` 重新计时，不会被下一次读
+   立刻打回 `auto`。`get`/`stats` 是精确快照，不跑清扫。不跑定时器；`todo`、`read`/`resolved` 不动。
 2. **同一工单后成功**：收件箱轮询拿到工单详情后，`src/spv/inbox/recoveries.js` 找出 `ended` 且
    `report.state` 为 `ready`/`dropped` 的 assignment（`dropped` 表示请求已在别处满足，不是失败；因此算成功收尾），用最晚成功时间作 `before` 调核心 `auto-ticket`，只把
    更早的 open anomaly 改成 `auto`（`autoReason: "ticket-succeeded"`）。异常上的 `eventAt` 记失败发生时刻，

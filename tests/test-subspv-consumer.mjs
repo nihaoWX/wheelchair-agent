@@ -544,6 +544,49 @@ async function testStalePendingReportedOnceAndResolved() {
   assert.equal(after.entries.length, 0, 'no open anomaly is left behind')
 }
 
+async function testStalePendingSurvivesExpirySweep() {
+  const box = await sandbox()
+  const task = makeTask(1)
+  await writeTaskFile(box.root, task)
+  const created = Date.parse(task.createdAt)
+  const firstAt = created + PENDING_STALE_MS + 60_000
+  const first = await reportStalePending({
+    root: box.root,
+    project: 'tools/alpha',
+    dataRoot: box.data,
+    now: firstAt,
+    staleMs: PENDING_STALE_MS,
+    logger: quiet,
+  })
+  assert.deepEqual(first.reported, ['task-0001'], 'the stuck task is reported first')
+  const late = firstAt + 8 * 24 * 60 * 60 * 1000
+  const second = await reportStalePending({
+    root: box.root,
+    project: 'tools/alpha',
+    dataRoot: box.data,
+    now: late,
+    staleMs: PENDING_STALE_MS,
+    logger: quiet,
+  })
+  assert.deepEqual(second.reported, [], 'the expired anomaly is reopened, not reported a second time')
+  assert.deepEqual(second.reopened, ['task-0001'], 'the sweep-then-reopen pass is visible once')
+  const entry = (await listEntries(box.data, { status: 'all', now: new Date(late).toISOString() })).entries.find(item => item.ticket === 'task-0001')
+  assert.equal(entry?.status, 'open', 'the reopened anomaly stays open after the next read')
+  assert.equal(entry?.reopenedAt, new Date(late).toISOString(), 'the reopen is what expiry now measures from')
+  const third = await reportStalePending({
+    root: box.root,
+    project: 'tools/alpha',
+    dataRoot: box.data,
+    now: late + 1000,
+    staleMs: PENDING_STALE_MS,
+    logger: quiet,
+  })
+  assert.deepEqual(third.reopened, [], 'the next round does not reopen again')
+  assert.deepEqual(third.reported, [], 'and does not report again')
+  const still = (await listEntries(box.data, { status: 'all', now: new Date(late + 1000).toISOString() })).entries.find(item => item.ticket === 'task-0001')
+  assert.equal(still?.status, 'open', 'the entry is still open')
+}
+
 async function testMalformedThresholdFallsBackWhenCalledDirectly() {
   const box = await sandbox()
   const task = makeTask(2)
@@ -1026,6 +1069,7 @@ try {
   await testStalePendingThreshold()
   await testFreshPendingIsNotReported()
   await testStalePendingReportedOnceAndResolved()
+  await testStalePendingSurvivesExpirySweep()
   await testMalformedThresholdFallsBackWhenCalledDirectly()
   await testPollReportsStalePending()
   await testResolvedStalePendingReopens()

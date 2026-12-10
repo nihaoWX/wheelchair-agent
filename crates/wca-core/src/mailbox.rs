@@ -330,22 +330,19 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             let at = now_iso(now.as_deref())?;
             let now_ms = parse_iso_ms(&at)
                 .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
-            with_lock(root, || {
-                sweep_expired(root, now_ms, &at)?;
-                let entries = read_entries(root)?;
-                let selected = select(
-                    &entries,
-                    Select {
-                        kind: kind.as_deref(),
-                        status: Some(status_of(status.as_deref())?),
-                        project: project.as_deref(),
-                        query: None,
-                    },
-                );
-                let selected = clamp(selected, *limit);
-                let returned = selected.as_array().map_or(0, Vec::len);
-                Ok(json!({ "entries": selected, "total": entries.len(), "returned": returned }))
-            })
+            let entries = sweep_if_needed(root, now_ms, &at)?;
+            let selected = select(
+                &entries,
+                Select {
+                    kind: kind.as_deref(),
+                    status: Some(status_of(status.as_deref())?),
+                    project: project.as_deref(),
+                    query: None,
+                },
+            );
+            let selected = clamp(selected, *limit);
+            let returned = selected.as_array().map_or(0, Vec::len);
+            Ok(json!({ "entries": selected, "total": entries.len(), "returned": returned }))
         }
         BoxOp::Search {
             query,
@@ -361,22 +358,19 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             let at = now_iso(now.as_deref())?;
             let now_ms = parse_iso_ms(&at)
                 .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
-            with_lock(root, || {
-                sweep_expired(root, now_ms, &at)?;
-                let entries = read_entries(root)?;
-                let selected = select(
-                    &entries,
-                    Select {
-                        kind: kind.as_deref(),
-                        status: Some(status_of(status.as_deref())?),
-                        project: None,
-                        query: Some(&needle),
-                    },
-                );
-                let returned = selected.len();
-                let selected = clamp(selected, *limit);
-                Ok(json!({ "entries": selected, "query": query, "returned": returned }))
-            })
+            let entries = sweep_if_needed(root, now_ms, &at)?;
+            let selected = select(
+                &entries,
+                Select {
+                    kind: kind.as_deref(),
+                    status: Some(status_of(status.as_deref())?),
+                    project: None,
+                    query: Some(&needle),
+                },
+            );
+            let returned = selected.len();
+            let selected = clamp(selected, *limit);
+            Ok(json!({ "entries": selected, "query": query, "returned": returned }))
         }
         BoxOp::Get { id } => {
             let entries = read_entries(root)?;
@@ -456,7 +450,10 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             let at = now_iso(now.as_deref())?;
             let now_ms = parse_iso_ms(&at)
                 .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
-            sweep_expired(root, now_ms, &at)?;
+            let entries = read_entries(root)?;
+            if has_expired_anomaly(&entries, now_ms) {
+                sweep_expired(root, now_ms, &at)?;
+            }
             let report = remind(root)?;
             advance_cursor(root, &report, Some(&at))?;
             Ok(report)
@@ -804,6 +801,53 @@ fn apply_status(
     }
 }
 
+/// The newest moment the agent touched this entry: creation, or a later `reopen`.
+///
+/// A reopened entry is a new unresolved message again, so expiry must measure from `reopenedAt`;
+/// looking only at `createdAt` would turn it straight back into `auto` on the next read.
+fn last_activity_ms(entry: &Value) -> Option<f64> {
+    let mut newest: Option<f64> = None;
+    for key in ["createdAt", "reopenedAt"] {
+        let raw = entry.get(key).map(util::js_string).unwrap_or_default();
+        let Some(ms) = parse_iso_ms(&raw) else {
+            continue;
+        };
+        if newest.map_or(true, |current| ms > current) {
+            newest = Some(ms);
+        }
+    }
+    newest
+}
+
+/// Does any open anomaly need the sweep? Used for the lock-free fast path.
+fn has_expired_anomaly(entries: &[Value], now_ms: f64) -> bool {
+    entries.iter().any(|entry| {
+        kind_is(entry, "anomaly")
+            && status_is(entry, "open")
+            && last_activity_ms(entry).map_or(false, |activity_ms| now_ms - activity_ms >= AUTO_EXPIRE_MS)
+    })
+}
+
+/// Read entries, sweeping only when an expired candidate exists.
+///
+/// A plain read must not contend for `box.lock`: the common case has no expired anomaly, so it takes
+/// one lock-free read and returns. Only when that read finds a candidate do we take the lock, re-read
+/// under it (double check), and write. This keeps concurrent readers from turning into `busy`.
+fn sweep_if_needed(root: &str, now_ms: f64, at: &str) -> Result<Vec<Value>, BoxError> {
+    let entries = read_entries(root)?;
+    if !has_expired_anomaly(&entries, now_ms) {
+        return Ok(entries);
+    }
+    with_lock(root, || {
+        let entries = read_entries(root)?;
+        if !has_expired_anomaly(&entries, now_ms) {
+            return Ok(entries);
+        }
+        sweep_expired(root, now_ms, at)?;
+        read_entries(root)
+    })
+}
+
 /// Lazily sweep the anomaly section: an open anomaly untouched for [`AUTO_EXPIRE_MS`] becomes
 /// `auto`. Every read path (`list`, `search`, `remind`) calls this with `now` or the real clock, so
 /// omitting `now` never silently disables expiry. No timer process exists.
@@ -814,14 +858,10 @@ fn sweep_expired(root: &str, now_ms: f64, at: &str) -> Result<usize, BoxError> {
         if !(kind_is(entry, "anomaly") && status_is(entry, "open")) {
             continue;
         }
-        let created = entry
-            .get("createdAt")
-            .map(util::js_string)
-            .unwrap_or_default();
-        let Some(created_ms) = parse_iso_ms(&created) else {
+        let Some(activity_ms) = last_activity_ms(entry) else {
             continue;
         };
-        if now_ms - created_ms < AUTO_EXPIRE_MS {
+        if now_ms - activity_ms < AUTO_EXPIRE_MS {
             continue;
         }
         if let Some(object) = entry.as_object_mut() {

@@ -38,9 +38,18 @@ export function succeededTickets(tickets = []) {
       if (text(assignment?.state) !== 'ended') continue
       const report = assignment?.report
       if (!SUCCESS_REPORT_STATES.has(text(report?.state))) continue
-      const at = text(report?.at) || text(assignment?.endedAt) || ''
-      if (!Number.isFinite(Date.parse(at))) continue
-      const normalized = new Date(at).toISOString()
+      // Same order as `failures.js`/`ends.js`: the assignment's end, then the report, then the
+      // ticket's own end. The first valid one is the success time used as `before`.
+      let at = ''
+      for (const value of [assignment?.endedAt, report?.at, ticket?.ended?.at]) {
+        const candidate = text(value)
+        if (Number.isFinite(Date.parse(candidate))) {
+          at = new Date(candidate).toISOString()
+          break
+        }
+      }
+      if (at === '') continue
+      const normalized = at
       if (successAt === '' || Date.parse(normalized) > Date.parse(successAt)) successAt = normalized
     }
     if (successAt !== '') found.push({ ticketId, at: successAt })
