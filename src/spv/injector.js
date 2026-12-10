@@ -156,6 +156,8 @@ async function fileExists(file) {
  * `queues` / `dirs` 是固定监听目标；`queuesOf()` 则每轮重新解析（生产用法），这样会话运行期间新增的部署也会
  * 被接上。依赖全部可注入（`unread` / `consume` / `inject` / `logger`），所以测试不需要真队列。
  * `getAgent()` 返回 undefined 时**不消费**任何消息：会话还没接受过任务，此时消费等于把结果丢在没有读者的地方。
+ * 这种状态只 warn 一次（`本会话还没有会话句柄，结果暂不投递`），不再静默；任一工具调用记下 `exec.agent` 后，
+ * 下一轮就恢复投递。
  *
  * 每次 tick 都重读面板设置（`home` / `stateDir` 可指定；`settingsOf` 是测试缝），所以改 `injection.intervalMs`、
  * 模板或正文上限都**不需要重启会话**。调度用自排的 `setTimeout` 而不是固定 `setInterval`：间隔是每轮重新
@@ -284,6 +286,8 @@ export function startResultInjector({
   let stopped = false
   let timer
   let lastWarning
+  // 没有会话句柄时只 warn 一次：这正是「结果永远送不到」的静默失败，但不能每 2 秒刷一行。
+  let missingAgentWarning = false
 
   /** 本轮要用的设置快照：坏文件/坏注入器失败都退回内置默认，且只 warn 一次同一条原因。 */
   function currentSettings() {
@@ -361,7 +365,15 @@ export function startResultInjector({
       // 每轮都读：模板/截断上限来自这一份快照，同一轮里所有消息用同一版本，改设置下一轮生效。
       const settings = currentSettings()
       const agent = getAgent()
-      if (agent === undefined || agent === null) return
+      if (agent === undefined || agent === null) {
+        // 没有句柄就不消费（消费等于把结果丢在没有读者的地方）。只说一次，并且把「结果还在磁盘上」
+        // 说清楚：下一次工具调用一旦拿到 exec.agent，下一轮就会补投。
+        if (!missingAgentWarning) {
+          missingAgentWarning = true
+          logger?.warn?.('[spv] 本会话还没有会话句柄，结果暂不投递')
+        }
+        return
+      }
       for (const queue of queues) {
         if (stopped) return
         const skip = skipByQueue.get(queue)

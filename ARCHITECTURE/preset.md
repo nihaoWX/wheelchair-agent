@@ -125,7 +125,7 @@ SPV 的系统提示词与普通 dsh 会话完全一致（操作者 2026-11-18 �
 | `dispatch_worker` | `project`（`tools/<name>` 或 `research/<name>`）、`task`、`thread?`（默认 `main`）、`preset?` | 写 `pending/`，立刻返回 `{id, thread, project}`；worker 的答复稍后自己回到该 thread |
 | `dispatch_subspv` | `project`、`goal`、`acceptance`、`thread?`、`allowMerge?`、`timeoutMs?`、`preset?` | 写 subspv 的 `pending/`；每个 SPV 项目最多两个可唤醒任务，第三个排队等槽位 |
 | `message_subspv` | `project`、Markdown `body`、`thread?` | 往 subspv 的 `inbox/` 缓冲一条消息，下次唤醒时按写入顺序投递；不派新活 |
-| `queue_wca_status` | `project?`、`thread?`、`unread?`、`limit?`、`kind?`、`since?`、`json?` | 默认每部署一行（等待/未读 actionable/运行中）+ ≤3 条 attention；`unread` 等才展开；首扫归档 acknowledgement，不注入 |
+| `queue_wca_status` | `project?`、`thread?`、`unread?`、`limit?`、`kind?`、`since?`、`json?` | 默认每部署一行（等待/未读 actionable/未送达（含 subspv outbox）/运行中）+ ≤3 条 attention；`unread` 等才展开；首扫归档 acknowledgement，不注入 |
 | `wca_box_list` | `kind?`、`status?`、`id?`、`query?`、`limit?` | 先 `remind` 再查询共享信箱；只读 |
 | `wca_box_add` | `kind`、`title`、`detail?`、`project?`、`thread?`、`ticket?` | 往共享信箱写一条待办/异常；不派 worker、不等待答复 |
 | `wca_box_resolve` | `id`、`resolution?`、`resolvedBy?` | 关闭一条信箱条目；`reopen` 用另一个字段/命令 |

@@ -118,8 +118,8 @@ function startInjector({ injected, warnings, agent = { followup() {} } }) {
   })
 }
 
-function statusTool() {
-  const tools = defineSpvTools(box.state, {}, {})
+function statusTool(state = {}) {
+  const tools = defineSpvTools(box.state, state, {})
   const tool = tools.find(item => item.name === 'queue_wca_status')
   assert.ok(tool, 'spv_status is registered')
   return tool
@@ -250,9 +250,20 @@ await test('spv_status groups by deployment and --project filters to one', async
     at: '2026-01-01T00:00:00.000Z',
   })
   await reply(beta, 'beta.json', { id: 'beta-3', kind: 'reply', thread: 'main', text: 'beta reply' })
+  // The subspv result stream is a sibling outbox; the deployment line must count it too.
+  await put(join(dirname(box.queueB), 'subspv', 'outbox', 'subspv-report.json'), {
+    id: 'subspv-report',
+    kind: 'report',
+    thread: 'main',
+    text: 'subspv report',
+    taskId: 'beta-task',
+  })
 
-  const status = statusTool()
-  const all = await status.execute({})
+  const state = { agent: undefined }
+  const agent = { id: 'status-agent' }
+  const status = statusTool(state)
+  const all = await status.execute({}, { agent })
+  assert.equal(state.agent, agent, 'queue_wca_status remembers the session agent')
   assert.ok(Array.isArray(all.deployments), 'grouped output has a deployments array')
   assert.deepEqual(all.deployments.map(item => item.project), ['tools/alpha', 'tools/beta', 'tools/gamma'])
   const alphaGroup = all.deployments.find(item => item.project === 'tools/alpha')
@@ -260,13 +271,16 @@ await test('spv_status groups by deployment and --project filters to one', async
   const gammaGroup = all.deployments.find(item => item.project === 'tools/gamma')
   assert.equal(alphaGroup.queueDir, box.queueA)
   assert.equal(alphaGroup.pending, 1)
+  assert.equal(alphaGroup.undelivered, 0)
   assert.equal(betaGroup.unread, 1)
+  assert.equal(betaGroup.undelivered, 2, 'main outbox (1) + subspv outbox (1)')
   assert.equal(gammaGroup.pending, 0)
   assert.equal(gammaGroup.unread, 0)
+  assert.equal(gammaGroup.undelivered, 0)
   const text = status.output.render({}, all)[0].text
-  assert.match(text, /tools\/alpha \(.*\): 1 waiting, 0 unread actionable, 0 running/)
-  assert.match(text, /tools\/gamma \(.*\): 0 waiting, 0 unread actionable, 0 running/)
-  assert.match(text, /tools\/beta \(.*\): 0 waiting, 1 unread actionable, 0 running/)
+  assert.match(text, /tools\/alpha \(.*\): 1 waiting, 0 unread actionable, 0 undelivered, 0 running/)
+  assert.match(text, /tools\/gamma \(.*\): 0 waiting, 0 unread actionable, 0 undelivered, 0 running/)
+  assert.match(text, /tools\/beta \(.*\): 0 waiting, 1 unread actionable, 2 undelivered, 0 running/)
   assert.ok(!text.includes('alpha-task'), 'default output does not list pending task bodies')
 
   const only = await status.execute({ project: 'tools/beta' })

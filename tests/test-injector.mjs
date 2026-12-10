@@ -159,6 +159,12 @@ async function testBaselineAndNoAgent() {
     await waitForTicks(q.state, 3)
     assert.deepEqual(q.state.consumed, [], 'nothing may be consumed while no agent exists')
     assert.deepEqual(q.state.injected, [], 'nothing may be injected while no agent exists')
+    // 静默失败是这次要修的另一半：没有会话句柄时必须留一条 warn，但只留一条，不能每轮刷屏。
+    assert.deepEqual(
+      q.state.warnings.filter(message => message.includes('本会话还没有会话句柄')),
+      ['[spv] 本会话还没有会话句柄，结果暂不投递'],
+      'an injector without a session agent warns exactly once',
+    )
     assert.ok(q.state.messages.some(item => item.file === existing.file), 'the pre-existing result stays in the outbox')
 
     q.state.agent = { id: 'fake-agent' }

@@ -110,7 +110,7 @@ await test('status archives acknowledgements and keeps the default to a summary'
   const text = tool.output.render({}, value)[0].text
   assert.ok(text.split('\n').length <= 15, `default status is short:\n${text}`)
   assert.ok(Buffer.byteLength(text) <= 1536, `default status is compact:\n${text}`)
-  assert.match(text, /15 unread actionable, 0 running; archived 185 non-deliverable message\(s\)/)
+  assert.match(text, /15 unread actionable, 15 undelivered, 0 running; archived 185 non-deliverable message\(s\)/)
   assert.ok(!/ack-\d/.test(text), 'acknowledgements are never listed as unread')
   assert.match(text, /not setup: tools\/alpha — deployment has no port/, 'a not-setup deployment is flagged')
   assert.match(text, /… \d+ more; use --thread\/--kind\/--since/, 'overflow says how many and how to expand')
@@ -139,7 +139,7 @@ await test('status archives acknowledgements and keeps the default to a summary'
     }),
   )
   const running = await tool.execute({})
-  assert.match(tool.output.render({}, running)[0].text, /15 unread actionable, 3 running/)
+  assert.match(tool.output.render({}, running)[0].text, /15 unread actionable, 15 undelivered, 3 running/)
 
   const listed = await tool.execute({ unread: true, limit: 10 })
   const listedText = tool.output.render({ unread: true, limit: 10 }, listed)[0].text
