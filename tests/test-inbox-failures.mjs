@@ -367,36 +367,40 @@ async function testRecoveryAfterFailure() {
   mkdirSync(join(box.queue, 'done'), { recursive: true })
   writeFileSync(join(box.queue, 'done', 'q-alpha.json'), '{}')
   mkdirSync(box.inbox, { recursive: true })
+  // Keep the seeded failure recent relative to the poll's real clock: the lazy sweep must not turn it
+  // into `auto` before the recovery pass gets to compare the ready report's time against it.
+  const earlier = new Date(Date.now() - 60 * 60 * 1000).toISOString()
+  const readyAt = new Date().toISOString()
   const recovered = await addEntry(box.data, {
     kind: 'anomaly',
     title: 'earlier failure on t9',
     ticket: 't9',
-    eventAt: '2026-12-04T00:00:00.000Z',
-    now: '2026-12-04T00:00:00.000Z',
+    eventAt: earlier,
+    now: earlier,
   })
   const failed = await addEntry(box.data, {
     kind: 'anomaly',
     title: 'earlier failure on t8',
     ticket: 't8',
-    eventAt: '2026-12-04T00:00:00.000Z',
-    now: '2026-12-04T00:00:00.000Z',
+    eventAt: earlier,
+    now: earlier,
   })
   const ticket = (id, report) => ({
     id,
     title: `Ticket ${id}`,
     state: 'open',
-    updatedAt: '2026-12-05T05:00:00.000Z',
+    updatedAt: readyAt,
     mandate: { basis: { scope: { queueId: 'q-alpha', project: 'tools/alpha', thread: 'alpha', source: 'spv_tools' } } },
-    assignments: [{ id: `${id}-assignment`, state: 'ended', endedAt: '2026-12-05T05:00:00.000Z', report }],
+    assignments: [{ id: `${id}-assignment`, state: 'ended', endedAt: readyAt, report }],
   })
   const details = {
-    t9: ticket('t9', { state: 'ready', summary: 'done', at: '2026-12-05T05:00:00.000Z' }),
-    t8: ticket('t8', { state: 'failed', summary: 'still broken', at: '2026-12-05T05:00:00.000Z' }),
+    t9: ticket('t9', { state: 'ready', summary: 'done', at: readyAt }),
+    t8: ticket('t8', { state: 'failed', summary: 'still broken', at: readyAt }),
   }
   const api = await fakeApi(box, {
     open: [
-      { id: 't9', title: 'Ticket t9', state: 'open', ended: null, updatedAt: '2026-12-05T05:00:00.000Z' },
-      { id: 't8', title: 'Ticket t8', state: 'open', ended: null, updatedAt: '2026-12-05T05:00:00.000Z' },
+      { id: 't9', title: 'Ticket t9', state: 'open', ended: null, updatedAt: readyAt },
+      { id: 't8', title: 'Ticket t8', state: 'open', ended: null, updatedAt: readyAt },
     ],
     details,
   })
