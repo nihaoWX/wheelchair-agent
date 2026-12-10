@@ -1081,7 +1081,7 @@ try {
   await testQuestionNudgedOnce()
   await testApplyWiring()
   await testRunTaskClaimsBeforeAsking()
-  await testSubspvToolsMountsSixTools()
+  await testSubspvToolsMountsSevenTools()
   await testRuntimeStatusRendersTheFallbackClose()
   await testEnsureStartsHostWhenAbsent()
   await testEnsureFailsWithoutTaskFile()
@@ -1180,7 +1180,7 @@ async function testRuntimeStatusRendersTheFallbackClose() {
 
 // ---------------------------------------------------------------- subspv tools plugin
 
-async function testSubspvToolsMountsSixTools() {
+async function testSubspvToolsMountsSevenTools() {
   const { queueRootOf, apply } = await import('../src/spv/subspv-tools.js')
   const box = await sandbox()
   try {
@@ -1189,7 +1189,7 @@ async function testSubspvToolsMountsSixTools() {
     assert.throws(() => queueRootOf({}), /subspv-tools needs the subspv state dir/)
     const registered = []
     apply({ tools: { register: tool => registered.push(tool) } }, { stateDir: box.state })
-    assert.deepEqual(registered.map(tool => tool.name).sort(), ['dispatch_worker', 'message_spv', 'runtime_status', 'wca_box_add', 'wca_box_list', 'wca_box_resolve'])
+    assert.deepEqual(registered.map(tool => tool.name).sort(), ['dispatch_worker', 'message_spv', 'message_worker', 'runtime_status', 'wca_box_add', 'wca_box_list', 'wca_box_resolve'])
     // dsh's registry rejects a tool without an output descriptor; the plugin must supply one.
     for (const tool of registered) {
       assert.equal(typeof tool.output?.render, 'function', `${tool.name} declares output.render`)

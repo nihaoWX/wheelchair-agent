@@ -133,6 +133,8 @@ Only these exist for you; there is no generic "notify" tool, because `wca-box` c
 
 - `dispatch_worker` — dispatch a worker. The task is yours to write: it must be self-contained, carry the outcome
   and how to verify it, and state what must not be touched.
+- `message_worker` — send one live worker a correction, extra constraint or decision. It refuses to write when
+  nobody is running on that thread, because a message into an empty queue would create a ticket nobody asked for.
 - `runtime_status` — this subspv host's runtime: whether it is busy, what is queued, and what has ended.
 - `message_spv` — a message to the spv that dispatched you. Two kinds only:
   - `question`: something you cannot decide (a `1h` deadline). When the deadline passes, decide yourself, do the

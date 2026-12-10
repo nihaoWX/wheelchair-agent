@@ -120,7 +120,12 @@ function toolSection(markdown, label, ends) {
  * The modules that declare the subspv tools, in reading order: the library that builds the tool objects, the
  * plugin row that mounts them into a live session, and the shared mailbox tools both roles reuse.
  */
-const SUBSPV_TOOL_FILES = ['src/subspv/tools.js', 'src/spv/subspv-tools.js', 'src/shared/box-tools.js']
+const SUBSPV_TOOL_FILES = [
+  'src/subspv/tools.js',
+  'src/spv/subspv-tools.js',
+  'src/spv/dispatch.js',
+  'src/shared/box-tools.js',
+]
 
 /**
  * The upstream standard preset the subspv profile copies (`<dsh>/node_modules/@deepseek-ai/dsh-web-app/
@@ -249,6 +254,7 @@ const SPV_TOOLS = [
   'dispatch_subspv',
   'dispatch_worker',
   'message_subspv',
+  'message_worker',
   'queue_wca_status',
   'wca_box_add',
   'wca_box_list',
@@ -257,6 +263,7 @@ const SPV_TOOLS = [
 const SUBSPV_TOOLS = [
   'dispatch_worker',
   'message_spv',
+  'message_worker',
   'runtime_status',
   'wca_box_add',
   'wca_box_list',
@@ -284,7 +291,8 @@ export const CHECKS = [
     describe: 'the tools INSTRUCTIONS lists for spv match the tools src/spv/tools.js registers',
     run(ctx) {
       const doc = read(ctx, 'INSTRUCTIONS/4_agent.md')
-      const tools = read(ctx, 'src/spv/tools.js') + read(ctx, 'src/shared/box-tools.js')
+      const tools =
+        read(ctx, 'src/spv/tools.js') + read(ctx, 'src/spv/dispatch.js') + read(ctx, 'src/shared/box-tools.js')
       if (doc === '' || tools === '') return fail('INSTRUCTIONS/4_agent.md or src/spv/tools.js is unreadable')
       const documented = uniqueSorted(documentedTools(sectionOf(doc, '### spv工具', ['### `dispatch_worker`', '### `spv_dispatch`'])))
       const registered = uniqueSorted(registeredTools(tools))
@@ -292,7 +300,7 @@ export const CHECKS = [
       const docDrift = difference(documented, SPV_TOOLS).concat(difference(SPV_TOOLS, documented))
       if (docDrift.length) {
         return fail(
-          `the spv工具 section no longer lists the operator's seven tools; drifted: ${uniqueSorted(docDrift).join(', ')}`,
+          `the spv工具 section no longer lists the operator's ${SPV_TOOLS.length} tools; drifted: ${uniqueSorted(docDrift).join(', ')}`,
         )
       }
       const missing = difference(SPV_TOOLS, registered)
@@ -483,7 +491,7 @@ export const CHECKS = [
       const docDrift = difference(documented, SUBSPV_TOOLS).concat(difference(SUBSPV_TOOLS, documented))
       if (docDrift.length) {
         return fail(
-          `the subspv 工具 section no longer lists the operator's six tools; drifted: ${uniqueSorted(docDrift).join(', ')}`,
+          `the subspv 工具 section no longer lists the operator's ${SUBSPV_TOOLS.length} tools; drifted: ${uniqueSorted(docDrift).join(', ')}`,
         )
       }
       const missing = difference(SUBSPV_TOOLS, registered)
