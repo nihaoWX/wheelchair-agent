@@ -249,3 +249,24 @@ zstd -dc ~/.dsh/sessions/--home-nihao-.dsh-state-superagent--/orchestrator-*/ses
 先 `consumeMessage` 再注入；`consumeMessage` 只在真正搬走文件时返回 id，被别的读者抢先时返回 `undefined`，
 调用方据此跳过，所以同一条结果只会注入一次。`queue_wca_status` 只读结果，但首扫会把 `acknowledgement` 归档到 `outbox/acknowledged/`。`--consume` / `--watch`
 这类旧开关已经不存在了。
+
+## 9. 工单状态视图
+
+部署行里的 `running` 不再数 subspv 账本：`src/shared/tickets.js` 以 `readOnly: true` 打开
+`<stateDir>/orchestrator.sqlite`，只执行一条 `SELECT id, value FROM ticket`，按工单的 assignment 与
+最后一次 report 判定：
+
+- `waiting-for-trigger`：`report.state === 'waiting'`，且 `deliveredAt >= report.at` 的“又被唤醒”情形除外；
+- `blocked` / `failed`：最后一次 report 的状态；
+- `running`：`assignment.state === 'running'`（包含上面几类，因为 SPV 合并前 assignment 一直 running）；
+- `ended`：默认不列；`includeEnded` 只算最近 24 小时。另有 `idle` 表示没有活着的 assignment。
+
+读不到库（旧部署没有该 sqlite、schema 变了）时返回 `available: false` 和原因，两个工具显示
+`running unknown (...)`，**不伪造 0**。`queue_wca_status` 的本体（含 ack 游标与逐单渲染）在 `src/spv/queue-status.js`，
+`src/spv/tools.js` 只挂载它，状态工具因此不占 tools.js 的行预算。
+
+`queue_wca_status --tickets` 列逐单状态，`--include-ended` 加上
+结束单，`--ack --older-than 24h` 只把 `<queue>/ack.json` 游标推过旧结果：文件不删、不搬，注入器照常消费；
+`unread` 条目带 `age`（`1d6h`）和 `stale`，按最旧优先。subspv 的 `runtime_status` 用同一份视图，另把
+subspv 自己的 ledger + pending 整理成 `tasks`，给出 `waitingForTrigger`，并显示
+`tickets: ... (thread, age)` 和逐条 `waiting-for-trigger:` 行。

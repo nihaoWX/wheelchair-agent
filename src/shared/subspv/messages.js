@@ -7,9 +7,10 @@
  * will call, and it is deliberately callable with an explicit `now` from tests.
  */
 import { readdir } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 import { dirsOf, readTask, subspvQueueOp } from '../queue.js'
+import { readTicketStatus } from '../tickets.js'
 import { markSubspvTaskDone, readPendingTasks, readOutboxMessages, TASK_STATES } from './tasks.js'
 import { readState, statePathOf, writeState } from './state.js'
 
@@ -241,10 +242,51 @@ export async function expireQuestions(root, now = new Date().toISOString()) {
 }
 
 /**
+ * One row per subspv task for `runtime_status`: the ledger covers done/processing/queued/waiting,
+ * pending files add the thread (and can exist without a ledger entry in deployment-local mode).
+ */
+function taskStatus(pending, state) {
+  const byId = new Map()
+  for (const [id, record] of Object.entries(state.tasks ?? {})) {
+    byId.set(id, {
+      id,
+      thread: null,
+      state: record.state ?? null,
+      reportState: record.state === TASK_STATES.done
+        ? (record.synthetic === true ? 'failed' : 'ended')
+        : null,
+      since: record.createdAt ?? null,
+    })
+  }
+  for (const task of pending) {
+    const id = String(task.id ?? '')
+    if (id === '') continue
+    const known = byId.get(id)
+    byId.set(id, {
+      id,
+      thread: typeof task.thread === 'string' ? task.thread : known?.thread ?? null,
+      state: typeof task.state === 'string' ? task.state : known?.state ?? TASK_STATES.queued,
+      reportState: known?.reportState ?? null,
+      since: typeof task.createdAt === 'string' ? task.createdAt : known?.since ?? null,
+    })
+  }
+  const priority = value => ({
+    [TASK_STATES.processing]: 0,
+    [TASK_STATES.queued]: 1,
+    [TASK_STATES.waiting]: 2,
+    [TASK_STATES.done]: 3,
+  })[value] ?? 4
+  return [...byId.values()].sort((left, right) =>
+    priority(left.state) - priority(right.state) ||
+    String(left.since ?? '').localeCompare(String(right.since ?? '')) ||
+    left.id.localeCompare(right.id))
+}
+
+/**
  * `runtime_status()`: the queue's own view. It reports `busy` (never `running`, never a "≤2" limit)
  * because the two-slot budget belongs to the SPV project, not to this subspv.
  */
-export async function subspvStatus(root, { thread } = {}) {
+export async function subspvStatus(root, { thread, now = Date.now() } = {}) {
   const wanted = thread === undefined ? null : checkThread(thread)
   const pending = await readPendingTasks(root)
   const done = await readDoneTasks(root)
@@ -273,6 +315,9 @@ export async function subspvStatus(root, { thread } = {}) {
     [...syntheticReports.map(message => message.at), ...ledgerSyntheticReports].sort().at(-1) ?? null
   const questions = (await readQuestions(root)).filter(question => question.resolvedAt === undefined || question.resolvedAt === null)
   const inbox = (await readSpvMessages(root)).filter(message => wanted === null || message.thread === wanted)
+  // The tickets this deployment's workers came from. Read-only and best-effort: an old deployment
+  // without `orchestrator.sqlite` reports `unknown` rather than zero.
+  const ticketStatus = readTicketStatus(dirname(join(String(root))), { now })
   return {
     queued: pending.length,
     busy: ledgerBusy || fileBusy || doneBusy,
@@ -280,5 +325,10 @@ export async function subspvStatus(root, { thread } = {}) {
     lastSyntheticReportAt,
     openQuestions: questions.map(question => ({ id: question.id, deadlineAt: question.deadlineAt })),
     inbox: inbox.map(message => ({ id: message.id, at: message.at, thread: message.thread, body: message.body })),
+    tasks: taskStatus(pending, state),
+    waitingForTrigger: ticketStatus.available ? ticketStatus.counts.waitingForTrigger : null,
+    tickets: ticketStatus.tickets,
+    ticketsAvailable: ticketStatus.available,
+    ...(ticketStatus.available ? {} : { ticketProblem: ticketStatus.reason }),
   }
 }

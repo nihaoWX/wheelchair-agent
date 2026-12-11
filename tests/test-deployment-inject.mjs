@@ -279,9 +279,9 @@ await test('spv_status groups by deployment and --project filters to one', async
   assert.equal(gammaGroup.unread, 0)
   assert.equal(gammaGroup.undelivered, 0)
   const text = status.output.render({}, all)[0].text
-  assert.match(text, /tools\/alpha \(.*\): 1 waiting, 0 unread actionable, 0 undelivered, 0 running/)
-  assert.match(text, /tools\/gamma \(.*\): 0 waiting, 0 unread actionable, 0 undelivered, 0 running/)
-  assert.match(text, /tools\/beta \(.*\): 0 waiting, 1 unread actionable, 2 undelivered, 0 running/)
+  assert.match(text, /tools\/alpha \(.*\): 1 waiting, 0 unread actionable, 0 undelivered, running unknown/)
+  assert.match(text, /tools\/gamma \(.*\): 0 waiting, 0 unread actionable, 0 undelivered, running unknown/)
+  assert.match(text, /tools\/beta \(.*\): 0 waiting, 1 unread actionable, 2 undelivered, running unknown/)
   assert.ok(!text.includes('alpha-task'), 'default output does not list pending task bodies')
 
   const only = await status.execute({ project: 'tools/beta' })
@@ -310,7 +310,7 @@ await test('an unreadable subspv outbox does not make spv_status throw', async (
     const value = await status.execute({ project: 'tools/alpha' })
     assert.equal(value.deployments[0].undelivered, 0, 'a broken outbox contributes 0, not an exception')
     const text = status.output.render({}, value)[0].text
-    assert.match(text, /tools\/alpha \(.*\): 0 waiting, 0 unread actionable, 0 undelivered, 0 running/)
+    assert.match(text, /tools\/alpha \(.*\): 0 waiting, 0 unread actionable, 0 undelivered, running unknown/)
   } finally {
     await chmod(subspv.outbox, 0o755)
   }

@@ -88,7 +88,8 @@ claim（queue-op 把文件 rename 进 done/）→ ask(renderTaskPrompt(task)) �
 
 `wheelchair-spv`（`src/superagent/spv.js`）是**接单方**：它读 `<queueDir>/{pending,done,outbox}` 并调用
 superagent 的 orchestrator 建工单；subspv 宿主**不是**它——subspv 发出去的是活（给 worker），收回来的是
-`question`/`report`，走的是我们自己的 `<stateDir>/subspv/` 那套队列。
+`question`/`report`，走的是我们自己的 `<stateDir>/subspv/` 那套队列。`runtime_status` 另外只读同层的
+`<stateDir>/orchestrator.sqlite` 来显示这个部署的工单状态（见 `ARCHITECTURE/spv-source.md` §9）。
 
 ## 7. 已知缺口
 

@@ -11,6 +11,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { addEntry, listEntries, resolveBoxRoot, resolveEntry } from '../src/shared/box.js'
 import { boxListTool } from '../src/shared/box-tools.js'
 import { defineSpvTools } from '../src/spv/tools.js'
@@ -110,7 +111,8 @@ await test('status archives acknowledgements and keeps the default to a summary'
   const text = tool.output.render({}, value)[0].text
   assert.ok(text.split('\n').length <= 15, `default status is short:\n${text}`)
   assert.ok(Buffer.byteLength(text) <= 1536, `default status is compact:\n${text}`)
-  assert.match(text, /15 unread actionable, 15 undelivered, 0 running; archived 185 non-deliverable message\(s\)/)
+  assert.match(text, /15 unread actionable, 15 undelivered, running unknown/)
+  assert.ok(!/0 running/.test(text), 'without a ticket database the count is unknown, not 0')
   assert.ok(!/ack-\d/.test(text), 'acknowledgements are never listed as unread')
   assert.match(text, /not setup: tools\/alpha — deployment has no port/, 'a not-setup deployment is flagged')
   assert.match(text, /… \d+ more; use --thread\/--kind\/--since/, 'overflow says how many and how to expand')
@@ -125,6 +127,8 @@ await test('status archives acknowledgements and keeps the default to a summary'
   assert.equal((await readdir(join(dirs.outbox, 'acknowledged'))).length, 185, 'all acknowledgements are archived')
   assert.equal(await archiveNonDeliverable(dirs), 0, 'archiving is idempotent')
 
+  // The old subspv slot ledger still says three tasks; the deployment line must now come from the
+  // ticket store, so keeping the ledger here makes a regression back to runningOf() turn this red.
   await mkdir(join(dirname(box.queue), 'subspv'), { recursive: true })
   await writeFile(
     join(dirname(box.queue), 'subspv', 'state.json'),
@@ -138,8 +142,28 @@ await test('status archives acknowledgements and keeps the default to a summary'
       },
     }),
   )
+  const now = Date.now()
+  const database = new DatabaseSync(join(dirname(box.queue), 'orchestrator.sqlite'))
+  database.exec('CREATE TABLE ticket (id TEXT PRIMARY KEY, value TEXT NOT NULL)')
+  const insert = database.prepare('INSERT INTO ticket (id, value) VALUES (?, ?)')
+  for (const id of ['ticket-1', 'ticket-2']) {
+    insert.run(id, JSON.stringify({
+      id,
+      title: id,
+      channels: [{ thread: 'main', address: { thread: 'main' } }],
+      assignments: [{
+        id: `${id}-a1`,
+        state: 'running',
+        createdAt: new Date(now - 3_600_000).toISOString(),
+        startedAt: new Date(now - 3_600_000).toISOString(),
+        report: { state: 'ready', at: new Date(now - 60_000).toISOString() },
+      }],
+      updatedAt: new Date(now).toISOString(),
+    }))
+  }
+  database.close()
   const running = await tool.execute({})
-  assert.match(tool.output.render({}, running)[0].text, /15 unread actionable, 15 undelivered, 3 running/)
+  assert.match(tool.output.render({}, running)[0].text, /15 unread actionable, 15 undelivered, 2 running \(0 waiting-for-trigger, 0 blocked, 0 failed\)/)
 
   const listed = await tool.execute({ unread: true, limit: 10 })
   const listedText = tool.output.render({ unread: true, limit: 10 }, listed)[0].text
