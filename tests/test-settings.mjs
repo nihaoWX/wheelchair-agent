@@ -1736,7 +1736,9 @@ async function testMergeRepoFromSettings() {
         profile: 'superagent',
         stateDir: box.state,
         queueDir: box.queue,
-        port: 3082,
+        // Closed on purpose: the idle scan fetches this port, and 3082 is a live orchestrator on some
+        // developer machines. This test only cares about the merge path.
+        port: 1,
         installedSha: null,
       }],
     })
