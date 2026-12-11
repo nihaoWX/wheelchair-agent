@@ -18,7 +18,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { CHECKS, findCheck, instructionFiles, runChecks } from '../src/shared/doctor.js'
-import { findInstalledPreset } from '../src/shared/doctor/checks/agents.js'
+import { SPV_TOOL_FILES, SUBSPV_TOOL_FILES, findInstalledPreset } from '../src/shared/doctor/checks/agents.js'
 import { syncProfiles } from '../src/spv/profiles.js'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
@@ -155,21 +155,6 @@ function alignedContext() {
 const BASE_FAILURES = ['profiles.wca-spv-web']
 const KNOWN_WARNINGS = []
 
-/** Whether the checkout registers every tool the operator's document lists for a role. */
-function hasTools(files, names) {
-  const source = files.map(relative => READ(relative)).join('\n')
-  return names.every(name => source.includes(`name: '${name}'`))
-}
-
-// The test's independent oracle: the authoritative code-side registered-name list for each role; update it when a tool changes.
-const SPV_RENAMED = hasTools(['src/spv/tools.js', 'src/spv/dispatch.js', 'src/spv/ticket-command.js', 'src/shared/box-tools.js'], [
-  'dispatch_worker', 'dispatch_subspv', 'message_subspv', 'message_worker', 'queue_wca_status',
-  'stop_ticket', 'wca_box_list', 'wca_box_add', 'wca_box_resolve',
-])
-const SUBSPV_RENAMED = hasTools(
-  ['src/subspv/tools.js', 'src/spv/subspv-tools.js', 'src/spv/dispatch.js', 'src/spv/ticket-command.js', 'src/shared/box-tools.js'],
-  ['dispatch_worker', 'message_spv', 'message_worker', 'runtime_status', 'stop_ticket', 'wca_box_list', 'wca_box_add', 'wca_box_resolve'],
-)
 /**
  * The upstream preset the replica is compared with. `subspv.preset-verbatim` resolves it from the installed
  * dsh (this machine, CI, any checkout); a box with no global dsh install reports it as a finding, so the golden
@@ -187,8 +172,8 @@ const UPSTREAM_PRESET =
 const UPSTREAM = UPSTREAM_PRESET.slice(UPSTREAM_PRESET.indexOf('- id: preset-standard'))
 const KNOWN_FAILURES = [
   ...BASE_FAILURES,
-  ...(SPV_RENAMED ? [] : ['spv.tool-set']),
-  ...(SUBSPV_RENAMED ? [] : ['subspv.tool-set']),
+  // The tool-set checks must pass on this checkout. A red there is real drift between INSTRUCTIONS, the
+  // registered tools and the scan lists; the mutations below prove each list is what makes its check pass.
   ...(PRESET_FOUND ? [] : ['subspv.preset-verbatim']),
 ].sort()
 const ctx = makeContext()
@@ -236,12 +221,51 @@ try {
   assert.ok(mergedRow, 'deleting a documented event must turn hooks.event-set red')
   assert.match(mergedRow.finding, /inbox\.merged/, 'the finding names the drifted id')
 
-  // --- mutation 2: stop registering queue_wca_status -> the tool set check names it, by id ---
-  const tools = READ('src/spv/tools.js').split('\n').filter(line => !line.includes("name: 'queue_wca_status'")).join('\n')
-  const noStatus = await withContext({ read: mutated('src/spv/tools.js', () => tools) }, runChecks)
-  const statusRow = noStatus.failures.find(item => item.id === 'spv.tool-set')
-  assert.ok(statusRow, 'a tool removed from the code must turn spv.tool-set red')
-  assert.match(statusRow.finding, /queue_wca_status/, 'the finding names the missing tool')
+  // --- mutation 2: the scan list, not a hard-coded file, is what covers queue-status.js ---
+  // queue_wca_status stays defined in its module; only the module is removed from the list the check
+  // scans. That must turn the check red (naming the tool), and restoring the list must restore the pass.
+  const queueStatusIndex = SPV_TOOL_FILES.indexOf('src/spv/queue-status.js')
+  assert.notEqual(queueStatusIndex, -1, 'SPV_TOOL_FILES names the module that registers queue_wca_status')
+  SPV_TOOL_FILES.splice(queueStatusIndex, 1)
+  try {
+    const withoutQueueStatus = await withContext({}, runChecks)
+    const statusRow = withoutQueueStatus.failures.find(item => item.id === 'spv.tool-set')
+    assert.ok(statusRow, 'dropping queue-status.js from the spv scan list must turn spv.tool-set red')
+    assert.match(statusRow.finding, /queue_wca_status/, 'the finding names the tool the scan list would miss')
+  } finally {
+    SPV_TOOL_FILES.splice(queueStatusIndex, 0, 'src/spv/queue-status.js')
+  }
+  const restoredSpv = await withContext({}, runChecks)
+  assert.equal(
+    restoredSpv.failures.some(item => item.id === 'spv.tool-set'),
+    false,
+    'restoring queue-status.js to the spv scan list restores the pass',
+  )
+
+  // The same contract on the subspv side: a module that registers a shared tool must be in its list.
+  const dispatchIndex = SUBSPV_TOOL_FILES.indexOf('src/spv/dispatch.js')
+  assert.notEqual(dispatchIndex, -1, 'SUBSPV_TOOL_FILES names the module that registers message_worker')
+  SUBSPV_TOOL_FILES.splice(dispatchIndex, 1)
+  try {
+    const withoutDispatch = await withContext({}, runChecks)
+    const dispatchRow = withoutDispatch.failures.find(item => item.id === 'subspv.tool-set')
+    assert.ok(dispatchRow, 'dropping dispatch.js from the subspv scan list must turn subspv.tool-set red')
+    assert.match(dispatchRow.finding, /message_worker/, 'the finding names the tool the scan list would miss')
+  } finally {
+    SUBSPV_TOOL_FILES.splice(dispatchIndex, 0, 'src/spv/dispatch.js')
+  }
+  const restoredSubspv = await withContext({}, runChecks)
+  assert.equal(
+    restoredSubspv.failures.some(item => item.id === 'subspv.tool-set'),
+    false,
+    'restoring dispatch.js to the subspv scan list restores the pass',
+  )
+
+  // An unreadable spv tool module is a finding, not a pass: the list names it and the check must say so.
+  const ghostSpvRun = await withContext({ read: mutated('src/spv/queue-status.js', () => null) }, runChecks)
+  const ghostSpvRow = ghostSpvRun.failures.find(item => item.id === 'spv.tool-set')
+  assert.ok(ghostSpvRow, 'an unreadable spv tool module must turn spv.tool-set red')
+  assert.match(ghostSpvRow.finding, /src\/spv\/queue-status\.js/, 'the finding names the module, not a count')
 
   // --- mutation 2b: re-enable one removed native tool group -> subspv.native-tools-off names it ---
   const profileTemplate = 'preset/profiles/wca-subspv.patch.yml'
