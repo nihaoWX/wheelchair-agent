@@ -110,8 +110,8 @@ DSH_TUI_PRESET=spv dsh-tui --patch ~/.dsh/.agent-presets/spv/preset-default.patc
 
 ## 用
 
-SPV 挂的是**普通 dsh 会话的全套工具**，另加自己的 8 个 spv 工具：`dispatch_worker`、`dispatch_subspv`、
-`message_subspv`、`message_worker`、`queue_wca_status`、`wca_box_list`、`wca_box_add`、`wca_box_resolve`。文件（`read` / `write` /
+SPV 挂的是**普通 dsh 会话的全套工具**，另加自己的 9 个 spv 工具：`dispatch_worker`、`dispatch_subspv`、
+`message_subspv`、`message_worker`、`stop_ticket`、`queue_wca_status`、`wca_box_list`、`wca_box_add`、`wca_box_resolve`。文件（`read` / `write` /
 `edit` / `glob` / `grep` / `str_replace_editor`）、`bash`、`subagent` / `subagent_fork`、`todo_write`、
 `web_search`、`goal`、`ask_user_question`、后台作业、skills、plan mode、`/compact` 都是标准工具。写文件与跑命令
 都能用，但**交付**仍然只有一条路：改代码并需要 PR 的活走 `dispatch_worker`，派给 worker；`subagent` 用于不落盘、
@@ -126,6 +126,7 @@ SPV 的系统提示词与普通 dsh 会话完全一致（操作者 2026-11-18 �
 | `dispatch_subspv` | `project`、`goal`、`acceptance`、`thread?`、`allowMerge?`、`timeoutMs?`、`preset?` | 写 subspv 的 `pending/`；每个 SPV 项目最多两个可唤醒任务，第三个排队等槽位 |
 | `message_subspv` | `project`、Markdown `body`、`thread?` | 往 subspv 的 `inbox/` 缓冲一条消息，下次唤醒时按写入顺序投递；不派新活 |
 | `message_worker` | `text`、`thread?`（默认 `main`）、`ticket?`、`attemptKey?` | 给该 thread / ticket 上**已活**的 worker 发一条消息；没有活 ticket 就报错且不写队列，同一 `attemptKey` 重试只送达一次 |
+| `stop_ticket` | `ticket`、`reason`（必填） | 往 `<queue>/ticket-command/` 写一条停单命令，等 dsh-superagent 的 ticket-command Source 消费；`reason` 是人的原话，结果以 notice 回到该工单 |
 | `queue_wca_status` | `project?`、`thread?`、`unread?`、`limit?`、`kind?`、`since?`、`json?` | 默认每部署一行（等待/未读 actionable/未送达（含 subspv outbox）/运行中）+ ≤3 条 attention；`unread` 等才展开；首扫归档 acknowledgement，不注入 |
 | `wca_box_list` | `kind?`、`status?`、`id?`、`query?`、`limit?` | 先 `remind` 再查询共享信箱；只读 |
 | `wca_box_add` | `kind`、`title`、`detail?`、`project?`、`thread?`、`ticket?` | 往共享信箱写一条待办/异常；不派 worker、不等待答复 |
@@ -136,6 +137,15 @@ SPV 的系统提示词与普通 dsh 会话完全一致（操作者 2026-11-18 �
 
 任务文件里的 `actor` 固定是 `operator`，**不是** `dispatch_worker` 的参数 —— 见 `src/spv/dispatch.js` 里
 `ACTOR` 的注释。
+
+### stop_ticket 的记录契约
+
+`stop_ticket` 写 `<spv 队列根>/ticket-command/<id>.json`，与 `pending/` 同级，**绝不进 `pending/`**：那是 Source 读的
+人类消息队列，停单记录进去会被当成普通人类请求吃掉。记录形状固定为
+`{id: "cmd-<digest>", ticket, action: "stop", reason, project, createdAt}`；`digest` 是 `ticket + reason + project`
+的内容摘要（不是时间戳），`project` 是工单所属项目。去重按 `ticket + reason`：同票同理由 5 分钟内返回旧 id 且报
+`duplicate: true`，不同理由写新记录。消费方是 **dsh-superagent**（另一个仓库）的 ticket-command Source：它轮询该
+目录、处理后把文件移进 `ticket-command/read/`；本工具只报 `queued: true`，停单结果随后以 notice 回到该工单。
 
 ### 结果怎么回来
 
