@@ -159,9 +159,16 @@ pub enum BoxOp {
     },
     /// Move an entry between the manual states. This is the general form behind `resolve`/`reopen`;
     /// a transition to `open` also forgets the reminder cursor id.
+    ///
+    /// `expected` is the content revision returned with the read (`list`/`search`/`get`). It is
+    /// required here: the panel's action forms carry it, and a direct caller that omits it gets a
+    /// clean `invalid_request` instead of silently racing another writer. A different revision is a
+    /// `conflict` and nothing is written.
     Set {
         id: String,
         status: String,
+        #[serde(default)]
+        expected: Option<String>,
         #[serde(default)]
         by: Option<String>,
         #[serde(default)]
@@ -209,12 +216,7 @@ impl BoxError {
             .map(str::to_string)
             .unwrap_or_else(|| "EIO".to_string());
         Self {
-            message: format!(
-                "{}: {}, {}",
-                code,
-                util::errno_description(&code),
-                detail
-            ),
+            message: format!("{}: {}, {}", code, util::errno_description(&code), detail),
             code,
         }
     }
@@ -235,6 +237,18 @@ impl BoxError {
         }
     }
 
+    /// The entry changed after the caller read it; nothing was written.
+    pub fn conflict(expected: &str, actual: &str) -> Self {
+        Self {
+            code: "conflict".to_string(),
+            message: format!(
+                "the entry changed since this page was loaded: refresh and retry; nothing was written (expected revision {}, found {})",
+                quote(expected),
+                quote(actual)
+            ),
+        }
+    }
+
     /// Another process kept the lock past the wait window.
     pub fn busy(path: &str, waited_ms: u128) -> Self {
         Self {
@@ -251,12 +265,7 @@ impl BoxError {
     pub fn corrupt(path: &str, line: usize, detail: &str) -> Self {
         Self {
             code: "corrupt".to_string(),
-            message: format!(
-                "{} is corrupt at line {}: {}",
-                quote(path),
-                line,
-                detail
-            ),
+            message: format!("{} is corrupt at line {}: {}", quote(path), line, detail),
         }
     }
 
@@ -295,9 +304,8 @@ pub fn lock_path(root: &str) -> String {
 /// Run one box operation and return its envelope data.
 pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
     let directory = box_dir(root);
-    fs::create_dir_all(&directory).map_err(|error| {
-        BoxError::io(&error, &format!("mkdir {}", quote(&directory)))
-    })?;
+    fs::create_dir_all(&directory)
+        .map_err(|error| BoxError::io(&error, &format!("mkdir {}", quote(&directory))))?;
     match request {
         BoxOp::Add {
             kind,
@@ -335,8 +343,9 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             now,
         } => {
             let at = now_iso(now.as_deref())?;
-            let now_ms = parse_iso_ms(&at)
-                .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
+            let now_ms = parse_iso_ms(&at).ok_or_else(|| {
+                BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at)))
+            })?;
             let swept = sweep_if_needed(root, now_ms, &at)?;
             let selected = select(
                 &swept.entries,
@@ -349,7 +358,8 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             );
             let selected = clamp(selected, *limit);
             let returned = selected.as_array().map_or(0, Vec::len);
-            let mut out = json!({ "entries": selected, "total": swept.entries.len(), "returned": returned });
+            let mut out =
+                json!({ "entries": selected, "total": swept.entries.len(), "returned": returned });
             mark_stale(&mut out, &swept, &at);
             Ok(out)
         }
@@ -365,8 +375,9 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
                 return Err(BoxError::invalid("search needs a non-empty query"));
             }
             let at = now_iso(now.as_deref())?;
-            let now_ms = parse_iso_ms(&at)
-                .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
+            let now_ms = parse_iso_ms(&at).ok_or_else(|| {
+                BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at)))
+            })?;
             let swept = sweep_if_needed(root, now_ms, &at)?;
             let selected = select(
                 &swept.entries,
@@ -385,12 +396,17 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
         }
         BoxOp::Get { id, now } => {
             let at = now_iso(now.as_deref())?;
-            let now_ms = parse_iso_ms(&at)
-                .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
+            let now_ms = parse_iso_ms(&at).ok_or_else(|| {
+                BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at)))
+            })?;
             let swept = sweep_if_needed(root, now_ms, &at)?;
             match find(&swept.entries, id) {
                 Some(mut entry) => {
+                    let revision = revision(&entry);
                     mark_stale(&mut entry, &swept, &at);
+                    if let Some(object) = entry.as_object_mut() {
+                        object.insert("revision".to_string(), Value::String(revision));
+                    }
                     Ok(entry)
                 }
                 // The snapshot may predate the entry: say "stale", not "missing", so the caller
@@ -411,23 +427,20 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
                 Transition {
                     id,
                     status: status.as_deref().unwrap_or("resolved"),
+                    expected: None,
                     by: by.as_deref(),
                     note: note.as_deref(),
                     now: now.as_deref(),
                 },
             )
         }),
-        BoxOp::Reopen {
-            id,
-            by,
-            note,
-            now,
-        } => with_lock(root, || {
+        BoxOp::Reopen { id, by, note, now } => with_lock(root, || {
             transition(
                 root,
                 Transition {
                     id,
                     status: "open",
+                    expected: None,
                     by: by.as_deref(),
                     note: note.as_deref(),
                     now: now.as_deref(),
@@ -437,21 +450,34 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
         BoxOp::Set {
             id,
             status,
+            expected,
             by,
             note,
             now,
-        } => with_lock(root, || {
-            transition(
-                root,
-                Transition {
-                    id,
-                    status,
-                    by: by.as_deref(),
-                    note: note.as_deref(),
-                    now: now.as_deref(),
-                },
-            )
-        }),
+        } => {
+            let Some(expected) = expected
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            else {
+                return Err(BoxError::invalid(
+                    "the entry revision is required: refresh the page and retry; nothing was written",
+                ));
+            };
+            with_lock(root, || {
+                transition(
+                    root,
+                    Transition {
+                        id,
+                        status,
+                        expected: Some(expected),
+                        by: by.as_deref(),
+                        note: note.as_deref(),
+                        now: now.as_deref(),
+                    },
+                )
+            })
+        }
         BoxOp::AutoTicket {
             ticket,
             before,
@@ -460,19 +486,14 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
         } => {
             let at = now_iso(now.as_deref())?;
             with_lock(root, || {
-                auto_ticket(
-                    root,
-                    ticket,
-                    before.as_deref(),
-                    reason.as_deref(),
-                    &at,
-                )
+                auto_ticket(root, ticket, before.as_deref(), reason.as_deref(), &at)
             })
         }
         BoxOp::Remind { now } => {
             let at = now_iso(now.as_deref())?;
-            let now_ms = parse_iso_ms(&at)
-                .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
+            let now_ms = parse_iso_ms(&at).ok_or_else(|| {
+                BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at)))
+            })?;
             match with_lock_timeout(root, 0.0, || {
                 let entries = read_entries(root)?;
                 if has_expired_anomaly(&entries, now_ms) {
@@ -496,8 +517,9 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
         }
         BoxOp::Stats { now } => {
             let at = now_iso(now.as_deref())?;
-            let now_ms = parse_iso_ms(&at)
-                .ok_or_else(|| BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at))))?;
+            let now_ms = parse_iso_ms(&at).ok_or_else(|| {
+                BoxError::invalid(format!("now must be an ISO timestamp, got {}", quote(&at)))
+            })?;
             let swept = sweep_if_needed(root, now_ms, &at)?;
             let mut out = stats(root, &swept.entries);
             mark_stale(&mut out, &swept, &at);
@@ -522,6 +544,7 @@ struct AddFields<'a> {
 struct Transition<'a> {
     id: &'a str,
     status: &'a str,
+    expected: Option<&'a str>,
     by: Option<&'a str>,
     note: Option<&'a str>,
     now: Option<&'a str>,
@@ -612,7 +635,10 @@ fn parse_iso_ms(text: &str) -> Option<f64> {
     let milliseconds = match fraction {
         None => 0_i64,
         Some(fraction) => {
-            if fraction.is_empty() || fraction.len() > 9 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            if fraction.is_empty()
+                || fraction.len() > 9
+                || !fraction.bytes().all(|b| b.is_ascii_digit())
+            {
                 return None;
             }
             let mut padded = fraction.to_string();
@@ -623,7 +649,10 @@ fn parse_iso_ms(text: &str) -> Option<f64> {
         }
     };
     let days = days_from_civil(year, month, day);
-    Some((days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000 + milliseconds) as f64)
+    Some(
+        (days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000 + milliseconds)
+            as f64,
+    )
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's civil-to-days).
@@ -750,6 +779,12 @@ fn transition(root: &str, fields: Transition<'_>) -> Result<Value, BoxError> {
         .get("status")
         .map(util::js_string)
         .unwrap_or_default();
+    if let Some(expected) = fields.expected {
+        let actual = revision(&entries[index]);
+        if expected != actual {
+            return Err(BoxError::conflict(expected, &actual));
+        }
+    }
     if current == wanted {
         // Idempotent: an entry already in the target state comes back untouched, with no rewrite.
         return Ok(json!({ "entry": entries[index], "changed": false }));
@@ -865,7 +900,8 @@ fn has_expired_anomaly(entries: &[Value], now_ms: f64) -> bool {
     entries.iter().any(|entry| {
         kind_is(entry, "anomaly")
             && status_is(entry, "open")
-            && last_activity_ms(entry).map_or(false, |activity_ms| now_ms - activity_ms >= AUTO_EXPIRE_MS)
+            && last_activity_ms(entry)
+                .map_or(false, |activity_ms| now_ms - activity_ms >= AUTO_EXPIRE_MS)
     })
 }
 
@@ -899,7 +935,11 @@ fn mark_stale(out: &mut Value, swept: &Swept, at: &str) {
 fn sweep_if_needed(root: &str, now_ms: f64, at: &str) -> Result<Swept, BoxError> {
     let snapshot = read_entries(root)?;
     if !has_expired_anomaly(&snapshot, now_ms) {
-        return Ok(Swept { entries: snapshot, stale: false, snapshot_at: None });
+        return Ok(Swept {
+            entries: snapshot,
+            stale: false,
+            snapshot_at: None,
+        });
     }
     // A read must not fail or block for 10 s just because a writer holds the lock: if the
     // candidate is still there, return the snapshot we already read and let the next read sweep.
@@ -908,10 +948,18 @@ fn sweep_if_needed(root: &str, now_ms: f64, at: &str) -> Result<Swept, BoxError>
     match with_lock_timeout(root, 0.0, || {
         let entries = read_entries(root)?;
         if !has_expired_anomaly(&entries, now_ms) {
-            return Ok(Swept { entries, stale: false, snapshot_at: None });
+            return Ok(Swept {
+                entries,
+                stale: false,
+                snapshot_at: None,
+            });
         }
         sweep_expired(root, now_ms, at)?;
-        Ok(Swept { entries: read_entries(root)?, stale: false, snapshot_at: None })
+        Ok(Swept {
+            entries: read_entries(root)?,
+            stale: false,
+            snapshot_at: None,
+        })
     }) {
         Ok(swept) => Ok(swept),
         Err(error) if error.code == "busy" => Ok(Swept {
@@ -1054,12 +1102,73 @@ fn select(entries: &[Value], filter: Select<'_>) -> Vec<Value> {
     // Newest first: `createdAt` descending, and the file position breaks a same-millisecond tie, so
     // an entry appended later always sorts as newer.
     selected.sort_by(|(left_index, left), (right_index, right)| {
-        let left_at = left.get("createdAt").map(util::js_string).unwrap_or_default();
-        let right_at = right.get("createdAt").map(util::js_string).unwrap_or_default();
+        let left_at = left
+            .get("createdAt")
+            .map(util::js_string)
+            .unwrap_or_default();
+        let right_at = right
+            .get("createdAt")
+            .map(util::js_string)
+            .unwrap_or_default();
         let order = right_at.cmp(&left_at);
         order.then_with(|| right_index.cmp(left_index))
     });
-    selected.into_iter().map(|(_, entry)| entry).collect()
+    selected
+        .into_iter()
+        .map(|(_, entry)| with_revision(entry))
+        .collect()
+}
+
+/// A stable content revision for optimistic concurrency. It is derived from the entry itself, so
+/// every writer (the core, the liveness box-update path, a hand edit) invalidates an old page
+/// without having to maintain a counter. It is returned with reads and never persisted.
+fn revision(entry: &Value) -> String {
+    let mut canonical = String::new();
+    canonical_json(entry, &mut canonical);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in canonical.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn canonical_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) => {
+            out.push('{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (index, key) in keys.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                out.push(':');
+                canonical_json(&map[*key], out);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        _ => out.push_str(&serde_json::to_string(value).unwrap_or_default()),
+    }
+}
+
+fn with_revision(mut entry: Value) -> Value {
+    let revision = revision(&entry);
+    if let Some(object) = entry.as_object_mut() {
+        object.insert("revision".to_string(), Value::String(revision));
+    }
+    entry
 }
 
 /// Apply the caller's `limit`; the default (and every invalid value) keeps everything.
@@ -1093,9 +1202,7 @@ fn stats(root: &str, entries: &[Value]) -> Value {
     for entry in entries {
         let kind = entry.get("kind").map(util::js_string).unwrap_or_default();
         let status = entry.get("status").map(util::js_string).unwrap_or_default();
-        let counter = by_kind
-            .entry(kind.clone())
-            .or_insert_with(|| json!(0));
+        let counter = by_kind.entry(kind.clone()).or_insert_with(|| json!(0));
         *counter = json!(counter.as_u64().unwrap_or(0) + 1);
         match status.as_str() {
             "open" => {
@@ -1149,8 +1256,14 @@ fn remind(root: &str) -> Result<Value, BoxError> {
         })
         .collect();
     fresh.sort_by(|left, right| {
-        let left_at = left.get("createdAt").map(util::js_string).unwrap_or_default();
-        let right_at = right.get("createdAt").map(util::js_string).unwrap_or_default();
+        let left_at = left
+            .get("createdAt")
+            .map(util::js_string)
+            .unwrap_or_default();
+        let right_at = right
+            .get("createdAt")
+            .map(util::js_string)
+            .unwrap_or_default();
         left_at.cmp(&right_at)
     });
     let mut counts = Map::new();
@@ -1264,7 +1377,11 @@ fn read_entries(root: &str) -> Result<Vec<Value>, BoxError> {
         let value: Value = serde_json::from_str(trimmed)
             .map_err(|error| BoxError::corrupt(&path, index + 1, &error.to_string()))?;
         if !value.is_object() {
-            return Err(BoxError::corrupt(&path, index + 1, "expected a JSON object"));
+            return Err(BoxError::corrupt(
+                &path,
+                index + 1,
+                "expected a JSON object",
+            ));
         }
         entries.push(value);
     }
@@ -1277,8 +1394,9 @@ fn write_entries(root: &str, entries: &[Value]) -> Result<(), BoxError> {
     let mut text = String::new();
     for entry in entries {
         text.push_str(
-            &serde_json::to_string(entry)
-                .map_err(|error| BoxError::other(format!("cannot serialize an entry: {}", error)))?,
+            &serde_json::to_string(entry).map_err(|error| {
+                BoxError::other(format!("cannot serialize an entry: {}", error))
+            })?,
         );
         text.push('\n');
     }
@@ -1325,7 +1443,10 @@ fn write_text_atomic(path: &str, text: &str) -> Result<(), BoxError> {
     }
     fs::rename(&temporary, path).map_err(|error| {
         let _ = fs::remove_file(&temporary);
-        BoxError::io(&error, &format!("rename {} -> {}", quote(&temporary), quote(path)))
+        BoxError::io(
+            &error,
+            &format!("rename {} -> {}", quote(&temporary), quote(path)),
+        )
     })
 }
 
@@ -1335,7 +1456,11 @@ fn with_lock<T>(root: &str, work: impl FnOnce() -> Result<T, BoxError>) -> Resul
 }
 
 /// Like [`with_lock`], but waits at most `timeout_ms` (0 = one attempt).
-fn with_lock_timeout<T>(root: &str, timeout_ms: f64, work: impl FnOnce() -> Result<T, BoxError>) -> Result<T, BoxError> {
+fn with_lock_timeout<T>(
+    root: &str,
+    timeout_ms: f64,
+    work: impl FnOnce() -> Result<T, BoxError>,
+) -> Result<T, BoxError> {
     let path = lock_path(root);
     let parent = Path::new(&path)
         .parent()

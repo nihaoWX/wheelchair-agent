@@ -500,7 +500,7 @@ pub fn error_page(title: &str, message: &str, lang: Lang) -> Markup {
         html! {
             div class="wca-page" data-wca-style="fluid" {
                 (head("wheelchair-agent", lang.text("panel.subtitle")))
-                (nav("inbox", lang))
+                (nav("box", lang))
                 section class="wca-feature" {
                     div class="wca-feature-head" {
                         div class="wca-feature-heading" {
