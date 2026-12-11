@@ -96,6 +96,20 @@ fn add(sandbox: &Sandbox, kind: &str, title: &str) -> Value {
     sandbox.run(json!({ "op": "add", "kind": kind, "title": title }))
 }
 
+/// The revision a page would have received when it read this entry.
+fn revision(sandbox: &Sandbox, id: &str) -> String {
+    sandbox.run(json!({ "op": "get", "id": id }))["revision"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// The page form's write: read a revision, then conditionally set the status.
+fn set(sandbox: &Sandbox, id: &str, status: &str) -> Value {
+    let expected = revision(sandbox, id);
+    sandbox.run(json!({ "op": "set", "id": id, "status": status, "expected": expected }))
+}
+
 fn current_umask() -> u32 {
     let status = fs::read_to_string("/proc/self/status").unwrap();
     for line in status.lines() {
@@ -133,7 +147,8 @@ fn an_entry_starts_open_and_resolves_once() {
     assert!(id.starts_with("box-"));
     assert_eq!(sandbox.lines().len(), 1);
 
-    let resolved = sandbox.run(json!({ "op": "resolve", "id": id, "by": "operator", "note": "fixed" }));
+    let resolved =
+        sandbox.run(json!({ "op": "resolve", "id": id, "by": "operator", "note": "fixed" }));
     assert_eq!(resolved["entry"]["status"], json!("resolved"));
     assert_eq!(resolved["entry"]["resolvedBy"], json!("operator"));
     assert_eq!(resolved["entry"]["resolution"], json!("fixed"));
@@ -181,25 +196,40 @@ fn kind_is_an_open_string_not_an_enum() {
 fn add_rejects_a_blank_or_spaced_kind_and_a_blank_title() {
     let sandbox = Sandbox::new();
     assert_eq!(
-        sandbox.run_err(json!({ "op": "add", "kind": "  ", "title": "x" })).code,
+        sandbox
+            .run_err(json!({ "op": "add", "kind": "  ", "title": "x" }))
+            .code,
         "invalid_request"
     );
     assert_eq!(
-        sandbox.run_err(json!({ "op": "add", "kind": "two words", "title": "x" })).code,
+        sandbox
+            .run_err(json!({ "op": "add", "kind": "two words", "title": "x" }))
+            .code,
         "invalid_request"
     );
     assert_eq!(
-        sandbox.run_err(json!({ "op": "add", "kind": "anomaly", "title": " " })).code,
+        sandbox
+            .run_err(json!({ "op": "add", "kind": "anomaly", "title": " " }))
+            .code,
         "invalid_request"
     );
-    assert!(!sandbox.box_file().exists(), "a rejected add writes nothing");
+    assert!(
+        !sandbox.box_file().exists(),
+        "a rejected add writes nothing"
+    );
 }
 
 #[test]
 fn list_defaults_to_open_entries_newest_first() {
     let sandbox = Sandbox::new();
-    let first = add(&sandbox, "anomaly", "first")["id"].as_str().unwrap().to_string();
-    let second = add(&sandbox, "todo", "second")["id"].as_str().unwrap().to_string();
+    let first = add(&sandbox, "anomaly", "first")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second = add(&sandbox, "todo", "second")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     sandbox.run(json!({ "op": "resolve", "id": first }));
     let open = sandbox.run(json!({ "op": "list" }));
     assert_eq!(open["returned"], json!(1));
@@ -219,7 +249,9 @@ fn list_defaults_to_open_entries_newest_first() {
 fn an_unknown_status_is_a_clean_invalid_request() {
     let sandbox = Sandbox::new();
     assert_eq!(
-        sandbox.run_err(json!({ "op": "list", "status": "pending" })).code,
+        sandbox
+            .run_err(json!({ "op": "list", "status": "pending" }))
+            .code,
         "invalid_request"
     );
 }
@@ -239,7 +271,11 @@ fn new_entries_are_newest_first_even_within_one_millisecond() {
         .iter()
         .map(|entry| entry["id"].as_str().unwrap())
         .collect();
-    let stored: Vec<String> = sandbox.lines().iter().map(|entry| entry["id"].as_str().unwrap().to_string()).collect();
+    let stored: Vec<String> = sandbox
+        .lines()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap().to_string())
+        .collect();
     // Newest first is the reverse of the append order whenever the stamps tie.
     let mut expected: Vec<String> = stored.clone();
     expected.reverse();
@@ -257,7 +293,9 @@ fn search_is_case_insensitive_over_title_and_detail() {
     let none = sandbox.run(json!({ "op": "search", "query": "nothing-here" }));
     assert_eq!(none["returned"], json!(0));
     assert_eq!(
-        sandbox.run_err(json!({ "op": "search", "query": "  " })).code,
+        sandbox
+            .run_err(json!({ "op": "search", "query": "  " }))
+            .code,
         "invalid_request"
     );
 }
@@ -267,12 +305,17 @@ fn get_answers_not_found_for_a_missing_id() {
     let sandbox = Sandbox::new();
     let entry = add(&sandbox, "anomaly", "known");
     let id = entry["id"].as_str().unwrap();
-    assert_eq!(sandbox.run(json!({ "op": "get", "id": id }))["id"], json!(id));
+    assert_eq!(
+        sandbox.run(json!({ "op": "get", "id": id }))["id"],
+        json!(id)
+    );
     let error = sandbox.run_err(json!({ "op": "get", "id": "box-nope" }));
     assert_eq!(error.code, "not_found");
     assert!(error.message.contains("'box-nope'"), "{}", error.message);
     assert_eq!(
-        sandbox.run_err(json!({ "op": "resolve", "id": "box-nope" })).code,
+        sandbox
+            .run_err(json!({ "op": "resolve", "id": "box-nope" }))
+            .code,
         "not_found"
     );
 }
@@ -289,7 +332,10 @@ fn remind_reports_each_open_entry_once() {
     assert_eq!(report["byKind"]["anomaly"], json!(1));
     assert_eq!(report["byKind"]["todo"], json!(1));
     let summary = report["summary"].as_array().unwrap();
-    assert!(summary[0].as_str().unwrap().contains("[anomaly] first anomaly"));
+    assert!(summary[0]
+        .as_str()
+        .unwrap()
+        .contains("[anomaly] first anomaly"));
 
     // The cursor now knows both ids; a second call has nothing new.
     let cursor = sandbox.cursor();
@@ -307,7 +353,10 @@ fn remind_reports_each_open_entry_once() {
 #[test]
 fn remind_skips_entries_resolved_before_they_were_reported() {
     let sandbox = Sandbox::new();
-    let id = add(&sandbox, "anomaly", "flaky")["id"].as_str().unwrap().to_string();
+    let id = add(&sandbox, "anomaly", "flaky")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     sandbox.run(json!({ "op": "resolve", "id": id }));
     assert_eq!(sandbox.run(json!({ "op": "remind" }))["new"], json!(0));
     // The id never reached the cursor, so reopening leaves it unseen and the next call reports it.
@@ -319,7 +368,10 @@ fn remind_skips_entries_resolved_before_they_were_reported() {
 #[test]
 fn remind_rearms_an_entry_that_was_reported_and_then_resolved() {
     let sandbox = Sandbox::new();
-    let id = add(&sandbox, "anomaly", "flaky")["id"].as_str().unwrap().to_string();
+    let id = add(&sandbox, "anomaly", "flaky")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_eq!(sandbox.run(json!({ "op": "remind" }))["new"], json!(1));
     assert!(sandbox.cursor()["ids"].get(&id).is_some());
     sandbox.run(json!({ "op": "resolve", "id": id }));
@@ -342,7 +394,12 @@ fn the_anomaly_count_covers_the_whole_open_box_not_just_this_call() {
     let sandbox = Sandbox::new();
     let mut anomaly_ids = Vec::new();
     for title in ["one", "two", "three"] {
-        anomaly_ids.push(add(&sandbox, "anomaly", title)["id"].as_str().unwrap().to_string());
+        anomaly_ids.push(
+            add(&sandbox, "anomaly", title)["id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
     }
     add(&sandbox, "todo", "not an anomaly");
     let first = sandbox.run(json!({ "op": "remind" }));
@@ -355,7 +412,10 @@ fn the_anomaly_count_covers_the_whole_open_box_not_just_this_call() {
     assert_eq!(quiet["byKind"], json!({}));
     // Resolving one drops the header count even though the cursor is untouched.
     sandbox.run(json!({ "op": "resolve", "id": anomaly_ids[0] }));
-    assert_eq!(sandbox.run(json!({ "op": "remind" }))["unresolvedAnomalies"], json!(2));
+    assert_eq!(
+        sandbox.run(json!({ "op": "remind" }))["unresolvedAnomalies"],
+        json!(2)
+    );
 }
 
 #[test]
@@ -366,7 +426,11 @@ fn a_corrupt_cursor_replays_instead_of_dropping_reminders() {
     fs::write(sandbox.cursor_file(), "{not json").unwrap();
     assert_eq!(sandbox.run(json!({ "op": "remind" }))["new"], json!(1));
     // ... and a cursor of another version is ignored the same way.
-    fs::write(sandbox.cursor_file(), json!({ "version": 99, "ids": {} }).to_string()).unwrap();
+    fs::write(
+        sandbox.cursor_file(),
+        json!({ "version": 99, "ids": {} }).to_string(),
+    )
+    .unwrap();
     assert_eq!(sandbox.run(json!({ "op": "remind" }))["new"], json!(1));
 }
 
@@ -374,23 +438,32 @@ fn a_corrupt_cursor_replays_instead_of_dropping_reminders() {
 fn a_long_detail_is_clamped_with_an_explicit_note() {
     let sandbox = Sandbox::new();
     let long = "x".repeat(DETAIL_LIMIT * 3);
-    let entry = sandbox.run(json!({ "op": "add", "kind": "anomaly", "title": "big", "detail": long }));
+    let entry =
+        sandbox.run(json!({ "op": "add", "kind": "anomaly", "title": "big", "detail": long }));
     let detail = entry["detail"].as_str().unwrap();
     assert!(detail.starts_with(&"x".repeat(DETAIL_LIMIT)));
-    assert!(detail.contains("[truncated 2048 bytes of 3072]"), "{detail}");
+    assert!(
+        detail.contains("[truncated 2048 bytes of 3072]"),
+        "{detail}"
+    );
     // The clamp happens on a character boundary, so multi-byte text stays valid UTF-8.
     let unicode = "中文".repeat(DETAIL_LIMIT);
-    let entry = sandbox.run(json!({ "op": "add", "kind": "anomaly", "title": "big", "detail": unicode }));
+    let entry =
+        sandbox.run(json!({ "op": "add", "kind": "anomaly", "title": "big", "detail": unicode }));
     assert!(entry["detail"].as_str().unwrap().contains("中文"));
     // A short detail is stored verbatim.
-    let entry = sandbox.run(json!({ "op": "add", "kind": "anomaly", "title": "small", "detail": "line\nbreak" }));
+    let entry = sandbox
+        .run(json!({ "op": "add", "kind": "anomaly", "title": "small", "detail": "line\nbreak" }));
     assert_eq!(entry["detail"], json!("line\nbreak"));
 }
 
 #[test]
 fn stats_count_by_state_and_kind() {
     let sandbox = Sandbox::new();
-    let first = add(&sandbox, "anomaly", "one")["id"].as_str().unwrap().to_string();
+    let first = add(&sandbox, "anomaly", "one")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     add(&sandbox, "anomaly", "two");
     add(&sandbox, "todo", "three");
     sandbox.run(json!({ "op": "resolve", "id": first }));
@@ -464,7 +537,9 @@ fn a_leftover_lock_is_reaped_after_its_writer_died() {
 #[test]
 fn the_op_tag_selects_the_variant_and_rejects_an_unknown_one() {
     assert!(matches!(
-        request(json!({ "op": "stats", "root": "/tmp/x" })).unwrap().op,
+        request(json!({ "op": "stats", "root": "/tmp/x" }))
+            .unwrap()
+            .op,
         BoxOp::Stats { now: None }
     ));
     let error = request(json!({ "op": "nope", "root": "/tmp/x" })).unwrap_err();
@@ -476,9 +551,12 @@ fn the_op_tag_selects_the_variant_and_rejects_an_unknown_one() {
 #[test]
 fn now_must_be_an_iso_timestamp() {
     let sandbox = Sandbox::new();
-    let error = sandbox.run_err(json!({ "op": "add", "kind": "anomaly", "title": "x", "now": "yesterday" }));
+    let error = sandbox
+        .run_err(json!({ "op": "add", "kind": "anomaly", "title": "x", "now": "yesterday" }));
     assert_eq!(error.code, "invalid_request");
-    let entry = sandbox.run(json!({ "op": "add", "kind": "anomaly", "title": "x", "now": "2026-01-01T00:00:00.000Z" }));
+    let entry = sandbox.run(
+        json!({ "op": "add", "kind": "anomaly", "title": "x", "now": "2026-01-01T00:00:00.000Z" }),
+    );
     assert_eq!(entry["createdAt"], json!("2026-01-01T00:00:00.000Z"));
 }
 
@@ -508,10 +586,14 @@ fn anomaly_has_four_states_and_auto_is_system_only() {
     // The agent may not write auto by hand.
     let error = sandbox.run_err(json!({ "op": "resolve", "id": id, "status": "auto" }));
     assert_eq!(error.code, "invalid_request");
-    assert!(error.message.contains("system-managed"), "{}", error.message);
+    assert!(
+        error.message.contains("system-managed"),
+        "{}",
+        error.message
+    );
 
     // set is the general manual form; open re-arms the reminder.
-    let reopened = sandbox.run(json!({ "op": "set", "id": id, "status": "open" }));
+    let reopened = set(&sandbox, &id, "open");
     assert_eq!(reopened["entry"]["status"], json!("open"));
     assert!(reopened["entry"].get("readAt").is_none());
 
@@ -527,15 +609,107 @@ fn anomaly_has_four_states_and_auto_is_system_only() {
     let stored = sandbox.run(json!({ "op": "get", "id": auto_id }));
     assert_eq!(stored["status"], json!("auto"));
     assert_eq!(stored["autoReason"], json!("ticket-succeeded"));
-    let corrected = sandbox.run(json!({ "op": "set", "id": auto_id, "status": "read" }));
+    let corrected = set(&sandbox, &auto_id, "read");
     assert_eq!(corrected["entry"]["status"], json!("read"));
 
     // todo keeps the two-state model: read does not exist there.
-    let todo = add(&sandbox, "todo", "cleanup")["id"].as_str().unwrap().to_string();
-    let error = sandbox.run_err(json!({ "op": "set", "id": todo, "status": "read" }));
+    let todo = add(&sandbox, "todo", "cleanup")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let expected = revision(&sandbox, &todo);
+    let error =
+        sandbox.run_err(json!({ "op": "set", "id": todo, "status": "read", "expected": expected }));
     assert_eq!(error.code, "invalid_request");
     assert!(error.message.contains("todo"), "{}", error.message);
-    assert!(error.message.contains("no 'read' state"), "{}", error.message);
+    assert!(
+        error.message.contains("no 'read' state"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn set_requires_an_expected_revision() {
+    let sandbox = Sandbox::new();
+    let id = add(&sandbox, "anomaly", "needs a token")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let error = sandbox.run_err(json!({ "op": "set", "id": id, "status": "read" }));
+    assert_eq!(error.code, "invalid_request");
+    assert!(error.message.contains("revision"), "{}", error.message);
+    assert!(error.message.contains("refresh"), "{}", error.message);
+    let stored = sandbox.run(json!({ "op": "get", "id": id }));
+    assert_eq!(stored["status"], json!("open"));
+    assert!(stored.get("readAt").is_none(), "nothing was written");
+}
+
+#[test]
+fn a_stale_revision_is_a_conflict_and_writes_nothing() {
+    let sandbox = Sandbox::new();
+    let id = add(&sandbox, "anomaly", "two tabs")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let old = revision(&sandbox, &id);
+    let first = set(&sandbox, &id, "resolved");
+    assert_eq!(first["changed"], json!(true));
+    let resolved_at = sandbox.run(json!({ "op": "get", "id": &id }))["resolvedAt"].clone();
+
+    let error = sandbox.run_err(json!({
+        "op": "set", "id": &id, "status": "open", "expected": old,
+    }));
+    assert_eq!(error.code, "conflict");
+    assert!(error.message.contains("changed since"), "{}", error.message);
+    assert!(
+        error.message.contains("nothing was written"),
+        "{}",
+        error.message
+    );
+
+    let current = sandbox.run(json!({ "op": "get", "id": &id }));
+    assert_eq!(current["status"], json!("resolved"));
+    assert_eq!(current["resolvedAt"], resolved_at);
+    assert!(
+        current.get("reopenedAt").is_none(),
+        "the conflict must not reopen"
+    );
+}
+
+#[test]
+fn two_tabs_sharing_a_revision_have_one_winner() {
+    let sandbox = Sandbox::new();
+    let id = add(&sandbox, "anomaly", "race")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let revision = revision(&sandbox, &id);
+    let first = sandbox.run(json!({
+        "op": "set", "id": &id, "status": "resolved", "expected": revision,
+        "now": "2026-01-02T00:00:00.000Z",
+    }));
+    assert_eq!(first["entry"]["status"], json!("resolved"));
+    let second = sandbox.run_err(json!({
+        "op": "set", "id": &id, "status": "open", "expected": revision,
+        "now": "2026-01-02T00:00:01.000Z",
+    }));
+    assert_eq!(second.code, "conflict");
+    let current = sandbox.run(json!({ "op": "get", "id": &id }));
+    assert_eq!(current["status"], json!("resolved"));
+    assert_eq!(current["resolvedAt"], json!("2026-01-02T00:00:00.000Z"));
+}
+
+#[test]
+fn a_matching_revision_sets_the_state() {
+    let sandbox = Sandbox::new();
+    let id = add(&sandbox, "anomaly", "normal write")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let written = set(&sandbox, &id, "read");
+    assert_eq!(written["entry"]["status"], json!("read"));
+    assert_eq!(written["changed"], json!(true));
 }
 
 #[test]
@@ -548,13 +722,13 @@ fn only_open_reminds_and_a_handled_entry_stays_quiet() {
     let first = sandbox.run(json!({ "op": "remind" }));
     assert_eq!(first["new"], json!(1));
 
-    sandbox.run(json!({ "op": "set", "id": id, "status": "read" }));
+    set(&sandbox, &id, "read");
     let quiet = sandbox.run(json!({ "op": "remind" }));
     assert_eq!(quiet["new"], json!(0));
     assert_eq!(quiet["unresolvedAnomalies"], json!(0));
 
     // open again means unresolved again, even though the cursor reported the id before.
-    sandbox.run(json!({ "op": "set", "id": id, "status": "open" }));
+    set(&sandbox, &id, "open");
     let again = sandbox.run(json!({ "op": "remind" }));
     assert_eq!(again["new"], json!(1));
     assert_eq!(again["unresolvedAnomalies"], json!(1));
@@ -585,7 +759,7 @@ fn expired_anomalies_become_auto_on_the_next_read() {
         .as_str()
         .unwrap()
         .to_string();
-    sandbox.run(json!({ "op": "set", "id": read, "status": "read" }));
+    sandbox.run(json!({ "op": "resolve", "id": &read, "status": "read" }));
     let todo = sandbox.run(json!({
         "op": "add",
         "kind": "todo",
@@ -614,11 +788,23 @@ fn expired_anomalies_become_auto_on_the_next_read() {
     assert_eq!(by_id(&old)["autoReason"], json!("expired"));
     assert_eq!(by_id(&old)["autoAt"], json!("2026-01-10T00:00:00.000Z"));
     assert_eq!(by_id(&young)["status"], json!("open"));
-    assert_eq!(by_id(&read)["status"], json!("read"), "read is already handled");
-    assert_eq!(by_id(&todo)["status"], json!("open"), "the sweep is anomaly-only");
+    assert_eq!(
+        by_id(&read)["status"],
+        json!("read"),
+        "read is already handled"
+    );
+    assert_eq!(
+        by_id(&todo)["status"],
+        json!("open"),
+        "the sweep is anomaly-only"
+    );
 
     let report = sandbox.run(json!({ "op": "remind", "now": "2026-01-10T00:00:00.000Z" }));
-    assert_eq!(report["new"], json!(2), "only the fresh anomaly and the todo remind");
+    assert_eq!(
+        report["new"],
+        json!(2),
+        "only the fresh anomaly and the todo remind"
+    );
     assert_eq!(report["unresolvedAnomalies"], json!(1));
 }
 
@@ -691,7 +877,8 @@ fn auto_ticket_settles_only_earlier_open_anomalies_of_that_ticket() {
     let mut expected_ids = vec![json!(older), json!(recorded_late)];
     expected_ids.sort_by_key(|value| value.as_str().unwrap().to_string());
     assert_eq!(settled_ids, expected_ids);
-    let get = |id: &str| sandbox.run(json!({ "op": "get", "id": id, "now": "2026-01-05T00:00:00.000Z" }));
+    let get =
+        |id: &str| sandbox.run(json!({ "op": "get", "id": id, "now": "2026-01-05T00:00:00.000Z" }));
     assert_eq!(get(&older)["status"], json!("auto"));
     assert_eq!(get(&recorded_late)["status"], json!("auto"));
     assert_eq!(get(&newer)["status"], json!("open"));
@@ -699,7 +886,8 @@ fn auto_ticket_settles_only_earlier_open_anomalies_of_that_ticket() {
     assert_eq!(get(&todo)["status"], json!("open"));
 
     // Without before, the remaining open anomaly of the ticket settles too; nothing else changes.
-    let settled = sandbox.run(json!({ "op": "auto-ticket", "ticket": "t-1", "now": "2026-01-05T01:00:00.000Z" }));
+    let settled = sandbox
+        .run(json!({ "op": "auto-ticket", "ticket": "t-1", "now": "2026-01-05T01:00:00.000Z" }));
     assert_eq!(settled["updated"], json!(1));
     assert_eq!(get(&newer)["status"], json!("auto"));
     assert_eq!(get(&other)["status"], json!("open"));
@@ -749,10 +937,17 @@ fn legacy_two_state_lines_are_still_readable() {
     assert_eq!(resolved["status"], json!("resolved"));
 
     // The old open anomaly accepts the new read state without a migration.
-    let read = sandbox.run(json!({ "op": "set", "id": "box-legacy-open", "status": "read" }));
+    let expected = revision(&sandbox, "box-legacy-open");
+    let read = sandbox.run(
+        json!({ "op": "set", "id": "box-legacy-open", "status": "read", "expected": expected }),
+    );
     assert_eq!(read["entry"]["status"], json!("read"));
     let report = sandbox.run(json!({ "op": "remind", "now": "2025-01-02T00:00:00.000Z" }));
-    assert_eq!(report["new"], json!(1), "the todo is still the only open entry");
+    assert_eq!(
+        report["new"],
+        json!(1),
+        "the todo is still the only open entry"
+    );
     assert_eq!(report["unresolvedAnomalies"], json!(0));
 }
 
@@ -778,7 +973,14 @@ fn concurrent_adds_both_land() {
         handle.join().unwrap().expect("both adds succeed");
     }
     let entries = sandbox.lines();
-    assert_eq!(entries.len(), 2, "the lock must serialize the read-modify-write");
-    let ids: Vec<&str> = entries.iter().map(|entry| entry["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        entries.len(),
+        2,
+        "the lock must serialize the read-modify-write"
+    );
+    let ids: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect();
     assert_ne!(ids[0], ids[1], "ids are unique per entry");
 }
