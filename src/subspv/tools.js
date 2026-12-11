@@ -10,7 +10,8 @@
 import { resolveBoxRoot } from '../shared/box.js'
 import { boxAddTool, boxListTool, boxResolveTool } from '../shared/box-tools.js'
 import { dirsOf } from '../shared/queue.js'
-import { subspvMessageSpv, subspvStatus } from '../shared/subspv/messages.js'
+import { ageOf, ticketLine } from '../shared/tickets.js'
+import { subspvMessageSpv, subspvStatus, subspvTicketStatus } from '../shared/subspv/messages.js'
 import {
   checkPreset,
   checkTask,
@@ -80,6 +81,19 @@ async function dispatchWorker(config, { project, task, thread, preset }) {
   }
 }
 
+/** One line for the tickets behind this deployment's workers; `unknown` when the store is absent. */
+function ticketsDetail(status) {
+  if (status.ticketsAvailable === false) return status.ticketProblem ?? 'no ticket database'
+  const tickets = Array.isArray(status.tickets) ? status.tickets : []
+  const count = wanted => tickets.filter(ticket => ticket.status === wanted).length
+  const waiting = tickets.find(ticket => ticket.status === 'waiting-for-trigger')
+  return `${count('working')} working, ` +
+    `${count('waiting-for-trigger')} waiting-for-trigger` +
+    (waiting === undefined ? '' : ` (${waiting.thread}, ${ageOf(waiting.since)})`) +
+    `, ${count('ready-for-review')} ready-for-review, ${count('needs-person')} needs-person, ` +
+    `${count('failed')} failed, ${count('queued')} queued`
+}
+
 /**
  * Tools bound to one subspv root. `runtime_status` never exposes the SPV project's two-slot budget:
  * that belongs to `dispatch_subspv` on the SPV side; this host only knows whether its own queue is
@@ -139,17 +153,20 @@ export function defineSubspvTools({ root, project, config } = {}) {
       name: 'runtime_status',
       description:
         'Report this subspv host\'s runtime without waiting, one line per component: the host process, the ' +
-        'queue (queued tasks, busy/idle, last report), open questions, and SPV messages buffered for this host. ' +
-        'Each line is ready/paused/down plus one reason, not a full health tree. Pass `json` for the complete ' +
-        'structured report. It is not the SPV project\'s dispatch queue and not its two-slot budget (that is ' +
-        '`dispatch_subspv` on the SPV side); it also does not read worker results, which arrive through the ' +
-        'queue by themselves. Use it before deciding whether a question is urgent or whether a previous task ' +
-        'is still running.',
+        'queue (queued tasks, busy/idle, last report), the tickets on this deployment when its database is ' +
+        'readable (which are working, waiting for a trigger, ready for review, needing a person, failed or queued), open questions, and SPV ' +
+        'messages buffered for this host. Each line is ready/paused/down/unknown plus one reason, not a full ' +
+        'health tree. Pass `json` for the complete structured report, including every task and ticket. It is ' +
+        'not the SPV project\'s dispatch queue and not its two-slot budget (that is `dispatch_subspv` on the ' +
+        'SPV side); it also does not read worker results, which arrive through the queue by themselves. Use ' +
+        'it before deciding whether a question is urgent, whether a previous task is still running, or why ' +
+        'a ticket looks stuck.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
           json: { type: 'boolean', description: 'Return the full structured status instead of one line per component.' },
+          tickets: { type: 'boolean', description: 'List each ticket with its status and report state, instead of only the waiting-for-trigger summary.' },
         },
       },
       output: {
@@ -163,6 +180,13 @@ export function defineSubspvTools({ root, project, config } = {}) {
                 (component.detail === undefined ? '' : ` (${component.detail})`),
             )
           }
+          if (args?.tickets === true) {
+            for (const ticket of (value.tickets ?? []).slice(0, 10)) lines.push(`  ${ticketLine(ticket)}`)
+          } else {
+            for (const ticket of (value.tickets ?? []).filter(item => item.status === 'waiting-for-trigger').slice(0, 3)) {
+              lines.push(`  waiting-for-trigger: ${ticket.thread} (${ageOf(ticket.since)})`)
+            }
+          }
           return [{ type: 'text', text: lines.join('\n') }]
         },
       },
@@ -173,7 +197,10 @@ export function defineSubspvTools({ root, project, config } = {}) {
           uptimeSeconds: Math.round(process.uptime()),
         }
         try {
-          const status = await subspvStatus(queueRoot)
+          const [status, ticketStatus] = await Promise.all([
+            subspvStatus(queueRoot),
+            subspvTicketStatus(queueRoot),
+          ])
           const openQuestions = Array.isArray(status.openQuestions) ? status.openQuestions : []
           const inbox = Array.isArray(status.inbox) ? status.inbox : []
           const now = Date.now()
@@ -195,6 +222,13 @@ export function defineSubspvTools({ root, project, config } = {}) {
                 lastRoundTail(status),
             },
             {
+              // Tickets, not queue files: the reason a deployment can look "idle" while a ticket is
+              // actually waiting for the SPV to merge or answer.
+              name: 'tickets',
+              state: ticketStatus.ticketsAvailable === false ? 'unknown' : 'ready',
+              detail: ticketsDetail(ticketStatus),
+            },
+            {
               name: 'questions',
               state: overdue > 0 ? 'paused' : 'ready',
               detail: overdue > 0
@@ -207,7 +241,7 @@ export function defineSubspvTools({ root, project, config } = {}) {
               detail: `${inbox.length} buffered`,
             },
           ]
-          return { ...status, host, components }
+          return { ...status, ...ticketStatus, host, components }
         } catch (error) {
           const reason = error?.message ?? String(error)
           return {

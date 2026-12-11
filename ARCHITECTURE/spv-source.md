@@ -249,3 +249,32 @@ zstd -dc ~/.dsh/sessions/--home-nihao-.dsh-state-superagent--/orchestrator-*/ses
 先 `consumeMessage` 再注入；`consumeMessage` 只在真正搬走文件时返回 id，被别的读者抢先时返回 `undefined`，
 调用方据此跳过，所以同一条结果只会注入一次。`queue_wca_status` 只读结果，但首扫会把 `acknowledgement` 归档到 `outbox/acknowledged/`。`--consume` / `--watch`
 这类旧开关已经不存在了。
+
+## 9. 工单状态视图
+
+部署行里的 `working` 不再数 subspv 账本：`src/shared/tickets.js` 把 `<stateDir>/orchestrator.sqlite`
+（连同 WAL 的 `-wal`/`-shm`）拷到临时目录，再以 `readOnly: true` 打开副本，只执行一条
+`SELECT id, value FROM ticket`。拷贝是读操作，所以 0555 的 stateDir 也能读，且不会在部署目录里留下
+`-shm`/`-wal` 或 journal。`node:sqlite` 只在真正读取时动态 import；没有它的构建仍能加载两个工具，
+状态报 `unknown`。
+
+分桶对齐 dsh-superagent 的 `ticketStage()`：
+
+- `needs-person`：`ticket.delivery`、`ticket.attention`，或 `blocked` report 且 `waitsForPerson`；
+- `waiting-for-trigger`：`report.state === 'waiting'` 且 worker 没在 report 之后被再次投递；
+- `ready-for-review`：`report.state === 'ready'`；
+- `failed`：`failed` report 且 `waitsForPerson`；
+- `queued`：没有 assignment 或 assignment 为 `pending`；
+- `working`：assignment 在跑，且 report 不是上述终态（report 之后又被唤醒的 waiting 也算 working）；
+- `idle`：assignment 已结束但没有 `ticket.ended`；`ended`：默认不列，`includeEnded` 只算最近 24 小时。
+
+人已回复并重新投递的 blocked/failed 不再算 blocked/failed，而是回到 `working`；`ready` 不再算
+“在跑”。读不到库（旧部署没有该 sqlite、schema 变了、SQLite 不可用）时返回 `available: false`
+和原因，两个工具显示 `working unknown (...)`，**不伪造 0**。`queue_wca_status` 的本体（含 ack
+游标与逐单渲染）在 `src/spv/queue-status.js`，`src/spv/tools.js` 只挂载它。
+
+`queue_wca_status --tickets` 列逐单状态，`--include-ended` 加上结束单，`--ack --older-than 24h`
+只把 `<queue>/ack.json` 游标推过旧结果：文件不删、不搬，注入器照常消费；`unread` 条目带 `age`
+（`1d6h`）和 `stale`，按最旧优先。subspv 的 `runtime_status` 用同一份视图（`subspvTicketStatus()`，
+不改变 `subspvStatus()` 的返回形状），另把 subspv 自己的 ledger + pending 整理成 `tasks`，给出
+`waitingForTrigger`，并显示 `tickets: ... (thread, age)` 和逐条 `waiting-for-trigger:` 行。
