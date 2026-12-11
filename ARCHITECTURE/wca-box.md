@@ -122,18 +122,20 @@ assignment 仍是 `running`（结束归 `ends.js`），`report.state === 'waitin
 `silent.js` 只处理「空回复」这个更窄的子集；这里把**挂起本身**注入派单方：assignment 仍是
 `running`、`report.state === 'waiting'`、工单未结束，且已经静置 `IDLE_DEBOUNCE_MS = 3 分钟`
 （取 `report.at`、`deliveredAt`、`idleAt`、`turnEndedAt` 里最晚的一个起算，刚被补过话的
-worker 不会立刻又算「静置很久」）。
+worker 不会立刻又算「静置很久」）。**`deliveredAt >= report.at` 是「忙」不是「等」**：waiting
+报告之后又投过输入，说明 worker 正在跑新回合，哪怕已经 5 分钟也直接判为 null，等新报告再计时。
 
-- **回合键**：`episodeKey = report.at|deliveredAt`，表示「新报告 / 新投递」才开启新回合；
-  同一回合只投递一次，工单结束或不再 waiting 时清理。
+- **回合键**：`episodeKey = report.at`，只有新报告才开启新回合（投递不算）；同一回合只投递一次，
+  工单结束或不再 waiting 时清理。
 - **存储**：`records/idle-notices.json`，`notices[ticketId:assignmentId] = {episodeKey, reportedAt,
   waitingReportAt, deliveredAt, waitedMs, dispatcher}`；`snapshot` 缓存 open 工单详情的指纹。
-  没有首轮播种：部署后第一次扫描就会把历史上仍挂着的 waiting 报出来（`silent.js` 的种子缺口
-  正是因为首轮只播种才让它们永久漏报）。
+  **首轮只播种**：没有 `seededAt` 时把此刻所有 waiting 回合记成已报、不投递；从下一次扫描起才
+  通知新出现的回合（升级不给历史工单补一屏）。首轮拿到不完整的 open 列表时不播种，等下一轮完整列表。
 - **与空回复去重**：同一回合 `silent.js` 已经投递过（非 `seeded`）时，这里跳过；空回复即时通道先说话。
 - **投递**：先 `addEntry(KIND_ANOMALY)`（`source: idle-waiting`，按 `ticket`+`assignment` 复用旧卡），
-  再写普通 `kind: reply` 到 spv outbox，或写 `<stateDir>/subspv/inbox/`（数字文件名，
-  `deliverSpvInbox()` 负责交给 subspv 会话）。信封带 `episodeKey`。确定性 id
+  新回合复用旧卡时用 `box-update.js` 的 `updateEntry` 把 detail 换成本回合的「等了多久 / 最后报告」，
+  已读/已解决的卡同时重开；再写普通 `kind: reply` 到 spv outbox，或写 `<stateDir>/subspv/inbox/`
+  （数字文件名，`deliverSpvInbox()` 负责交给 subspv 会话）。信封带 `episodeKey`。确定性 id
   `idle-<ticket>-<assignment>-<episode hash>`：同回合重试命中、新回合不撞旧文件。
 - **数据来源**：每轮 `GET /orchestrator/api/tickets?state=open&limit=200` 拿全量 open 工单，
   详情按 `updatedAt`/inputs/assignments 指纹缓存；列表失败时退回本轮 `failures.tickets`，

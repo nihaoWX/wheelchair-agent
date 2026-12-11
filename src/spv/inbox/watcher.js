@@ -303,6 +303,18 @@ function startInboxWatcher({
   let timer
   let drainTimer
   let wake
+  // 进行中的 poll/drain 数：`stop()` 不能只 wake 掉调度器，否则 `done` 会在最后一轮扫描还在写盘时
+  // 就 resolve，测试删掉沙箱目录后又被这轮写回来（test-hygiene 会看到遗留临时目录）。
+  let active = 0
+  const run = async work => {
+    active += 1
+    try {
+      await work()
+    } finally {
+      active -= 1
+      if (stopped && active === 0) wake()
+    }
+  }
   const done = new Promise(resolve => { wake = resolve })
   const poll = async () => {
     try {
@@ -315,7 +327,7 @@ function startInboxWatcher({
   const drain = async () => {
     if (stopped) return
     try {
-      await drainReviewNotices({ root: deliveryRoot(), inboxRoot: currentRoot(), log: warn })
+      await run(() => drainReviewNotices({ root: deliveryRoot(), inboxRoot: currentRoot(), log: warn }))
     } catch (error) {
       warn(`warning: review delivery failed: ${messageOf(error)}`)
     }
@@ -330,7 +342,7 @@ function startInboxWatcher({
     }
     const { delay, paused } = plan()
     // 暂停的轮询器一个 gh 都不跑；`once` 是 CLI 的显式单轮请求，仍然照跑。
-    if (!paused || once) await poll()
+    if (!paused || once) await run(poll)
     if (stopped || once) {
       wake()
       return
@@ -347,7 +359,7 @@ function startInboxWatcher({
       stopped = true
       if (timer !== undefined) clearTimeout(timer)
       if (drainTimer !== undefined) clearTimeout(drainTimer)
-      wake()
+      if (active === 0) wake()
     },
   }
 }
@@ -573,6 +585,7 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
       dataRoot,
       spvQueueDir: own.entry.queueDir,
       subspvQueueDir: join(own.entry.stateDir, 'subspv'),
+      openComplete: open.complete,
       log,
     })
     counts.idle = idle.notified

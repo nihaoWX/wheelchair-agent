@@ -9,15 +9,16 @@
  *   - 这里负责**所有** running + waiting 的 assignment，但必须先在 waiting 里静置 `IDLE_DEBOUNCE_MS`
  *     才投递。一轮刚结束的瞬间 worker 很可能马上被 orchestrator 补话继续，太早报就是噪音。
  *
- * 一个「挂起回合」（episode）从 assignment 进入 waiting 开始，到下面任一变化为止：
+ * 一个「挂起回合」（episode）从 assignment 进入 waiting 开始，到出现新的 `report.at`（新报告）为止。
+ * **投递不算新回合**：`deliveredAt >= report.at` 表示 waiting 报告之后又给 worker 送了输入，它正在干活，
+ * 不是挂起，`idleEpisodeOf()` 直接返回 null；等它下一次报 waiting（新报告）才重新计时。assignment 或
+ * 工单结束归 `ends.js` / 失败通知，这里只清理游标。
  *
- *   - 出现新的 `report.at`（新报告）；
- *   - 出现新的 `deliveredAt`（又给 worker 送了东西）；
- *   - assignment 或工单结束（此时归 `ends.js` / 失败通知，这里只清理游标）。
+ * 同一个 episode 只投递一次；新报告才允许再报。`records/idle-notices.json` 用
+ * `ticketId:assignmentId -> {episodeKey, reportedAt, …}` 记住已经报过的回合。
  *
- * 同一个 episode 只投递一次；episode 变了才允许再报。`records/idle-notices.json` 用
- * `ticketId:assignmentId -> {episodeKey, reportedAt, …}` 记住已经报过的回合。没有首次播种：历史工单
- * 如果还挂着，正好是这条通知存在的理由（`silent.js` 的种子缺口曾经让它们永久漏报）。
+ * **首轮只播种**：游标里没有 `seededAt` 时把此刻所有 waiting 回合记成已报、不投递——升级不该给历史上
+ * 已经停住的工单补一屏通知；从下一次扫描起才通知新出现的回合。
  *
  * 投递方式与 `silent.js` / `ends.js` 完全一致：先 `addEntry(KIND_ANOMALY)`，再写一封普通 `kind: reply`
  * 给 spv 派单方（outbox），或写 subspv 队列的 `inbox/`（数字文件名，`subspv-consumer.js` 的
@@ -28,6 +29,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 import { addEntry, KIND_ANOMALY, searchEntries } from '../../shared/box.js'
+import { updateEntry } from '../liveness/box-update.js'
 import { dirsOf, subspvQueueOp, writeMessage } from '../../shared/queue.js'
 import { readSpvMessages } from '../../shared/subspv/messages.js'
 import { FETCH_TIMEOUT_MS, OPEN_LIMIT, orchestratorBase, ticketById } from '../liveness/tickets.js'
@@ -97,9 +99,10 @@ export function formatWait(ms) {
 /**
  * 一个 running + waiting 的 assignment 的回合信息；不满足条件返回 `null`。
  *
- * `episodeKey` 只由「新报告」和「新投递」组成（`report.at|deliveredAt`），所以同一回合重扫稳定，
- * 任何一边变化都会得到新键。`episodeStart` 用于去抖：取 waiting 报告、deliveredAt、idleAt、
- * turnEndedAt 里最晚的一个——刚被补过话的 worker 不应该立刻又算「静置很久」。
+ * `deliveredAt >= waitingReportAt` 表示 worker 已经拿到新输入、正在跑一个长回合（`deliveredAt` 是
+ * 「忙」标记，不是「等」标记），这时返回 `null`，不能把它误报成挂起。`episodeKey` 只由新报告
+ * （`report.at`）组成，所以同一回合重扫稳定；`episodeStart` 用于去抖：取 waiting 报告、deliveredAt、
+ * idleAt、turnEndedAt 里最晚的一个。
  */
 export function idleEpisodeOf(assignment, ticket, now = new Date().toISOString()) {
   const ticketId = text(ticket?.id)
@@ -115,6 +118,9 @@ export function idleEpisodeOf(assignment, ticket, now = new Date().toISOString()
   const waitingReportAt = isoOf(report.at)
   if (waitingReportAt === '') return null
   const deliveredAt = isoOf(assignment?.deliveredAt)
+  // `deliveredAt` 是「忙」标记：waiting 报告之后又投过输入，说明它在跑新回合；哪怕已经跑了 3 分钟，
+  // 也是「还没答」，不是「挂起」。等新报告（report.at 更新）再重新计时。
+  if (deliveredAt !== '' && Date.parse(deliveredAt) >= Date.parse(waitingReportAt)) return null
   const episodeStart = latestOf(waitingReportAt, deliveredAt, assignment?.idleAt, assignment?.turnEndedAt)
   if (episodeStart === null) return null
   const nowMs = Date.parse(isoOf(now) || '')
@@ -126,7 +132,7 @@ export function idleEpisodeOf(assignment, ticket, now = new Date().toISOString()
     deliveredAt,
     episodeStart: episodeStart.at,
     episodeStartMs: episodeStart.ms,
-    episodeKey: `${waitingReportAt}|${deliveredAt}`,
+    episodeKey: waitingReportAt,
     waitedMs: Math.max(0, nowMs - episodeStart.ms),
   }
 }
@@ -220,7 +226,7 @@ export function idleNoticesOf(
 // ---------------------------------------------------------------------------
 
 function emptyCursor() {
-  return { version: 1, snapshot: {}, notices: {} }
+  return { version: 1, seededAt: '', snapshot: {}, notices: {} }
 }
 
 async function readCursor(path, log) {
@@ -236,7 +242,7 @@ async function readCursor(path, log) {
     if (parsed !== null && typeof parsed === 'object') {
       const snapshot = parsed.snapshot !== null && typeof parsed.snapshot === 'object' ? parsed.snapshot : {}
       const notices = parsed.notices !== null && typeof parsed.notices === 'object' ? parsed.notices : {}
-      return { version: 1, snapshot, notices }
+      return { version: 1, seededAt: text(parsed.seededAt), snapshot, notices }
     }
   } catch {
     // 落到下面的告警。
@@ -248,10 +254,14 @@ async function readCursor(path, log) {
 async function writeCursor(path, cursor) {
   await mkdir(dirname(path), { recursive: true })
   const temporary = `${path}.tmp-${randomUUID()}`
-  await writeFile(temporary, `${JSON.stringify({ version: 1, snapshot: cursor.snapshot, notices: cursor.notices }, null, 2)}\n`, {
-    encoding: 'utf8',
-    mode: 0o644,
-  })
+  await writeFile(
+    temporary,
+    `${JSON.stringify({ version: 1, seededAt: text(cursor.seededAt), snapshot: cursor.snapshot, notices: cursor.notices }, null, 2)}\n`,
+    {
+      encoding: 'utf8',
+      mode: 0o644,
+    },
+  )
   await rename(temporary, path)
 }
 
@@ -420,6 +430,31 @@ async function deliverIdleNotice(notice, { spvQueueDir, subspvQueueDir, now, log
       source: IDLE_SOURCE,
       now,
     })
+  } else {
+    // 同一 assignment 的新 episode 复用旧卡，但 detail 必须换成本回合的「等了多久 / 最后报告」；
+    // `status: 'open'` 走 `box-update.js` 既有的重开语义（卡片被读/解决过也能重新亮起来），不新开一条。
+    const updated = await updateEntry(notice.dataRoot, {
+      id: existing.entry.id,
+      title: notice.title,
+      detail: notice.detail,
+      status: 'open',
+      by: IDLE_SOURCE,
+      note: `episode ${notice.episodeKey}`,
+      now,
+    })
+    // search 与 update 之间卡片被删/清掉：补建，别把这个 episode 丢掉。
+    if (!updated) {
+      await addEntry(notice.dataRoot, {
+        kind: KIND_ANOMALY,
+        title: notice.title,
+        detail: notice.detail,
+        thread: notice.thread,
+        ticket: notice.ticketId,
+        assignment: notice.assignmentId,
+        source: IDLE_SOURCE,
+        now,
+      })
+    }
   }
   if (notice.dispatcher === 'subspv') {
     if (text(subspvQueueDir) === '') throw new Error('no subspv queue directory for a subspv-dispatched suspension')
@@ -461,11 +496,14 @@ async function deliverIdleNotice(notice, { spvQueueDir, subspvQueueDir, now, log
 }
 
 /**
- * 一轮挂起扫描。返回 `{notified, duplicates, failed}`。
+ * 一轮挂起扫描。返回 `{notified, duplicates, failed, seeded}`。
  *
  * `tickets` 是 `collectOpenTickets()` 的全量 open 列表；`silent` 可传入已读的空回复游标（watcher
  * 同一轮已经读过就直接复用），不传就自己读。同一个回合如果 `silent.js` 已经投过空回复信，这里跳过
  * 该回合（空回复通道先说话，避免同一事件两封信）；silent 播种未投递的条目（`seeded: true`）不算。
+ *
+ * 游标里没有 `seededAt` 时是首次扫描：只把当前所有 waiting 回合写成已报，不投递。`openComplete === false`
+ * （列表失败、只看得到本轮变过的工单）时不播种，等下一轮完整列表再播，避免把历史工单留给下一轮补报。
  */
 export async function recordIdleNotices({
   tickets = [],
@@ -476,14 +514,33 @@ export async function recordIdleNotices({
   log = () => {},
   now = new Date().toISOString(),
   debounceMs = IDLE_DEBOUNCE_MS,
+  openComplete = true,
 } = {}) {
-  const counts = { notified: 0, duplicates: 0, failed: 0 }
+  const counts = { notified: 0, duplicates: 0, failed: 0, seeded: 0 }
   if (typeof dataRoot !== 'string' || dataRoot === '' || typeof spvQueueDir !== 'string' || spvQueueDir === '') {
     return counts
   }
   const cursorPath = join(dataRoot, 'records', IDLE_CURSOR)
   const cursor = await readCursor(cursorPath, log)
   const silentCursor = silent ?? (await readSilentCursor(dataRoot, log))
+  // 首轮只播种：升级时历史上还停着的 waiting 不该被一次性报出来。`seededAt` 而不是文件存在性做判据，
+  // 因为同一轮前面的 `collectOpenTickets()` 已经会为 snapshot 缓存创建这个文件。
+  if (text(cursor.seededAt) === '') {
+    if (openComplete === false) {
+      log('idle scan: first run saw an incomplete open-ticket list; seeding deferred to the next complete poll')
+      return counts
+    }
+    const seeded = tickets.flatMap(ticket => idleNoticesOf(ticket, { now, debounceMs: 0, spvQueueDir, subspvQueueDir }))
+    for (const notice of seeded) {
+      if (cursor.notices[notice.key] !== undefined) continue
+      cursor.notices[notice.key] = entryOf(notice, now, true)
+      counts.seeded += 1
+    }
+    cursor.seededAt = now
+    await writeCursor(cursorPath, cursor)
+    if (counts.seeded > 0) log(`idle scan: first run seeds ${counts.seeded} waiting episode(s); no notices`)
+    return counts
+  }
   const notices = tickets.flatMap(ticket =>
     idleNoticesOf(ticket, { now, debounceMs, spvQueueDir, subspvQueueDir }).map(notice => ({
       ...notice,
@@ -531,8 +588,9 @@ export async function recordIdleNotices({
   return counts
 }
 
-function entryOf(notice, now) {
+function entryOf(notice, now, seeded = false) {
   return {
+    ...(seeded ? { seeded: true } : {}),
     episodeKey: notice.episodeKey,
     reportedAt: now,
     waitingReportAt: notice.waitingReportAt,
