@@ -29,9 +29,10 @@
 
 - `dispatch_worker`: spv直接派遣worker，派遣信息发送给orchestrator，orchestrator真正派遣worker。可以选择preset，preset指的是dsh的preset，内置有普通模式，创造模式等。
 - `message_worker`: spv发消息给worker，同理还是先中转orchestrator。
+- `stop_ticket`: 给orchestrator发消息说停掉某个工单。
 - `message_subspv`: spv发消息给subspv。
 - `dispatch_subspv`: spv派遣subspv。
-- `queue_wca_status`: 获取worker，subspv状态
+- `queue_wca_status`: 获取worker，subspv状态。worker状态例如哪些工单在跑，状态是什么，是`ended`还是`wating`。
 - `wca_box_list`：spv和subspv都可以用，列出`wca-box`的信件等。
 - `wca_box_add`: spv和subspv都可以用，增加信息。
 - `wca_box_resolve`: spv和subspv都可以用，标记已解决。
@@ -65,7 +66,8 @@
 新增的wheelchair_agent工具：
 - `dispatch_worker`：subspv派遣worker，机制和spv的`dispatch_worker`一样.
 - `message_worker`: 同spv的，会中转orchestrator。
-- `runtime_status`: 获取worker状态等，有点类似`queue_wca_status`但返回的信息不太一样。
+- `stop_ticket`: 同spv的。
+- `runtime_status`: 获取worker状态等，有点类似`queue_wca_status`但不能查询subspv状态只能看worker状态。同理也是可以看到具体工单状态。
 - `message_spv`: subspv发消息给spv。
 - `wca_box_list`：spv和subspv都可以用，作用同spv。
 - `wca_box_add`: spv和subspv都可以用，作用同spv。
@@ -97,6 +99,12 @@ subspv的工作流程：
 ## worker
 
 worker只能提交PR不能通过PR，spv和subspv可以审核/通过PR。但是不要自动合并，必须由spv或者subspv审核后手动合并。
+
+## spv/subspv的消息注入
+
+### 工单
+- 谁派的，消息就注入给谁：比如说这个工单是spv派的，那么工单完成消息应注入给spv而不是这个工单对应subspv项目的subspv，如果是subspv，同理就注入给subspv。
+- 工单`ended`或`wating`都消息注入给spv/subspv。
 
 ## 4种agent的系统提示词和AGENTS.md
 
