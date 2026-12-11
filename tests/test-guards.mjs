@@ -16,7 +16,8 @@
  *    covered by `render_webui_into`, every copied module's imports are covered by `render_into`,
  *    and every listed source exists.
  * G5 HARNESS stays a snapshot: `PROGRESS.md` ≤9KB, `ARCHITECTURE.md` ≤10KB, the decisions index
- *    ≤6KB, and each thematic decisions book ≤12KB.
+ *    ≤6KB, and each thematic decisions book ≤12KB; the Box page contract table records its page
+ *    count, sections, auto rule, write path and stale-snapshot behaviour.
  * G6 no retired tool name comes back as a code string: the pre-rename names are gone from the
  *    runtime sources and presets, so a stale caller fails here with file:line instead of at use.
  *
@@ -438,6 +439,59 @@ function docBudgetErrors() {
 
 check('G5 PROGRESS, ARCHITECTURE and the decisions books stay inside their byte budgets', () => {
   const errors = docBudgetErrors()
+  if (errors.length > 0) throw new Error(`\n${errors.join('\n')}`)
+})
+
+/** Parse the `| key | value |` rows under the Box contract heading, ignoring prose. */
+function boxContractRows(webui) {
+  const heading = '## Box 页的形态'
+  const start = webui.indexOf(heading)
+  if (start === -1) return null
+  const rest = webui.slice(start + heading.length)
+  const next = rest.indexOf('\n## ')
+  const section = next === -1 ? rest : rest.slice(0, next)
+  const rows = new Map()
+  for (const raw of section.split('\n')) {
+    const line = raw.trim()
+    if (!line.startsWith('|')) continue
+    const cells = line.split('|').slice(1, -1).map(cell => cell.trim())
+    if (cells.length < 2 || cells[0] === '契约' || /^-+$/.test(cells[0])) continue
+    rows.set(cells[0], cells.slice(1).join('|').trim())
+  }
+  return rows
+}
+
+check('G5 the Box page contract is recorded in HARNESS', () => {
+  const layout = readFileSync('ARCHITECTURE/layout.md', 'utf8')
+  const webui = readFileSync('ARCHITECTURE/webui/index.md', 'utf8')
+  const errors = []
+  const rows = boxContractRows(webui)
+  if (!rows) {
+    errors.push('ARCHITECTURE/webui/index.md has no Box page contract table')
+  } else {
+    const pages = rows.get('页面数') ?? ''
+    if (!pages.startsWith('5')) errors.push(`Box page count is not 5: ${pages}`)
+    const sections = rows.get('分区') ?? ''
+    for (const id of ['inbox', 'anomaly', 'todo']) {
+      if (!sections.includes(id)) errors.push(`Box sections do not name ${id}`)
+    }
+    const anomaly = rows.get('异常状态') ?? ''
+    if (!anomaly.includes('auto') || !anomaly.includes('改回')) {
+      errors.push('Box anomaly row does not say auto is system-only but auto rows can be changed back')
+    }
+    const writes = rows.get('写路径') ?? ''
+    if (!writes.includes('BoxOp::Set') || !writes.includes('快照')) {
+      errors.push('Box write path does not name BoxOp::Set and the no-snapshot rule')
+    }
+    const stale = rows.get('stale') ?? ''
+    if (!stale.includes('snapshotAt') || !stale.includes('暂停')) {
+      errors.push('Box stale row does not say how a stale snapshot is surfaced / paused')
+    }
+  }
+  if (!layout.includes('crates/wca-panel') || !layout.includes('wca-box')
+      || !layout.includes('ARCHITECTURE/webui/index.md')) {
+    errors.push('ARCHITECTURE/layout.md does not point at the Rust panel, wca-box and the Box contract')
+  }
   if (errors.length > 0) throw new Error(`\n${errors.join('\n')}`)
 })
 
