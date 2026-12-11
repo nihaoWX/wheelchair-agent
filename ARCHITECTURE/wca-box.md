@@ -115,6 +115,28 @@ assignment 仍是 `running`（结束归 `ends.js`），`report.state === 'waitin
   失败下轮重试。`report.at` 之后已有回信（`records/spv-replies.json`）不发。
 - **首轮只播种**：没有 `seededAt` 时只把当前可见的 waiting 记成 handled，升级不补历史。
 
+## 所有 running waiting → 挂起通知（`src/spv/inbox/idle.js`）
+
+`silent.js` 只处理「空回复」这个更窄的子集；这里把**挂起本身**注入派单方：assignment 仍是
+`running`、`report.state === 'waiting'`、工单未结束，且已经静置 `IDLE_DEBOUNCE_MS = 3 分钟`
+（取 `report.at`、`deliveredAt`、`idleAt`、`turnEndedAt` 里最晚的一个起算，刚被补过话的
+worker 不会立刻又算「静置很久」）。
+
+- **回合键**：`episodeKey = report.at|deliveredAt`，表示「新报告 / 新投递」才开启新回合；
+  同一回合只投递一次，工单结束或不再 waiting 时清理。
+- **存储**：`records/idle-notices.json`，`notices[ticketId:assignmentId] = {episodeKey, reportedAt,
+  waitingReportAt, deliveredAt, waitedMs, dispatcher}`；`snapshot` 缓存 open 工单详情的指纹。
+  没有首轮播种：部署后第一次扫描就会把历史上仍挂着的 waiting 报出来（`silent.js` 的种子缺口
+  正是因为首轮只播种才让它们永久漏报）。
+- **与空回复去重**：同一回合 `silent.js` 已经投递过（非 `seeded`）时，这里跳过；空回复即时通道先说话。
+- **投递**：先 `addEntry(KIND_ANOMALY)`（`source: idle-waiting`，按 `ticket`+`assignment` 复用旧卡），
+  再写普通 `kind: reply` 到 spv outbox，或写 `<stateDir>/subspv/inbox/`（数字文件名，
+  `deliverSpvInbox()` 负责交给 subspv 会话）。信封带 `episodeKey`。确定性 id
+  `idle-<ticket>-<assignment>-<episode hash>`：同回合重试命中、新回合不撞旧文件。
+- **数据来源**：每轮 `GET /orchestrator/api/tickets?state=open&limit=200` 拿全量 open 工单，
+  详情按 `updatedAt`/inputs/assignments 指纹缓存；列表失败时退回本轮 `failures.tickets`，
+  至少还能处理刚变过的工单。历史工单只在新部署后的第一轮付出一次详情请求。
+
 ## 不做什么
 
 - **不做部署隔离**：信箱在数据根下，一个数据根一个信箱。
@@ -123,6 +145,6 @@ assignment 仍是 `running`（结束归 `ends.js`），`report.state === 'waitin
 - **不解析 `subspv/inbox/` 里的失败**：subspv 派的失败写成同一份 `kind: failure` 收件箱信
   （`source: subspv:<queueId>`）。该目录现在由 `deliverSpvInbox()` 消费，但只消费 `#116` 的结束通知。
 
-证据：`crates/wca-core/tests/mailbox.rs`（并发、截断、游标边界、reopen 重提醒、全量计数）与
+证据：`crates/wca-core/tests/mailbox.rs`（并发、截断、游标边界、reopen 重提醒、全量计数）、
 `tests/test-box.mjs`（CLI 八子命令、
-用法错误、两个工具在 spv 表上）。
+用法错误、两个工具在 spv 表上）与 `tests/test-idle.mjs`（去抖、回合键、跨通道去重、subspv 通道、全量 open 收集）。

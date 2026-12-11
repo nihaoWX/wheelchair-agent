@@ -49,7 +49,7 @@ superagent 的原设计就是「一份部署 = 一个仓库」——`deployment.
   TUI 与 web 两套宿主都继承。
   **部署实例不认领这个身份**：它们由 `service-instance.js` 恒传 `--queue-dir` 带 `SPV_QUEUE_DIR` 起，
   `ownSpvProject()` 见非空队列即判"这是部署实例"；否则收件箱会以为自己是 spv 宿主，跳过
-  failures/ends/silent/liveness 四轮通知。面板实例由 `WHEELCHAIR_PANEL_INSTANCE` 单独标记，同样不认领。
+  failures/ends/silent/idle/liveness 五轮通知。面板实例由 `WHEELCHAIR_PANEL_INSTANCE` 单独标记，同样不认领。
   `ownDeployment()` 的取值顺序：显式 `queue` → `WHEELCHAIR_SPV_DEPLOYMENT`（查注册表拿 `queueDir`）→
   `$SPV_QUEUE_DIR` → cwd 推断（路径或同一 origin 的唯一匹配）→ 报 problem。显式设置的 queue/项目是**终结的**：
   指向未注册的队列或项目就报 problem 并指路 `deployment list`/`deployment add`，不再退回 cwd 认成别的部署；

@@ -16,6 +16,7 @@ import { scanFailures } from './failures.js'
 import { recordEndNotices } from './ends.js'
 import { recordRecoveries } from './recoveries.js'
 import { recordSilentNotices } from './silent.js'
+import { collectOpenTickets, recordIdleNotices } from './idle.js'
 import { livenessRound } from '../liveness/round.js'
 import { readReplies } from '../replies.js'
 import { deliverReviewEntry, fireHook, readPanelSettings } from './notices.js'
@@ -506,6 +507,20 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
     log,
   })
   counts.failures = failures.injected
+  // 全量 open 工单：`silent.js` 的种子缺口和挂起检测都要求「没变过的历史工单」也出现。详情按
+  // updatedAt/计数指纹缓存，所以稳态只多一次列表请求；拿不到列表时退回本轮变更的工单。
+  let open
+  try {
+    open = await collectOpenTickets({
+      entry: own.entry,
+      dataRoot,
+      hints: failures.tickets,
+      log,
+    })
+  } catch (error) {
+    open = { tickets: failures.tickets, complete: false }
+    log(`warning: idle scan: open-ticket collection failed: ${messageOf(error)}; using this poll's changed tickets only`)
+  }
   // 结束不许静默：失败之外的干净结束（`ready` / `dropped` / `blocked`）也要让派单方收到一封信，除非
   // worker 自己回过。与失败扫描共用同一份工单详情，不额外打请求；`subspv` 派出的结束写进 subspv 队列的
   // inbox（`spv_subspv_message` 的同一通道），SPV 派出的结束写进 SPV 队列 outbox（注入器照常注入）。
@@ -534,11 +549,11 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
     log(`warning: recovery scan failed: ${messageOf(error)}; retried next poll`)
   }
   // waiting 不许静默：running 的 assignment 报了 waiting、摘要为空（或恰是 "No response requested."）、
-  // 工单上又没有任何产出，就当作「空回复」像失败一样入库并回信。与结束扫描共用同一份详情和回信记录；
-  // 出问题只记日志，绝不让收件箱轮询停掉。
+  // 工单上又没有任何产出，就当作「空回复」像失败一样入库并回信。用全量 open 列表，不再只喂本轮变过的
+  // 工单——否则停在 waiting、updatedAt 不再变的工单会被种子永久漏掉。与结束扫描共用回信记录。
   try {
     const silent = await recordSilentNotices({
-      tickets: failures.tickets,
+      tickets: open.tickets,
       dataRoot,
       spvQueueDir: own.entry.queueDir,
       subspvQueueDir: join(own.entry.stateDir, 'subspv'),
@@ -549,6 +564,21 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
   } catch (error) {
     counts.silent = 0
     log(`warning: silent-waiting scan failed: ${messageOf(error)}; retried next poll`)
+  }
+  // 挂起本身也要被知道：任意 running + waiting，静置 `IDLE_DEBOUNCE_MS` 后按 episode 只报一次。空回复
+  // 先走上面的即时通道；同一回合这里就不再补一封（silent 游标里 seeded 的条目不算已投递）。
+  try {
+    const idle = await recordIdleNotices({
+      tickets: open.tickets,
+      dataRoot,
+      spvQueueDir: own.entry.queueDir,
+      subspvQueueDir: join(own.entry.stateDir, 'subspv'),
+      log,
+    })
+    counts.idle = idle.notified
+  } catch (error) {
+    counts.idle = 0
+    log(`warning: idle-waiting scan failed: ${messageOf(error)}; retried next poll`)
   }
   // Four-plane liveness, then the retry ladder and held dispatch, in the same round: the patrol reuses
   // the ticket details this poll already fetched, and a single failure here never stops the PR loop.
