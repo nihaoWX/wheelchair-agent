@@ -124,6 +124,7 @@ const SUBSPV_TOOL_FILES = [
   'src/subspv/tools.js',
   'src/spv/subspv-tools.js',
   'src/spv/dispatch.js',
+  'src/spv/ticket-command.js',
   'src/shared/box-tools.js',
 ]
 
@@ -256,6 +257,7 @@ const SPV_TOOLS = [
   'message_subspv',
   'message_worker',
   'queue_wca_status',
+  'stop_ticket',
   'wca_box_add',
   'wca_box_list',
   'wca_box_resolve',
@@ -265,6 +267,7 @@ const SUBSPV_TOOLS = [
   'message_spv',
   'message_worker',
   'runtime_status',
+  'stop_ticket',
   'wca_box_add',
   'wca_box_list',
   'wca_box_resolve',
@@ -292,7 +295,8 @@ export const CHECKS = [
     run(ctx) {
       const doc = read(ctx, 'INSTRUCTIONS/4_agent.md')
       const tools =
-        read(ctx, 'src/spv/tools.js') + read(ctx, 'src/spv/dispatch.js') + read(ctx, 'src/shared/box-tools.js')
+        read(ctx, 'src/spv/tools.js') + read(ctx, 'src/spv/dispatch.js') +
+        read(ctx, 'src/spv/ticket-command.js') + read(ctx, 'src/shared/box-tools.js')
       if (doc === '' || tools === '') return fail('INSTRUCTIONS/4_agent.md or src/spv/tools.js is unreadable')
       const documented = uniqueSorted(documentedTools(sectionOf(doc, '### spv工具', ['### `dispatch_worker`', '### `spv_dispatch`'])))
       const registered = uniqueSorted(registeredTools(tools))

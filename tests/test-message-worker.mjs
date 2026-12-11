@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import { messageWorkerTool } from '../src/spv/dispatch.js'
 import { defineSpvTools } from '../src/spv/tools.js'
 import { defineSubspvTools } from '../src/subspv/tools.js'
+import { STOP_COMMAND_WINDOW_MS, stopTicketTool } from '../src/spv/ticket-command.js'
 import { waitFor } from './lib/wait.mjs'
 
 const TEMPS = []
@@ -44,6 +45,17 @@ function ticket(id, threads) {
 /** A tool over one temp queue with an injected ticket list. */
 function toolOver(root, tickets, extra = {}) {
   return messageWorkerTool({
+    resolveTargets: () => [{ project: 'tools/demo', root, entry: null, port: 41000 }],
+    openTickets: async () => ({ tickets }),
+    consumeTimeoutMs: 40,
+    pollMs: 5,
+    ...extra,
+  })
+}
+
+/** `stop_ticket` over one temp queue; the same injections keep the socket out of the test. */
+function stopToolOver(root, tickets, extra = {}) {
+  return stopTicketTool({
     resolveTargets: () => [{ project: 'tools/demo', root, entry: null, port: 41000 }],
     openTickets: async () => ({ tickets }),
     consumeTimeoutMs: 40,
@@ -275,6 +287,52 @@ async function writeFailureChecks() {
   ok('write failure: reports nothing was queued and does not leak the queue path')
 }
 
+async function stopTicketChecks() {
+  const root = await queueRoot()
+  const tool = stopToolOver(root, [ticket('t1', ['spv:main'])])
+  const noReason = await tool.execute({ ticket: 't1' }).catch(error => error)
+  assert.match(noReason.message, /reason is required/)
+  assert.match(noReason.message, /人的权力/, 'the refusal names whose power a stop is')
+  assert.match(noReason.message, /Nothing was queued/)
+  assert.deepEqual(await pending(root), [], 'a missing reason writes nothing')
+
+  await assert.rejects(
+    () => tool.execute({ ticket: 't1', reason: `too long ${'x'.repeat(20_001)}` }),
+    /over the 20000 limit/,
+  )
+  await assert.rejects(() => tool.execute({ ticket: 't2', reason: '用户要求' }), /is not open/)
+  assert.deepEqual(await pending(root), [], 'an ended/unknown ticket writes nothing')
+
+  const result = await tool.execute({ ticket: 't1', reason: '  用户要求停掉  ' })
+  assert.match(result.id, /^cmd-[0-9a-f]{16}$/)
+  assert.equal(result.action, 'stop')
+  assert.equal(result.consumed, false)
+  const names = await pending(root)
+  const record = JSON.parse(await readFile(join(root, 'pending', names[0]), 'utf8'))
+  assert.deepEqual(Object.keys(record).sort(), ['action', 'createdAt', 'id', 'kind', 'text', 'ticket'])
+  assert.equal(record.kind, 'ticket-command')
+  assert.equal(record.text, '用户要求停掉', 'the reason is stored verbatim, trimmed')
+  assert.equal(result.ticket, 't1')
+
+  await rename(join(root, 'pending', `${result.id}.json`), join(root, 'done', `${result.id}.json`))
+  const again = await tool.execute({ ticket: 't1', reason: '别的理由' })
+  assert.equal(again.id, result.id, 'inside the window the previous stop is returned')
+  assert.equal(again.duplicate, true)
+  assert.equal(again.consumed, true, 'consumption is read from the queue, not assumed')
+  assert.deepEqual(await pending(root), [], 'the retry writes no second file')
+
+  let clock = Date.parse('2026-12-11T12:00:00.000Z')
+  const after = stopToolOver(await queueRoot(), [ticket('t9', ['spv:main'])], { now: () => clock })
+  const first = await after.execute({ ticket: 't9', reason: '用户要求停掉' })
+  clock += STOP_COMMAND_WINDOW_MS
+  const later = await after.execute({ ticket: 't9', reason: '用户要求停掉' })
+  assert.notEqual(later.id, first.id, 'after the window a new stop is a new command')
+  assert.equal(later.duplicate, false)
+  const rendered = after.output.render({}, later).map(part => part.text).join('\n')
+  assert.match(rendered, /notice on that ticket/, 'the model is told the outcome does not return here')
+  ok('stop_ticket: reason mandatory (human power), no-op without a live ticket, window returns the earlier record')
+}
+
 async function hostWiringChecks() {
   const workerRoot = await queueRoot()
   const subspvRoot = await tempDir('wca-mw-subspv-')
@@ -317,7 +375,16 @@ async function hostWiringChecks() {
   assert.equal(state.agent, agent, 'the withAgent wrapper remembered the session handle')
   assert.equal(spvResult.thread, 'main')
   assert.equal((await pending(workerRoot)).length, 2)
-  ok('host wiring: spv and subspv expose the tool, share the queue, keep source tags and the agent handle')
+
+  // The same two hosts mount stop_ticket; it shares the deployment list (and therefore the queue) with
+  // message_worker instead of carrying a second registry-resolution path.
+  const subspvStop = subspvTools.find(item => item.name === 'stop_ticket')
+  const spvStop = spvTools.find(item => item.name === 'stop_ticket')
+  assert.ok(subspvStop && spvStop, 'both hosts expose stop_ticket')
+  assert.equal(typeof spvStop.output.render, 'function', 'the stop command carries an output descriptor')
+  assert.equal(spvTools.length, 9, 'spv exposes its eight previous tools plus stop_ticket')
+  assert.equal(subspvTools.length, 8, 'subspv exposes its seven previous tools plus stop_ticket')
+  ok('host wiring: spv/subspv expose stop_ticket, share the queue, keep source tags and the agent handle')
 }
 
 async function main() {
@@ -329,6 +396,7 @@ async function main() {
   await consumptionChecks()
   await concurrencyChecks()
   await writeFailureChecks()
+  await stopTicketChecks()
   await hostWiringChecks()
 
   for (const dir of TEMPS) await rm(dir, { recursive: true, force: true })

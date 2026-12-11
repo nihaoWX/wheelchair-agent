@@ -525,7 +525,7 @@ async function testEveryToolRecordsTheFirstAgent() {
   const box = await sandbox()
   await withStateEnv(box, async () => {
     const tools = defineSpvTools(undefined, { agent: undefined }, {})
-    assert.equal(tools.length, 8, 'the guarded tool table is the eight registered tools; update this count deliberately')
+    assert.equal(tools.length, 9, 'the guarded tool table is the nine registered tools; update this count deliberately')
     for (const tool of tools) {
       const state = { agent: undefined }
       const scoped = defineSpvTools(undefined, state, {}).find(item => item.name === tool.name)

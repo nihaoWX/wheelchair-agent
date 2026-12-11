@@ -16,17 +16,19 @@
  * hook 消费者不该被它触发。
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { access, link, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { access, link, mkdir, open, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 
 import { writeHookSpoolEvent } from '../shared/hooks.js'
 import { dirsOf } from '../shared/queue.js'
-import { listDeployments, PROJECT_PATTERN } from '../shared/deployments.js'
+import { PROJECT_PATTERN } from '../shared/deployments.js'
 import { DEFAULT_ACTOR_NAME, DEFAULT_SOURCE, ensureAllowed, ensureExecutorPrepare } from './deployment-policy.js'
 import { deploymentState } from './health.js'
 import { openTickets } from './liveness/tickets.js'
-import { resolveRoot, resolveRoots } from './paths.js'
+import { writeTaskRecord } from './queue-write.js'
 import { deploymentUrl, runDeploymentService } from './service-instance.js'
+import { deploymentForQueue, messageTargetsFor } from './targets.js'
+import { stopTicketTool } from './ticket-command.js'
 
 /**
  * 本工具写的任务固定携带的身份，以及它**不**作为参数接受的原因。
@@ -148,17 +150,6 @@ export async function submitTask(dirs, { project, task, thread, preset, source =
     { eventId: `dispatch:${record.id}` },
   )
   return record
-}
-
-/**
- * 任务文件唯一的落盘实现：先写点开头的临时文件，再 `rename` 到 `pending/<id>.json`。
- * `submitTask`（派活）与 `submitMessage`（发消息）共用它，两条路径的原子性没有第二份实现。
- */
-async function writeTaskRecord(dirs, record) {
-  await mkdir(dirs.pending, { recursive: true })
-  const temporary = join(dirs.pending, `.${record.id}.tmp`)
-  await writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, { encoding: 'utf8', mode: 0o644 })
-  await rename(temporary, join(dirs.pending, `${record.id}.json`))
 }
 
 /** 消息任务 id 的前缀；正文摘要也进文件名，所以同 attempt 不同正文在磁盘上可区分。 */
@@ -619,31 +610,6 @@ async function deliverMessage({
 }
 
 /**
- * 两个宿主给自己的部署列表：SPV 查注册表里的每一份部署；subspv 只查自己绑定的项目。
- * `config.messageTargets` 是测试/嵌入方的显式覆盖（也是唯一不经过注册表的路径）。
- */
-function messageTargetsFor(config, { project }) {
-  if (typeof config?.messageTargets === 'function') return config.messageTargets()
-  if (project !== undefined) {
-    if (String(project).trim() === '') {
-      // 构造期不能抛：subspv 的整张工具表由 defineSubspvTools 一次性挂载，一个工具在挂载时抛错会让
-      // message_spv / runtime_status / wca_box_* 一起消失。判空因此挪到调用期（和 dispatch_worker 一致）。
-      throw new Error(
-        'message_worker needs the subspv project: start the host with WHEELCHAIR_SUBSPV_PROJECT set, or pass ' +
-          'project/stateDir config',
-      )
-    }
-    const root = resolveRoot(config, { project })
-    const entry = deploymentForQueue(root, { env: config?.env })
-    return [{ project, root, entry, port: entry?.port ?? null }]
-  }
-  return resolveRoots(config).map(({ project: name, root }) => {
-    const entry = deploymentForQueue(root, { env: config?.env })
-    return { project: name ?? entry?.project ?? '', root, entry, port: entry?.port ?? null }
-  })
-}
-
-/**
  * 一个宿主可直接放进工具表的 `message_worker`。
  *
  * `config` 与 dispatch_worker 用的是同一份（queueDir / env / registry），`project` 只有 subspv 传：
@@ -659,6 +625,21 @@ export function messageWorker(config = {}, { project, source = 'spv_tools' } = {
   })
 }
 
+/**
+ * One host's `stop_ticket`: the same registry targets as `message_worker`, because a stop command is
+ * addressed to the ticket's own orchestrator. `stopTicketTool` owns the validation, record shape and
+ * rate limit; this factory only binds the deployment list and the test seams (`openTickets`, clock).
+ */
+export function stopTicket(config = {}, { project } = {}) {
+  return stopTicketTool({
+    resolveTargets: () => messageTargetsFor(config, { project }),
+    openTickets: config.openTickets,
+    consumeTimeoutMs: config.messageConsumeTimeoutMs,
+    pollMs: config.messagePollMs,
+    windowMs: config.stopWindowMs,
+    now: config.now,
+  })
+}
 /**
  * `message_worker` 的工具定义，SPV 与 subspv 共用；两个宿主只负责给自己的部署列表。
  *
@@ -770,23 +751,6 @@ export function messageWorkerTool({
 /** How long a freshly started instance may take to answer its health endpoint. */
 const START_TIMEOUT_MS = 60_000
 const START_POLL_MS = 250
-
-/**
- * The registered deployment that reads `root`, or null when the queue is a pure override (a one-off test
- * queue, or a pre-registry layout). The queue directory is the deployment's identity, exactly as
- * `ownDeployment()` treats `SPV_QUEUE_DIR`.
- */
-export function deploymentForQueue(root, { env = process.env } = {}) {
-  let registry
-  try {
-    registry = listDeployments({ env })
-  } catch {
-    return null
-  }
-  if (!registry.exists) return null
-  const wanted = resolve(root)
-  return registry.deployments.find(entry => entry.queueDir === root || resolve(entry.queueDir) === wanted) ?? null
-}
 
 /** The manager output, both streams, for classifying a non-zero exit. */
 function managerOutput(child) {

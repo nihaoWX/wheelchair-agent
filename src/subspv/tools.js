@@ -18,6 +18,7 @@ import {
   ensureDeploymentStarted,
   ensureDispatchAllowed,
   messageWorker,
+  stopTicket,
   submitTask,
 } from '../spv/dispatch.js'
 import { probe, serviceDown } from '../spv/health.js'
@@ -273,6 +274,7 @@ export function defineSubspvTools({ root, project, config } = {}) {
       },
     },
     messageWorker(config, { project: boundProject, source: 'subspv_tools' }),
+    stopTicket(config, { project: boundProject }),
     ...boxTools(),
   ]
 }
