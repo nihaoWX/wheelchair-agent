@@ -180,7 +180,7 @@ export function queueStatusTool({ config }) {
     description:
       'Summarize the dispatch queue and the tickets behind it without waiting. The default is one line per ' +
       'deployment: tasks waiting, actionable unread results, how many results are still undelivered (worker ' +
-      'outbox + subspv outbox), and how many tickets are running, waiting for a trigger, blocked or failed ' +
+      'outbox + subspv outbox), and how many tickets are working, waiting for a trigger, ready for review, needing a person, failed or queued ' +
       '(read-only from the deployment\'s orchestrator.sqlite; "unknown" when that database is missing), plus at ' +
       'most three lines that need attention (a ticket waiting for a trigger, stale unread, unresolved worker ' +
       'failures, paused/down deployments). It never injects results and acknowledgements are not results: they ' +
@@ -284,7 +284,7 @@ export function queueStatusTool({ config }) {
             items: {
               type: 'object',
               additionalProperties: false,
-              required: ['project', 'queueDir', 'pending', 'unread', 'undelivered', 'running', 'waitingForTrigger', 'blocked', 'failed'],
+              required: ['project', 'queueDir', 'pending', 'unread', 'undelivered', 'working', 'waitingForTrigger', 'readyForReview', 'needsPerson', 'failed', 'queued'],
               properties: {
                 // dsh 的 schema 子集只接受单个 type 字符串（type 数组会让整个 preset mount 失败），
                 // 可空字段必须写成 oneOf。
@@ -295,10 +295,12 @@ export function queueStatusTool({ config }) {
                 // 主 outbox + subspv outbox 里还没被注入器消费的结果条数。
                 undelivered: { type: 'integer' },
                 // null 表示这份部署的工单库读不到：必须显示 unknown，而不是编一个 0。
-                running: { oneOf: [{ type: 'integer' }, { type: 'null' }] },
+                working: { oneOf: [{ type: 'integer' }, { type: 'null' }] },
                 waitingForTrigger: { oneOf: [{ type: 'integer' }, { type: 'null' }] },
-                blocked: { oneOf: [{ type: 'integer' }, { type: 'null' }] },
+                readyForReview: { oneOf: [{ type: 'integer' }, { type: 'null' }] },
+                needsPerson: { oneOf: [{ type: 'integer' }, { type: 'null' }] },
                 failed: { oneOf: [{ type: 'integer' }, { type: 'null' }] },
+                queued: { oneOf: [{ type: 'integer' }, { type: 'null' }] },
                 ticketProblem: { type: 'string' },
                 archived: { type: 'integer' },
               },
@@ -359,13 +361,14 @@ export function queueStatusTool({ config }) {
           const archived = group.archived > 0
             ? `; archived ${group.archived} non-deliverable message(s)`
             : ''
-          const running = group.running === null
-            ? `running unknown${group.ticketProblem === undefined ? '' : ` (${group.ticketProblem})`}`
-            : `${group.running} running (${group.waitingForTrigger} waiting-for-trigger, ` +
-              `${group.blocked} blocked, ${group.failed} failed)`
+          const working = group.working === null
+            ? `working unknown${group.ticketProblem === undefined ? '' : ` (${group.ticketProblem})`}`
+            : `${group.working} working (${group.waitingForTrigger} waiting-for-trigger, ` +
+              `${group.readyForReview} ready-for-review, ${group.needsPerson} needs-person, ` +
+              `${group.failed} failed, ${group.queued} queued)`
           lines.push(
             `${name} (${group.queueDir}): ${group.pending} waiting, ${group.unread} unread actionable, ` +
-              `${group.undelivered} undelivered, ${running}${archived}`,
+              `${group.undelivered} undelivered, ${working}${archived}`,
           )
         }
         if (value.deployments.length === 0) {
@@ -460,6 +463,7 @@ export function queueStatusTool({ config }) {
       const ticketsById = new Map()
       const archivedByProject = new Map()
       let archived = 0
+      let ackWritten = false
       const stateOf = config.deploymentState ?? deploymentState
       const probes = new Map()
       for (const queue of queues) {
@@ -500,9 +504,10 @@ export function queueStatusTool({ config }) {
               .filter(message => messageAt(message) <= cutoff)
             acknowledged += fresh.length
             const next = Math.max(acknowledgedBefore ?? Number.NEGATIVE_INFINITY, cutoff)
-            if (fresh.length > 0 || acknowledgedBefore !== undefined) {
+            if (fresh.length > 0) {
               await writeAckWatermark(queue.root, next)
               watermark = next
+              ackWritten = true
             }
           } catch (error) {
             // A queue that was never created has nothing to acknowledge.
@@ -520,7 +525,9 @@ export function queueStatusTool({ config }) {
           if (error.code !== 'ENOENT') throw error
           report = { pending: [], unread: [] }
         }
-        const ticketStatus = readTicketStatus(dirname(queue.root), { includeEnded: args.includeEnded === true })
+        const entry = registry.deployments?.find(item => item.project === queue.project)
+        const stateDir = typeof entry?.stateDir === 'string' ? entry.stateDir : dirname(queue.root)
+        const ticketStatus = await readTicketStatus(stateDir, { includeEnded: args.includeEnded === true })
         for (const ticket of ticketStatus.tickets) {
           ticketsById.set(ticket.id, { ...ticket, project: queue.project })
         }
@@ -534,10 +541,12 @@ export function queueStatusTool({ config }) {
           // 不受 --thread/--kind/--since 影响：磁盘上还没被注入器搬走的结果总数（含 subspv outbox）。
           undelivered: await undeliveredCount(queue.root),
           // 从工单派生，不再数 subspv ledger；读不到工单库就是 null（unknown），绝不伪造 0。
-          running: ticketStatus.available ? ticketStatus.counts.running : null,
+          working: ticketStatus.available ? ticketStatus.counts.working : null,
           waitingForTrigger: ticketStatus.available ? ticketStatus.counts.waitingForTrigger : null,
-          blocked: ticketStatus.available ? ticketStatus.counts.blocked : null,
+          readyForReview: ticketStatus.available ? ticketStatus.counts.readyForReview : null,
+          needsPerson: ticketStatus.available ? ticketStatus.counts.needsPerson : null,
           failed: ticketStatus.available ? ticketStatus.counts.failed : null,
+          queued: ticketStatus.available ? ticketStatus.counts.queued : null,
           ...(ticketStatus.available ? {} : { ticketProblem: ticketStatus.reason }),
           archived: archivedByProject.get(queue.project) ?? 0,
         })
@@ -545,7 +554,7 @@ export function queueStatusTool({ config }) {
       // Across deployments the same ticket must appear once; the deployment line still carries its
       // own counts. Waiting/blocked/failed first, then oldest first, matching tickets.js.
       const ticketPriority = status =>
-        ({ 'waiting-for-trigger': 0, blocked: 1, failed: 2, running: 3, idle: 4, ended: 5 })[status] ?? 99
+        ({ 'needs-person': 0, 'waiting-for-trigger': 1, 'ready-for-review': 2, failed: 3, working: 4, queued: 5, idle: 6, ended: 7 })[status] ?? 99
       const tickets = [...ticketsById.values()].sort((left, right) =>
         ticketPriority(left.status) - ticketPriority(right.status) ||
         String(left.since ?? '').localeCompare(String(right.since ?? '')) ||
@@ -604,7 +613,7 @@ export function queueStatusTool({ config }) {
         archived,
         attention: attention.slice(0, 3),
         tickets,
-        ...(ack ? { acknowledged, acknowledgedAt: new Date(cutoff).toISOString() } : {}),
+        ...(ack ? { acknowledged, ...(ackWritten ? { acknowledgedAt: new Date(cutoff).toISOString() } : {}) } : {}),
         ...(spv.root !== null ? { spvProject: { root: spv.root, workers: [...spv.workers] } } : {}),
         ...(spv.root === null && own.entry === null
           ? { problem: `ownership: ${own.reason}; polling nothing until this instance can be identified` }

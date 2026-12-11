@@ -7,36 +7,43 @@
  * `0 running` while six tickets are open.
  *
  * This module is a **read-only** view of a deployment's `orchestrator.sqlite` (`<stateDir>/ticket`):
- * the only statement it runs is `SELECT`, the database is opened with `readOnly: true`, and a missing
- * or unreadable database degrades to `available: false` plus a reason. It never creates, migrates or
- * writes the database: a stale deployment (older superagent with no ticket table) must not look like
- * "zero tickets", and a status read must not be able to damage it either.
+ * the only statement it runs is `SELECT`, a copy of the database is opened with `readOnly: true`, and a
+ * missing or unreadable database degrades to `available: false` plus a reason. It never creates,
+ * migrates or writes the deployment's database: a stale deployment (older superagent with no ticket
+ * table) must not look like "zero tickets", and a status read must not leave `-wal`/`-shm` files in a
+ * deployment directory (a WAL database opened from a read-only directory can also fail with
+ * `attempt to write a readonly database`).
  */
 import { existsSync } from 'node:fs'
+import { copyFile, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 
 /** One day, the default window for `includeEnded`. */
 export const DAY_MS = 24 * 60 * 60 * 1000
 
 /** The statuses a ticket can land in. `idle` is the honest remainder: no worker is holding it. */
 export const TICKET_STATUS = Object.freeze({
-  running: 'running',
+  working: 'working',
   waiting: 'waiting-for-trigger',
-  blocked: 'blocked',
+  ready: 'ready-for-review',
+  needsPerson: 'needs-person',
   failed: 'failed',
+  queued: 'queued',
   idle: 'idle',
   ended: 'ended',
 })
 
 /** Render order: the things a person can act on first, ended tickets last. */
 const ORDER = Object.freeze({
-  [TICKET_STATUS.waiting]: 0,
-  [TICKET_STATUS.blocked]: 1,
-  [TICKET_STATUS.failed]: 2,
-  [TICKET_STATUS.running]: 3,
-  [TICKET_STATUS.idle]: 4,
-  [TICKET_STATUS.ended]: 5,
+  [TICKET_STATUS.needsPerson]: 0,
+  [TICKET_STATUS.waiting]: 1,
+  [TICKET_STATUS.ready]: 2,
+  [TICKET_STATUS.failed]: 3,
+  [TICKET_STATUS.working]: 4,
+  [TICKET_STATUS.queued]: 5,
+  [TICKET_STATUS.idle]: 6,
+  [TICKET_STATUS.ended]: 7,
 })
 
 /** `<stateDir>/orchestrator.sqlite`, the superagent store that carries `ticket(id, value)`. */
@@ -56,17 +63,13 @@ function threadOf(ticket) {
   return String(channel?.address?.thread ?? channel?.thread ?? ticket?.thread ?? 'main')
 }
 
-function latestReport(ticket) {
+function latestAssignment(ticket) {
   const assignments = Array.isArray(ticket?.assignments) ? ticket.assignments : []
-  const withReport = assignments.findLast(assignment => assignment?.report !== undefined && assignment?.report !== null)
-  return withReport?.report ?? null
+  return assignments.at(-1) ?? null
 }
 
-function runningAssignment(ticket) {
-  const assignments = Array.isArray(ticket?.assignments) ? ticket.assignments : []
-  return assignments.findLast(assignment => assignment?.state === 'running') ??
-    assignments.at(-1) ??
-    null
+function latestReport(ticket) {
+  return latestAssignment(ticket)?.report ?? null
 }
 
 /**
@@ -80,18 +83,31 @@ function isBusy(assignment, report) {
   return Number.isFinite(reportAt) && Number.isFinite(deliveredAt) && deliveredAt >= reportAt
 }
 
+/** Mirrors superagent's `waitsForPerson`: a blocked/failed report only holds the ticket until a person replies. */
+function waitsForPerson(ticket, report) {
+  if (report?.state !== 'blocked' && report?.state !== 'failed') return false
+  const reportAt = atOf(report.at)
+  if (!Number.isFinite(reportAt)) return true
+  return !(Array.isArray(ticket?.inputs) ? ticket.inputs : []).some(input =>
+    input?.kind === 'trigger' && input?.human === true && input?.context !== true &&
+    typeof input?.at === 'string' && input.at > report.at)
+}
+
 /**
- * Classify one stored ticket. Returns `null` when the ticket ended outside the requested window (or
- * ended at all, without `includeEnded`), so ended tickets are omitted rather than counted as running.
+ * Classify one stored ticket, following dsh-superagent's `ticketStage()` order: ended, failed delivery,
+ * attention, ready report, a blocked/failed report that still waits for a person, pending, then working
+ * or idle. `waiting-for-trigger` is the one local refinement: a waiting report whose assignment was
+ * re-delivered after the report is a working ticket, not a stuck one.
  *
- * Precedence is deliberate: a waiting/blocked/failed report describes the ticket better than its
- * assignment still being `running` (the worker holds the assignment until the ticket is merged), and
- * a busy re-delivery overrides a stale `waiting` report so a working worker is not shown as stuck.
+ * Returns `null` when the ticket ended outside the requested window (or ended at all, without
+ * `includeEnded`), so ended tickets are omitted rather than counted as running.
  */
 export function ticketStatusOf(ticket, { now = Date.now(), includeEnded = false, endedWindowMs = DAY_MS } = {}) {
   const report = latestReport(ticket)
-  const assignment = runningAssignment(ticket)
+  const assignment = latestAssignment(ticket)
   const ended = ticket?.ended
+  const reportState = typeof report?.state === 'string' ? report.state : null
+  const assignmentState = typeof assignment?.state === 'string' ? assignment.state : null
 
   if (ended !== undefined && ended !== null) {
     if (!includeEnded) return null
@@ -103,25 +119,38 @@ export function ticketStatusOf(ticket, { now = Date.now(), includeEnded = false,
       thread: threadOf(ticket),
       status: TICKET_STATUS.ended,
       assignmentState: 'ended',
-      reportState: typeof report?.state === 'string' ? report.state : null,
+      reportState,
       since: Number.isFinite(endedAt) ? new Date(endedAt).toISOString() : (ticket.updatedAt ?? null),
     }
   }
 
-  const reportState = typeof report?.state === 'string' ? report.state : null
-  const assignmentState = typeof assignment?.state === 'string' ? assignment.state : null
+  const deliveryFailed = ticket?.delivery !== undefined && ticket?.delivery !== null
+  const attention = ticket?.attention !== undefined && ticket?.attention !== null
   const busy = isBusy(assignment, report)
   let status
-  if (reportState === 'waiting' && !busy) status = TICKET_STATUS.waiting
-  else if (reportState === 'blocked') status = TICKET_STATUS.blocked
-  else if (reportState === 'failed') status = TICKET_STATUS.failed
-  else if (assignmentState === 'running') status = TICKET_STATUS.running
-  else status = TICKET_STATUS.idle
+  if (deliveryFailed) status = TICKET_STATUS.needsPerson
+  else if (attention) status = TICKET_STATUS.needsPerson
+  else if (reportState === 'ready') status = TICKET_STATUS.ready
+  else if ((reportState === 'blocked' || reportState === 'failed') && waitsForPerson(ticket, report)) {
+    status = reportState === 'blocked' ? TICKET_STATUS.needsPerson : TICKET_STATUS.failed
+  } else if (assignment === null || assignmentState === 'pending') status = TICKET_STATUS.queued
+  else if (reportState === 'waiting' && assignmentState !== 'ended') {
+    status = busy ? TICKET_STATUS.working : TICKET_STATUS.waiting
+  } else if (assignmentState === 'ended') status = TICKET_STATUS.idle
+  else status = TICKET_STATUS.working
 
-  const since =
-    status === TICKET_STATUS.waiting || status === TICKET_STATUS.blocked || status === TICKET_STATUS.failed
-      ? report?.at
-      : assignment?.startedAt ?? assignment?.createdAt ?? ticket?.updatedAt ?? ticket?.createdAt ?? null
+  let since
+  if (status === TICKET_STATUS.waiting || status === TICKET_STATUS.ready || status === TICKET_STATUS.failed) {
+    since = report?.at
+  } else if (status === TICKET_STATUS.needsPerson) {
+    since = attention ? ticket.attention?.at : deliveryFailed ? ticket.delivery?.at : report?.at
+  } else if (status === TICKET_STATUS.queued) {
+    since = assignment?.createdAt ?? ticket?.createdAt
+  } else if (status === TICKET_STATUS.idle) {
+    since = assignment?.endedAt ?? ticket?.updatedAt
+  } else {
+    since = assignment?.startedAt ?? assignment?.createdAt ?? ticket?.updatedAt ?? ticket?.createdAt
+  }
 
   return {
     id: String(ticket.id ?? ''),
@@ -134,16 +163,20 @@ export function ticketStatusOf(ticket, { now = Date.now(), includeEnded = false,
   }
 }
 
-/** Counts over an already-filtered ticket list. `running` includes waiting/blocked/failed assignments. */
+/** Counts over an already-filtered ticket list. */
 export function ticketCounts(tickets) {
-  const count = predicate => tickets.filter(predicate).length
+  const count = status => tickets.filter(ticket => ticket.status === status).length
+  const working = count(TICKET_STATUS.working)
   return {
-    running: count(ticket => ticket.assignmentState === 'running'),
-    waitingForTrigger: count(ticket => ticket.status === TICKET_STATUS.waiting),
-    blocked: count(ticket => ticket.status === TICKET_STATUS.blocked),
-    failed: count(ticket => ticket.status === TICKET_STATUS.failed),
-    idle: count(ticket => ticket.status === TICKET_STATUS.idle),
-    ended: count(ticket => ticket.status === TICKET_STATUS.ended),
+    working,
+    running: working,
+    waitingForTrigger: count(TICKET_STATUS.waiting),
+    readyForReview: count(TICKET_STATUS.ready),
+    needsPerson: count(TICKET_STATUS.needsPerson),
+    failed: count(TICKET_STATUS.failed),
+    queued: count(TICKET_STATUS.queued),
+    idle: count(TICKET_STATUS.idle),
+    ended: count(TICKET_STATUS.ended),
   }
 }
 
@@ -152,18 +185,49 @@ function unavailable(database, reason) {
 }
 
 /**
+ * Copy the database (and its WAL sidecars) into a private temp directory, then open the copy read-only.
+ * Copying is a read of the deployment directory, so a 0555 directory works; opening the copy in a
+ * writable temp directory lets SQLite read a WAL database without writing `-shm`/`-wal` next to it.
+ */
+async function copyDatabase(database) {
+  const tempDir = await mkdtemp(join(tmpdir(), 'wca-tickets-'))
+  const copy = join(tempDir, 'orchestrator.sqlite')
+  try {
+    await copyFile(database, copy)
+    for (const suffix of ['-wal', '-shm']) {
+      if (existsSync(database + suffix)) await copyFile(database + suffix, copy + suffix)
+    }
+    return { tempDir, copy }
+  } catch (error) {
+    await rm(tempDir, { recursive: true, force: true })
+    throw error
+  }
+}
+
+/**
  * Read one deployment's tickets. Never throws for a missing/broken database: the caller must be able
  * to print `unknown`, not crash a status tool or invent a zero.
  */
-export function readTicketStatus(stateDir, { now = Date.now(), includeEnded = false, endedWindowMs = DAY_MS } = {}) {
+export async function readTicketStatus(stateDir, { now = Date.now(), includeEnded = false, endedWindowMs = DAY_MS } = {}) {
   const database = ticketDatabasePath(stateDir)
   if (!existsSync(database)) return unavailable(database, `no ticket database at ${database}`)
 
+  let sqlite
+  try {
+    // Lazy: a build without `node:sqlite` must still load the SPV tools and report `unknown`.
+    sqlite = await import('node:sqlite')
+  } catch (error) {
+    return unavailable(database, `node:sqlite is unavailable: ${error?.message ?? error}`)
+  }
+
+  let tempDir
   let handle
   try {
-    handle = new DatabaseSync(database, { readOnly: true })
+    const copied = await copyDatabase(database)
+    tempDir = copied.tempDir
+    handle = new sqlite.DatabaseSync(copied.copy, { readOnly: true })
     // The only database work in this module: one read-only SELECT. Do not add PRAGMA/journal setup
-    // here; opening a read-only database must not create or migrate anything.
+    // here; opening a read-only copy must not create or migrate anything.
     const rows = handle.prepare('SELECT id, value FROM ticket').all()
     const tickets = []
     let invalid = 0
@@ -206,6 +270,7 @@ export function readTicketStatus(stateDir, { now = Date.now(), includeEnded = fa
     } catch {
       // Closing a read-only handle cannot fail in a way worth masking the report.
     }
+    if (tempDir !== undefined) await rm(tempDir, { recursive: true, force: true }).catch(() => {})
   }
 }
 

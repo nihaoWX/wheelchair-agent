@@ -11,7 +11,7 @@ import { resolveBoxRoot } from '../shared/box.js'
 import { boxAddTool, boxListTool, boxResolveTool } from '../shared/box-tools.js'
 import { dirsOf } from '../shared/queue.js'
 import { ageOf, ticketLine } from '../shared/tickets.js'
-import { subspvMessageSpv, subspvStatus } from '../shared/subspv/messages.js'
+import { subspvMessageSpv, subspvStatus, subspvTicketStatus } from '../shared/subspv/messages.js'
 import {
   checkPreset,
   checkTask,
@@ -87,10 +87,11 @@ function ticketsDetail(status) {
   const tickets = Array.isArray(status.tickets) ? status.tickets : []
   const count = wanted => tickets.filter(ticket => ticket.status === wanted).length
   const waiting = tickets.find(ticket => ticket.status === 'waiting-for-trigger')
-  return `${tickets.filter(ticket => ticket.assignmentState === 'running').length} running, ` +
+  return `${count('working')} working, ` +
     `${count('waiting-for-trigger')} waiting-for-trigger` +
     (waiting === undefined ? '' : ` (${waiting.thread}, ${ageOf(waiting.since)})`) +
-    `, ${count('blocked')} blocked, ${count('failed')} failed`
+    `, ${count('ready-for-review')} ready-for-review, ${count('needs-person')} needs-person, ` +
+    `${count('failed')} failed, ${count('queued')} queued`
 }
 
 /**
@@ -153,7 +154,7 @@ export function defineSubspvTools({ root, project, config } = {}) {
       description:
         'Report this subspv host\'s runtime without waiting, one line per component: the host process, the ' +
         'queue (queued tasks, busy/idle, last report), the tickets on this deployment when its database is ' +
-        'readable (which are running, waiting for a trigger, blocked or failed), open questions, and SPV ' +
+        'readable (which are working, waiting for a trigger, ready for review, needing a person, failed or queued), open questions, and SPV ' +
         'messages buffered for this host. Each line is ready/paused/down/unknown plus one reason, not a full ' +
         'health tree. Pass `json` for the complete structured report, including every task and ticket. It is ' +
         'not the SPV project\'s dispatch queue and not its two-slot budget (that is `dispatch_subspv` on the ' +
@@ -196,7 +197,10 @@ export function defineSubspvTools({ root, project, config } = {}) {
           uptimeSeconds: Math.round(process.uptime()),
         }
         try {
-          const status = await subspvStatus(queueRoot)
+          const [status, ticketStatus] = await Promise.all([
+            subspvStatus(queueRoot),
+            subspvTicketStatus(queueRoot),
+          ])
           const openQuestions = Array.isArray(status.openQuestions) ? status.openQuestions : []
           const inbox = Array.isArray(status.inbox) ? status.inbox : []
           const now = Date.now()
@@ -221,8 +225,8 @@ export function defineSubspvTools({ root, project, config } = {}) {
               // Tickets, not queue files: the reason a deployment can look "idle" while a ticket is
               // actually waiting for the SPV to merge or answer.
               name: 'tickets',
-              state: status.ticketsAvailable === false ? 'unknown' : 'ready',
-              detail: ticketsDetail(status),
+              state: ticketStatus.ticketsAvailable === false ? 'unknown' : 'ready',
+              detail: ticketsDetail(ticketStatus),
             },
             {
               name: 'questions',
@@ -237,7 +241,7 @@ export function defineSubspvTools({ root, project, config } = {}) {
               detail: `${inbox.length} buffered`,
             },
           ]
-          return { ...status, host, components }
+          return { ...status, ...ticketStatus, host, components }
         } catch (error) {
           const reason = error?.message ?? String(error)
           return {

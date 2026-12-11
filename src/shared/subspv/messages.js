@@ -286,7 +286,7 @@ function taskStatus(pending, state) {
  * `runtime_status()`: the queue's own view. It reports `busy` (never `running`, never a "≤2" limit)
  * because the two-slot budget belongs to the SPV project, not to this subspv.
  */
-export async function subspvStatus(root, { thread, now = Date.now() } = {}) {
+export async function subspvStatus(root, { thread } = {}) {
   const wanted = thread === undefined ? null : checkThread(thread)
   const pending = await readPendingTasks(root)
   const done = await readDoneTasks(root)
@@ -315,9 +315,6 @@ export async function subspvStatus(root, { thread, now = Date.now() } = {}) {
     [...syntheticReports.map(message => message.at), ...ledgerSyntheticReports].sort().at(-1) ?? null
   const questions = (await readQuestions(root)).filter(question => question.resolvedAt === undefined || question.resolvedAt === null)
   const inbox = (await readSpvMessages(root)).filter(message => wanted === null || message.thread === wanted)
-  // The tickets this deployment's workers came from. Read-only and best-effort: an old deployment
-  // without `orchestrator.sqlite` reports `unknown` rather than zero.
-  const ticketStatus = readTicketStatus(dirname(join(String(root))), { now })
   return {
     queued: pending.length,
     busy: ledgerBusy || fileBusy || doneBusy,
@@ -325,6 +322,19 @@ export async function subspvStatus(root, { thread, now = Date.now() } = {}) {
     lastSyntheticReportAt,
     openQuestions: questions.map(question => ({ id: question.id, deadlineAt: question.deadlineAt })),
     inbox: inbox.map(message => ({ id: message.id, at: message.at, thread: message.thread, body: message.body })),
+  }
+}
+
+/**
+ * The ticket-side view for `runtime_status`, kept separate so `subspvStatus()` keeps its exact public
+ * shape (existing callers and tests do not have to learn about tickets). Read-only and best-effort: a
+ * deployment without `orchestrator.sqlite` reports `unknown` rather than zero.
+ */
+export async function subspvTicketStatus(root, { now = Date.now() } = {}) {
+  const pending = await readPendingTasks(root)
+  const state = await readState(statePathOf(root))
+  const ticketStatus = await readTicketStatus(dirname(String(root)), { now })
+  return {
     tasks: taskStatus(pending, state),
     waitingForTrigger: ticketStatus.available ? ticketStatus.counts.waitingForTrigger : null,
     tickets: ticketStatus.tickets,
