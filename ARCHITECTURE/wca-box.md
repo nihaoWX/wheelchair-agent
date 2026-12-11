@@ -113,7 +113,9 @@ assignment 仍是 `running`（结束归 `ends.js`），`report.state === 'waitin
 - **幂等**：`records/silent-notices.json` 游标 + 定 id `silent-<ticket>-<assignment>`（复用
   `alreadyDelivered()` 查派单方目录；anomaly 也按 `ticket`+`assignment`+`source` 去重）。写成功才推进，
   失败下轮重试。`report.at` 之后已有回信（`records/spv-replies.json`）不发。
-- **首轮只播种**：没有 `seededAt` 时只把当前可见的 waiting 记成 handled，升级不补历史。
+- **首轮只播种**：没有 `seededAt` 时只把当前可见的 waiting 记成 handled，首次部署不补历史。
+  watcher 现在每轮喂**全量** open 列表（`collectOpenTickets()`），已播种的游标在升级后会看到之前漏掉的
+  空回复 waiting 并补一封信；同一回合若 `idle.js` 已经报过，则不会重复。
 
 ## 所有 running waiting → 挂起通知（`src/spv/inbox/idle.js`）
 
