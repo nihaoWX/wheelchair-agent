@@ -223,7 +223,7 @@ notice）、`--check` 只读地比"装进去的 == checkout"（过期 `exit 2`�
 | 设置文件的读写与 HTTP 处理器 | `src/shared/settings/{values,http}.js` |
 | 插口模板、渲染、事件默认值 | `src/shared/settings/templates.js`、`hooks-schema.js` |
 | 插口事件 payload、记录、游标、spool、执行、面板视图、"新增"提示词 | `src/shared/hooks/{payload,records,cursor,spool,exec,panel,prompt}.js` |
-| 收件箱轮询、条目渲染、合并闸门（纯函数）、合并动作、通知文案 | `src/spv/inbox/{watcher,items,gates,merge,notices}.js` |
+| 收件箱轮询、条目渲染、合并闸门（纯函数）、合并动作、通知文案 | `src/spv/inbox/{watcher,items,gates,merge,notices}.js`；空回复/结束/挂起通知在 `src/spv/inbox/{silent,ends,idle}.js` |
 | profile 模板渲染、迁移、只读检查、软链簿记 | `src/spv/profiles/{render,migrate,check,links}.js` |
 | 面板 / spv web 宿主的进程管理 | `src/spv/{panel-instance,spv-host}.js` | 
 | 面板前端（浏览器侧）：一个屏幕一件事 | `webui/src/<模块>.js`；**`webui/lib/client.js` 是生成物，不许手改**，改完跑 `node build/build-webui.mjs` |
