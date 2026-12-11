@@ -18,8 +18,10 @@
  * stay out of the way instead of blaming the other run's directories.
  *
  * Before running anything the driver compares the Rust core artifact with the current Rust sources
- * and HEAD (`build/artifacts/core-stamp.json`). A stale or missing artifact used to show up as five
- * unrelated red suites; it now prints the one command that fixes it and exits without running.
+ * (`build/artifacts/core-stamp.json`). A different sources or artifact digest, a missing artifact or
+ * an unreadable stamp used to show up as five unrelated red suites; it now prints the one command that
+ * fixes it and exits without running. A stamp commit that differs from HEAD while the sources match is
+ * only a warning: docs-only commits are normal here and must not stop `npm test`.
  *
  * Default behaviour: run every suite, print `suite: ok` / `suite: FAILED` after each, and end with a
  * summary that separates passed, failed and not run. The exit status is non-zero when any suite failed
@@ -196,10 +198,12 @@ export function currentHead(root = ROOT) {
 /**
  * Decide whether the core artifact must be rebuilt before any suite runs.
  *
- * `sources` and the artifact digest are the load-bearing comparison (the same one `install.sh` uses);
- * a stamp commit that differs from HEAD also fails the pre-check, because an artifact built at another
- * commit is the case this guard exists to name instead of letting five suites report it separately.
- * A pre-stamp artifact keeps the mtime fallback (a warning, accepted like `install.sh --check`).
+ * `sources` and the artifact digest are the load-bearing comparison (the same one `install.sh` uses):
+ * when either differs, the artifact is missing, or the stamp cannot be read, the run stops with the
+ * rebuild command. A stamp commit that differs from HEAD is informational, exactly like
+ * `install.sh --check` — a docs-only commit leaves the Rust sources unchanged — so it comes back as a
+ * one-line `warning` and the suites still run. A pre-stamp artifact keeps the mtime fallback (a
+ * warning, accepted like `install.sh --check`).
  */
 export function checkCoreArtifact(options = {}) {
   const root = options.root ?? ROOT
@@ -221,9 +225,10 @@ export function checkCoreArtifact(options = {}) {
   const commit = typeof result.stamp?.commit === 'string' ? result.stamp.commit : ''
   if (head !== null && commit !== '' && commit !== 'unknown' && commit !== head) {
     return {
-      stale: true,
+      stale: false,
+      warning: true,
       reason: 'commit-mismatch',
-      message: `core-stamp.json was built at ${commit.slice(0, 12)} but HEAD is ${head.slice(0, 12)}; run "bash build/build-core.sh"`,
+      message: `the Rust core artifact was built at ${commit.slice(0, 12)} but HEAD is ${head.slice(0, 12)}; the Rust sources are unchanged, so the artifact is used (run "bash build/build-core.sh" to align the stamp)`,
     }
   }
   return { stale: false, reason: result.reason, message: describeCoreResult(result) }
@@ -279,6 +284,7 @@ export function runSuite(argv = process.argv.slice(2), deps = {}) {
     return 1
   }
   if (core.stale) err.write(`WARNING: --allow-stale-core: ${core.message}\n`)
+  else if (core.warning) err.write(`WARNING: ${core.message}\n`)
   else out.write(`core: ${core.message}\n`)
 
   // Created only for a real run: tests/test-hygiene.mjs imports COMMANDS, and an import must not

@@ -10,7 +10,8 @@
  *   - `--fail-fast` stops at the first failure but names how many suites were not run and why;
  *   - a stale (or missing) Rust core artifact fails the pre-check before any suite runs, prints the
  *     rebuild command and exits non-zero, while `--allow-stale-core` runs anyway with a warning;
- *   - the pre-check compares the stamp's sources, artifact digest and commit with the checkout.
+ *   - a stamp commit that differs from HEAD while the Rust sources match only warns and runs on;
+ *   - the pre-check blocks on a changed sources digest, a changed artifact digest or a missing artifact.
  *
  * The driver's run loop is exercised with injected commands, a fake runner and output sinks, so this test never
  * runs the real inventory; the pre-check runs against a `mkdtemp` sandbox with a real stamp.
@@ -36,6 +37,14 @@ const STALE = {
   stale: true,
   reason: 'sources-changed',
   message: 'the Rust core artifact was built from other Rust sources; run "bash build/build-core.sh"',
+}
+const WARNED = {
+  stale: false,
+  warning: true,
+  reason: 'commit-mismatch',
+  message:
+    'the Rust core artifact was built at aaaaaaaaaaaa but HEAD is bbbbbbbbbbbb; the Rust sources are unchanged, ' +
+    'so the artifact is used (run "bash build/build-core.sh" to align the stamp)',
 }
 
 let pass = 0
@@ -181,7 +190,20 @@ check('--fail-fast and --allow-stale-core parse as separate flags', () => {
   assert.throws(() => parseArgs(['--nope']), /unknown run-suite option/)
 })
 
-await checkAsync('the pre-check accepts a fresh stamp and rejects a changed source, commit or artifact', async () => {
+check('a moved stamp commit only warns one line and still runs every suite', () => {
+  const result = runDriver({ overrides: { coreCheck: () => WARNED } })
+  assert.equal(result.code, 0)
+  assert.deepEqual(result.calls, ['node fake-a.mjs', 'node fake-b.mjs', 'node fake-c.mjs'])
+  assert.equal(result.err.trim().split('\n').length, 1, result.err)
+  assert.match(result.err, /WARNING: .*aaaaaaaaaaaa.*bbbbbbbbbbbb/)
+  assert.match(result.err, /Rust sources are unchanged/)
+  assert.match(result.err, /bash build\/build-core\.sh/)
+  assert.match(result.out, /passed: 3/)
+  assert.match(result.out, /not run: 0/)
+  assert.match(result.out, /SUITE_EXIT:0/)
+})
+
+await checkAsync('the pre-check accepts a fresh stamp, warns on a moved commit, and blocks changed sources', async () => {
   const sandbox = await mkdtemp(join(tmpdir(), 'wheelchair-agent-run-suite-'))
   try {
     const root = join(sandbox, 'root')
@@ -200,10 +222,12 @@ await checkAsync('the pre-check accepts a fresh stamp and rejects a changed sour
     assert.equal(fresh.reason, 'fresh')
 
     const movedHead = checkCoreArtifact({ root, artifact, stampFile, head: 'b'.repeat(40) })
-    assert.equal(movedHead.stale, true)
+    assert.equal(movedHead.stale, false, movedHead.message)
+    assert.equal(movedHead.warning, true)
     assert.equal(movedHead.reason, 'commit-mismatch')
     assert.match(movedHead.message, /aaaaaaaaaaaa/)
     assert.match(movedHead.message, /bbbbbbbbbbbb/)
+    assert.match(movedHead.message, /Rust sources are unchanged/)
     assert.match(movedHead.message, /bash build\/build-core\.sh/)
 
     await writeFile(join(root, 'crates', 'wca-core', 'src', 'lib.rs'), 'pub fn two() {}\n')
