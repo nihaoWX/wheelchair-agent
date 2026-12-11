@@ -1,37 +1,28 @@
 # Current State
 
-main 在 `d520e78`（2026-12-11）。本轮八单全部落地：`#144` box 四态、`#145` 面板 Box 页（含乐观锁）、`#146`
-doctor 出处只展示、`#147` `message_worker`、`#148` doctor-truth、`#149` worker 等触发时通知派单者、
-`#150` `stop_ticket`、`#151` 逐单状态视图；`dsh-superagent` 侧 `#5`（静默回合上报）与 `#6`
-（`ticket-command` Source）已合并且 `pnpm build` 过。
+main 在 `5f13524`（2026-12-12）。本轮十二单落地：`#144`–`#153`（box 四态、面板 Box 页含乐观锁、doctor 出处只展示、
+`message_worker`、doctor-truth、worker 等触发通知、`stop_ticket`、逐单状态、doctor 工具扫描、`run-suite` 驱动）
+以及 `dsh-superagent` 的 `#5`/`#6`/`#7`（静默回合上报、`ticket-command` Source、队列命令以 `spv/operator` 身份）。
 
-本机 checkout：`node tests/run-suite.mjs` 53 条全绿（末条 `test-hygiene`，`SUITE_EXIT=0`）、
-`doctor` `46 checks: 0 failed`、`tests/test-guards.mjs` 9 passed。
-**已装副本落后 checkout**（`install.sh --check` 7 项 FAIL：预设 27 个文件、webui 15 个文件、core 与 panel
-二进制、安装戳），等操作者退出会话后冷装一次。
+本机已核：`node tests/run-suite.mjs` **57 条全绿**（`passed: 57 / failed: 0 / not run: 0`，`SUITE_EXIT:0`）、
+`doctor` `46 checks: 0 failed`、`stop_ticket` 在活部署上端到端跑通（工单 `17137c5e` 已 `ended { by: human,
+outcome: stopped }`）。
+
+**已装副本落后 checkout**（`#152`/`#153` 改了预设里的 doctor 与 `tests/run-suite.mjs`），等操作者退会话后冷装一次。
+装完即用新的 `npm test` 语义：默认跑完全部、失败与"没跑"分开计、core stamp 只在 Rust 源码变化时才拦。
 
 # Completed
 
-- `#151` 逐单状态：`queue_wca_status` 与 subspv 的 `runtime_status` 回答"哪些工单在跑、状态是什么"。
-  七桶 `working` / `waiting-for-trigger` / `ready-for-review` / `needs-person` / `failed` / `queued` /
-  `ended`（`includeEnded` 才给 24h 内）。sqlite 缺失、schema 漂移、WAL、没有 `node:sqlite` 四种情况
-  一律 `unknown` 而不是 0；读 WAL 库先拷进临时目录（不在部署目录留下 `-wal`/`-shm`，0555 目录也能读）；
-  `node:sqlite` 惰性 import。`unread` 带 `age` 并按年龄排序，`ack` 只推游标不删文件且回显条数。
-- `#150` `stop_ticket(ticket, reason)`：只写 `<spv 队列根>/ticket-command/<id>.json`（与 `pending/` 同级），
-  `reason` 必填（人的权力），去重键 = ticket + 理由摘要，返回 `queued: true`；绝不直接停单。
-- `#149` worker 等触发通知：`src/spv/inbox/idle.js` 轮询工单，`report=waiting` 且
-  `deliveredAt < reportAt` 才报，去抖 180s、一 episode 一次，首扫只播种不通知。
-- `#148`/`#146` doctor 出处：`source{file, quote}` 只展示不回读、`source.file` 必须真实存在、47 条出处
-  全落在 `INSTRUCTIONS/` 白名单内。
-- `#147` `message_worker`：预检活票、同 `attemptKey` 幂等、广播列出收到的票、5 秒未消费回报"仍在 pending"。
-- `#145` 面板 Box 页：三分区；stale 只读；`BoxOp::Set` 要求 `expected`，锁内对磁盘当前条目重算内容
-  revision，缺失 422 / 不匹配 409，两者都不写盘。
-- `dsh-superagent#5`：ready 之后的静默回合也上报（不再把"无回复"吞掉）、`blocked`/`failed` 仅在人消息送达后
-  可被自动 `waiting` 覆盖、relay 去重、relay 的 state 用 kept。
-- `dsh-superagent#6`：`ticket-command` Source（kind 不与 `spv` 撞名）读队列记录并**直接** `engine.decide`
-  停单；崩溃窗口两阶段（`dispatched` → `stopped`）可在重放时续跑或从工单状态补答；notice 按 ticket 兜底。
-- 更早：`#134`–`#143`（`check` 不误判、SPV 身份 = spv 项目、注册表持锁、subspv 收尾兜底、原生工具禁用、
-  复刻表保真闸门、注入句柄、doctor 出处改造）细节见各 PR 描述。
+- `#153` `run-suite` 驱动：默认跑完所有套件再汇总（`passed` / `failed` / `not run` 分开，有失败或没跑即非 0 退出）；
+  `--fail-fast` 保留但收尾写明未运行条数；core stamp 前置检查——Rust 源码或 artifact 摘要不一致才阻断，
+  **仅 commit 不同只警告**（docs-only 提交是常态，不能因此拒跑 `npm test`）。变异验证：改成恒 fail-fast → 2 条
+  测试红；commit 警告改阻断 → 1 条测试红。
+- `#152` doctor 工具扫描：`SPV_TOOL_FILES` / `SUBSPV_TOOL_FILES` 是"工具住在哪个模块"的唯一清单，另加
+  `unlistedToolModules` 扫 `src/spv/`、`src/subspv/`、`src/shared/`，模块注册了工具却没登记 → FAIL 并点名。
+  实测把 `src/spv/queue-status.js` 从清单摘掉 → `FAIL spv.tool-set … src/spv/queue-status.js (queue_wca_status)`。
+- `dsh-superagent#7` 队列命令身份：`ticket-command` 的 Trigger 取 `spv` Source 自己的 actor（缺省 `operator`），
+  策略侧未改。实测改前 `refused: A stop needs an explicit request from a sender on the list`，改后 `state: stopped`。
+- 更早（同一轮）：`#144`–`#151`、`dsh-superagent#5`/`#6` 见各 PR 描述与更早的 PROGRESS 快照（git 历史）。
 
 # In Progress
 
@@ -39,16 +30,15 @@ doctor 出处只展示、`#147` `message_worker`、`#148` doctor-truth、`#149` 
 
 # Known Issues
 
-- **box 的 `resolve`/`reopen` 仍无条件覆盖**（`crates/wca-core/src/mailbox.rs:418-449`，只有 `Some(expected)`
-  才比 revision）：面板走 `Set` 已防，`wca_box_resolve` 与 CLI 未防。
-- **`ticket-command` 的"工单被删"路径不给 notice**：`consume()` 先 `ctx.tickets.get()` 再 `receive()`，
-  记录会被反复跳过（生产 Store 无 delete API，暂不可达）。
-- **`run-suite` 遇首个失败即 break**，末尾仍打印"N passed, 0 failed"——"没跑到"与"通过"分不出来。
-- **core artifact 过期会让 5 条测试各报各的红**：`bash build/build-core.sh` 重建即绿；建议把 stamp 检查
-  前置到 `run-suite`/`test-hygiene`。
+- **box 的 `resolve`/`reopen` 仍无条件覆盖**（`crates/wca-core/src/mailbox.rs:418-449`）：面板走 `Set` 已防，
+  `wca_box_resolve` 与 CLI 未防。
+- **`ticket-command` 的"工单被删"路径不给 notice**：`consume()` 先查工单再 `receive()`，记录会被反复跳过
+  （生产 Store 无 delete API，暂不可达）。
+- **`queue_wca_status` 的 `undelivered` 把"注入器基线搁浅文件"也计入**（本机常驻 13 条，最早 2026-11-12）：
+  `src/spv/queue-status.js:45-51` 注释已承认，但语义从"还会投递"漂成"磁盘上没搬走"（已记 `box-1797004323677`）。
+- **两个 `run-suite` 进程并发跑会互撞**（共享临时根/端口）：单次运行内部已隔离，同时起两个仍会红或挂住。
 - **wca-box 三处**：写入侧不记 actor；结算扫描无游标；同工单多条异常未合并。
-- **`message_worker` 四个小尾巴**：`src/spv/dispatch.js:164` 陈旧注释；消息 `human:true` 会 resume 已结束票；
-  提示词与闸门口径不一致；崩溃遗留空锁文件。
+- **`message_worker` 四个小尾巴**：陈旧注释、`human:true` 会 resume 已结束票、提示词与闸门口径不一致、空锁文件。
 - **部署没跑时 inbox 轮询与冷装提醒不触发**（钩子在部署宿主里，不是 bug）。
 - **`dsh-superagent` 没有 HARNESS**：`docs/007-architecture.md`（71KB）在充当 ARCHITECTURE。
 - **裸 `spv` 薄壳没有身份**：绕过四路判定，拿不到 `WHEELCHAIR_SPV_PROJECT`。
@@ -57,18 +47,16 @@ doctor 出处只展示、`#147` `message_worker`、`#148` doctor-truth、`#149` 
 # Next Steps
 
 1. **冷装（操作者执行，顺序不能换）**：
-   1. `cd /home/nihao/opt/dsh-plugins/dsh-superagent && git pull --ff-only && pnpm install --frozen-lockfile && pnpm build`
-   2. `cd /home/nihao/bioagentforge/tools/wheelchair-agent && bash build/build-core.sh`
-   3. `wheelchair-agent service stop`
-   4. 在本会话按 Ctrl-D 退出（`install.sh` 会因活会话持着 preset 而拒绝）
-   5. `bash install.sh --project tools/wheelchair-agent`
-   6. `wheelchair-agent service start`
-   7. `wheelchair-agent spv`（新会话接手，读本文件）
-   装后核：`install.sh --check` 全绿；`wheelchair-agent doctor` 0 failed；`queue_wca_status` 显示
-   `scope: spv project …` 且逐单状态；写一条 `ticket-command` 记录确认能真停单。
-2. **`run-suite` 加固**：前置 core stamp 检查（不一致直接给修复命令并退出）；默认跑完全部再汇总，
-   `--fail-fast` 保留现行为。
-3. **box 写契约补全**：`resolve`/`reopen` 可选 `expected`；写入侧记 actor；结算扫描加游标。
-4. **`ticket-command` 预检前移**：把 `consume()` 的工单存在性判断挪进 `receive()`，保证任何情况都有 notice。
-5. **subspv 三处硬化** + 派一单真实试点观察宿主自动拉起。
-6. **建 `dsh-superagent` 的 HARNESS**，拆 `007` 并 repoint `tests/docs.spec.ts:17-38`。
+   1. `cd /home/nihao/bioagentforge/tools/wheelchair-agent && bash build/build-core.sh`（本轮 Rust 未变，可跳过；
+      跑一次可让装后不再有 commit 警告）
+   2. `wheelchair-agent service stop`
+   3. 在本会话按 Ctrl-D 退出
+   4. `bash install.sh --project tools/wheelchair-agent`
+   5. `wheelchair-agent service start`
+   6. `wheelchair-agent spv`（新会话接手，读本文件）
+   装后核：`install.sh --check` 全绿；`doctor` 0 failed；`queue_wca_status` 显示 `scope: spv project …` 与逐单状态；
+   `node tests/run-suite.mjs` 仍是 `failed: 0 / not run: 0`。
+2. **下一批（攒着一起装）**：box 写契约补全（`resolve`/`reopen` 可选 `expected`、记 actor、结算游标）；
+   `ticket-command` 预检前移；`undelivered` 语义修正（归档基线条目）；subspv 三处硬化；
+   `dsh-superagent` 建 HARNESS 并拆 `007`。
+3. **派一单真实 subspv 试点**（宿主自动拉起 + 汇报链路 + `stop_ticket` 各验证一次），再决定是否继续扩 subspv。
