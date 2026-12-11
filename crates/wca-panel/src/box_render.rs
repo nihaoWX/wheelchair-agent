@@ -43,11 +43,15 @@ fn current_url(section: Section, filters: &Filters, filter: BoxFilter, lang: Lan
     }
 }
 
-fn kind_label(kind: &str, lang: Lang) -> String {
-    match kind {
-        "anomaly" => lang.text("kind.anomaly").to_string(),
-        "todo" => lang.text("kind.todo").to_string(),
-        other => other.to_ascii_uppercase().replace('_', " "),
+/// The card is only ever rendered for the two box sections, so take the
+/// section enum rather than a free-form kind string. This removes the
+/// unreachable "other" arm and makes it impossible for an anomaly card to
+/// silently render as an unknown kind.
+fn kind_label(section: Section, lang: Lang) -> String {
+    match section {
+        Section::Anomaly => lang.text("kind.anomaly").to_string(),
+        Section::Todo => lang.text("kind.todo").to_string(),
+        Section::Inbox => String::new(),
     }
 }
 
@@ -131,7 +135,7 @@ fn status_filters(
     filter: BoxFilter,
     counts: Counts,
     visible: usize,
-    now: chrono::DateTime<Local>,
+    updated: &str,
     lang: Lang,
 ) -> Markup {
     let chips: &[BoxFilter] = match section {
@@ -145,7 +149,6 @@ fn status_filters(
         Section::Todo => &[BoxFilter::All, BoxFilter::Open, BoxFilter::Resolved],
         Section::Inbox => &[],
     };
-    let updated = now.format("%H:%M:%S").to_string();
     html! {
         div class="wca-inbox-filters wca-box-filters" {
             div class="wca-filter-row" {
@@ -169,7 +172,7 @@ fn status_filters(
             p class="wca-filter-stats" {
                 (lang.format("box.loaded", &[
                     ("count", &visible.to_string()),
-                    ("time", &updated),
+                    ("time", updated),
                 ]))
             }
         }
@@ -291,7 +294,7 @@ fn entry_card(
             div class="wca-letter-head" {
                 div class="wca-letter-origin" {
                     span class="wca-letter-glyph" { (glyph(section)) }
-                    span class="wca-kind" { (kind_label(&entry.kind, lang)) }
+                    span class="wca-kind" { (kind_label(section, lang)) }
                     @if !project.is_empty() {
                         span class="wca-repo" { strong { (project) } }
                     }
@@ -332,6 +335,7 @@ fn entry_card(
                         hx-post=(format!("/box/{}/status", entry.id))
                         hx-target=(format!("#{error_id}")) hx-swap="innerHTML" {
                         input type="hidden" name="section" value=(section.as_str());
+                        input type="hidden" name="expected" value=(entry.revision);
                         input type="hidden" name="target" value=(key);
                         input type="hidden" name="return_to" value=(return_to);
                         @if lang.explicit() {
@@ -385,6 +389,11 @@ pub(crate) fn box_page(
     let section_counts = loaded.then_some([items.len(), anomaly_counts.all, todo_counts.all]);
     let return_to = current_url(section, filters, box_filter, lang);
     let visible = box_view::view(entries, section, box_filter);
+    let updated = stale
+        .map(|snapshot| snapshot.snapshot_at.trim())
+        .filter(|value| !value.is_empty())
+        .map(|value| stamp_label(value, lang))
+        .unwrap_or_else(|| now.format("%H:%M:%S").to_string());
     let counts = if section == Section::Anomaly {
         anomaly_counts
     } else {
@@ -443,7 +452,7 @@ pub(crate) fn box_page(
                                 box_filter,
                                 counts,
                                 visible.len(),
-                                now,
+                                &updated,
                                 lang,
                             ))
                             @if visible.is_empty() {
@@ -497,6 +506,7 @@ mod tests {
             source: "spv".to_string(),
             project: "tools/wheelchair-agent".to_string(),
             created_at: "2026-11-30T10:00:00Z".to_string(),
+            revision: "test-revision".to_string(),
             ..Default::default()
         }
     }

@@ -5,7 +5,7 @@ use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
 use serde_json::json;
 use tempfile::TempDir;
-use wca_core::mailbox;
+use wca_core::mailbox::{self, BoxOp};
 use wca_panel::auth::{cookie_name, cookie_value};
 use wca_panel::{router, AppState, PANEL_CSS};
 
@@ -136,7 +136,9 @@ fn fixture() -> (TempDir, std::path::PathBuf) {
     // status that only the "all" filter may show. `createdAt` is close to now
     // so the core's seven-day expiry sweep cannot turn the open anomaly into
     // `auto` while the test runs.
-    let box_now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let box_now = chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
     let long_detail = "A worker stopped responding. ".repeat(20);
     let box_lines = [
         json!({
@@ -201,7 +203,7 @@ fn fixture() -> (TempDir, std::path::PathBuf) {
             "title": "Hand edited",
             "detail": "An unknown status.",
             "createdAt": &box_now
-        })
+        }),
     ]
     .iter()
     .map(serde_json::Value::to_string)
@@ -855,6 +857,28 @@ async fn step2_pages_save_and_review() {
     assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
 }
 
+fn stored_entry(root: &Path, id: &str) -> serde_json::Value {
+    fs::read_to_string(root.join("wca-box/box.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .find(|entry: &serde_json::Value| entry["id"] == json!(id))
+        .unwrap()
+}
+
+fn revision(root: &Path, id: &str) -> String {
+    let value = mailbox::run(
+        root.to_str().unwrap(),
+        &BoxOp::Get {
+            id: id.to_string(),
+            now: None,
+        },
+    )
+    .unwrap();
+    value["revision"].as_str().unwrap().to_string()
+}
+
 #[tokio::test]
 async fn box_sections_filters_and_status_writes() {
     let (base, _authority, dir, _state) = start().await;
@@ -885,7 +909,7 @@ async fn box_sections_filters_and_status_writes() {
     assert!(body.contains("?section=todo"));
     assert!(body.contains("data-section=\"anomaly\" data-count=\"5\" data-active=\"true\""));
     assert_eq!(body.matches("aria-current=\"page\"").count(), 2); // section tab + status chip
-    // The status chips carry their own counts.
+                                                                  // The status chips carry their own counts.
     assert!(body.contains("data-filter=\"all\" data-count=\"5\""));
     assert!(body.contains("data-filter=\"open\" data-count=\"1\""));
     assert!(body.contains("data-filter=\"read\" data-count=\"1\""));
@@ -980,6 +1004,7 @@ async fn box_sections_filters_and_status_writes() {
     assert!(zh.contains("未解决"));
 
     // A manual resolve is a 303 back to the same section, and it persists.
+    let expected = revision(dir.path(), "box-100-open");
     let resolve = client
         .post(format!("{base}/box/box-100-open/status"))
         .header(reqwest::header::COOKIE, &cookie)
@@ -987,6 +1012,7 @@ async fn box_sections_filters_and_status_writes() {
         .form(&[
             ("section", "anomaly"),
             ("status", "resolved"),
+            ("expected", expected.as_str()),
             ("return_to", "/?section=anomaly"),
         ])
         .send()
@@ -1021,12 +1047,17 @@ async fn box_sections_filters_and_status_writes() {
     assert!(line.contains("\"resolvedAt\""));
 
     // htmx writes repaint the page instead of following a 303.
+    let expected = revision(dir.path(), "box-100-open");
     let htmx = client
         .post(format!("{base}/box/box-100-open/status"))
         .header(reqwest::header::COOKIE, &cookie)
         .header("x-wca-request", "1")
         .header("HX-Request", "true")
-        .form(&[("section", "anomaly"), ("status", "open")])
+        .form(&[
+            ("section", "anomaly"),
+            ("status", "open"),
+            ("expected", expected.as_str()),
+        ])
         .send()
         .await
         .unwrap();
@@ -1059,6 +1090,7 @@ async fn box_sections_filters_and_status_writes() {
     assert_eq!(todo_read.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     // The UI's todo action is resolve/reopen only; resolving a todo persists.
+    let expected = revision(dir.path(), "box-104-todo");
     let todo_resolve = client
         .post(format!("{base}/box/box-104-todo/status"))
         .header(reqwest::header::COOKIE, &cookie)
@@ -1066,6 +1098,7 @@ async fn box_sections_filters_and_status_writes() {
         .form(&[
             ("section", "todo"),
             ("status", "resolved"),
+            ("expected", expected.as_str()),
             ("target", "box-104-todo-0"),
             ("return_to", "/?section=todo"),
         ])
@@ -1090,6 +1123,7 @@ async fn box_sections_filters_and_status_writes() {
     assert!(line.contains("\"status\":\"resolved\""));
 
     // A crafted return_to cannot redirect off-site.
+    let expected = revision(dir.path(), "box-101-read");
     let offsite = client
         .post(format!("{base}/box/box-101-read/status"))
         .header(reqwest::header::COOKIE, &cookie)
@@ -1097,6 +1131,7 @@ async fn box_sections_filters_and_status_writes() {
         .form(&[
             ("section", "anomaly"),
             ("status", "resolved"),
+            ("expected", expected.as_str()),
             ("return_to", "//evil.example/"),
         ])
         .send()
@@ -1117,7 +1152,11 @@ async fn box_sections_filters_and_status_writes() {
         .post(format!("{base}/box/box-nope/status"))
         .header(reqwest::header::COOKIE, &cookie)
         .header("x-wca-request", "1")
-        .form(&[("section", "anomaly"), ("status", "resolved")])
+        .form(&[
+            ("section", "anomaly"),
+            ("status", "resolved"),
+            ("expected", "0"),
+        ])
         .send()
         .await
         .unwrap();
@@ -1131,6 +1170,133 @@ async fn box_sections_filters_and_status_writes() {
         .await
         .unwrap();
     assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn box_status_requires_expected_and_rejects_a_stale_revision() {
+    let (base, _authority, dir, _state) = start().await;
+    let (client, cookie) = signed_in(&base).await;
+    let root = dir.path();
+
+    // The rendered page carries the revision the form must send back.
+    let page = client
+        .get(format!("{base}/?section=anomaly&status=open"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("name=\"expected\""));
+    let current = revision(root, "box-100-open");
+    assert!(page.contains(&format!("value=\"{current}\"")));
+
+    // A crafted direct POST with no expected revision is rejected before any
+    // write, not silently accepted because it skipped the rendered form.
+    let no_expected = client
+        .post(format!("{base}/box/box-100-open/status"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("x-wca-request", "1")
+        .form(&[("section", "anomaly"), ("status", "resolved")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_expected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(no_expected
+        .text()
+        .await
+        .unwrap()
+        .contains("revision is required"));
+    assert_eq!(stored_entry(root, "box-100-open")["status"], json!("open"));
+
+    // Another tab resolves the entry after this page read it.
+    mailbox::run(
+        root.to_str().unwrap(),
+        &BoxOp::Set {
+            id: "box-100-open".to_string(),
+            status: "resolved".to_string(),
+            expected: Some(current.clone()),
+            by: Some("other-tab".to_string()),
+            note: None,
+            now: None,
+        },
+    )
+    .unwrap();
+    let resolved_at = stored_entry(root, "box-100-open")["resolvedAt"].clone();
+    assert!(resolved_at.is_string());
+
+    // The old page's POST is a conflict: 409 and the resolved evidence stays.
+    let stale = client
+        .post(format!("{base}/box/box-100-open/status"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("x-wca-request", "1")
+        .form(&[
+            ("section", "anomaly"),
+            ("status", "open"),
+            ("expected", current.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let stale_body = stale.text().await.unwrap();
+    assert!(stale_body.contains("changed since this page was loaded"));
+    assert!(stale_body.contains("nothing was written"));
+    let untouched = stored_entry(root, "box-100-open");
+    assert_eq!(untouched["status"], json!("resolved"));
+    assert_eq!(untouched["resolvedAt"], resolved_at);
+    assert!(untouched.get("reopenedAt").is_none());
+
+    // A fresh page revision succeeds and reopens the entry.
+    let fresh = revision(root, "box-100-open");
+    let reopen = client
+        .post(format!("{base}/box/box-100-open/status"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("x-wca-request", "1")
+        .form(&[
+            ("section", "anomaly"),
+            ("status", "open"),
+            ("expected", fresh.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reopen.status(), StatusCode::SEE_OTHER);
+    assert_eq!(stored_entry(root, "box-100-open")["status"], json!("open"));
+
+    // Two tabs sharing one revision: the first write wins, the second is a
+    // conflict and cannot undo it.
+    let shared = revision(root, "box-100-open");
+    let first = client
+        .post(format!("{base}/box/box-100-open/status"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("x-wca-request", "1")
+        .form(&[
+            ("section", "anomaly"),
+            ("status", "resolved"),
+            ("expected", shared.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    let second = client
+        .post(format!("{base}/box/box-100-open/status"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("x-wca-request", "1")
+        .form(&[
+            ("section", "anomaly"),
+            ("status", "open"),
+            ("expected", shared.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::CONFLICT);
+    let winner = stored_entry(root, "box-100-open");
+    assert_eq!(winner["status"], json!("resolved"));
+    assert!(winner["resolvedAt"].is_string());
 }
 
 #[tokio::test]
@@ -1156,7 +1322,11 @@ async fn box_stale_snapshot_is_flagged_and_read_only() {
     ));
     fs::write(&file, text).unwrap();
     let root = dir.path().to_str().unwrap();
-    fs::write(mailbox::lock_path(root), format!("{}\n", std::process::id())).unwrap();
+    fs::write(
+        mailbox::lock_path(root),
+        format!("{}\n", std::process::id()),
+    )
+    .unwrap();
 
     let body = client
         .get(format!("{base}/?section=anomaly&status=all"))
@@ -1282,7 +1452,11 @@ async fn box_corruption_is_a_banner_not_a_crash() {
         .post(format!("{base}/box/box-100-open/status"))
         .header(reqwest::header::COOKIE, &cookie)
         .header("x-wca-request", "1")
-        .form(&[("section", "anomaly"), ("status", "resolved")])
+        .form(&[
+            ("section", "anomaly"),
+            ("status", "resolved"),
+            ("expected", "0"),
+        ])
         .send()
         .await
         .unwrap();

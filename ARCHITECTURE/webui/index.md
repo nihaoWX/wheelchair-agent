@@ -394,5 +394,7 @@ Rust 面板的收件箱已对齐 `44d1cf3^`（退休 JS 版）的形态，这是
 | 分区 | `inbox`、`anomaly`、`todo`；`section`/`status` 在 URL 里，刷新不丢 |
 | 异常状态 | `open`/`read`/`resolved`/`auto`；`auto` 是系统态，面板不能设成 auto，但 auto 行仍可改回 |
 | 待办状态 | `open`/`resolved`；两个分区都没有评论入口 |
-| 写路径 | 经 `crates/wca-panel/src/box_view.rs` 调 `wca-core::mailbox` 的 `BoxOp::Set`；只传 id + 目标状态，不携带快照 |
-| stale | 锁忙快照带 `stale`/`snapshotAt`：顶部横幅提示时间，状态按钮暂停；刷新后重读 |
+| 写路径 | 经 `crates/wca-panel/src/box_view.rs` 调 `wca-core::mailbox` 的 `BoxOp::Set`；表单不再只传 id + 目标状态、也不依赖页面快照，隐藏域携带读到的 `expected` revision，core 在锁内重算并比对，**缺失或过期都不写盘** |
+| revision | 读接口给每条返回内容哈希 `revision`（`list`/`search`/`get`），由条目 JSON 规范化后算出；跨进程写（liveness 的 box-update、手改）也会使它失效，不依赖易撞车的 `updatedAt` |
+| stale | 锁忙快照带 `stale`/`snapshotAt`：顶部横幅提示的是**快照时间**（非渲染时间），状态按钮暂停；刷新后重读 |
+| 冲突 | 旧页面/另一标签页提交过期 revision → `409`，页面显示 “changed since this page was loaded … nothing was written”；直接 POST 缺 `expected` → `422`；两种都保留磁盘现状 |

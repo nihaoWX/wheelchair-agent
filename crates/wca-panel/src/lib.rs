@@ -282,6 +282,7 @@ async fn box_status(
         }
     };
     let status = form.get("status").map(String::as_str).unwrap_or_default();
+    let expected = form.get("expected").map(String::as_str).unwrap_or_default();
     let return_to = form
         .get("return_to")
         .and_then(|value| box_view::safe_return(value))
@@ -294,8 +295,15 @@ async fn box_status(
     let data_root = state.data_root.clone();
     let target_id = id.clone();
     let target_status = status.to_string();
+    let target_expected = expected.to_string();
     let result = tokio::task::spawn_blocking(move || {
-        box_view::set_status(&data_root, section, &target_id, &target_status)
+        box_view::set_status(
+            &data_root,
+            section,
+            &target_id,
+            &target_status,
+            &target_expected,
+        )
     })
     .await;
     let result = match result {
@@ -322,7 +330,7 @@ async fn box_status(
             let status_code = match error.code.as_str() {
                 "not_found" => StatusCode::NOT_FOUND,
                 "invalid_request" => StatusCode::UNPROCESSABLE_ENTITY,
-                "busy" => StatusCode::CONFLICT,
+                "conflict" | "busy" => StatusCode::CONFLICT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             if htmx {

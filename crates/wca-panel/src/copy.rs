@@ -156,11 +156,6 @@ static ZH: &[(&str, &str)] = &[
         "feature.box.description",
         "同一个 Box 里查看三个分区：收件箱里待评审的信、运行期异常与待办。异常和待办只改状态，不写评论。",
     ),
-    ("feature.inbox.title", "收件箱"),
-    (
-        "feature.inbox.description",
-        "复查 GitHub PR 与 SPV 的自主决策。SPV 在无人看管时自己做的决定会写成一封信，记录决定了什么、为什么；你之后通过或质疑。",
-    ),
     ("feature.settings.title", "设置"),
     (
         "feature.settings.description",
@@ -445,11 +440,6 @@ static EN: &[(&str, &str)] = &[
     (
         "feature.box.description",
         "One Box for three sections: inbox letters to review, runtime anomalies and todo items. Anomaly and todo rows only change status; they take no comments.",
-    ),
-    ("feature.inbox.title", "Inbox"),
-    (
-        "feature.inbox.description",
-        "Review GitHub pull requests and SPV decisions. When SPV runs unattended, each call it makes on your behalf becomes a letter recording what it decided and why; you later accept it or object.",
     ),
     ("feature.settings.title", "Settings"),
     (

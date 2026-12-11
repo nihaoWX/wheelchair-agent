@@ -169,6 +169,9 @@ pub struct Entry {
     pub auto_at: String,
     pub resolved_by: String,
     pub auto_reason: String,
+    /// Content revision of the read that produced this entry. The status form sends it back; the
+    /// core refuses the write if the stored entry changed meanwhile.
+    pub revision: String,
 }
 
 impl Entry {
@@ -178,6 +181,7 @@ impl Entry {
     pub fn actionable(&self) -> bool {
         let id = self.id.trim();
         !id.is_empty()
+            && !self.revision.trim().is_empty()
             && id.chars().all(|character| {
                 character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
             })
@@ -317,6 +321,7 @@ impl Entry {
             auto_at: text("autoAt"),
             resolved_by: text("resolvedBy"),
             auto_reason: text("autoReason"),
+            revision: text("revision"),
         })
     }
 }
@@ -360,6 +365,7 @@ pub fn set_status(
     section: Section,
     id: &str,
     status: &str,
+    expected: &str,
 ) -> Result<(), BoxError> {
     if id.trim().is_empty() {
         return Err(BoxError::invalid("the entry id is missing"));
@@ -376,6 +382,11 @@ pub fn set_status(
             status
         )));
     }
+    if expected.trim().is_empty() {
+        return Err(BoxError::invalid(
+            "the entry revision is required: refresh the page and retry; nothing was written",
+        ));
+    }
     let root = data_root
         .to_str()
         .ok_or_else(|| BoxError::invalid("the data root is not valid UTF-8"))?;
@@ -384,6 +395,7 @@ pub fn set_status(
         &BoxOp::Set {
             id: id.to_string(),
             status: status.to_string(),
+            expected: Some(expected.to_string()),
             by: Some("webui".to_string()),
             note: None,
             now: None,
