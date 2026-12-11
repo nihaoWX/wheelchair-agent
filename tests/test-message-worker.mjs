@@ -58,13 +58,13 @@ function stopToolOver(root, tickets, extra = {}) {
   return stopTicketTool({
     resolveTargets: () => [{ project: 'tools/demo', root, entry: null, port: 41000 }],
     openTickets: async () => ({ tickets }),
-    consumeTimeoutMs: 40,
-    pollMs: 5,
     ...extra,
   })
 }
 
 const pending = async root => (await readdir(join(root, 'pending'))).filter(name => name.endsWith('.json'))
+const commands = async root =>
+  (await readdir(join(root, 'ticket-command')).catch(() => [])).filter(name => name.endsWith('.json'))
 
 async function noLiveChecks() {
   const root = await queueRoot()
@@ -294,43 +294,71 @@ async function stopTicketChecks() {
   assert.match(noReason.message, /reason is required/)
   assert.match(noReason.message, /人的权力/, 'the refusal names whose power a stop is')
   assert.match(noReason.message, /Nothing was queued/)
-  assert.deepEqual(await pending(root), [], 'a missing reason writes nothing')
+  assert.deepEqual(await commands(root), [], 'a missing reason writes nothing')
 
   await assert.rejects(
     () => tool.execute({ ticket: 't1', reason: `too long ${'x'.repeat(20_001)}` }),
     /over the 20000 limit/,
   )
   await assert.rejects(() => tool.execute({ ticket: 't2', reason: '用户要求' }), /is not open/)
-  assert.deepEqual(await pending(root), [], 'an ended/unknown ticket writes nothing')
+  assert.deepEqual(await commands(root), [], 'an ended/unknown ticket writes nothing')
+  assert.deepEqual(await pending(root), [], 'nothing lands in the human-message queue')
 
   const result = await tool.execute({ ticket: 't1', reason: '  用户要求停掉  ' })
   assert.match(result.id, /^cmd-[0-9a-f]{16}$/)
   assert.equal(result.action, 'stop')
-  assert.equal(result.consumed, false)
-  const names = await pending(root)
-  const record = JSON.parse(await readFile(join(root, 'pending', names[0]), 'utf8'))
-  assert.deepEqual(Object.keys(record).sort(), ['action', 'createdAt', 'id', 'kind', 'text', 'ticket'])
-  assert.equal(record.kind, 'ticket-command')
-  assert.equal(record.text, '用户要求停掉', 'the reason is stored verbatim, trimmed')
-  assert.equal(result.ticket, 't1')
+  assert.equal(result.queued, true)
+  assert.equal(result.duplicate, false)
+  assert.equal('consumed' in result, false, 'the tool never claims the orchestrator consumed the record')
+  const names = await commands(root)
+  assert.deepEqual(names, [`${result.id}.json`], 'the record lands in ticket-command/, not pending/')
+  const record = JSON.parse(await readFile(join(root, 'ticket-command', names[0]), 'utf8'))
+  assert.deepEqual(Object.keys(record), ['id', 'ticket', 'action', 'reason', 'project', 'createdAt'])
+  assert.deepEqual(record, {
+    id: result.id,
+    ticket: 't1',
+    action: 'stop',
+    reason: '用户要求停掉',
+    project: 'tools/demo',
+    createdAt: result.createdAt,
+  })
+  assert.deepEqual(await pending(root), [], 'the record never enters the human-message pending queue')
 
-  await rename(join(root, 'pending', `${result.id}.json`), join(root, 'done', `${result.id}.json`))
-  const again = await tool.execute({ ticket: 't1', reason: '别的理由' })
-  assert.equal(again.id, result.id, 'inside the window the previous stop is returned')
-  assert.equal(again.duplicate, true)
-  assert.equal(again.consumed, true, 'consumption is read from the queue, not assumed')
-  assert.deepEqual(await pending(root), [], 'the retry writes no second file')
+  const same = await tool.execute({ ticket: 't1', reason: '用户要求停掉' })
+  assert.equal(same.id, result.id, 'same ticket + same reason inside the window returns the earlier command')
+  assert.equal(same.duplicate, true)
+  assert.equal(same.queued, true)
+  assert.equal((await commands(root)).length, 1, 'the duplicate writes no second file')
+
+  const other = await tool.execute({ ticket: 't1', reason: '另一个理由' })
+  assert.notEqual(other.id, result.id, 'a different reason is a different command even inside the window')
+  assert.equal(other.duplicate, false)
+  assert.equal((await commands(root)).length, 2, 'the different reason writes its own record')
+
+  await mkdir(join(root, 'ticket-command', 'read'), { recursive: true })
+  for (const name of await commands(root)) {
+    await rename(join(root, 'ticket-command', name), join(root, 'ticket-command', 'read', name))
+  }
+  const afterConsume = await tool.execute({ ticket: 't1', reason: '用户要求停掉' })
+  assert.equal(afterConsume.id, result.id, 'deduplication survives the consumer moving the file into read/')
+  assert.equal(afterConsume.duplicate, true)
+  assert.deepEqual(await commands(root), [], 'the consumed duplicate is not written again')
 
   let clock = Date.parse('2026-12-11T12:00:00.000Z')
-  const after = stopToolOver(await queueRoot(), [ticket('t9', ['spv:main'])], { now: () => clock })
+  const windowRoot = await queueRoot()
+  const after = stopToolOver(windowRoot, [ticket('t9', ['spv:main'])], { now: () => clock })
   const first = await after.execute({ ticket: 't9', reason: '用户要求停掉' })
+  await mkdir(join(windowRoot, 'ticket-command', 'read'), { recursive: true })
+  await rename(join(windowRoot, 'ticket-command', `${first.id}.json`), join(windowRoot, 'ticket-command', 'read', `${first.id}.json`))
   clock += STOP_COMMAND_WINDOW_MS
   const later = await after.execute({ ticket: 't9', reason: '用户要求停掉' })
-  assert.notEqual(later.id, first.id, 'after the window a new stop is a new command')
-  assert.equal(later.duplicate, false)
+  assert.equal(later.duplicate, false, 'after the window the same reason is a new command')
+  assert.equal(later.id, first.id, 'the id digests the command content, not the clock')
+  assert.deepEqual(await commands(windowRoot), [`${later.id}.json`], 'the new command writes a fresh record')
   const rendered = after.output.render({}, later).map(part => part.text).join('\n')
+  assert.match(rendered, /waiting in ticket-command\//, 'the model is told the record is queued, not consumed')
   assert.match(rendered, /notice on that ticket/, 'the model is told the outcome does not return here')
-  ok('stop_ticket: reason mandatory (human power), no-op without a live ticket, window returns the earlier record')
+  ok('stop_ticket: reason mandatory, record goes to ticket-command/, dedupe by ticket+reason, queued is honest')
 }
 
 async function hostWiringChecks() {
