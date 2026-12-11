@@ -68,6 +68,22 @@ function registeredTools(source) {
   return names
 }
 
+/**
+ * Modules in the checkout snapshot that register a tool but are absent from `listed`, under `roots`. The scan
+ * lists are authoritative: a tool moved to a new module must be named there, and this turns a forgotten entry
+ * into a finding instead of a false "documented but not registered" (or a silent pass).
+ */
+function unlistedToolModules(ctx, listed, roots) {
+  const known = new Set(listed)
+  const found = []
+  for (const relative of Object.keys(ctx.files ?? {}).sort()) {
+    if (known.has(relative) || !roots.some(root => relative.startsWith(root))) continue
+    const names = registeredTools(read(ctx, relative))
+    if (names.length) found.push(`${relative} (${names.join(', ')})`)
+  }
+  return found
+}
+
 /** The text between `start` and the first of `ends` (or the end of the document). */
 function sectionOf(markdown, start, ends) {
   const from = markdown.indexOf(start)
@@ -117,10 +133,20 @@ function toolSection(markdown, label, ends) {
 }
 
 /**
- * The modules that declare the subspv tools, in reading order: the library that builds the tool objects, the
- * plugin row that mounts them into a live session, and the shared mailbox tools both roles reuse.
+ * The modules that declare the spv and subspv tools, in reading order: the tool tables, the dispatch/ticket
+ * helpers both roles share, the spv-only status report, and the shared mailbox tools. These lists are the one
+ * place that names where tools live: the checks scan them, and a tool moved to an unlisted module is reported
+ * as a scan-list gap (naming the module and the tools it registers), never as a false "documented but not
+ * registered".
  */
-const SUBSPV_TOOL_FILES = [
+export const SPV_TOOL_FILES = [
+  'src/spv/tools.js',
+  'src/spv/dispatch.js',
+  'src/spv/queue-status.js',
+  'src/spv/ticket-command.js',
+  'src/shared/box-tools.js',
+]
+export const SUBSPV_TOOL_FILES = [
   'src/subspv/tools.js',
   'src/spv/subspv-tools.js',
   'src/spv/dispatch.js',
@@ -291,13 +317,25 @@ export const CHECKS = [
       file: 'INSTRUCTIONS/4_agent.md',
       quote: '`dispatch_worker`: spv直接派遣worker，派遣信息发送给orchestrator，orchestrator真正派遣worker。可以选择preset，preset指的是dsh的preset，内置有普通模式，创造模式等。',
     },
-    describe: 'the tools INSTRUCTIONS lists for spv match the tools src/spv/tools.js registers',
+    describe: 'the tools INSTRUCTIONS lists for spv match the tools the spv tool modules register',
     run(ctx) {
       const doc = read(ctx, 'INSTRUCTIONS/4_agent.md')
-      const tools =
-        read(ctx, 'src/spv/tools.js') + read(ctx, 'src/spv/dispatch.js') +
-        read(ctx, 'src/spv/ticket-command.js') + read(ctx, 'src/shared/box-tools.js')
-      if (doc === '' || tools === '') return fail('INSTRUCTIONS/4_agent.md or src/spv/tools.js is unreadable')
+      if (doc === '') return fail('INSTRUCTIONS/4_agent.md is unreadable')
+      const unreadable = SPV_TOOL_FILES.filter(relative => read(ctx, relative) === '')
+      if (unreadable.length) {
+        return fail(
+          `the spv tool modules are unreadable: ${unreadable.join(', ')}; the tool set cannot be audited, ` +
+            'so this is a finding rather than a silent pass',
+        )
+      }
+      const unlisted = unlistedToolModules(ctx, SPV_TOOL_FILES, ['src/spv/', 'src/shared/'])
+      if (unlisted.length) {
+        return fail(
+          `modules that register spv tools are missing from SPV_TOOL_FILES: ${unlisted.join('; ')}; ` +
+            'add them so the tool set is audited',
+        )
+      }
+      const tools = SPV_TOOL_FILES.map(relative => read(ctx, relative)).join('\n')
       const documented = uniqueSorted(documentedTools(sectionOf(doc, '### spv工具', ['### `dispatch_worker`', '### `spv_dispatch`'])))
       const registered = uniqueSorted(registeredTools(tools))
       if (documented.length === 0) return fail('the spv工具 section no longer lists any tool')
@@ -484,6 +522,13 @@ export const CHECKS = [
         return fail(
           `the subspv tool modules are unreadable: ${unreadable.join(', ')}; the tool set cannot be audited, ` +
             'so this is a finding rather than a silent pass',
+        )
+      }
+      const unlisted = unlistedToolModules(ctx, SUBSPV_TOOL_FILES, ['src/subspv/', 'src/shared/'])
+      if (unlisted.length) {
+        return fail(
+          `modules that register subspv tools are missing from SUBSPV_TOOL_FILES: ${unlisted.join('; ')}; ` +
+            'add them so the tool set is audited',
         )
       }
       const tools = SUBSPV_TOOL_FILES.map(relative => read(ctx, relative)).join('\n')

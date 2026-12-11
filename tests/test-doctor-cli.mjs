@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -17,7 +17,6 @@ import { CHECKS, instructionFiles } from '../src/shared/doctor.js'
 import { findInstalledPreset } from '../src/shared/doctor/checks/agents.js'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
-const READ = (relative) => readFileSync(join(ROOT, relative), 'utf8')
 
 /** The engine's citation rule, so the CLI report is held to the same whitelist as the engine. */
 const CITABLE_FILES = instructionFiles(ROOT)
@@ -30,23 +29,9 @@ function citationRejected(file) {
   }
 }
 
-function hasTools(files, names) {
-  const source = files.map(relative => READ(relative)).join('\n')
-  return names.every(name => source.includes(`name: '${name}'`))
-}
-
-const SPV_RENAMED = hasTools(['src/spv/tools.js', 'src/spv/ticket-command.js', 'src/shared/box-tools.js'], [
-  'dispatch_worker', 'dispatch_subspv', 'message_subspv', 'queue_wca_status', 'stop_ticket',
-  'wca_box_list', 'wca_box_add', 'wca_box_resolve',
-])
-const SUBSPV_RENAMED = hasTools(['src/subspv/tools.js', 'src/spv/ticket-command.js', 'src/shared/box-tools.js'], [
-  'dispatch_worker', 'message_spv', 'runtime_status', 'stop_ticket', 'wca_box_list', 'wca_box_add', 'wca_box_resolve',
-])
 const KNOWN_FAILURES = [
   // `hooks.event-set` left this list when e6ce5d1 documented the two missing hook events.
   'profiles.wca-spv-web',
-  ...(SPV_RENAMED ? [] : ['spv.tool-set']),
-  ...(SUBSPV_RENAMED ? [] : ['subspv.tool-set']),
   // `subspv.preset-verbatim` compares the replica with the installed dsh; a box with no global install
   // (CI) reports that as a finding rather than pretending the copy is verified.
   ...(findInstalledPreset().source === '' ? ['subspv.preset-verbatim'] : []),
@@ -125,10 +110,10 @@ try {
   assert.match(emptyBasis.stderr, /no INSTRUCTIONS\.md in .*--basis-root must name the checkout/)
 
   const explain = doctor(['--explain', 'spv.tool-set'])
-  assert.equal(explain.status, SPV_RENAMED ? 0 : 1)
+  assert.equal(explain.status, 0)
   assert.match(explain.stdout, /source: INSTRUCTIONS\/4_agent\.md/)
   assert.match(explain.stdout, /quote: `dispatch_worker`: spv直接派遣worker/)
-  assert.match(explain.stdout, new RegExp(`current: ${SPV_RENAMED ? 'PASS' : 'FAIL'} `))
+  assert.match(explain.stdout, /current: PASS /)
   const explainOutside = doctor(['--explain', 'spv.tool-set', '--basis-root', ROOT], OUTSIDE)
   assert.equal(explainOutside.status, explain.status, '--explain accepts --basis-root')
   assert.equal(explainOutside.stdout, explain.stdout)
