@@ -405,6 +405,11 @@ async function testInjectorRecordAndSeed() {
 
     await writeMessage(dirs, { id: 'fresh-reply', thread: 't1', kind: 'reply', text: '新回信', at: '2026-12-05T06:00:00.000Z', ticketId: 'tk-1' })
     await waitFor(() => injected.length === 1, 'the fresh reply to be injected')
+    // 注入先发生、记录随后异步写入；等记录，别用「已经注入」冒充「已经记录」。
+    await waitFor(
+      async () => (await readReplies(box.data)).replies['tk-1']?.at === '2026-12-05T06:00:00.000Z',
+      'the injection to be recorded',
+    )
     const record = await readReplies(box.data)
     assert.equal(record.replies['tk-1']?.at, '2026-12-05T06:00:00.000Z', 'only a real injection is recorded')
     ok('the injector seeds the reply record from delivered messages and records each real injection')
@@ -418,10 +423,10 @@ async function testInjectorRecordAndSeed() {
 function waitFor(predicate, what, timeoutMs = 3000) {
   const started = Date.now()
   return new Promise((resolve, reject) => {
-    const poll = () => {
+    const poll = async () => {
       let value
       try {
-        value = predicate()
+        value = await predicate()
       } catch (error) {
         reject(error)
         return
