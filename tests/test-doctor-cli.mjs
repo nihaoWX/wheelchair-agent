@@ -35,12 +35,12 @@ function hasTools(files, names) {
   return names.every(name => source.includes(`name: '${name}'`))
 }
 
-const SPV_RENAMED = hasTools(['src/spv/tools.js', 'src/shared/box-tools.js'], [
-  'dispatch_worker', 'dispatch_subspv', 'message_subspv', 'queue_wca_status',
+const SPV_RENAMED = hasTools(['src/spv/tools.js', 'src/spv/ticket-command.js', 'src/shared/box-tools.js'], [
+  'dispatch_worker', 'dispatch_subspv', 'message_subspv', 'queue_wca_status', 'stop_ticket',
   'wca_box_list', 'wca_box_add', 'wca_box_resolve',
 ])
-const SUBSPV_RENAMED = hasTools(['src/subspv/tools.js', 'src/shared/box-tools.js'], [
-  'dispatch_worker', 'message_spv', 'runtime_status', 'wca_box_list', 'wca_box_add', 'wca_box_resolve',
+const SUBSPV_RENAMED = hasTools(['src/subspv/tools.js', 'src/spv/ticket-command.js', 'src/shared/box-tools.js'], [
+  'dispatch_worker', 'message_spv', 'runtime_status', 'stop_ticket', 'wca_box_list', 'wca_box_add', 'wca_box_resolve',
 ])
 const KNOWN_FAILURES = [
   // `hooks.event-set` left this list when e6ce5d1 documented the two missing hook events.

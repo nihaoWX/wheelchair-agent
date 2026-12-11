@@ -162,13 +162,13 @@ function hasTools(files, names) {
 }
 
 // The test's independent oracle: the authoritative code-side registered-name list for each role; update it when a tool changes.
-const SPV_RENAMED = hasTools(['src/spv/tools.js', 'src/spv/dispatch.js', 'src/shared/box-tools.js'], [
+const SPV_RENAMED = hasTools(['src/spv/tools.js', 'src/spv/dispatch.js', 'src/spv/ticket-command.js', 'src/shared/box-tools.js'], [
   'dispatch_worker', 'dispatch_subspv', 'message_subspv', 'message_worker', 'queue_wca_status',
-  'wca_box_list', 'wca_box_add', 'wca_box_resolve',
+  'stop_ticket', 'wca_box_list', 'wca_box_add', 'wca_box_resolve',
 ])
 const SUBSPV_RENAMED = hasTools(
-  ['src/subspv/tools.js', 'src/spv/subspv-tools.js', 'src/spv/dispatch.js', 'src/shared/box-tools.js'],
-  ['dispatch_worker', 'message_spv', 'message_worker', 'runtime_status', 'wca_box_list', 'wca_box_add', 'wca_box_resolve'],
+  ['src/subspv/tools.js', 'src/spv/subspv-tools.js', 'src/spv/dispatch.js', 'src/spv/ticket-command.js', 'src/shared/box-tools.js'],
+  ['dispatch_worker', 'message_spv', 'message_worker', 'runtime_status', 'stop_ticket', 'wca_box_list', 'wca_box_add', 'wca_box_resolve'],
 )
 /**
  * The upstream preset the replica is compared with. `subspv.preset-verbatim` resolves it from the installed

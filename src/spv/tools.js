@@ -47,7 +47,7 @@ import {
   checkTask,
   checkThread,
   ensureDeploymentStarted,
-  ensureDispatchAllowed, messageWorker,
+  ensureDispatchAllowed, messageWorker, stopTicket,
   submitTask,
 } from './dispatch.js'
 import { probe, serviceDown, deploymentState } from './health.js'
@@ -264,10 +264,8 @@ export function defineSpvTools(root, state, config = {}) {
   // 信箱根与队列根不同源：它在数据根（`$WHEELCHAIR_AGENT_HOME` 或 `~/.wheelchair-agent`）下，
   // 与收件箱、work 记录一致。解析放成闭包，挂载时拿不到数据根也不该挡住整个会话。
   // message_worker 和队列写入口（dispatch.js）是同一份实现，因此和信箱工具一起挂在这一处。
-  const localTools = () => {
-    const boxRoot = () => resolveBoxRoot(config).root
-    return [messageWorker(config), boxListTool({ boxRoot }), boxAddTool({ boxRoot }), boxResolveTool({ boxRoot })]
-  }
+  const boxRoot = () => resolveBoxRoot(config).root
+  const localTools = () => [messageWorker(config), stopTicket(config), boxListTool({ boxRoot }), boxAddTool({ boxRoot }), boxResolveTool({ boxRoot })]
   return [
     {
       name: 'dispatch_worker',
