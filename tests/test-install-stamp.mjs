@@ -388,8 +388,20 @@ try {
   for (const name of BIN_COMPONENT_FILES) await writeFile(join(binDir, name), `# ${name}\n`)
   const core = join(sandbox, 'cli-core-artifact')
   await writeFile(core, Buffer.from('elf'))
+  // A tiny vendored-plugin tree: build inputs + output count, docs/tests/node_modules do not.
+  const superagentDir = join(sandbox, 'cli-superagent')
+  await mkdir(join(superagentDir, 'src'), { recursive: true })
+  await mkdir(join(superagentDir, 'lib'), { recursive: true })
+  await mkdir(join(superagentDir, 'docs'), { recursive: true })
+  await mkdir(join(superagentDir, 'node_modules'), { recursive: true })
+  await writeFile(join(superagentDir, 'package.json'), '{"name":"dsh-superagent"}\n')
+  await writeFile(join(superagentDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n')
+  await writeFile(join(superagentDir, 'src', 'index.ts'), 'export const version = 1\n')
+  await writeFile(join(superagentDir, 'lib', 'index.js'), 'export const version = 1\n')
+  await writeFile(join(superagentDir, 'docs', 'README.md'), 'docs only\n')
+  await writeFile(join(superagentDir, 'node_modules', 'ignored.js'), 'ignored\n')
   const stampFile = join(sandbox, 'cli-data', INSTALL_STAMP_FILE)
-  const locationArgs = ['--preset', presetDir, '--webui', webuiDir, '--bin', binDir, '--core', core]
+  const locationArgs = ['--preset', presetDir, '--webui', webuiDir, '--bin', binDir, '--core', core, '--superagent', superagentDir]
 
   await check('core stamp: source digest changes with a Rust file and the stamp detects it', async () => {
     const root = join(sandbox, 'core-root')
@@ -460,7 +472,7 @@ try {
     assert.equal(result.stdout.trim().split('\n').length, 1)
     const parsed = JSON.parse(result.stdout)
     assert.equal(parsed.version, INSTALL_STAMP_VERSION)
-    assert.deepEqual(Object.keys(parsed.components), ['preset', 'webui', 'bin', 'core', 'panel'])
+    assert.deepEqual(Object.keys(parsed.components), ['preset', 'webui', 'bin', 'core', 'panel', 'superagent'])
     assert.equal(parsed.components.preset.digest, fingerprintComponents({ presetDir }).components.preset.digest)
   })
 
@@ -472,6 +484,27 @@ try {
     assert.equal(cli(['component', 'core', join(sandbox, 'absent')]).stdout.trim(), 'missing')
     assert.equal(cli(['component', 'nope', presetDir]).status, 2)
     assert.equal(cli(['component', 'preset']).status, 2)
+    const superagent = cli(['component', 'superagent', superagentDir])
+    assert.equal(superagent.status, 0, superagent.stderr)
+    assert.equal(superagent.stdout.trim(), fingerprintComponents({ superagentDir }).components.superagent.digest)
+  })
+
+  await check('fingerprint: the vendored plugin covers src/lib/build inputs, not docs or node_modules', async () => {
+    const result = fingerprintComponents({ superagentDir }).components.superagent
+    assert.ok(Object.hasOwn(result.files, 'src/index.ts'))
+    assert.ok(Object.hasOwn(result.files, 'lib/index.js'))
+    assert.ok(Object.hasOwn(result.files, 'package.json'))
+    assert.ok(Object.hasOwn(result.files, 'pnpm-lock.yaml'))
+    assert.ok(!Object.hasOwn(result.files, 'docs/README.md'))
+    assert.ok(!Object.hasOwn(result.files, 'node_modules/ignored.js'))
+    const before = result.digest
+    await writeFile(join(superagentDir, 'src', 'index.ts'), 'export const version = 2\n')
+    assert.notEqual(fingerprintComponents({ superagentDir }).components.superagent.digest, before)
+    const afterSource = fingerprintComponents({ superagentDir }).components.superagent.digest
+    await writeFile(join(superagentDir, 'docs', 'README.md'), 'a docs-only merge\n')
+    assert.equal(fingerprintComponents({ superagentDir }).components.superagent.digest, afterSource)
+    await writeFile(join(superagentDir, 'lib', 'index.js'), 'export const version = 2\n')
+    assert.notEqual(fingerprintComponents({ superagentDir }).components.superagent.digest, afterSource)
   })
 
   await check('cli: write creates a versioned stamp with targets and commit', async () => {
@@ -484,12 +517,13 @@ try {
     assert.equal(stamp.commit, 'abc123')
     assert.equal(stamp.targets.presetDir, '/opt/preset')
     assert.ok(!Number.isNaN(Date.parse(stamp.installedAt)), 'installedAt is an ISO timestamp')
-    assert.deepEqual(Object.keys(stamp.components), ['preset', 'webui', 'bin', 'core', 'panel'])
+    assert.deepEqual(Object.keys(stamp.components), ['preset', 'webui', 'bin', 'core', 'panel', 'superagent'])
   })
 
-  await check('readStamp accepts a legacy four-component stamp and compare reports panel added', async () => {
+  await check('readStamp accepts a legacy four-component stamp and compare reports panel and superagent added', async () => {
     const legacy = JSON.parse(await readFile(stampFile, 'utf8'))
     delete legacy.components.panel
+    delete legacy.components.superagent
     const legacyFile = join(sandbox, 'legacy-stamp.json')
     await writeFile(legacyFile, `${JSON.stringify(legacy)}\n`, { mode: 0o644 })
     const read = readStamp(legacyFile)
@@ -497,7 +531,7 @@ try {
     assert.equal(read.commit, 'abc123')
     const comparison = compareFingerprints(read, readStamp(stampFile))
     assert.equal(comparison.same, false)
-    assert.deepEqual(comparison.changes.map(change => change.component), ['panel'])
+    assert.deepEqual(comparison.changes.map(change => change.component), ['panel', 'superagent'])
   })
 
   await check('cli: verify exits 0 when everything matches, comments included', async () => {
@@ -514,6 +548,10 @@ try {
     const result = cli(['verify', '--stamp', stampFile, ...locationArgs])
     assert.equal(result.status, 1, result.stdout + result.stderr)
     assert.equal(result.stdout.trim(), 'changed webui')
+    await writeFile(join(superagentDir, 'src', 'index.ts'), 'export const version = 3\n')
+    const vendored = cli(['verify', '--stamp', stampFile, ...locationArgs])
+    assert.equal(vendored.status, 1, vendored.stdout + vendored.stderr)
+    assert.ok(/webui/.test(vendored.stdout) && /superagent/.test(vendored.stdout), vendored.stdout)
   })
 
   await check('cli: verify exits 3 for an unreadable stamp and 4 when it is missing', async () => {

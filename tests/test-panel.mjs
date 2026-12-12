@@ -116,6 +116,16 @@ function makeBox() {
   for (const dir of [box.home, box.tools, box.queue, join(box.dsh, 'profiles', 'superagent'), box.data]) {
     mkdirSync(dir, { recursive: true })
   }
+  // install.sh builds the vendored dsh-superagent unless the test supplies one. This test is about the
+  // panel, not that build (tests/test-install.sh covers it), so a tiny prebuilt fixture keeps the run
+  // hermetic and free of pnpm/network.
+  box.superagentVendor = join(base, 'superagent-vendor')
+  box.superagentPlugin = targets.get('dsh-superagent')
+  mkdirSync(join(box.superagentVendor, 'src'), { recursive: true })
+  mkdirSync(join(box.superagentVendor, 'lib'), { recursive: true })
+  writeFileSync(join(box.superagentVendor, 'package.json'), '{"name":"dsh-superagent","version":"0.0.0-test","main":"lib/index.js"}\n')
+  writeFileSync(join(box.superagentVendor, 'src', 'index.ts'), 'export const test = true\n')
+  writeFileSync(join(box.superagentVendor, 'lib', 'index.js'), 'export const test = true\n')
   // The migrated superagent profile borrows the machine's real plugin packages (read-only links):
   // the panel then boots the same dsh-superagent/provider/webui rows a real install would.
   const superagent = join(box.dsh, 'profiles', 'superagent')
@@ -161,6 +171,11 @@ function envFor(box, extra = {}) {
     WHEELCHAIR_AGENT_HOME: box.data,
     DSH_SUPERAGENT_STATE_DIR: join(box.dsh, 'state', 'superagent'),
     SPV_INSTALL_PROBE: join(box.tools, 'fake-probe'),
+    SPV_INSTALL_SUPERAGENT_DIR: box.superagentVendor,
+    SPV_INSTALL_SUPERAGENT_PNPM: '/bin/true',
+    // The panel under test boots the machine's real plugin package, exactly as it did before the
+    // vendoring; the fixture above only satisfies the installer's build step.
+    DSH_SUPERAGENT_PLUGIN_DIR: box.superagentPlugin,
     SPV_SERVICE_PORT: '3082',
     PATH: `${box.tools}:${process.env.PATH ?? ''}`,
     ...extra,

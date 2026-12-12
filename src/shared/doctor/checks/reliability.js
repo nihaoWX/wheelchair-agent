@@ -6,6 +6,8 @@
  * need the core built or the deployment running — it verifies that the mechanism is still wired, not that a
  * live mailbox answers.
  */
+import { existsSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 
 function read(ctx, relative) {
   const value = ctx.read(relative)
@@ -31,11 +33,57 @@ export const CHECKS = [
       file: 'INSTRUCTIONS/reliability.md',
       quote: 'dsh-superagent能不改就不改，尽量顺着源码，可以最大程度保证superagent不被我们自己改坏，保证可靠性。',
     },
-    describe: 'the checkout does not vendor or patch dsh-superagent sources',
+    describe: 'the checkout carries dsh-superagent under dsh-superagent/ (patches go upstream as recorded commits, not local edits)',
     run(ctx) {
-      const vendored = Object.keys(ctx.files || {}).filter(name => /^dsh-superagent\//.test(name))
-      if (vendored.length) return fail(`dsh-superagent sources are vendored here: ${vendored.slice(0, 3).join(', ')}`)
-      return pass('wheelchair-agent depends on dsh-superagent from the outside; it does not vendor its sources')
+      const root = ctx.root ?? ''
+      if (!ctx.exists(join(root, 'dsh-superagent'))) {
+        return fail('the vendored dsh-superagent is missing from this checkout (dsh-superagent/)')
+      }
+      return pass('dsh-superagent is vendored under dsh-superagent/; install.sh builds it there')
+    },
+  },
+  {
+    id: 'profiles.dsh-superagent',
+    source: {
+      file: 'INSTRUCTIONS/reliability.md',
+      quote: 'dsh-superagent能不改就不改，尽量顺着源码，可以最大程度保证superagent不被我们自己改坏，保证可靠性。',
+    },
+    describe: 'the wca and wca-spv-web profiles link dsh-superagent at this checkout’s vendored dsh-superagent/',
+    run(ctx) {
+      const root = ctx.root ?? ''
+      const vendored = join(root, 'dsh-superagent')
+      if (!ctx.exists(join(vendored, 'package.json'))) {
+        return fail(`the vendored dsh-superagent is missing at ${vendored}; fix: restore it from git (git checkout -- dsh-superagent)`)
+      }
+      const profilesRoot = ctx.profileDir ?? join(ctx.dshHome, 'profiles')
+      const offenders = []
+      for (const id of ['wca', 'wca-spv-web']) {
+        const file = join(profilesRoot, id, 'package.json')
+        // A missing profile is the other profile checks' finding, not this one's: this check is about where
+        // an installed profile points.
+        if (!ctx.exists(file)) continue
+        let manifest
+        try {
+          manifest = JSON.parse(readFileSync(file, 'utf8'))
+        } catch {
+          offenders.push(`${id}/package.json is unreadable`)
+          continue
+        }
+        const spec = manifest?.dependencies?.['dsh-superagent']
+        if (typeof spec !== 'string' || !spec.startsWith('link:')) {
+          offenders.push(`${id} does not link dsh-superagent`)
+          continue
+        }
+        const target = resolve(spec.slice('link:'.length))
+        if (target !== resolve(vendored)) offenders.push(`${id} links ${target} instead of the vendored ${vendored}`)
+        else if (!existsSync(target)) offenders.push(`${id} links ${target}, which does not exist`)
+      }
+      if (offenders.length > 0) {
+        return fail(
+          `${offenders.join('; ')}; fix: run "bash install.sh" from this checkout (it repoints the profiles at the vendored dsh-superagent)`,
+        )
+      }
+      return pass('wca and wca-spv-web link dsh-superagent at the vendored dsh-superagent/')
     },
   },
   {

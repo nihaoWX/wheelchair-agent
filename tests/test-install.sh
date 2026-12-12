@@ -9,7 +9,9 @@
 # touched; case 17 briefly edits the checkout's source preset under a cross-process lock and restores
 # it (also on INT/TERM);
 # case 18 installs with --project, which records a deployment in the sandbox registry; case 19 covers
-# the required/inferred --project.
+# the required/inferred --project; case 26 covers the vendored dsh-superagent build, which install.sh owns
+# (the harness points the internal seam at a tiny fixture vendor and a fake pnpm, so no dependency tree is
+# ever fetched).
 #
 # What it proves:
 #   - a refusal exits 3, explains what is in use, and creates nothing under any install target (a virgin
@@ -73,6 +75,35 @@ mkdir -p "$SB/home" "$SB/tools" "$SB/dsh/profiles/superagent"
 # paths, it never imports the packages.
 mkdir -p "$SB/home/opt/dsh-plugins/dsh-superagent"
 printf '{"name":"dsh-superagent","version":"0.0.0-test"}\n' > "$SB/home/opt/dsh-plugins/dsh-superagent/package.json"
+# The vendored plugin fixture: install.sh builds it through the internal seams (SPV_INSTALL_SUPERAGENT_DIR
+# / SPV_INSTALL_SUPERAGENT_PNPM), so the suite never downloads the real dependency tree. `build` writes
+# lib/index.js, `install` creates node_modules; both append to a log the build cases assert on.
+VENDOR=$SB/vendor/dsh-superagent
+PNPM_LOG=$SB/pnpm.log
+PNPM_FAIL=$SB/pnpm.fail
+mkdir -p "$VENDOR/src" "$VENDOR/lib"
+printf '{"name":"dsh-superagent","version":"0.0.0-test","main":"lib/index.js"}\n' > "$VENDOR/package.json"
+printf 'export const version = "test"\n' > "$VENDOR/src/index.ts"
+printf 'export const version = "built"\n' > "$VENDOR/lib/index.js"
+cat > "$SB/tools/fake-pnpm" <<'FAKE'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_PNPM_LOG"
+case $1 in
+  install)
+    mkdir -p node_modules || exit 1
+    ;;
+  build)
+    if [ -f "$FAKE_PNPM_FAIL" ]; then
+      printf 'fake pnpm build failed\n' >&2
+      exit 1
+    fi
+    mkdir -p lib || exit 1
+    printf 'export const version = "built"\n' > lib/index.js
+    ;;
+esac
+exit 0
+FAKE
+chmod +x "$SB/tools/fake-pnpm"
 mkdir -p "$SB/dsh/profiles/dsh-tui/node_modules/@deepseek-harness-tui/dsh-tui"
 mkdir -p "$SB/dsh/profiles/dsh-tui/node_modules/@mars-sea/dsh-commandcode-provider"
 mkdir -p "$SB/dsh/profiles/dsh-tui/node_modules/billion-context"
@@ -143,7 +174,9 @@ run_install_raw() {
       FAKE_PROBE_SERVICE="$SERVICE_MARKER" FAKE_PROBE_SPV="$SPV_MARKER" \
       SPV_SERVICE_PORT=3082 PATH="$SB/tools:$PATH" SPV_PROJECTS_ROOT="$SB/home/bioagentforge" \
       WHEELCHAIR_AGENT_HOME="$SB/home/.wheelchair-agent" \
-      DSH_SUPERAGENT_STATE_DIR="$SB/dsh/state/superagent"
+      DSH_SUPERAGENT_STATE_DIR="$SB/dsh/state/superagent" \
+      SPV_INSTALL_SUPERAGENT_DIR="$VENDOR" SPV_INSTALL_SUPERAGENT_PNPM="$SB/tools/fake-pnpm" \
+      FAKE_PNPM_LOG="$PNPM_LOG" FAKE_PNPM_FAIL="$PNPM_FAIL"
     unset SPV_INBOX_DIR SPV_PREPARE_LOG
     bash "$INSTALL" "$@"
   ) >"$SB/stdout" 2>"$SB/stderr"
@@ -445,7 +478,9 @@ before=$(install_snapshot)
   export HOME="$SB/home" DSH_HOME="$SB/dsh" SPV_BIN_DIR="$SB/local-bin" \
     SPV_QUEUE_DIR="$SB/queue" SPV_INSTALL_PROBE="$SB/tools/fake-probe" \
     FAKE_PROBE_SERVICE="$SERVICE_MARKER" FAKE_PROBE_SPV="$SPV_MARKER" \
-    SPV_SERVICE_PORT=3082 WHEELCHAIR_AGENT_HOME=relative/root PATH="$SB/tools:$PATH"
+    SPV_SERVICE_PORT=3082 WHEELCHAIR_AGENT_HOME=relative/root PATH="$SB/tools:$PATH" \
+    SPV_INSTALL_SUPERAGENT_DIR="$VENDOR" SPV_INSTALL_SUPERAGENT_PNPM="$SB/tools/fake-pnpm" \
+    FAKE_PNPM_LOG="$PNPM_LOG" FAKE_PNPM_FAIL="$PNPM_FAIL"
   bash "$INSTALL" --project tools/wheelchair-agent
 ) >"$SB/stdout" 2>"$SB/stderr"
 check '(10) a relative data root exits 1' "$?" 1
@@ -1004,7 +1039,9 @@ printf '{"name":"dsh-profile-dsh-tui","private":true,"dependencies":{}}\n' > "$P
     FAKE_PROBE_SERVICE="$SERVICE_MARKER" FAKE_PROBE_SPV="$SPV_MARKER" \
     SPV_SERVICE_PORT=3082 PATH="$SB/tools:$PATH" SPV_PROJECTS_ROOT="$PORT_HOME/bioagentforge" \
     WHEELCHAIR_AGENT_HOME="$PORT_HOME/.wheelchair-agent" \
-    DSH_SUPERAGENT_STATE_DIR="$PORT_STATE/state/superagent"
+    DSH_SUPERAGENT_STATE_DIR="$PORT_STATE/state/superagent" \
+    SPV_INSTALL_SUPERAGENT_DIR="$VENDOR" SPV_INSTALL_SUPERAGENT_PNPM="$SB/tools/fake-pnpm" \
+    FAKE_PNPM_LOG="$PNPM_LOG" FAKE_PNPM_FAIL="$PNPM_FAIL"
   unset SPV_INBOX_DIR SPV_PREPARE_LOG FAKE_PROBE_HOME FAKE_PROBE_DSH_HOME
   bash "$INSTALL" --port 3092 --project tools/wheelchair-agent
 ) >"$SB/stdout" 2>"$SB/stderr"
@@ -1015,6 +1052,77 @@ check '(25) the registry entry records the explicit port' \
     "$PORT_DEPLOYMENTS" tools/wheelchair-agent 2>/dev/null)" 3092
 check '(25) the instance overlay carries the explicit port' \
   "$(grep -c '^    port: 3092$' "$PORT_HOME/.wheelchair-agent/deployments/wheelchair-agent.yml")" 1
+
+# ---- case 26: the installer owns the vendored dsh-superagent build
+# Case 25 installed a second home into the shared bin directory, so restore this sandbox's wrappers first
+# (the same cold-install path; its stamp is what the checks below compare against).
+run_install_raw --project tools/wheelchair-agent
+check '(26) the main sandbox reinstall exits 0' "$?" 0
+# The cold install in case 2 already built the fixture once; its digest is in the install stamp.
+check '(26) the install stamp records the vendored build' \
+  "$(node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const c=s.components&&s.components.superagent; process.stdout.write(typeof c?.digest === "string" && c.digest.startsWith("sha256:") ? "yes" : "no")' \
+    "$SB/home/.wheelchair-agent/installed.json" 2>/dev/null)" yes
+check '(26) the vendor fixture has a lib built by the fake pnpm' \
+  "$([ -f "$VENDOR/lib/index.js" ] && echo yes || echo no)" yes
+run_install_raw --check --project tools/wheelchair-agent
+check '(26) --check passes against the fresh build' "$?" 0
+check '(26) --check reports the vendored build' "$(grep -c '^OK: vendored dsh-superagent build present' "$SB/stdout")" 1
+
+# (a) changing one source line makes --check fail until install rebuilds: the fingerprint covers src/.
+printf '\n// local edit\n' >> "$VENDOR/src/index.ts"
+before_vendor_check=$(install_snapshot)
+run_install_raw --check --project tools/wheelchair-agent
+check '(26a) --check fails after a source edit' "$?" 2
+check '(26a) the failure names the vendored build' \
+  "$(grep -c 'the vendored dsh-superagent build does not match its sources' "$SB/stdout")" 1
+check '(26a) --check wrote nothing' "$(install_snapshot)" "$before_vendor_check"
+
+# (b) a real install rebuilds and clears the failure.
+run_install_raw --project tools/wheelchair-agent
+check '(26b) install rebuilds after a source edit' "$?" 0
+check '(26b) install says it built the plugin' "$(grep -c '^OK: built the vendored dsh-superagent' "$SB/stdout")" 1
+run_install_raw --check --project tools/wheelchair-agent
+check '(26b) --check passes again after the rebuild' "$?" 0
+
+# (c) an unchanged build is not rebuilt on every install.
+builds_before=$(grep -c '^build$' "$PNPM_LOG" 2>/dev/null || true)
+run_install_raw --project tools/wheelchair-agent
+check '(26c) a matching build is left alone' "$?" 0
+check '(26c) the current-build line is reported' "$(grep -c '^OK: vendored dsh-superagent build is current' "$SB/stdout")" 1
+builds_after=$(grep -c '^build$' "$PNPM_LOG" 2>/dev/null || true)
+check '(26c) no extra build ran' "$builds_after" "$builds_before"
+
+# (d) a missing lib is a --check failure and a rebuild; node_modules is not touched.
+rm -rf "$VENDOR/lib"
+run_install_raw --check --project tools/wheelchair-agent
+check '(26d) --check fails with no build output' "$?" 2
+check '(26d) the failure names the missing lib' \
+  "$(grep -c 'has no build output' "$SB/stdout")" 1
+install_lines_before=$(grep -c '^install --frozen-lockfile$' "$PNPM_LOG" 2>/dev/null || true)
+run_install_raw --project tools/wheelchair-agent
+check '(26d) install rebuilds a missing lib' "$?" 0
+install_lines_after=$(grep -c '^install --frozen-lockfile$' "$PNPM_LOG" 2>/dev/null || true)
+check '(26d) an existing node_modules skips pnpm install' "$install_lines_after" "$install_lines_before"
+
+# (e) a missing node_modules runs the frozen install before the build.
+rm -rf "$VENDOR/node_modules" "$VENDOR/lib"
+run_install_raw --project tools/wheelchair-agent
+check '(26e) install fetches dependencies when node_modules is missing' "$?" 0
+check '(26e) the frozen lockfile install ran' \
+  "$(grep -c '^install --frozen-lockfile$' "$PNPM_LOG" 2>/dev/null || true)" "$((install_lines_after + 1))"
+
+# (f) a failing pnpm build stops the install loudly and does not claim success (the stamp stays the old one).
+: > "$PNPM_FAIL"
+printf '\n// another edit\n' >> "$VENDOR/src/index.ts"
+run_install_raw --project tools/wheelchair-agent
+check '(26f) a failed build exits 1' "$?" 1
+check '(26f) the failure says pnpm build failed' "$(grep -c '^FAIL: pnpm build failed' "$SB/stdout")" 1
+check '(26f) the failed install did not claim success' "$(grep -c 'Done. Start the deployment backends' "$SB/stdout")" 0
+rm -f "$PNPM_FAIL"
+run_install_raw --project tools/wheelchair-agent
+check '(26f) a later install recovers' "$?" 0
+run_install_raw --check --project tools/wheelchair-agent
+check '(26f) --check is clean after recovery' "$?" 0
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
