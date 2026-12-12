@@ -17,7 +17,7 @@
 `.git`、`node_modules`、`lib`（构建产物）和 `.github/`（嵌在子目录里的 workflow 不会被 GitHub 执行）。
 `node_modules` 与 `lib` 由根 `.gitignore` 忽略，installer 在 checkout 里生成。
 
-## 2. 七个本地补丁（相对上游基线）
+## 2. 本地补丁（相对上游基线）
 
 | # | 提交 | 内容 |
 |---|---|---|
@@ -28,8 +28,13 @@
 | 5 | `87bbbd3` | 已 settled 的 report（ready/blocked/failed/dropped）不会被 turn 结束的自动 `waiting` 覆盖；result 回复在有人类未答问题时不再放行 |
 | 6 | `125f2d9` | `ticket-command` Source：把 `<stateDir>/spv/ticket-command/<id>.json` 的 stop 变成 “人” 的 stop 请求 |
 | 7 | `92540d0` | ticket-command 的 Trigger 以 `actor.source='spv'`（`id` 取 spv queue 实例的 actor，缺省 operator）冒充 operator，使 stop 通过 explicit 准入 |
+| 8 | `4fd49be`（本仓 `#162`） | ticket-command 消费前先查一次 Ticket：票已不存在就归档到 `read/` 并写 `missing-ticket` 标记，而不是每轮跳过；查询本身失败则保持排队、同一失败只 warn 一次 |
 
-补丁 6/7 与本仓 `src/spv` 的队列布局耦合，升级时要一起核对。
+补丁 1–7 是 vendoring 之前在 `~/opt` 克隆上做的提交，编号仍可追溯；**vendoring 之后（`#160` 起）补丁直接落在本仓**，
+不再有独立 fork 提交，第 8 条就是这样记的——所以这张表要随每次改动 vendored 源码的 PR 一起更新，
+`install.sh --check` 只能发现"源码变了没重建"，发现不了"表格没跟"。
+
+补丁 6/7/8 与本仓 `src/spv` 的队列布局耦合，升级时要一起核对。
 
 ## 3. installer 接管构建
 
