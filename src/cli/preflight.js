@@ -3,6 +3,7 @@
  * work at all. Exit codes are stable so scripts can branch: 0 ok, 1 credit, 2 rate, 3 network.
  */
 import { UsageError } from './io.js'
+import { PREFLIGHT_EXIT, PREFLIGHT_MODEL, preflight } from '../spv/liveness/preflight.js'
 
 export const PREFLIGHT_USAGE = `wheelchair-agent preflight [options]
 
@@ -10,11 +11,24 @@ Ask the commandcode provider whether the currently configured slots can send a r
 (max_tokens=1). Every slot is tried; the verdict is ok unless no slot is usable.
 
   --json               print one JSON object instead of lines
-  --model <id>         model to probe (default: deepseek/deepseek-v4-pro)
+  --model <id>         model to probe (default: ${PREFLIGHT_MODEL})
   --api-base <url>     commandcode API base (default: https://api.commandcode.ai)
   --timeout <ms>       per-slot timeout (default: 8000)
 
+Model resolution: an explicit --model wins, then WCA_PREFLIGHT_MODEL, then the default above.
+An empty or whitespace-only environment value counts as unset. The output names the model used.
+
 Exit: 0 ok, 1 credit, 2 rate limit, 3 network/unknown.`
+
+/** The human-readable report; `--json` keeps the whole verdict, including `model`. */
+export function formatPreflight(verdict) {
+  const lines = [`model: ${verdict.model ?? '?'}`]
+  for (const slot of verdict.checked ?? []) {
+    lines.push(`slot ${slot.id ?? '?'}: ${slot.result}${slot.reason === undefined ? '' : ` — ${slot.reason}`}`)
+  }
+  lines.push(`preflight: ${verdict.result}${verdict.reason === undefined ? '' : ` (${verdict.reason})`}`)
+  return `${lines.join('\n')}\n`
+}
 
 export async function commandPreflight(argv) {
   let json = false
@@ -45,7 +59,6 @@ export async function commandPreflight(argv) {
     }
     throw new UsageError(`unknown argument ${JSON.stringify(word)} for "preflight"`)
   }
-  const { preflight, PREFLIGHT_EXIT } = await import('../spv/liveness/preflight.js')
   const verdict = await preflight({
     ...(model === undefined ? {} : { model }),
     ...(apiBase === undefined ? {} : { apiBase }),
@@ -54,12 +67,7 @@ export async function commandPreflight(argv) {
   if (json) {
     process.stdout.write(`${JSON.stringify(verdict, null, 2)}\n`)
   } else {
-    for (const slot of verdict.checked ?? []) {
-      process.stdout.write(
-        `slot ${slot.id ?? '?'}: ${slot.result}` + `${slot.reason === undefined ? '' : ` — ${slot.reason}`}\n`,
-      )
-    }
-    process.stdout.write(`preflight: ${verdict.result}${verdict.reason === undefined ? '' : ` (${verdict.reason})`}\n`)
+    process.stdout.write(formatPreflight(verdict))
   }
   return PREFLIGHT_EXIT[verdict.result] ?? 3
 }
