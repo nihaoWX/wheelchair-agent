@@ -19,12 +19,14 @@ import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile, chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 import { QUESTION_TIMEOUT_MS, subspvMessageSpv, subspvStatus } from '../src/shared/subspv/messages.js'
 import { renderQuestionPrompt, renderSyntheticReportNotice, renderTaskPrompt } from '../src/shared/subspv/prompt.js'
 import { parseTask } from '../src/shared/subspv/schema.js'
 import { readState, statePathOf } from '../src/shared/subspv/state.js'
+import { readHeartbeat, writeHeartbeat } from '../src/shared/subspv/heartbeat.js'
+import { waitFor } from './lib/wait.mjs'
 import { PENDING_STALE_MS, PENDING_WAITING_STALE_MS, PENDING_SOURCE, reportStalePending, stalePendingMsOf } from '../src/shared/subspv/pending-stale.js'
 import {
   TASK_STATES,
@@ -945,11 +947,23 @@ async function testApplyWiring() {
     assert.equal(wired.project, 'tools/alpha')
     assert.equal(wired.root, join(box.state, 'subspv'))
     assert.equal(wired.interval, 100, 'the poll interval comes from the env')
-    assert.equal(effects.length, 1)
-    assert.equal(effects[0].label, 'subspv-consumer interval')
-    assert.equal(typeof effects[0].dispose, 'function')
-    assert.equal(ctx.effect.length >= 2, true)
-    effects[0].dispose()
+    // Two effects: the poll loop and the heartbeat's own timer. The heartbeat must NOT be driven by
+    // `pollOnce` (which awaits a whole task), so it is a separate interval with its own fuse.
+    assert.equal(effects.length, 2)
+    assert.deepEqual(effects.map(effect => effect.label), ['subspv-consumer interval', 'subspv-consumer heartbeat'])
+    assert.equal(wired.heartbeatMs, 200, 'the heartbeat runs at min(interval*2, 5s)')
+    for (const effect of effects) assert.equal(typeof effect.dispose, 'function')
+    const beat = await waitFor(
+      async () => {
+        const value = await readHeartbeat(join(box.state, 'subspv'))
+        return value.kind === 'ok' ? value : null
+      },
+      { label: 'the consumer heartbeat', describe: value => JSON.stringify(value) },
+    )
+    assert.equal(beat.record.pid, process.pid, 'the heartbeat names the host process')
+    assert.equal(beat.record.project, 'tools/alpha')
+    assert.equal(beat.record.stateDir, box.state)
+    for (const effect of effects) effect.dispose()
     assert.throws(() => apply({ subspvWatch: undefined, logger: quiet, effect: () => {} }, {}), /subspv-watch/)
     assert.throws(() => apply({ logger: quiet, effect: () => {} }, { project: '', stateDir: box.state }), /needs a project/)
   } finally {
@@ -957,6 +971,52 @@ async function testApplyWiring() {
       if (value === undefined) delete process.env[key === 'project' ? 'WHEELCHAIR_SUBSPV_PROJECT' : key === 'state' ? 'WHEELCHAIR_SUBSPV_STATE_DIR' : 'WHEELCHAIR_SUBSPV_POLL_MS']
       else process.env[key === 'project' ? 'WHEELCHAIR_SUBSPV_PROJECT' : key === 'state' ? 'WHEELCHAIR_SUBSPV_STATE_DIR' : 'WHEELCHAIR_SUBSPV_POLL_MS'] = value
     }
+  }
+}
+
+/**
+ * The heartbeat must not be driven by `pollOnce`: `pollOnce` awaits a whole task (`ask`), so a heartbeat
+ * published from there would stop during any long task and `status` would call a healthy host crippled.
+ * Proof: with `ask` blocked forever, delete the mount heartbeat and watch it come back on its own timer.
+ */
+async function testHeartbeatIsNotDrivenByPollOnce() {
+  const box = await sandbox()
+  const watch = {
+    calls: 0,
+    ask() {
+      this.calls += 1
+      return new Promise(() => {}) // a task that never finishes, like a long implementation run
+    },
+    async prompt() {},
+  }
+  const effects = []
+  const ctx = { subspvWatch: watch, logger: quiet, effect(work, label) { effects.push({ label, dispose: work() }) } }
+  const saved = { project: process.env.WHEELCHAIR_SUBSPV_PROJECT, state: process.env.WHEELCHAIR_SUBSPV_STATE_DIR, poll: process.env.WHEELCHAIR_SUBSPV_POLL_MS }
+  process.env.WHEELCHAIR_SUBSPV_PROJECT = 'tools/alpha'
+  process.env.WHEELCHAIR_SUBSPV_STATE_DIR = box.state
+  process.env.WHEELCHAIR_SUBSPV_POLL_MS = '100'
+  try {
+    await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1) })
+    const { apply } = await import('../src/spv/subspv-consumer.js')
+    const wired = apply(ctx, {})
+    const beatFile = join(box.state, 'subspv', 'heartbeat.json')
+    await waitFor(() => existsSync(beatFile), { label: 'the mount heartbeat' })
+    await waitFor(() => watch.calls > 0, { label: 'the blocked task to be picked up' })
+    await rm(beatFile, { force: true })
+    const again = await waitFor(
+      async () => (existsSync(beatFile) ? readHeartbeat(join(box.state, 'subspv')) : null),
+      { label: 'a heartbeat while the task is still running', describe: value => JSON.stringify(value) },
+    )
+    assert.equal(again.kind, 'ok')
+    assert.equal(watch.calls, 1, 'the ask is still the same blocked one, not a finished task')
+    assert.equal(wired.heartbeatMs, 200)
+  } finally {
+    for (const effect of effects) effect.dispose()
+    for (const [key, name] of [['project', 'WHEELCHAIR_SUBSPV_PROJECT'], ['state', 'WHEELCHAIR_SUBSPV_STATE_DIR'], ['poll', 'WHEELCHAIR_SUBSPV_POLL_MS']]) {
+      if (saved[key] === undefined) delete process.env[name]
+      else process.env[name] = saved[key]
+    }
+    await rm(box.base, { recursive: true, force: true })
   }
 }
 
@@ -1020,6 +1080,8 @@ async function testEnsureStartsHostWhenAbsent() {
       await writeFile(paths.log, 'wca: http://127.0.0.1:3123/?token=abcdef\n', 'utf8')
       await mkdir(paths.hostPath.replace(/\/[^/]+$/, ''), { recursive: true })
       await writeFile(paths.hostPath, `${JSON.stringify({ state: 'running', pid: 4242, port: 3123, startedAt: null })}\n`, 'utf8')
+      // A real host's consumer plugin writes this at mount; without it the host is "alive but crippled".
+      await writeHeartbeat(join(box.state, 'subspv'), { pid: 4242, project: 'tools/alpha', stateDir: box.state })
       deps.panel = { probePanelHttp: () => 200, portListenerPid: () => 4242, cmdlineOfProcess: () => `node dsh --profile wca-subspv --patch ${paths.overlay}` }
       running = true
       return { ok: true }
@@ -1037,6 +1099,59 @@ async function testEnsureStartsHostWhenAbsent() {
     assert.equal(running, true)
   } finally {
     for (const [key, value] of Object.entries({ WHEELCHAIR_AGENT_HOME: saved.data, DSH_SUPERAGENT_STATE_DIR: saved.state, DSH_HOME: saved.home, SPV_PROJECTS_ROOT: saved.spvProjects })) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
+/**
+ * Item 1b, dispatch side: a live-but-crippled host holds its port, so `ensure` must not launch a second
+ * one. It refuses with the heartbeat reason and the exact repair command, and the queue file is never
+ * written (the caller must not write a task either).
+ */
+async function testEnsureRefusesCrippledHost() {
+  const { ensureSubspvHostStarted } = await import('../src/spv/subspv-ensure.js')
+  const box = await sandbox()
+  const saved = { data: process.env.WHEELCHAIR_AGENT_HOME, state: process.env.DSH_SUPERAGENT_STATE_DIR, home: process.env.DSH_HOME }
+  process.env.WHEELCHAIR_AGENT_HOME = box.data
+  process.env.DSH_SUPERAGENT_STATE_DIR = box.state
+  process.env.DSH_HOME = box.dsh
+  try {
+    const paths = (await import('../src/spv/subspv-host.js')).subspvPaths('tools/alpha', { dshHome: box.dsh })
+    await mkdir(join(box.dsh, '.artifacts'), { recursive: true })
+    await mkdir(join(box.data, 'deployments'), { recursive: true })
+    await writeFile(paths.overlay, '- id: webserver\n  config:\n    port: 3125\n', 'utf8')
+    await mkdir(dirname(paths.hostPath), { recursive: true })
+    await writeFile(paths.hostPath, `${JSON.stringify({ state: 'running', pid: 4242, port: 3125, startedAt: null })}\n`, 'utf8')
+    await writeFile(join(box.data, 'deployments.json'), JSON.stringify({ version: 1, deployments: [
+      { project: 'tools/alpha', profile: 'wca', stateDir: box.state, queueDir: join(box.state, 'spv'), port: 3203, installedSha: null, repository: 'nihaoWX/alpha' },
+    ] }), 'utf8')
+    const starts = []
+    const deps = {
+      panel: { probePanelHttp: () => 200, portListenerPid: () => 4242, cmdlineOfProcess: () => `node dsh --profile wca-subspv --patch ${paths.overlay}` },
+      alive: () => true,
+      start: async () => {
+        starts.push('start')
+        return { ok: true }
+      },
+    }
+    await assert.rejects(
+      () => ensureSubspvHostStarted('tools/alpha', { dshHome: box.dsh, deps, timeoutMs: 1000, logger: quiet }),
+      error => /is alive but crippled/.test(error.message)
+        && /no heartbeat at .*heartbeat\.json/.test(error.message)
+        && /subspv stop --project tools\/alpha/.test(error.message)
+        && /Nothing was queued/.test(error.message),
+      'a live-but-crippled host is refused with the repair command, not started over',
+    )
+    assert.equal(starts.length, 0, 'no second host was launched')
+    // The same host with a fresh heartbeat is simply running: the refusal above was the missing heartbeat.
+    await writeHeartbeat(join(box.state, 'subspv'), { pid: 4242, project: 'tools/alpha', stateDir: box.state })
+    const healthy = await ensureSubspvHostStarted('tools/alpha', { dshHome: box.dsh, deps, timeoutMs: 1000, logger: quiet })
+    assert.equal(healthy.started, false)
+    assert.equal(starts.length, 0)
+  } finally {
+    for (const [key, value] of Object.entries({ WHEELCHAIR_AGENT_HOME: saved.data, DSH_SUPERAGENT_STATE_DIR: saved.state, DSH_HOME: saved.home })) {
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
     }
@@ -1111,10 +1226,13 @@ try {
   await testLivenessReleaseStampsTheSharedLedger()
   await testQuestionNudgedOnce()
   await testApplyWiring()
+  await testHeartbeatIsNotDrivenByPollOnce()
   await testRunTaskClaimsBeforeAsking()
   await testSubspvToolsMountsEightTools()
+  await testRuntimeStatusShowsWaitAges()
   await testRuntimeStatusRendersTheFallbackClose()
   await testEnsureStartsHostWhenAbsent()
+  await testEnsureRefusesCrippledHost()
   await testEnsureFailsWithoutTaskFile()
   process.stdout.write('ok\n')
 } catch (error) {
@@ -1133,6 +1251,86 @@ try {
 async function writeNumberedMessage(root, number, message) {
   await mkdir(join(root, 'outbox'), { recursive: true })
   await writeFile(join(root, 'outbox', `${String(number).padStart(3, '0')}.json`), `${JSON.stringify(message, null, 2)}\n`)
+}
+
+/**
+ * Item 3 on the subspv side: `runtime_status` must show HOW LONG each queued task has waited, name the
+ * over-threshold ones, and print one line per task (capped). The threshold is `waiting.js`'s, i.e.
+ * `PENDING_STALE_MS` (30 min) for a wakeable task and its 6 h fuse for one parked at `waiting-slot`.
+ */
+async function testRuntimeStatusShowsWaitAges() {
+  const { defineSubspvTools } = await import('../src/subspv/tools.js')
+  const { waitingHintOf, waitingSummaryOf } = await import('../src/shared/subspv/waiting.js')
+  const box = await sandbox()
+  const NOW = Date.parse('2026-12-05T12:00:00.000Z')
+  const age = ms => new Date(NOW - ms).toISOString()
+  try {
+    // The helper's own contract first: default 30 min, waiting-slot's own fuse, malformed env fallback.
+    assert.equal(PENDING_STALE_MS, 30 * 60_000)
+    assert.equal(stalePendingMsOf({ WHEELCHAIR_SUBSPV_PENDING_STALE_MS: 'nope' }), PENDING_STALE_MS)
+    assert.equal(stalePendingMsOf({ WHEELCHAIR_SUBSPV_PENDING_STALE_MS: '60000' }), 60_000)
+    const summary = waitingSummaryOf(
+      [
+        { id: 'q-old', state: TASK_STATES.queued, createdAt: age(45 * 60_000) },
+        { id: 'q-new', state: TASK_STATES.queued, createdAt: age(5 * 60_000) },
+        { id: 'parked', state: TASK_STATES.waiting, createdAt: age(60 * 60_000) },
+        { id: 'no-date', state: TASK_STATES.queued },
+      ],
+      { now: NOW },
+    )
+    assert.deepEqual(summary.overThreshold, ['q-old'], JSON.stringify(summary))
+    assert.equal(summary.oldestId, 'parked', 'the oldest task is reported even when it is legally parked')
+    assert.equal(summary.oldestText, '1h 00m')
+    assert.equal(summary.ages.find(item => item.id === 'parked').waitingTooLong, false, 'a waiting-slot task has the longer fuse')
+    assert.equal(summary.ages.find(item => item.id === 'no-date').waitedMs, null, 'an unknown age is null, not zero')
+    assert.equal(waitingHintOf(summary), '1 waiting over 30m')
+    assert.equal(waitingHintOf(waitingSummaryOf([{ id: 'parked', state: TASK_STATES.waiting, createdAt: age(6 * 60 * 60_000 + 60_000) }], { now: NOW })), '1 waiting over 6h 00m')
+
+    // The tool reads the real clock (there is no injected `now` in its public signature), so the fixture
+    // times are relative to now; the ages below keep a minute of slack.
+    const realAge = ms => new Date(Date.now() - ms).toISOString()
+    // Real dispatches, not hand-written files: only the queue writer stamps `queued-to-subspv` /
+    // `waiting-slot` onto the pending file, and the waiting-slot fuse must come from that state.
+    await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1, 'tools/alpha', { id: 'task-old', createdAt: realAge(45 * 60_000) }) })
+    await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(2, 'tools/alpha', { id: 'task-new', createdAt: realAge(5 * 60_000) }) })
+    const parkedDispatch = await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(3, 'tools/alpha', { id: 'task-parked', createdAt: realAge(70 * 60_000) }) })
+    assert.equal(parkedDispatch.slot, 'waiting-slot')
+    const tool = defineSubspvTools({ root: box.root, project: 'tools/alpha' }).find(item => item.name === 'runtime_status')
+    const value = await tool.execute({})
+    const queue = value.components.find(component => component.name === 'queue')
+    assert.equal(queue.state, 'paused', JSON.stringify(queue))
+    assert.match(queue.detail, /3 queued, oldest 1h 1\dm/)
+    assert.match(queue.detail, /1 waiting over 30m/, queue.detail)
+    assert.equal(value.waiting.overThreshold.length, 1)
+    const oldAge = value.waiting.ages.find(item => item.id === 'task-old').waitedMs
+    assert.ok(oldAge >= 45 * 60_000 && oldAge < 46 * 60_000, String(oldAge))
+    assert.equal(value.waiting.ages.find(item => item.id === 'task-old').waitingTooLong, true)
+    assert.equal(value.waiting.ages.find(item => item.id === 'task-parked').waitingTooLong, false)
+
+    assert.equal(value.waiting.waitingTooLong, 1)
+    const text = tool.output.render({}, value)[0].text
+    assert.match(text, /  task task-old queued 45m \(over threshold\)/, text)
+    assert.match(text, /  task task-new queued 5m/, text)
+    assert.match(text, /  task task-parked queued 1h 1\dm/, text)
+    assert.doesNotMatch(text, /task task-new queued 5m \(over threshold\)/, text)
+
+    // An injected tiny threshold moves BOTH readers at once, because they share the source (and the
+    // override) rather than keeping a second copy of the number.
+    const savedEnv = process.env.WHEELCHAIR_SUBSPV_PENDING_STALE_MS
+    process.env.WHEELCHAIR_SUBSPV_PENDING_STALE_MS = '1000'
+    try {
+      const quick = await tool.execute({})
+      // The parked task keeps its 6 h fuse even under the tiny override; the two wakeable ones move.
+      assert.equal(quick.waiting.waitingTooLong, 2, JSON.stringify(quick.waiting.overThreshold))
+      assert.match(quick.components.find(component => component.name === 'queue').detail, /2 waiting over 1m/)
+      assert.match(tool.output.render({}, quick)[0].text, /task task-new queued 5m \(over threshold\)/)
+    } finally {
+      if (savedEnv === undefined) delete process.env.WHEELCHAIR_SUBSPV_PENDING_STALE_MS
+      else process.env.WHEELCHAIR_SUBSPV_PENDING_STALE_MS = savedEnv
+    }
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
 }
 
 async function testRuntimeStatusRendersTheFallbackClose() {

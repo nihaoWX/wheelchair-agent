@@ -12,9 +12,10 @@
  */
 import { existsSync } from 'node:fs'
 import { readFile, unlink } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
 
-import { overlayPort, processAlive, readHostRecord, subspvLifecycle } from '../shared/subspv/lifecycle.js'
+import { readHeartbeat } from '../shared/subspv/heartbeat.js'
+import { overlayPort, processAlive, processStartTime, readHostRecord, subspvLifecycle } from '../shared/subspv/lifecycle.js'
 import { subspvRootOf, withStateLock, writeState } from '../shared/subspv/state.js'
 import { UsageError, load, DSH_HOME, PRESET_DIR, STATE_DIR } from './io.js'
 import { runServiceManager } from './service.js'
@@ -165,6 +166,9 @@ export function recordSubspvHost(paths, { pid, port }) {
     value.state = 'running'
     value.pid = pid ?? null
     value.port = port
+    // The pid's kernel start time: a bare pid is not identity (the kernel reuses numbers), so `status`
+    // compares this to the live process before calling a reused number "running". Null when unreadable.
+    value.pidStart = processStartTime(pid)
     value.startedAt = new Date().toISOString()
     return true
   })
@@ -187,7 +191,7 @@ export async function clearSubspvHost(paths) {
 
 /** The shared lifecycle module also owns `readHostRecord`/`subspvLifecycle` so the liveness patrol
  * reuses the exact words the operator sees here (and does not import this CLI module). */
-export { overlayPort, processAlive, readHostRecord, subspvLifecycle } from '../shared/subspv/lifecycle.js'
+export { overlayPort, processAlive, processStartTime, readHostRecord, subspvLifecycle } from '../shared/subspv/lifecycle.js'
 
 /**
  * The status lines: the lifecycle state plus the port's own three states, each with its own sentence.
@@ -232,7 +236,15 @@ function printStatus(state, paths, sessionId) {
   } else if (state.state === 'stale') {
     process.stdout.write(`check: ${state.check === null ? 'unreachable' : `http ${state.check}`}\n`)
     process.stdout.write(`note: ${state.reason}\n`)
-    process.stdout.write(`fix: "subspv start --project ${state.project}" restarts it, "subspv stop --project ${state.project}" clears the stale record\n`)
+    if (state.crippled === true) {
+      // The process answers, so `start` cannot take the port: the repair is an explicit stop first.
+      process.stdout.write(
+        `fix: "subspv stop --project ${state.project}" then "subspv start --project ${state.project}"; ` +
+          `a second host cannot take port ${state.port}\n`,
+      )
+    } else {
+      process.stdout.write(`fix: "subspv start --project ${state.project}" restarts it, "subspv stop --project ${state.project}" clears the stale record\n`)
+    }
   } else if (state.state === 'unknown') {
     process.stdout.write(`note: cannot verify whether this host runs: ${state.reason}\n`)
     process.stdout.write(`fix: inspect or remove ${paths.hostPath} by hand; nothing was changed\n`)
@@ -271,6 +283,10 @@ function statusJson(state, paths, sessionId) {
     holder: state.holder ?? null,
     record: state.record ?? null,
     reason: state.reason ?? null,
+    // The heartbeat is the evidence for "the plugins mounted"; `crippled` says the host answers but
+    // nobody is consuming its queue, which is a different repair from an ordinary stale record.
+    heartbeat: state.heartbeat ?? null,
+    crippled: state.crippled === true,
     sessionId: sessionId ?? null,
     statePath: paths.statePath,
     hostPath: paths.hostPath,
@@ -309,6 +325,16 @@ async function commandSubspv(argv) {
       return paths.subspvRoot
     }
   }
+  // The heartbeat is written by the host's consumer plugin into its own queue root
+  // (`<deployment stateDir>/subspv`), which is what `queueRootOfProject()` resolves. It is deliberately
+  // NOT `paths.subspvRoot` (the SPV instance's shared ledger dir): on a `deployment add`-style
+  // registration the two differ, and reading the ledger dir would call every healthy host crippled.
+  // `stateDir` is the deployment's, matching what the consumer had in `WHEELCHAIR_SUBSPV_STATE_DIR`.
+  const heartbeatOf = pid => readHeartbeat(queueRootOfProject(), {
+    pid: pid ?? undefined,
+    project,
+    stateDir: dirname(queueRootOfProject()),
+  })
   const port = parsed.port ?? overlayPort(paths.overlay) ?? undefined
 
   const record = await readHostRecord(paths)
@@ -330,7 +356,12 @@ async function commandSubspv(argv) {
   })
 
   if (parsed.action === 'status') {
-    const state = subspvLifecycle({ project, portState: await facts(chosen), record })
+    const state = subspvLifecycle({
+      project,
+      portState: await facts(chosen),
+      record,
+      heartbeat: await heartbeatOf(record.record?.pid),
+    })
     if (parsed.json === true) {
       process.stdout.write(`${JSON.stringify(statusJson(state, paths, sessionId), null, 2)}\n`)
     } else {
@@ -381,7 +412,9 @@ async function commandSubspv(argv) {
     const hasOverlay = existsSync(paths.overlay)
     // Judge the record first: a dead pid has no tmux session left, but its record must still be cleared,
     // and an unverifiable record must be left alone rather than "stopped" on a guess.
-    const state = chosen > 0 ? subspvLifecycle({ project, portState: await facts(chosen), record }) : null
+    const state = chosen > 0
+      ? subspvLifecycle({ project, portState: await facts(chosen), record, heartbeat: await heartbeatOf(record.record?.pid) })
+      : null
     const unknown = record.kind === 'unknown' || state?.state === 'unknown'
     // Freeing the slots is part of stopping, not part of clearing a record: a host that died before its
     // report left its assignment in `running`, and MAX_RUNNING then stalls the whole SPV project. It runs
@@ -477,7 +510,12 @@ async function commandSubspv(argv) {
   // is the operator's recovery path after a crash, when nothing listens but the ledger still says running.
   let recorded = overlayPort(paths.overlay)
   if (record.kind !== 'absent') {
-    const state = subspvLifecycle({ project, portState: chosen > 0 ? await facts(chosen) : null, record })
+    const state = subspvLifecycle({
+      project,
+      portState: chosen > 0 ? await facts(chosen) : null,
+      record,
+      heartbeat: await heartbeatOf(record.record?.pid),
+    })
     if (state.state === 'stale') {
       const stalePid = record.record?.pid
       if (stalePid !== null && stalePid !== undefined && processAlive(stalePid) && existsSync(paths.overlay)) {

@@ -38,9 +38,11 @@ worker; "unknown" means the check could not be made (missing file, no pid, unrea
 4. **Subspv**: reads `<stateDir>/subspv/host.json` with `readHostRecord()` and asks
    `subspvHostState()` (pid + HTTP on the recorded port) whether the host is ours, then reduces that
    to the subspv lifecycle words with `subspvLifecycle()` — both moved to
-   `src/shared/subspv/lifecycle.js` so the patrol does not import the CLI. `running` stays
-   `running`, `unknown` stays `unknown`, and `stopped`/`occupied`/`unconfigured` mean stale for the
-   worker plane. The conclusion is *consumed*, not reimplemented.
+   `src/shared/subspv/lifecycle.js` so the patrol does not import the CLI. `unknown` stays
+   `unknown`; `stopped`/`occupied`/`unconfigured` mean stale for the worker plane. A `running`
+   answer now also needs the consumer's fresh heartbeat and a matching `/proc` start time (a pid is
+   not identity), so a live-but-crippled host is stale here too. The conclusion is *consumed*, not
+   reimplemented.
 
 ## Stale assignments (`staleAssignments` in `planes.js`)
 

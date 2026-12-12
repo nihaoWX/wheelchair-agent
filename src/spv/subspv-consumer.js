@@ -31,6 +31,7 @@ import {
   renderTaskPrompt,
 } from '../shared/subspv/prompt.js'
 import { readTask, subspvQueueOp } from '../shared/queue.js'
+import { HEARTBEAT_STALE_MS, writeHeartbeat } from '../shared/subspv/heartbeat.js'
 import { readState, statePathOf } from '../shared/subspv/state.js'
 import { reportStalePending, stalePendingMsOf } from '../shared/subspv/pending-stale.js'
 import { resolveBoxRoot } from '../shared/box.js'
@@ -444,11 +445,30 @@ export function apply(ctx, config = {}) {
       busy = false
     }
   }
+  // The heartbeat is written here, by the plugin whose `apply()` just proved `project`/`stateDir`/
+  // `ctx.subspvWatch` are all present: that is the evidence `subspv status` needs to tell a mounted host
+  // from a live process whose plugins never came up. It has its OWN timer, not `pollOnce`: `pollOnce`
+  // awaits `ask` for a whole task, so a tick-driven heartbeat would go stale during any long task and
+  // report a healthy host as crippled. `Math.min(interval*2, 5_000)` keeps a default 2 s host at 4 s and
+  // a slow one at 5 s, both well inside `HEARTBEAT_STALE_MS` (15 s). A failed write is one warning: the
+  // host keeps working, and `status` will say what it cannot see.
+  const beat = () => {
+    writeHeartbeat(root, { pid: process.pid, project, stateDir }).catch(error => {
+      warn(logger, `cannot write the heartbeat: ${error.message}`)
+    })
+  }
   ctx.effect(() => {
     const timer = setInterval(tick, interval)
     timer.unref?.()
     void tick()
     return () => clearInterval(timer)
   }, 'subspv-consumer interval')
-  return { project, root, interval, tick }
+  const heartbeatMs = Math.min(interval * 2, 5_000)
+  ctx.effect(() => {
+    const timer = setInterval(beat, heartbeatMs)
+    timer.unref?.()
+    beat()
+    return () => clearInterval(timer)
+  }, 'subspv-consumer heartbeat')
+  return { project, root, interval, heartbeatMs, tick, beat, heartbeatStaleMs: HEARTBEAT_STALE_MS }
 }

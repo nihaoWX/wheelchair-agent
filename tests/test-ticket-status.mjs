@@ -18,6 +18,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import { dirsOf, ensureDirs, writeMessage } from '../src/shared/queue.js'
 import { readTicketStatus } from '../src/shared/tickets.js'
+import { dispatchSubspvTask } from '../src/shared/subspv/tasks.js'
 import { unreadMessages } from '../src/spv/outbox.js'
 import { defineSpvTools } from '../src/spv/tools.js'
 import { defineSubspvTools } from '../src/subspv/tools.js'
@@ -283,6 +284,60 @@ await test('queue_wca_status shows the seven buckets and the ticket report state
   assert.ok(!ended.tickets.some(item => item.id === 'ended-old'))
   const endedText = tool.output.render({ includeEnded: true, tickets: true, limit: 20 }, ended)[0].text
   assert.match(endedText, /ended-new \[ended\] main \(1h\)/)
+})
+
+await test('queue_wca_status shows the oldest subspv pending wait and raises a stuck one', async () => {
+  // The subspv queue is `<stateDir>/subspv`, a sibling of the deployment's `spv` queue: the same root
+  // `dispatch_subspv` writes and the consumer polls. Ages come from `waiting.js`, so this view and
+  // `runtime_status` cannot disagree about what "stuck" means.
+  const subspvRoot = join(alphaDir, 'subspv')
+  const task = (id, minutes) => ({
+    id,
+    project: 'tools/alpha',
+    thread: 'main',
+    goal: 'g',
+    acceptance: 'a',
+    createdAt: new Date(Date.now() - minutes * MINUTE).toISOString(),
+    requestedBy: 'spv',
+  })
+  const old = await dispatchSubspvTask({ root: subspvRoot, spvProject: 'tools/alpha', task: task('subspv-old', 45) })
+  const fresh = await dispatchSubspvTask({ root: subspvRoot, spvProject: 'tools/alpha', task: task('subspv-fresh', 5) })
+  assert.equal(old.slot, 'queued-to-subspv')
+  assert.equal(fresh.slot, 'queued-to-subspv')
+
+  const tool = defineSpvTools(alphaQueue, {}, {}).find(item => item.name === 'queue_wca_status')
+  const value = await tool.execute({ project: 'tools/alpha' })
+  // `--project` narrows the list to this deployment; it is the one whose queue this fixture filled.
+  const alpha = value.deployments.find(item => item.project === 'tools/alpha')
+  assert.equal(alpha.subspv.queued, 2)
+  assert.equal(alpha.subspv.oldestId, 'subspv-old')
+  assert.equal(alpha.subspv.oldestText, '45m')
+  assert.deepEqual(alpha.subspv.overThreshold, ['subspv-old'])
+  assert.equal(alpha.subspv.ages.find(age => age.id === 'subspv-old').waitingTooLong, true)
+
+  const text = tool.output.render({}, value)[0].text
+  assert.match(text, /; 2 subspv waiting, oldest 45m/, text)
+  assert.match(
+    text,
+    /subspv pending: tools\/alpha — 1 waiting over 30m; oldest subspv-old waited 45m/,
+    text,
+  )
+  assert.equal(alpha.subspv.waitingTooLong, 1)
+
+  // The threshold comes from the same source as the wca-box anomaly, override included: a tiny injected
+  // fuse makes both queued tasks stuck and drops a second attention line for them.
+  const savedEnv = process.env.WHEELCHAIR_SUBSPV_PENDING_STALE_MS
+  process.env.WHEELCHAIR_SUBSPV_PENDING_STALE_MS = '1000'
+  try {
+    const quick = await tool.execute({ project: 'tools/alpha' })
+    const group = quick.deployments.find(item => item.project === 'tools/alpha')
+    assert.equal(group.subspv.waitingTooLong, 2, 'both queued tasks are older than the 1s fuse')
+    assert.deepEqual(group.subspv.overThreshold.sort(), ['subspv-fresh', 'subspv-old'])
+    assert.match(tool.output.render({}, quick)[0].text, /subspv pending: tools\/alpha — 2 waiting over 1m; oldest subspv-old waited 45m/)
+  } finally {
+    if (savedEnv === undefined) delete process.env.WHEELCHAIR_SUBSPV_PENDING_STALE_MS
+    else process.env.WHEELCHAIR_SUBSPV_PENDING_STALE_MS = savedEnv
+  }
 })
 
 await test('queue_wca_status ages and sorts unread results, and ack moves only the cursor', async () => {

@@ -13,6 +13,9 @@ import { listDeployments, missingDeploymentError } from '../shared/deployments.j
 import { KIND_ANOMALY, resolveBoxRoot, stats } from '../shared/box.js'
 import { dirsOf } from '../shared/queue.js'
 import { ageOf, DAY_MS, readTicketStatus, ticketLine } from '../shared/tickets.js'
+import { readPendingTasks } from '../shared/subspv/tasks.js'
+import { waitedText } from '../shared/subspv/pending-stale.js'
+import { waitingHintOf, waitingSummaryOf } from '../shared/subspv/waiting.js'
 import { checkProject, checkThread } from './dispatch.js'
 import { deploymentState } from './health.js'
 import { ownDeployment, ownSpvProject } from './ownership.js'
@@ -42,6 +45,24 @@ function isActionable(message) {
  * 两个 outbox 都可能压着结果；只报主队列会让「subspv 汇报永远送不到」看起来像 0 未读。这个数字不受
  * `--thread/--kind/--since` 过滤影响：它就是磁盘上还躺着、注入器还没搬走的条数。
  */
+/**
+ * The subspv queue of one deployment, read for the per-task wait ages.
+ *
+ * The subspv queue root is derived exactly like `undeliveredCount`'s second outbox: `queue.root` is
+ * `<stateDir>/spv`, so its parent plus `subspv` is the queue `dispatch_subspv` writes and the consumer
+ * polls. A read error is `null` (unknown), never an empty queue: "no tasks" and "cannot see the tasks"
+ * must not print the same line. Ages and thresholds come from `waiting.js`, the same helper
+ * `runtime_status` uses.
+ */
+async function subspvWaitingOf(queueRoot, { now = Date.now() } = {}) {
+  try {
+    const tasks = await readPendingTasks(join(dirname(queueRoot), 'subspv'), { logger: { warn: () => {} } })
+    return waitingSummaryOf(tasks, { now })
+  } catch {
+    return null
+  }
+}
+
 async function undeliveredCount(root) {
   // One broken outbox must not fail the whole status line: same contract as runningOf(). The count is a disk
   // snapshot of deliverable results. A restarted injector archives its baseline into `outbox/read/superseded/`, so
@@ -304,6 +325,43 @@ export function queueStatusTool({ config }) {
                 queued: { oneOf: [{ type: 'integer' }, { type: 'null' }] },
                 ticketProblem: { type: 'string' },
                 archived: { type: 'integer' },
+                // The subspv queue's wait ages; null when that queue cannot be read (unknown, not empty).
+                subspv: {
+                  oneOf: [
+                    { type: 'null' },
+                    {
+                      type: 'object',
+                      additionalProperties: false,
+                      required: ['queued', 'oldestMs', 'oldestText', 'overThreshold', 'waitingTooLong', 'ages'],
+                      properties: {
+                        queued: { type: 'integer' },
+                        oldestId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+                        oldestMs: { oneOf: [{ type: 'integer' }, { type: 'null' }] },
+                        oldestText: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+                        overThreshold: { type: 'array', items: { type: 'string' } },
+                        waitingTooLong: { type: 'integer' },
+                        overThresholdMs: { oneOf: [{ type: 'integer' }, { type: 'null' }] },
+                        ages: {
+                          type: 'array',
+                          items: {
+                            type: 'object',
+                            additionalProperties: false,
+                            required: ['id', 'project', 'state', 'waitedMs', 'thresholdMs', 'waitingTooLong'],
+                            properties: {
+                              id: { type: 'string' },
+                              project: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+                              state: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+                              createdAt: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+                              waitedMs: { oneOf: [{ type: 'integer' }, { type: 'null' }] },
+                              thresholdMs: { type: 'integer' },
+                              waitingTooLong: { type: 'boolean' },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  ],
+                },
               },
             },
           },
@@ -367,9 +425,17 @@ export function queueStatusTool({ config }) {
             : `${group.working} working (${group.waitingForTrigger} waiting-for-trigger, ` +
               `${group.readyForReview} ready-for-review, ${group.needsPerson} needs-person, ` +
               `${group.failed} failed, ${group.queued} queued)`
+          // A stuck subspv queue is invisible in every other count: its tasks are not source messages,
+          // so without this line "0 waiting" can hide a task nobody has consumed for hours.
+          const subspv = group.subspv === null || group.subspv === undefined
+            ? '; subspv queue unreadable'
+            : group.subspv.queued === 0
+              ? ''
+              : `; ${group.subspv.queued} subspv waiting` +
+                (group.subspv.oldestText === null ? '' : `, oldest ${group.subspv.oldestText}`)
           lines.push(
             `${name} (${group.queueDir}): ${group.pending} waiting, ${group.unread} unread actionable, ` +
-              `${group.undelivered} undelivered, ${working}${archived}`,
+              `${group.undelivered} undelivered, ${working}${archived}${subspv}`,
           )
         }
         if (value.deployments.length === 0) {
@@ -541,6 +607,8 @@ export function queueStatusTool({ config }) {
           unread: report.unread.length,
           // 不受 --thread/--kind/--since 影响：磁盘上还没被注入器搬走的结果总数（含 subspv outbox）。
           undelivered: await undeliveredCount(queue.root),
+          // Wait ages of the subspv queue this deployment's host consumes (`null` = unreadable).
+          subspv: await subspvWaitingOf(queue.root),
           // 从工单派生，不再数 subspv ledger；读不到工单库就是 null（unknown），绝不伪造 0。
           working: ticketStatus.available ? ticketStatus.counts.working : null,
           waitingForTrigger: ticketStatus.available ? ticketStatus.counts.waitingForTrigger : null,
@@ -575,6 +643,17 @@ export function queueStatusTool({ config }) {
         attention.push(
           `stale: ${oldest.item.id} on ${oldest.item.thread} has waited ${hours}h; use --unread to list unread results`,
         )
+      }
+      // One line per deployment with a subspv task past its fuse: the project, the oldest task and how
+      // long it has waited. The same helper and threshold `runtime_status` reports, so the two views
+      // cannot disagree about "stuck".
+      for (const group of deployments) {
+        const hint = group.subspv === null || group.subspv === undefined ? null : waitingHintOf(group.subspv)
+        if (hint === null) continue
+        const oldest = group.subspv.oldestId === null
+          ? ''
+          : `; oldest ${group.subspv.oldestId} waited ${waitedText(group.subspv.oldestMs)}`
+        attention.push(`subspv pending: ${group.project ?? 'this instance'} — ${hint}${oldest}`)
       }
       try {
         const boxRoot = resolveBoxRoot(config).root

@@ -23,6 +23,13 @@
  * writes the timestamp). The waiting list is not rewritten and the freed slot is filled by the
  * explicit promotion below, exactly like a normal end.
  *
+ * The consumed file must also stop looking like a crash. `consume-task` is a pure rename, so
+ * `done/<id>.json` still says `state: 'processing'` with its original `claimedAt`; the consumer's
+ * crash-recovery path (`crashedClaim()`) then re-feeds it at `claimedAt + timeoutMs` (24 h by default),
+ * re-running the very task the operator stopped. After the rename the done file is therefore stamped
+ * `{state: 'done', releasedAt, releasedBy: 'subspv stop'}` through the same `update-task` op the end
+ * path uses — the task is closed, not merely moved.
+ *
  * The ledger directory and the queue directory are NOT the same path. `root` is the ledger dir
  * (`<stateDir>/subspv`); the queue is `subspvRootOf({project, entry})`, which is `<entry.stateDir>/subspv`
  * for a `deployment add`-style registration and `<stateDir>/<slug>/subspv` for a `migrate`-style one.
@@ -32,7 +39,7 @@
  * back on every layout except the single one where the two paths coincide.
  */
 import { access } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 
 import { dirsOf, subspvQueueOp } from '../queue.js'
 import { TASK_STATES, promoteWaitingTasks } from './tasks.js'
@@ -67,6 +74,25 @@ async function consumePending(queueRoot, id, record) {
   }
   await subspvQueueOp({ op: 'consume-task', file, dirs: dirsOf(queueRoot) })
   return { consumed: true, file }
+}
+
+/**
+ * Mark the already-consumed `done/<id>.json` as ended, so a restarted consumer's crash-recovery path
+ * does not re-feed it. `consume-task` only renames, and the file kept `processing` + `claimedAt`.
+ */
+async function markConsumed(queueRoot, file, now) {
+  const done = join(dirsOf(queueRoot).done, basename(file))
+  try {
+    await subspvQueueOp({
+      op: 'update-task',
+      file: done,
+      patch: { state: TASK_STATES.done, releasedAt: now, releasedBy: 'subspv stop' },
+    })
+  } catch (error) {
+    // No file in `done/` either (a task that never made it to disk, or one already cleaned up): there is
+    // nothing to stamp, and the ledger write already freed the slot.
+    if (error?.code !== 'ENOENT') throw error
+  }
 }
 
 /**
@@ -127,9 +153,10 @@ export async function releaseStoppedProjectTasks(root, { project, queueRoot, now
   for (const id of released) {
     try {
       const consumed = await consumePending(tasks, id, records.get(id))
-      // Its pending file is already gone (a crash-recovery path may have moved it): the slot is still
-      // freed, and saying nothing keeps a routine stop quiet.
-      if (consumed.consumed !== true) continue
+      // Stamp `done/` whether or not there was a pending file: a consumer that already CLAIMED the task
+      // left its file in `done/` with `state: 'processing'` + `claimedAt`, and that is the one a
+      // restarted consumer's crash-recovery path would re-feed. The rename alone never cleared it.
+      await markConsumed(tasks, consumed.file, now)
     } catch (error) {
       failed.push({ id, error: String(error?.message ?? error) })
     }
