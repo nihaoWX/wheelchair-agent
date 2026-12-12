@@ -2,3 +2,5 @@ node_modules/
 __pycache__/
 /target/
 /build/artifacts/
+dsh-superagent/node_modules
+dsh-superagent/lib
