@@ -3,7 +3,8 @@
  * tests/test-injector.mjs：后台结果注入器的可跑证据。
  *
  * 假依赖部分（`fakeQueue`）覆盖：
- *   - 挂载时已在 outbox 里的旧结果既不消费也不注入（新会话不重放积压）；
+ *   - 挂载时已在 outbox 里的旧结果不消费、不注入，并归档进 outbox/read/superseded/（新会话不重放积压，
+ *     也不再让它冒充待投递）；
  *   - 还没有 agent 时什么都不消费，agent 出现后补投；
  *   - reply / notice 注入一次，acknowledgement 永不消费；同一 tick 的两条结果都投递；
  *   - 先消费、再注入的顺序，「消费失败一次后下一轮仍能投递」，以及「注入失败（死句柄）后搬回 outbox 再投」；
@@ -12,8 +13,9 @@
  *   - stop() 之后不再消费，包括停在一个已经读了一半的 tick 上。
  *
  * 真文件系统部分（`testRealFilesystem`）用 `src/shared/queue.js` 的 `writeMessage` 与
- * `src/spv/outbox.js` 的 `unreadMessages` / `consumeMessage` 走一遍：挂载前的旧消息留在 outbox/，
- * 挂载后的新消息被搬进 outbox/read/ 并注入一次。
+ * `src/spv/outbox.js` 的 `unreadMessages` / `consumeMessage` 走一遍：挂载前的旧结果移进
+ * outbox/read/superseded/（带 who/when/why 标记）、不再计入未读，挂载后的新消息被搬进 outbox/read/
+ * 并注入一次。
  *
  * 负断言不用固定 sleep 等「什么都没发生」，而是等注入器真的又跑过一轮（tick / read 计数），
  * 所以空转的注入器不会让断言假通过。
@@ -21,7 +23,7 @@
  * 用法：node tests/test-injector.mjs（任一断言失败则 exit 1）
  */
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { dirsOf, ensureDirs, writeMessage } from '../src/shared/queue.js'
@@ -68,6 +70,7 @@ function fakeQueue() {
     messages: [],
     agent: undefined,
     consumed: [],
+    archived: [],
     injected: [],
     warnings: [],
     events: [],
@@ -95,6 +98,19 @@ function fakeQueue() {
     return message.id
   }
 
+  // 基线结果不再留在 outbox：真实实现会 rename 进 outbox/read/superseded/，假依赖只把它移出可变数组。
+  const archive = async (_dirs, messages) => {
+    let archived = 0
+    for (const message of messages) {
+      if (!state.messages.some(item => item.file === message.file)) continue
+      state.messages = state.messages.filter(item => item.file !== message.file)
+      state.archived.push(message.file)
+      state.events.push(`archive:${message.file}`)
+      archived += 1
+    }
+    return archived
+  }
+
   const inject = (agent, text, message) => {
     state.injected.push({ agent, text, message })
     state.events.push(`inject:${message.file}`)
@@ -109,7 +125,7 @@ function fakeQueue() {
   const logger = { warn: (...args) => state.warnings.push(args.join(' ')) }
 
   const start = (extra = {}) =>
-    startResultInjector({ dirs, getAgent, inject, logger, intervalMs: INTERVAL_MS, unread, consume, ...extra })
+    startResultInjector({ dirs, getAgent, inject, logger, intervalMs: INTERVAL_MS, unread, consume, archive, ...extra })
 
   return { dirs, state, unread, consume, inject, getAgent, logger, start }
 }
@@ -172,7 +188,8 @@ async function testBaselineAndNoAgent() {
       ['[spv] 本会话还没有会话句柄，结果暂不投递'],
       'an injector without a session agent warns exactly once',
     )
-    assert.ok(q.state.messages.some(item => item.file === existing.file), 'the pre-existing result stays in the outbox')
+    assert.ok(q.state.archived.includes(existing.file), 'a baseline result is archived out of the outbox')
+    assert.ok(!q.state.messages.some(item => item.file === existing.file), 'the archived baseline result is no longer unread')
 
     q.state.agent = { id: 'fake-agent' }
     await poll(() => q.state.injected.length === 1, 'the post-mount reply to be injected once', n => `${n} injected`)
@@ -185,7 +202,7 @@ async function testBaselineAndNoAgent() {
     )
     assert.ok(q.state.injected[0].text.includes('还没有会话时到达的答复'), 'the injected text carries the body')
 
-    // 挂载前的旧结果既没被消费，也没被注入，还留在 outbox 里。
+    // 挂载前的旧结果既没被消费，也没被注入：它被归档了，不再冒充待投递。
     assert.ok(!q.state.consumed.includes(existing.file), 'a result that pre-dates the mount is never consumed')
     assert.ok(!q.state.injected.some(item => item.message.file === existing.file), 'a result that pre-dates the mount is never injected')
 
@@ -315,7 +332,8 @@ async function testSyntheticAfterBaselineRealReport() {
     q.state.messages = [oldReal, synthetic]
     await poll(() => q.state.injected.length === 1, 'the post-baseline synthetic to be injected')
     assert.equal(q.state.injected[0].message.file, synthetic.file, 'the synthetic is not swallowed by the baseline real report')
-    assert.deepEqual(q.state.consumed, [synthetic.file], 'only the new synthetic is consumed; the baseline report stays untouched')
+    assert.deepEqual(q.state.consumed, [synthetic.file], 'only the new synthetic is consumed')
+    assert.ok(q.state.archived.includes(oldReal.file), 'the baseline report is archived instead of consumed')
   } finally {
     stop?.()
   }
@@ -374,11 +392,9 @@ async function testBaselineSyntheticIsInjected() {
     await poll(() => q.state.injected.length === 1, 'the baseline synthetic to be injected once')
     assert.equal(q.state.injected[0].message.file, synthetic.file, 'a baseline synthetic close still reaches the session')
     assert.match(q.state.injected[0].text, /\[synthetic: true\]/, 'the injected text marks it as a host-written close')
-    assert.deepEqual(q.state.consumed, [synthetic.file], 'the baseline synthetic is consumed; the old reply stays')
-    assert.ok(
-      q.state.messages.some(item => item.file === oldReply.file),
-      'an ordinary baseline reply is never consumed',
-    )
+    assert.deepEqual(q.state.consumed, [synthetic.file], 'the baseline synthetic is consumed')
+    assert.ok(q.state.archived.includes(oldReply.file), 'an ordinary baseline reply is archived, never consumed')
+    assert.ok(!q.state.messages.some(item => item.file === oldReply.file), 'the archived baseline reply is no longer unread')
 
     // 仍然只注入一次：后续 tick 不会再看见它。
     await waitForReads(q.state, 2)
@@ -562,29 +578,40 @@ async function testRealFilesystem() {
     // 等第一个 tick 真的跑过：能走到 getAgent，说明挂载时的真实 readdir 基线已经读完。
     // 用 tick 计数而不是固定 sleep，顺序才是可证明的。
     await poll(() => state.ticks >= 1, 'the injector to take its baseline')
-    assert.deepEqual(await readdir(dirs.read).catch(() => []), [], 'the baseline consumes nothing')
-    assert.deepEqual((await readdir(dirs.outbox)).sort(), ['acknowledged', 'old-reply.json'], 'the acknowledgement is archived, the reply stays')
+    assert.deepEqual(await readdir(dirs.read).catch(() => []), ['superseded'], 'the baseline moves under read/, not into read/ top level')
+    assert.deepEqual(await readdir(join(dirs.read, 'superseded')), ['meta', 'old-reply.json'], 'the baseline reply keeps its original filename')
+    assert.deepEqual(
+      (await readdir(dirs.outbox)).filter(name => name.endsWith('.json')),
+      [],
+      'the acknowledgement and the baseline reply both left outbox/',
+    )
     assert.deepEqual(await readdir(join(dirs.outbox, 'acknowledged')), ['old-ack.json'], 'the acknowledgement moved to outbox/acknowledged/')
+    const marker = JSON.parse(await readFile(join(dirs.read, 'superseded', 'meta', 'old-reply.json.meta.json'), 'utf8'))
+    assert.equal(marker.file, 'old-reply.json', 'the marker names the archived file')
+    assert.equal(marker.by, 'spv injector', 'the marker records who archived it')
+    assert.equal(typeof marker.at, 'string', 'the marker records when')
+    assert.match(marker.reason, /baseline/, 'the marker records why')
 
     await writeMessage(dirs, { id: 'fresh-reply', thread: 't1', kind: 'reply', text: '新结果正文', ticketId: 'tk-1' })
 
     await poll(() => injected.length === 1, 'the fresh reply to be injected')
     const outboxNames = await readdir(dirs.outbox)
-    assert.ok(outboxNames.includes('old-reply.json'), 'the pre-mount reply stays in outbox/')
+    assert.ok(!outboxNames.includes('old-reply.json'), 'the baseline reply no longer counts as unread in outbox/')
     assert.ok(!outboxNames.includes('old-ack.json'), 'the acknowledgement no longer counts as unread in outbox/')
     assert.ok(!outboxNames.includes('fresh-reply.json'), 'the fresh reply left outbox/')
-    assert.deepEqual(await readdir(dirs.read), ['fresh-reply.json'], 'only the fresh reply was consumed')
+    assert.deepEqual((await readdir(dirs.read)).sort(), ['fresh-reply.json', 'superseded'], 'only the fresh reply was consumed into read/ top level')
     assert.match(injected[0].text, /^\[spv\] reply on thread "t1" \(ticket tk-1\):$/m)
     assert.ok(injected[0].text.includes('新结果正文'), 'the injected text carries the body')
 
     // 直接验证消费原语的新契约：第一次返回 id，第二次返回 undefined（另一个读者抢先）。
     stop()
     stop = undefined
+    await writeMessage(dirs, { id: 'consume-later', thread: 't1', kind: 'reply', text: '稍后消费' })
     const remaining = await unreadMessages(dirs)
-    const old = remaining.find(message => message.id === 'old-reply')
-    assert.ok(old !== undefined, 'the pre-mount reply is still unread')
-    assert.equal(await consumeMessage(dirs, old), 'old-reply', 'the first consumer gets the id')
-    assert.equal(await consumeMessage(dirs, old), undefined, 'a second consumer gets undefined')
+    const later = remaining.find(message => message.id === 'consume-later')
+    assert.ok(later !== undefined, 'a message written after the baseline is still unread')
+    assert.equal(await consumeMessage(dirs, later), 'consume-later', 'the first consumer gets the id')
+    assert.equal(await consumeMessage(dirs, later), undefined, 'a second consumer gets undefined')
   } finally {
     stop?.()
     await rm(root, { recursive: true, force: true })

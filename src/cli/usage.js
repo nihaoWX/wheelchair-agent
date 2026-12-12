@@ -37,9 +37,8 @@ commands:
                                show or edit the project -> deployment registry; dispatch uses it to
                                pick the queue of the project's own deployment
   spv-project <list|add|remove>
-                               show or edit the spv project registry (each spv root and the
-                               subspv projects it owns); "deployment add --spv" maintains
-                               the same binding
+                               show or edit the spv project registry (each spv root and its subspv
+                               projects); "deployment add --spv" maintains the same binding
   inbox                        print where the review inbox lives (the dsh Web UI panel)
   inbox add --title <text> --body <markdown|@file> [--thread <name>]
                                push one SPV decision letter into the inbox and print its id
@@ -56,8 +55,9 @@ commands:
   hook <events|list|add|enable|disable|rm|rename|test|log|prompt>
                                extra scripts on the project's events (see "hook events")
   where [--json]               where this install put everything (data root, preset, wrappers, queue, logs)
-  wca-box <add|list|search|get|resolve|reopen|remind|stats>
-                               the spv/subspv mailbox of open items and anomaly records
+  wca-box <add|list|search|get|resolve|reopen|remind|stats>  the spv/subspv mailbox
+  outbox prune [--older-than 7d] [--project <p>] [--apply]
+                               archive undelivered results for ended tickets or dead threads (dry run)
   preflight [--json]           probe commandcode slots (0 ok / 1 credit / 2 rate / 3 network)
   retry [--status|--stop <t>|--stop-all|--force <id>]
                                supervisor retry ladder (1m/5m/15m then 15m) and held dispatch
