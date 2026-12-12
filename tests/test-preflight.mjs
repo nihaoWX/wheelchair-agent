@@ -13,10 +13,12 @@ import {
   classifyPreflight,
   parseCredentials,
   PREFLIGHT_EXIT,
+  PREFLIGHT_MODEL,
   preflight,
   probeSlot,
   resolveSlots,
 } from '../src/spv/liveness/preflight.js'
+import { formatPreflight, PREFLIGHT_USAGE } from '../src/cli/preflight.js'
 
 let passed = 0
 const ok = name => {
@@ -87,6 +89,41 @@ async function main() {
     assert.equal(body.messages.length, 1)
     ok('probeSlot: one POST to the provider chat route with max_tokens 1 and a bearer key')
 
+    // Model resolution: the cheap flash default, WCA_PREFLIGHT_MODEL as the override, an explicit
+    // model above both, and blank values treated as unset. Reverting the resolver to a constant
+    // turns the env cases below red.
+    const modelBodies = []
+    const captureModel = async (url, init) => {
+      modelBodies.push(JSON.parse(init.body).model)
+      return response(200, '{}')
+    }
+    assert.equal(PREFLIGHT_MODEL, 'deepseek/deepseek-v4.1-flash')
+    await probeSlot(slot, { env: {}, apiBase: 'http://preflight.invalid', fetchImpl: captureModel })
+    assert.equal(modelBodies.at(-1), 'deepseek/deepseek-v4.1-flash')
+
+    await probeSlot(slot, {
+      env: { WCA_PREFLIGHT_MODEL: 'deepseek/deepseek-v4-pro' },
+      apiBase: 'http://preflight.invalid',
+      fetchImpl: captureModel,
+    })
+    assert.equal(modelBodies.at(-1), 'deepseek/deepseek-v4-pro')
+
+    await probeSlot(slot, {
+      model: 'explicit/model',
+      env: { WCA_PREFLIGHT_MODEL: 'deepseek/deepseek-v4-pro' },
+      apiBase: 'http://preflight.invalid',
+      fetchImpl: captureModel,
+    })
+    assert.equal(modelBodies.at(-1), 'explicit/model')
+
+    await probeSlot(slot, {
+      env: { WCA_PREFLIGHT_MODEL: '   ' },
+      apiBase: 'http://preflight.invalid',
+      fetchImpl: captureModel,
+    })
+    assert.equal(modelBodies.at(-1), 'deepseek/deepseek-v4.1-flash')
+    ok('probeSlot model: flash default, env override, explicit model wins, blank env ignored')
+
     const calls = []
     const stubbed = result => async (url, init) => {
       calls.push(JSON.parse(init.body))
@@ -138,6 +175,36 @@ async function main() {
     assert.match(none.reason, /COMMANDCODE_API_KEY/)
     ok('preflight: any ok short-circuits, else credit > rate > network, no slot means network')
 
+    // `preflight` resolves the same model as `probeSlot`, so dispatch and the CLI cannot drift.
+    const envModel = await preflight({
+      env: { WCA_PREFLIGHT_MODEL: 'deepseek/deepseek-v4-pro' },
+      home,
+      slots: [{ id: 'a', key: 'k1' }],
+      fetchImpl: stubbed([response(200, '{}')]),
+    })
+    assert.equal(envModel.model, 'deepseek/deepseek-v4-pro')
+    assert.equal(calls.at(-1).model, 'deepseek/deepseek-v4-pro')
+
+    const defaultModel = await preflight({
+      env: {},
+      home,
+      slots: [{ id: 'a', key: 'k1' }],
+      fetchImpl: stubbed([response(200, '{}')]),
+    })
+    assert.equal(defaultModel.model, 'deepseek/deepseek-v4.1-flash')
+    assert.equal(calls.at(-1).model, 'deepseek/deepseek-v4.1-flash')
+
+    const explicitModel = await preflight({
+      model: 'explicit/model',
+      env: { WCA_PREFLIGHT_MODEL: 'deepseek/deepseek-v4-pro' },
+      home,
+      slots: [{ id: 'a', key: 'k1' }],
+      fetchImpl: stubbed([response(200, '{}')]),
+    })
+    assert.equal(explicitModel.model, 'explicit/model')
+    assert.equal(calls.at(-1).model, 'explicit/model')
+    ok('preflight model: same resolver as probeSlot (env override, explicit wins)')
+
     const allRefused = await preflight({
       env: {},
       home,
@@ -166,6 +233,19 @@ async function main() {
     assert.equal(blocksDispatch('ok'), false)
     assert.equal(blocksDispatch('network'), false)
     assert.deepEqual(PREFLIGHT_EXIT, { ok: 0, credit: 1, rate: 2, network: 3 })
+
+    assert.match(PREFLIGHT_USAGE, /--model <id>[^\n]*deepseek\/deepseek-v4\.1-flash/)
+    assert.match(PREFLIGHT_USAGE, /WCA_PREFLIGHT_MODEL/)
+    assert.doesNotMatch(PREFLIGHT_USAGE, /deepseek-v4-pro/)
+    const rendered = formatPreflight({
+      model: 'deepseek/deepseek-v4-pro',
+      result: 'ok',
+      reason: 'a：HTTP 200，可以发送',
+      checked: [{ id: 'a', result: 'ok', reason: 'HTTP 200，可以发送' }],
+    })
+    assert.match(rendered, /^model: deepseek\/deepseek-v4-pro$/m)
+    assert.match(rendered, /^preflight: ok/m)
+    ok('CLI: usage documents the flash default and the override; output names the model used')
 
     const refs = parseCredentials('refs:\n  COMMANDCODE_API_KEY: "sk-a"\n  COMMANDCODE_API_KEY_2: sk-b\n  other: nope\n')
     assert.deepEqual(refs, { COMMANDCODE_API_KEY: 'sk-a', COMMANDCODE_API_KEY_2: 'sk-b', other: 'nope' })

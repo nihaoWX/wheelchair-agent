@@ -18,9 +18,11 @@ import { join } from 'node:path'
 /** Default provider base; overridable for tests and for an operator's proxy. */
 export const PREFLIGHT_API_BASE = 'https://api.commandcode.ai'
 /** A cheap, usually present model; the caller can pass the model it is about to use. */
-export const PREFLIGHT_MODEL = 'deepseek/deepseek-v4-pro'
+export const PREFLIGHT_MODEL = 'deepseek/deepseek-v4.1-flash'
 /** One request must not hang a dispatch turn. */
 export const PREFLIGHT_TIMEOUT_MS = 8000
+/** Environment override for the probe model; empty or whitespace means "unset". */
+const PREFLIGHT_MODEL_ENV = 'WCA_PREFLIGHT_MODEL'
 /** Default ref names, in the order the operator is likely to have filled them. */
 const DEFAULT_REFS = ['COMMANDCODE_API_KEY', 'COMMANDCODE_API_KEY_2', 'COMMANDCODE_API_KEY_3']
 /** CLI exit codes promised by `wheelchair-agent preflight`. */
@@ -106,15 +108,29 @@ export function classifyPreflight({ status, body = '', error } = {}) {
 }
 
 /**
+ * Resolve the model to probe: an explicit `model` wins, then `WCA_PREFLIGHT_MODEL`, then
+ * PREFLIGHT_MODEL. A blank value counts as unset at every level. Both `probeSlot` and `preflight`
+ * call this, so the two defaults cannot drift apart.
+ */
+function resolvePreflightModel({ model, env = process.env } = {}) {
+  const explicit = typeof model === 'string' ? model.trim() : ''
+  if (explicit !== '') return explicit
+  const override = typeof env?.[PREFLIGHT_MODEL_ENV] === 'string' ? env[PREFLIGHT_MODEL_ENV].trim() : ''
+  return override !== '' ? override : PREFLIGHT_MODEL
+}
+
+/**
  * One slot, one request. Returns `{id, result, reason}` and never throws: a throw is `network`.
  */
 export async function probeSlot(slot, {
   fetchImpl = globalThis.fetch,
   apiBase = PREFLIGHT_API_BASE,
-  model = PREFLIGHT_MODEL,
+  model,
+  env = process.env,
   timeoutMs = PREFLIGHT_TIMEOUT_MS,
   now = new Date().toISOString(),
 } = {}) {
+  const probeModel = resolvePreflightModel({ model, env })
   const url = `${String(apiBase).replace(/\/+$/, '')}/provider/v1/chat/completions`
   let response
   let body = ''
@@ -128,7 +144,7 @@ export async function probeSlot(slot, {
         'user-agent': 'wheelchair-agent-preflight',
       },
       body: JSON.stringify({
-        model,
+        model: probeModel,
         messages: [{ role: 'user', content: 'ping' }],
         max_tokens: 1,
         stream: false,
@@ -166,7 +182,7 @@ export async function probeSlot(slot, {
 export async function preflight({
   fetchImpl,
   slots,
-  model = PREFLIGHT_MODEL,
+  model,
   apiBase = PREFLIGHT_API_BASE,
   timeoutMs = PREFLIGHT_TIMEOUT_MS,
   now = new Date().toISOString(),
@@ -174,6 +190,7 @@ export async function preflight({
   home,
   dshHome,
 } = {}) {
+  const probeModel = resolvePreflightModel({ model, env })
   const list = slots ?? resolveSlots({ env, home, dshHome })
   if (list.length === 0) {
     // No credential means "cannot judge", not "out of credit": holding every dispatch on a machine
@@ -182,15 +199,16 @@ export async function preflight({
       result: 'network',
       reason: '没有可用的 commandcode 槽位：请设置 COMMANDCODE_API_KEY（或写入 ~/.dsh/.credentials.yaml）',
       checked: [],
+      model: probeModel,
       at: now,
     }
   }
   const checked = []
   for (const slot of list) {
-    const outcome = await probeSlot(slot, { fetchImpl, apiBase, model, timeoutMs, now })
+    const outcome = await probeSlot(slot, { fetchImpl, apiBase, model: probeModel, timeoutMs, now })
     checked.push(outcome)
     if (outcome.result === 'ok') {
-      return { result: 'ok', reason: `${slot.id}：${outcome.reason}`, checked, at: now }
+      return { result: 'ok', reason: `${slot.id}：${outcome.reason}`, checked, model: probeModel, at: now }
     }
   }
   const results = checked.map(item => item.result)
@@ -202,7 +220,7 @@ export async function preflight({
   const reason = auth
     ? '密钥无效：所有已探测槽位都返回 401/403（换 COMMANDCODE_API_KEY_2/_3）'
     : checked.map(item => `${item.id}: ${item.result}${item.reason === undefined ? '' : `（${item.reason}）`}`).join('；')
-  return { result, auth, reason, checked, at: now }
+  return { result, auth, reason, checked, model: probeModel, at: now }
 }
 
 /** The name the doctor check (`liveness.interrupted-worker`) and callers use. */
