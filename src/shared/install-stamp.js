@@ -21,12 +21,12 @@
  * (`src/shared/`) and the webui package (`lib/shared/`), where it must stand alone.
  *
  * CLI (when run as a script):
- *   node src/shared/install-stamp.js fingerprint --preset D --webui D --bin D --core F [--panel F]
- *   node src/shared/install-stamp.js component <preset|webui|bin|core|panel> <path> [--core-stamp F]
+ *   node src/shared/install-stamp.js fingerprint --preset D --webui D --bin D --core F [--panel F] [--superagent D]
+ *   node src/shared/install-stamp.js component <preset|webui|bin|core|panel|superagent> <path> [--core-stamp F]
  *   node src/shared/install-stamp.js write --stamp F --preset D --webui D --bin D --core F \
- *        [--core-stamp F] --preset-dir P --commit SHA
+ *        [--core-stamp F] [--superagent D] --preset-dir P --commit SHA
  *   node src/shared/install-stamp.js verify --stamp F --preset D --webui D --bin D --core F \
- *        [--core-stamp F]
+ *        [--core-stamp F] [--superagent D]
  *
  * Exit codes: 0 ok; 1 verify found a difference; 2 bad arguments; 3 the stamp is unreadable;
  * 4 the stamp is missing. `fingerprint` prints one compact JSON line on stdout, because
@@ -47,6 +47,7 @@ import {
 import { basename, dirname, join, relative, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { CORE_STAMP_FILE, readCoreStamp } from './core-stamp.js'
+import { componentOf, vendoredSuperagentFiles } from './vendored-superagent.js'
 
 /** Bumped when the stamp shape (not the file content) changes; a mismatch forces a reinstall once. */
 export const INSTALL_STAMP_VERSION = 1
@@ -59,7 +60,7 @@ const PANEL_COMPONENT_FILE = 'wheelchair-agent-panel'
 /** The fixed compatibility names an install places in BIN_DIR, in install order. */
 export const BIN_COMPONENT_FILES = ['wheelchair-agent', 'spv', 'superagent-service', 'jobctl']
 /** The components, in notice/report order. */
-export const COMPONENT_NAMES = ['preset', 'webui', 'bin', 'core', 'panel']
+export const COMPONENT_NAMES = ['preset', 'webui', 'bin', 'core', 'panel', 'superagent']
 
 /** `sha256:<hex>` for a Buffer/string (text is hashed as UTF-8). */
 export function sha256Text(text) {
@@ -312,19 +313,8 @@ function filesOfDir(dir, digestOf) {
   return files
 }
 
-/** sha256 over sorted `name NUL digest LF` lines; the component digest. */
-function digestOfFiles(files) {
-  const names = Object.keys(files).sort()
-  return sha256Text(names.map(name => `${name}\u0000${files[name]}\n`).join(''))
-}
-
-/** A component object with a digest over its sorted file map. */
-function componentOf(files) {
-  return { digest: digestOfFiles(files), files }
-}
-
 /**
- * Fingerprint the five install components.
+ * Fingerprint the six install components.
  *
  * Missing directories and files never throw: the preset/webui/bin components hash their (possibly
  * empty) file map, `bin` records the literal string `missing`, and an absent core binary is a
@@ -332,7 +322,7 @@ function componentOf(files) {
  * also folds in that stamp's Rust-source digest, so a rebuilt source change is visible even when the
  * binary itself did not change.
  */
-export function fingerprintComponents({ presetDir, webuiDir, binDir, coreBinary, coreStamp, panelBinary, panelStamp } = {}) {
+export function fingerprintComponents({ presetDir, webuiDir, binDir, coreBinary, coreStamp, panelBinary, panelStamp, superagentDir } = {}) {
   const preset = componentOf(filesOfDir(presetDir, presetFileDigest))
   const webui = componentOf(filesOfDir(webuiDir, sha256File))
 
@@ -368,15 +358,16 @@ export function fingerprintComponents({ presetDir, webuiDir, binDir, coreBinary,
       const stamp = readCoreStamp(stampFile)
       if (stamp !== null) files[CORE_STAMP_FILE] = sha256Text(stamp.sources)
     }
-    return { digest: digestOfFiles(files), missing: false, files }
+    return { digest: componentOf(files).digest, missing: false, files }
   }
 
   const core = artifactComponent(coreBinary, CORE_COMPONENT_FILE, coreStamp)
   const panel = artifactComponent(panelBinary, PANEL_COMPONENT_FILE, panelStamp ?? coreStamp)
+  const superagent = componentOf(vendoredSuperagentFiles(superagentDir, sha256File))
 
   return {
     version: INSTALL_STAMP_VERSION,
-    components: { preset, webui, bin, core, panel },
+    components: { preset, webui, bin, core, panel, superagent },
   }
 }
 
@@ -526,13 +517,13 @@ export function readStamp(file) {
 const USAGE = [
   'usage: node src/shared/install-stamp.js <command> [options]',
   '',
-  '  fingerprint --preset D --webui D --bin D --core F [--panel F] [--core-stamp F]',
+  '  fingerprint --preset D --webui D --bin D --core F [--panel F] [--superagent D] [--core-stamp F]',
   '      print the install fingerprint as one compact JSON line',
-  '  component <preset|webui|bin|core|panel> <path> [--core-stamp F]',
+  '  component <preset|webui|bin|core|panel|superagent> <path> [--core-stamp F]',
   '      print one component digest ("missing" for an absent core)',
-  '  write --stamp F --preset D --webui D --bin D --core F [--panel F] [--core-stamp F] --preset-dir P --commit SHA',
+  '  write --stamp F --preset D --webui D --bin D --core F [--panel F] [--superagent D] [--core-stamp F] --preset-dir P --commit SHA',
   '      write the install stamp atomically (prints nothing)',
-  '  verify --stamp F --preset D --webui D --bin D --core F [--panel F] [--core-stamp F]',
+  '  verify --stamp F --preset D --webui D --bin D --core F [--panel F] [--superagent D] [--core-stamp F]',
   '      exit 0 "same"; exit 1 "changed <components>"; exit 3 unreadable; exit 4 missing',
 ].join('\n')
 
@@ -555,7 +546,7 @@ function parseFlags(argv) {
   return flags
 }
 
-/** Read the required location flags; `--panel` is required for a complete five-component stamp. */
+/** Read the required location flags; `--panel` and `--superagent` add their components when given. */
 function coreStampOf(flags) {
   return typeof flags['core-stamp'] === 'string' ? flags['core-stamp'] : undefined
 }
@@ -571,6 +562,7 @@ function locationsOf(flags) {
     coreStamp: coreStampOf(flags),
     panelBinary: typeof flags.panel === 'string' ? flags.panel : undefined,
     panelStamp: coreStampOf(flags),
+    superagentDir: typeof flags.superagent === 'string' ? flags.superagent : undefined,
   }
 }
 
@@ -588,7 +580,7 @@ function runCli(argv) {
       const rest = argv.slice(3)
       const extra = rest.length === 0 ? {} : parseFlags(rest)
       if (!COMPONENT_NAMES.includes(name) || typeof target !== 'string' || rest.length % 2 !== 0) {
-        throw new Error('component needs <preset|webui|bin|core|panel> <path> [--core-stamp F]')
+        throw new Error('component needs <preset|webui|bin|core|panel|superagent> <path> [--core-stamp F]')
       }
       if (name === 'core' || name === 'panel') {
         let present = false
@@ -610,6 +602,7 @@ function runCli(argv) {
         coreStamp: name === 'core' ? coreStampOf(extra) : undefined,
         panelBinary: name === 'panel' ? target : undefined,
         panelStamp: name === 'panel' ? coreStampOf(extra) : undefined,
+        superagentDir: name === 'superagent' ? target : undefined,
       })
       const component = fingerprint.components[name]
       if (component.digest === null) {

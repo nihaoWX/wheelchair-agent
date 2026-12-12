@@ -12,8 +12,8 @@
  * setting only picks which of the two SPV profiles the `spv` command starts (tui or web).
  *
  * All profiles are rendered from `preset/profiles/*.{package.json,patch.yml}`; the link targets are
- * resolved from the machine (an existing profile, `DSH_SUPERAGENT_PLUGIN_DIR`, `$HOME`), never
- * hardcoded. `profiles sync` is idempotent; `profiles check` is read-only and prints copy-paste fixes.
+ * resolved from the machine (an existing profile, `DSH_SUPERAGENT_PLUGIN_DIR`, the vendored
+ * `dsh-superagent/`), never hardcoded. `profiles sync` is idempotent; `profiles check` is read-only and prints copy-paste fixes.
  *
  * The one-time migration is a whole-directory `mv`: `profiles/superagent` becomes `profiles/wca`, so
  * the dsh-superagent link, the wheelchair-agent link and the webui package move with it. The terminal
@@ -60,9 +60,9 @@ import {
   resolveSpvSurface,
   resolveSpvWebOverlayTemplate,
   resolveTemplateDir,
-  superagentSource,
   wheelchairAgentSource,
 } from './profiles/render.js'
+import { superagentSource } from './profiles/superagent-source.js'
 
 export {
   LEGACY_PANEL_PROFILE_IDS,

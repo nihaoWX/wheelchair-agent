@@ -30,6 +30,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as profiles from '../src/spv/profiles.js'
+import { applyLinks, linkTarget as linkTargetOf } from '../src/spv/profiles/links.js'
 import * as spvHost from '../src/spv/spv-host.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -224,9 +225,10 @@ function testMigration() {
     const manifest = JSON.parse(readFileSync(join(wca, 'package.json'), 'utf8'))
     check('the new profile is named dsh-profile-wca', manifest.name === 'dsh-profile-wca', manifest.name)
     check('the bundle order matches the template exactly', JSON.stringify(manifest.dsh.profile.bundles) === JSON.stringify(WCA_BUNDLES), JSON.stringify(manifest.dsh.profile.bundles))
-    check('the node_modules links moved with the directory', linkTarget(join(wca, 'node_modules', 'dsh-superagent')) === box.plugin)
+    check('the node_modules link moved and now points at the vendored checkout', linkTarget(join(wca, 'node_modules', 'dsh-superagent')) === join(ROOT, 'dsh-superagent'))
+    check('the preserved dependency was repointed at the vendored checkout', manifest.dependencies['dsh-superagent'] === `link:${join(ROOT, 'dsh-superagent')}`, manifest.dependencies['dsh-superagent'])
     check('the webui package moved with the directory', existsSync(join(wca, 'node_modules', 'wheelchair-agent-webui')))
-    check('the profile records the links it owns', JSON.parse(readFileSync(join(wca, 'profile-links.json'), 'utf8')).linked.some(link => link.name === 'dsh-superagent'))
+    check('the profile records the links it owns', JSON.parse(readFileSync(join(wca, 'profile-links.json'), 'utf8')).linked.some(link => link.name === 'dsh-superagent' && link.target === join(ROOT, 'dsh-superagent')))
     const patch = readFileSync(join(wca, 'cordis.patch.yml'), 'utf8')
     check('the patch renders the state directory', patch.includes(join(box.dsh, 'state', 'superagent')), patch)
     check('the patch renders the service port', /port: 3082/.test(patch), patch)
@@ -1106,6 +1108,76 @@ function testLauncherProfile() {
   }
 }
 
+function testVendoredSuperagentSource() {
+  const base = mkdtempSync(join(tmpdir(), 'wheelchair-superagent-source-'))
+  try {
+    const home = join(base, 'home')
+    const profile = join(base, 'profile')
+    const env = { ...process.env, HOME: home }
+    delete env.DSH_SUPERAGENT_PLUGIN_DIR
+    const vendored = join(ROOT, 'dsh-superagent')
+
+    function profileWith(spec) {
+      writeJson(join(profile, 'package.json'), { name: 'p', dependencies: { 'dsh-superagent': spec } })
+      return profile
+    }
+
+    check(
+      'the default source is the vendored checkout',
+      profiles.superagentSource({ env }) === vendored,
+      profiles.superagentSource({ env }),
+    )
+    check(
+      'the env seam wins over the vendored default',
+      profiles.superagentSource({ env: { ...env, DSH_SUPERAGENT_PLUGIN_DIR: '/somewhere/else' } }) === '/somewhere/else',
+    )
+    const custom = join(base, 'custom-plugin')
+    mkdirSync(custom, { recursive: true })
+    check(
+      'an existing non-legacy link is respected',
+      profiles.superagentSource({ env, profileDir: profileWith(`link:${custom}`) }) === custom,
+    )
+    check(
+      'the pre-vendoring ~/opt link is migrated to the vendored checkout',
+      profiles.superagentSource({ env, profileDir: profileWith(`link:${join(home, 'opt', 'dsh-plugins', 'dsh-superagent')}`) }) === vendored,
+    )
+    check(
+      'a dangling link does not win over the vendored checkout',
+      profiles.superagentSource({ env, profileDir: profileWith(`link:${join(base, 'gone')}`) }) === vendored,
+    )
+    check(
+      'the template placeholder resolves to the vendored checkout',
+      profiles.superagentSource({ env, profileDir: profileWith('link:@DSH_SUPERAGENT@') }) === vendored,
+    )
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+}
+
+function testDanglingSuperagentLinkRepair() {
+  const base = mkdtempSync(join(tmpdir(), 'wheelchair-superagent-link-'))
+  try {
+    const profile = join(base, 'profile')
+    mkdirSync(join(profile, 'node_modules'), { recursive: true })
+    symlinkSync(join(base, 'gone'), join(profile, 'node_modules', 'dsh-superagent'), 'dir')
+    const problems = []
+    applyLinks({
+      profileId: 'wca',
+      dir: profile,
+      links: [{ name: 'dsh-superagent', target: join(ROOT, 'dsh-superagent') }],
+      problems,
+      env: { ...process.env, HOME: join(base, 'home') },
+    })
+    check(
+      'a dangling dsh-superagent link is repointed at the vendored checkout, not reported as the person\'s',
+      problems.length === 0 && linkTargetOf(join(profile, 'node_modules', 'dsh-superagent')) === join(ROOT, 'dsh-superagent'),
+      JSON.stringify(problems),
+    )
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+}
+
 function testTemplateHygiene() {
   for (const name of ['wca.package.json', 'wca.patch.yml', 'wca-spv-tui.package.json', 'wca-spv-tui.patch.yml', 'wca-spv-web.package.json', 'wca-spv-web.patch.yml', 'spv-web.patch.yml']) {
     const file = name === 'spv-web.patch.yml' ? join(ROOT, 'preset', name) : join(TEMPLATE_DIR, name)
@@ -1121,6 +1193,8 @@ async function main() {
   assert.ok(existsSync(join(TEMPLATE_DIR, 'wca.patch.yml')), 'the wca template is missing')
   testTemplateHygiene()
   testMigration()
+  testVendoredSuperagentSource()
+  testDanglingSuperagentLinkRepair()
   testBothProfilesAndLeftovers()
   testOnlyOldProfileChecksRed()
   testDriftRepair()

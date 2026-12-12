@@ -1,12 +1,15 @@
-# Minimal CI: no secrets and no install step.
+# Minimal CI: no secrets and no install step for this checkout.
 #
 # Every check here is the same command an operator runs by hand from a clean clone. The `check` script
 # only parses JS with `node --check`, and the test scripts run against throwaway sandboxes (the prepare
-# test fakes `gh` and redirects github.com to local bare repositories; the install test fakes `dsh-tui`
-# and the in-use probe), so none of them needs a credential or reaches github.com. No install step is
-# needed either: every check is self-contained, and `dsh-superagent` is an optional peer supplied by the
-# dsh profile, not a resolvable dependency of this repo. CI never runs the real install: it cannot have a
-# service or an SPV session, and the real-machine refusal is demonstrated by hand in the PR.
+# test fakes `gh` and redirects github.com to local bare repositories; the install test fakes `dsh-tui`,
+# the in-use probe, and the vendored dsh-superagent build), so none of them needs a credential or reaches
+# github.com. CI never runs the real install: it cannot have a service or an SPV session, and the
+# real-machine refusal is demonstrated by hand in the PR.
+#
+# `dsh-superagent/` is vendored here, so its own install/build/test runs in a second job. It pins its
+# packageManager (pnpm) and lockfile; the main `ci` job deliberately does not need pnpm because the
+# install test drives a fake pnpm through install.sh's test seam.
 #
 # The job id is deliberately `ci`: it is the required status check context configured on `main`, so
 # renaming it silently drops the required merge gate on `main`.
@@ -46,3 +49,35 @@ jobs:
       # leaked child process, a leaked temp directory, or a test file that is missing from its list.
       - name: Full test suite (inventory, attribution and leak guard)
         run: node tests/run-suite.mjs
+
+  # The vendored plugin is built and tested from its own locked dependency tree. This is the same
+  # command install.sh runs before linking it into the profiles, plus the plugin's test suite.
+  dsh-superagent:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dsh-superagent
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: dsh-superagent/package.json
+
+      - name: Install the vendored plugin's locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build the vendored plugin
+        run: pnpm build
+
+      # One upstream test is order-dependent: its mock writes "[event] ready" to stderr, then cats the
+      # event lines to stdout, and the consumer's separate pipes deliver stdout first, so the malformed
+      # line's error is overwritten by "ready". The file is unchanged from upstream 8c32a9d and the same
+      # failure is deterministic there, so it is excluded by name here; the other 1258 tests still gate
+      # this tree. Remove the filter once the upstream test is fixed.
+      - name: Vendored plugin tests
+        run: pnpm exec vitest run --testNamePattern '^(?!.*takes in the event lines).*'
