@@ -6,7 +6,8 @@
 # the seam install.sh documents (`SPV_INSTALL_PROBE`): it prints the same key=value lines as
 # `commands/superagent-service.py probe`, so the test states "the service/SPV session is running" as a
 # fixture instead of depending on what happens to run on the machine. No real service or dsh is
-# touched; case 17 briefly edits the checkout's source preset and restores it (also on INT/TERM);
+# touched; case 17 briefly edits the checkout's source preset under a cross-process lock and restores
+# it (also on INT/TERM);
 # case 18 installs with --project, which records a deployment in the sandbox registry; case 19 covers
 # the required/inferred --project.
 #
@@ -41,7 +42,19 @@ bad() { FAIL=$((FAIL + 1)); printf 'FAIL  %s\n      %s\n' "$1" "$2"; }
 check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "expected '$3', got '$2'"; fi; }
 
 SRC_BACKUP=
+# Case 17 edits the checkout shared by every concurrent suite, so it holds a cross-process lock while the
+# edit exists. The lock records the shell pid and its start time; a waiter is bounded and is told who
+# holds it instead of hanging or turning a later suite red.
+CHECKOUT_LOCK_TOKEN=$SB/checkout-preset.lock
+CHECKOUT_LOCKED=0
+release_checkout_lock() {
+  [ "$CHECKOUT_LOCKED" = 1 ] || return 0
+  node "$REPO/tests/lib/test-resources.mjs" release checkout-preset \
+    --root "${WCA_TEST_SYSTEM_TMP:-${TMPDIR:-/tmp}}" --token-file "$CHECKOUT_LOCK_TOKEN" >/dev/null 2>&1 || true
+  CHECKOUT_LOCKED=0
+}
 cleanup() {
+  release_checkout_lock
   # Case 17 temporarily edits the checkout's source preset; put it back even if the run is interrupted.
   if [ -n "${SRC_BACKUP:-}" ] && [ -f "$SRC_BACKUP" ]; then
     cp "$SRC_BACKUP" "$REPO/preset/agent.cordis.yml" 2>/dev/null || true
@@ -484,18 +497,31 @@ check '(12) --fingerprint changed nothing, stamp included' "$(install_snapshot)"
 # check it answers 401 without a cookie, then stop it. No real port or service is touched.
 ui_port=$((41000 + $$ % 7000))
 ui_session="wca-install-test-$$"
+ui_start_status=0
 (
   cd /tmp || exit 1
   export HOME="$SB/home" DSH_HOME="$SB/dsh" SPV_BIN_DIR="$SB/local-bin" \
     WHEELCHAIR_AGENT_HOME="$SB/home/.wheelchair-agent" DSH_SUPERAGENT_STATE_DIR="$SB/dsh/state/superagent" \
     SPV_PANEL_UI_SESSION="$ui_session"
   "$SB/local-bin/wheelchair-agent" panel ui start --port "$ui_port" >"$SB/ui-start.out" 2>&1
-) || true
+) || ui_start_status=$?
+# A Rust panel cold start under a fully loaded machine can take well over 2 seconds; poll ~15s so the
+# concurrency load does not turn this into a false red. If the start already failed, stop early and
+# print what it said (for example "port N is already owned by pid ...") instead of only showing a
+# bare "expected 'yes', got 'no'".
 ui_ok=no
-for _ in 1 2 3 4 5 6 7 8 9 10; do
+ui_tries=0
+while [ "$ui_tries" -lt 60 ]; do
   if [ -s "$SB/home/.wheelchair-agent/panel-token" ]; then ui_ok=yes; break; fi
-  sleep 0.2
+  if [ "$ui_start_status" -ne 0 ]; then break; fi
+  ui_tries=$((ui_tries + 1))
+  sleep 0.25
 done
+if [ "$ui_ok" != yes ]; then
+  printf 'FAIL  (12b) panel ui start exited %s; tail of %s:
+' "$ui_start_status" "$SB/ui-start.out"
+  tail -n 8 "$SB/ui-start.out" 2>/dev/null || true
+fi
 check '(12b) the installed panel starts from /tmp' "$ui_ok" yes
 check '(12b) panel token is 0600' "$(stat -c '%a' "$SB/home/.wheelchair-agent/panel-token" 2>/dev/null)" 600
 ui_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$ui_port/" 2>/dev/null || true)
@@ -564,27 +590,38 @@ check '(16) --check is clean after rewriting the stamp' "$?" 0
 
 # (17) The headline scenario: a merged PR changes the checkout's *source* preset, not the installed copy.
 # A comment-only source change must pass --check; a real value change in the same file must fail it.
-SRC_CORDIS=$REPO/preset/agent.cordis.yml
-SRC_BACKUP=$SB/source-agent.cordis.yml.bak
-cp "$SRC_CORDIS" "$SRC_BACKUP"
-printf '\n# a comment-only source change (as in a merged docs PR)\n' >> "$SRC_CORDIS"
-before=$(install_snapshot)
-run_install --check
-check '(17) --check exits 0 on a comment-only source preset change' "$?" 0
-check '(17) --check says the source preset matches' \
-  "$(grep -c '^OK: preset matches its sources' "$SB/stdout")" 1
-check '(17) --check does not call the source preset stale' \
-  "$(grep -c 'the installed preset at .* differs from this checkout' "$SB/stdout")" 0
-check '(17) the comment-only source --check changed nothing' "$(install_snapshot)" "$before"
-printf 'extra: 1\n' >> "$SRC_CORDIS"
-run_install --check
-check '(17) --check exits 2 on a real source preset change' "$?" 2
-check '(17) --check reports the source preset differs' \
-  "$(grep -c 'the installed preset at .* differs from this checkout' "$SB/stdout")" 1
-cp "$SRC_BACKUP" "$SRC_CORDIS"
-rm -f "$SRC_BACKUP"
-run_install --check
-check '(17) --check is clean again after restoring the source' "$?" 0
+# The rendered preset embeds the checkout path, so this has to run against the real checkout; a
+# cross-process lock keeps the brief source edit from racing another suite, and a waiter that cannot get
+# in says who holds it (pid and start time) instead of degrading into a suite timeout.
+if node "$REPO/tests/lib/test-resources.mjs" acquire checkout-preset --pid $$ \
+  --root "${WCA_TEST_SYSTEM_TMP:-${TMPDIR:-/tmp}}" --timeout 120000 \
+  --token-file "$CHECKOUT_LOCK_TOKEN" 2>"$SB/checkout-lock.err"; then
+  CHECKOUT_LOCKED=1
+  SRC_CORDIS=$REPO/preset/agent.cordis.yml
+  SRC_BACKUP=$SB/source-agent.cordis.yml.bak
+  cp "$SRC_CORDIS" "$SRC_BACKUP"
+  printf '\n# a comment-only source change (as in a merged docs PR)\n' >> "$SRC_CORDIS"
+  before=$(install_snapshot)
+  run_install --check
+  check '(17) --check exits 0 on a comment-only source preset change' "$?" 0
+  check '(17) --check says the source preset matches' \
+    "$(grep -c '^OK: preset matches its sources' "$SB/stdout")" 1
+  check '(17) --check does not call the source preset stale' \
+    "$(grep -c 'the installed preset at .* differs from this checkout' "$SB/stdout")" 0
+  check '(17) the comment-only source --check changed nothing' "$(install_snapshot)" "$before"
+  printf 'extra: 1\n' >> "$SRC_CORDIS"
+  run_install --check
+  check '(17) --check exits 2 on a real source preset change' "$?" 2
+  check '(17) --check reports the source preset differs' \
+    "$(grep -c 'the installed preset at .* differs from this checkout' "$SB/stdout")" 1
+  cp "$SRC_BACKUP" "$SRC_CORDIS"
+  rm -f "$SRC_BACKUP"
+  run_install --check
+  check '(17) --check is clean again after restoring the source' "$?" 0
+  release_checkout_lock
+else
+  bad '(17) could not prepare the changed checkout source preset' "$(cat "$SB/checkout-lock.err")"
+fi
 
 # (18) --project records the successful install as that project's deployment, through the installed CLI
 # and the real registry writer. A rerun is idempotent, a plain install (no --project) is refused without a

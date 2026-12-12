@@ -118,6 +118,12 @@ message — to the currently effective commandcode slot(s), then to the fallback
 outside cordis. It deliberately does not pretend to be the CLI: the preflight asks only whether a
 slot can send one token.
 
+The probe model comes from one resolver shared by `probeSlot` and `preflight`: an explicit `model`
+(the CLI's `--model`), then `WCA_PREFLIGHT_MODEL`, then the cheap default
+`deepseek/deepseek-v4.1-flash`. A blank value counts as unset at every level, so an empty
+environment variable does not switch the model to the empty string. The verdict carries the model
+that was actually used, and the CLI prints it (`--json` exposes it as `model`).
+
 Slots come from `~/.dsh/.credentials.yaml` `refs:` entries matching `COMMANDCODE` (merged with
 `COMMANDCODE_API_KEY` from the environment, which wins, plus `~/.commandcode/auth.json` as
 `default`), de-duplicated by key. A 402, 429 whose body mentions credits/quota/balance, or a 401/403 is
@@ -133,8 +139,8 @@ one 402 is a balance wait, not an auth stop.
 `preflight` returns `ok` on the first working slot and otherwise the worst aggregate
 (credit > rate > network); no slots at all is `network` with "no configured slots" — a machine with
 no key is *cannot judge*, not *out of credit*, so it must not hold every dispatch. Exit codes are
-`0 ok / 1 credit / 2 rate / 3 network`; the CLI prints one line per slot plus the verdict, and
-`--json` prints the full verdict.
+`0 ok / 1 credit / 2 rate / 3 network`; the CLI prints the model, one line per slot, then the
+verdict, and `--json` prints the full verdict.
 
 ## Held dispatch (`held.js`, `release.js`, `gate.js`)
 

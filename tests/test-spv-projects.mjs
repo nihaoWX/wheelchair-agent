@@ -331,6 +331,11 @@ function testInference() {
   match('no ancestor lists roots', none.stderr, /Pass --spv <root> explicitly/)
 }
 
+/**
+ * A stand-in deployment. `port` must be 0: the OS assigns the port and the registry uses the real one,
+ * so two `run-suite` processes can run this test at the same time. A fixed port (3911) is shared state
+ * outside the run's private TMPDIR and used to fail the second run with EADDRINUSE.
+ */
 function fakeDeployment(port, mode, problem = null) {
   const server = createServer((req, res) => {
     if (mode === 'hang') return
@@ -357,10 +362,10 @@ async function testPanelRoute() {
   const root = rootFor(box, 'spv-panel')
   const alpha = worker(box, 'tools/alpha')
   const beta = worker(box, 'tools/beta')
-  registry(box, [deployment('tools/alpha', 3911), deployment('tools/beta', 3912)])
+  const ok = await fakeDeployment(0, 'ok')
+  const hang = await fakeDeployment(0, 'hang')
+  registry(box, [deployment('tools/alpha', ok.address().port), deployment('tools/beta', hang.address().port)])
   upsertSpvProject(root, ['tools/alpha', 'tools/beta'], { env: envFor(box) })
-  const ok = await fakeDeployment(3911, 'ok')
-  const hang = await fakeDeployment(3912, 'hang')
   try {
     const started = Date.now()
     const cards = await projectCardsDirect({ env: envFor(box) })
@@ -395,16 +400,16 @@ async function testSetupProblemShapes() {
   const root = rootFor(box, 'spv-problem')
   worker(box, 'tools/alpha')
   worker(box, 'tools/beta')
-  registry(box, [deployment('tools/alpha', 3913), deployment('tools/beta', 3914)])
-  upsertSpvProject(root, ['tools/alpha', 'tools/beta'], { env: envFor(box) })
   const objectProblem = {
     place: 'github',
     code: 'repositoryUnset',
     values: {},
     detail: 'The GitHub Source names no repository.',
   }
-  const alpha = await fakeDeployment(3913, 'problem', objectProblem)
-  const beta = await fakeDeployment(3914, 'problem', 'repositoryUnset (legacy string fixture)')
+  const alpha = await fakeDeployment(0, 'problem', objectProblem)
+  const beta = await fakeDeployment(0, 'problem', 'repositoryUnset (legacy string fixture)')
+  registry(box, [deployment('tools/alpha', alpha.address().port), deployment('tools/beta', beta.address().port)])
+  upsertSpvProject(root, ['tools/alpha', 'tools/beta'], { env: envFor(box) })
   try {
     const cards = await projectCardsDirect({ env: envFor(box) })
     const workers = cards.spvProjects[0].workers

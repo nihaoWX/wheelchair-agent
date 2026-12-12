@@ -109,6 +109,7 @@ export const COMMANDS = [
   ['node', ['tests/test-held.mjs']],
   ['node', ['tests/test-service-watch.mjs']],
   ['node', ['tests/test-llm-retry-always.mjs']],
+  ['node', ['tests/test-concurrency.mjs']],
   ['node', ['tests/test-run-suite.mjs']],
   ['node', ['tests/test-hygiene.mjs']],
 ]
@@ -290,9 +291,12 @@ export function runSuite(argv = process.argv.slice(2), deps = {}) {
 
   // Created only for a real run: tests/test-hygiene.mjs imports COMMANDS, and an import must not
   // create a temp root that the guard would then discover as a leftover of its own run.
-  const runTmp = mkdtempSync(join(tempBase, 'wheelchair-agent-test-run-'))
   const runId = `${Date.now()}-${process.pid}-${randomUUID().slice(0, 8)}`
   const startedAt = Date.now()
+  // The run root carries the run id, so a directory that survives a crash (or shows up in another
+  // suite's scan) names the run that created it, and it is matched by the lock's `runId`. The mkdtemp
+  // suffix still keeps two children of the same run from sharing a root.
+  const runTmp = mkdtempSync(join(tempBase, `wheelchair-agent-test-run-${runId}-`))
   const lock = join(tempBase, `${LOCK_PREFIX}${runId}${LOCK_SUFFIX}`)
   const otherRuns = () => activeRuns(tempBase).filter(run => run.runId !== runId)
   writeFileSync(lock, `${JSON.stringify({ runId, pid: process.pid, startedAt })}\n`)
