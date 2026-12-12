@@ -12,7 +12,9 @@
  *   3. a cross-process lock admits one holder, makes a bounded waiter fail with the holder's identity,
  *      reaps a stale (dead-pid) lock, and leaves no lock file behind;
  *   4. two `run-suite --only test-spv-projects` processes succeed together (the fixed 3911/3912
- *      listeners are gone), and the same holds for two `--only test-hygiene` smoke runs.
+ *      listeners are gone), and the same holds for two `--only test-hygiene` smoke runs; the children
+ *      pass `--allow-stale-core`, because this test is about concurrency and must also be green in a
+ *      clean worktree without `build/artifacts`.
  *
  * The child processes are the real implementation calls (`tests/lib/test-resources.mjs`), not mocks.
  * Removing the run id from the product name turns check 1/2 red, and restoring a fixed port turns
@@ -251,10 +253,16 @@ try {
 
   /* ------------------------------------------------------------ two real suites together */
 
+  // These children measure concurrency, not the core binary: a clean worktree or a fresh clone has no
+  // build/artifacts, so the run-suite pre-check must not turn this test red before the suites start.
   const concurrentSuites = async (only, label) => {
     const results = await Promise.all(
       ['a', 'b'].map(id =>
-        runChild(['tests/run-suite.mjs', '--only', only], { WCA_TEST_FILE: `concurrency:${label}:${id}` }, `${label} ${id}`),
+        runChild(
+          ['tests/run-suite.mjs', '--only', only, '--allow-stale-core'],
+          { WCA_TEST_FILE: `concurrency:${label}:${id}` },
+          `${label} ${id}`,
+        ),
       ),
     )
     check(`two concurrent run-suite --only ${only} both succeed`, results.every(result => result.code === 0), results.filter(result => result.code !== 0).map(tail).join(' | '))
