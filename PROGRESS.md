@@ -37,8 +37,6 @@ subspv 试点交回 `#158` 且我已复审合并。
 
 # Known Issues
 
-- **`ticket-command` 的"工单被删"路径不给 notice**：`consume()` 先查工单再 `receive()`，记录会被反复跳过
-  （生产 Store 无 delete API，暂不可达）。
 - **安装欠账（现在该装了）**：`main` 到 `9e9fd8d`（含 `#159` thread 守卫、`#160` dsh-superagent 入库、
   `#161` box 写契约），比已装副本新；本轮 Rust 与 installer 都变了，冷装必须 **先 `build-core.sh`**，
   且 `install.sh` 会跑 `pnpm install`（需要网络）。
