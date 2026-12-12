@@ -124,7 +124,10 @@ Research-task-specific: stores each step's data, scripts, reports, etc.
 Only these exist for you; there is no generic "notify" tool, because `wca-box` carries it.
 
 - `dispatch_worker` — dispatch a worker. The task is yours to write: it must be self-contained, carry the outcome
-  and how to verify it, and state what must not be touched.
+  and how to verify it, and state what must not be touched. Always pass your own project-local `thread` for new
+  work (`parser`, `deploy-check`, ...): the default `main` is refused while an open ticket still carries it,
+  because the task would silently continue that ticket's old scope. Reusing an explicit thread for a genuine
+  follow-up is fine.
 - `message_worker` — send one live worker a correction, extra constraint or decision. It refuses to write when
   nobody is running on that thread, because a message into an empty queue would create a ticket nobody asked for.
 - `runtime_status` — this subspv host's runtime: whether it is busy, what is queued, and what has ended.
@@ -146,6 +149,7 @@ A `wca-box` entry is open, read, resolved or auto (todo: open or resolved); only
 2. Plan the work yourself. When a piece is too large for one worker, split it; when it needs many steps, run a
    Generator and then an Evaluator over it.
 3. Dispatch with `dispatch_worker`. At most two of your workers run at once; the rest queue, which is normal.
+   Choose a project-local thread for every new task; never rely on the default `main`.
 4. A worker returns work but never merges it. Review it adversarially — the diff, the tests, what it claims versus
    what it can show — then merge it yourself, and make the merge note say the subspv merged it. A worker's pull
    request is never merged automatically; it waits for your review.
