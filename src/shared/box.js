@@ -44,6 +44,13 @@ function requiredText(value, name) {
   return checked
 }
 
+/** Only the present fields, so the Rust op sees the same optional shape this module documents. */
+function optional(fields, names) {
+  const out = {}
+  for (const name of names) if (text(fields[name], name) !== undefined) out[name] = fields[name]
+  return out
+}
+
 function status(value) {
   if (value === undefined || value === null) return undefined
   if (typeof value !== 'string' || !STATUSES.has(value)) {
@@ -88,7 +95,7 @@ function request(root, op) {
   return { root, ...op }
 }
 
-/** 追加一条；`kind` 与 `title` 必填，`detail` 超过 1 KB 由 Rust 截断。 */
+/** 追加一条；`kind` 与 `title` 必填，`detail` 超过 1 KB 由 Rust 截断。`actor` 可记谁写的。 */
 export async function addEntry(root, fields = {}) {
   const kind = requiredText(fields.kind, 'kind')
   const title = requiredText(fields.title, 'title')
@@ -98,13 +105,7 @@ export async function addEntry(root, fields = {}) {
     kind,
     title,
     ...(detail === undefined ? {} : { detail }),
-    ...(text(fields.project, 'project') === undefined ? {} : { project: fields.project }),
-    ...(text(fields.thread, 'thread') === undefined ? {} : { thread: fields.thread }),
-    ...(text(fields.ticket, 'ticket') === undefined ? {} : { ticket: fields.ticket }),
-    ...(text(fields.assignment, 'assignment') === undefined ? {} : { assignment: fields.assignment }),
-    ...(text(fields.source, 'source') === undefined ? {} : { source: fields.source }),
-    ...(text(fields.eventAt, 'eventAt') === undefined ? {} : { eventAt: fields.eventAt }),
-    ...(text(fields.now, 'now') === undefined ? {} : { now: fields.now }),
+    ...optional(fields, ['project', 'thread', 'ticket', 'assignment', 'source', 'actor', 'eventAt', 'now']),
   }
   return mailboxOp(request(root, op))
 }
@@ -147,6 +148,7 @@ export async function getEntry(root, id, fields = {}) {
  * 手工改状态：默认 `resolved`，也接受 `open` 或 `read`；目标状态相同则原样返回（幂等）。
  *
  * `auto` 被明确拒绝：它只能由系统（过期清扫、工单后续成功）写入；但把 `auto` 改成别的状态是允许的。
+ * `expected` 是读条目时拿到的 revision：不传保持旧的无条件写，传了不匹配就抛 `conflict`（`code`）。
  */
 export async function resolveEntry(root, fields = {}) {
   const target = manualStatus(fields.status) ?? 'resolved'
@@ -155,9 +157,7 @@ export async function resolveEntry(root, fields = {}) {
       op: 'resolve',
       id: requiredText(fields.id, 'id'),
       status: target,
-      ...(text(fields.by, 'by') === undefined ? {} : { by: fields.by }),
-      ...(text(fields.note, 'note') === undefined ? {} : { note: fields.note }),
-      ...(text(fields.now, 'now') === undefined ? {} : { now: fields.now }),
+      ...optional(fields, ['expected', 'by', 'note', 'now']),
     }),
   )
 }
@@ -174,22 +174,18 @@ export async function autoResolveTicket(root, fields = {}) {
     request(root, {
       op: 'auto-ticket',
       ticket,
-      ...(text(fields.before, 'before') === undefined ? {} : { before: fields.before }),
-      ...(text(fields.reason, 'reason') === undefined ? {} : { reason: fields.reason }),
-      ...(text(fields.now, 'now') === undefined ? {} : { now: fields.now }),
+      ...optional(fields, ['before', 'reason', 'now']),
     }),
   )
 }
 
-/** 重新打开；未解决再 reopen 返回原样（幂等），并清掉旧的解决时间。 */
+/** 重新打开；未解决再 reopen 返回原样（幂等），并清掉旧的解决时间。也接受可选 `expected`。 */
 export async function reopenEntry(root, fields = {}) {
   return mailboxOp(
     request(root, {
       op: 'reopen',
       id: requiredText(fields.id, 'id'),
-      ...(text(fields.by, 'by') === undefined ? {} : { by: fields.by }),
-      ...(text(fields.note, 'note') === undefined ? {} : { note: fields.note }),
-      ...(text(fields.now, 'now') === undefined ? {} : { now: fields.now }),
+      ...optional(fields, ['expected', 'by', 'note', 'now']),
     }),
   )
 }

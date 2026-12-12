@@ -150,7 +150,7 @@ export function defineSpvTools(root, state, config = {}) {
   // 与收件箱、work 记录一致。解析放成闭包，挂载时拿不到数据根也不该挡住整个会话。
   // message_worker 和队列写入口（dispatch.js）是同一份实现，因此和信箱工具一起挂在这一处。
   const boxRoot = () => resolveBoxRoot(config).root
-  const localTools = () => [messageWorker(config), stopTicket(config), boxListTool({ boxRoot }), boxAddTool({ boxRoot }), boxResolveTool({ boxRoot })]
+  const localTools = () => [messageWorker(config), stopTicket(config), boxListTool({ boxRoot }), boxAddTool({ boxRoot, actor: 'spv' }), boxResolveTool({ boxRoot })]
   return [
     {
       name: 'dispatch_worker',

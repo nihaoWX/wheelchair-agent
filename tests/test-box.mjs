@@ -154,6 +154,41 @@ async function testResolveIdempotent() {
   check('reopening an open entry changes nothing', (await reopenEntry(root, { id: entry.id })).changed === false)
 }
 
+async function testExpectedRevision() {
+  const box = await sandbox()
+  const root = box.root
+  const entry = await addEntry(root, { kind: KIND_ANOMALY, title: 'two writers, one entry' })
+  const read = await getEntry(root, entry.id)
+  check('a read carries the content revision expected by a guarded write', /^[0-9a-f]{16}$/.test(read.revision), String(read.revision))
+
+  const guarded = await resolveEntry(root, { id: entry.id, status: 'read', expected: read.revision })
+  check('a matching revision lets the write through', guarded.changed === true && guarded.entry.status === 'read')
+  await assert.rejects(
+    () => resolveEntry(root, { id: entry.id, expected: read.revision }),
+    error => error.code === 'conflict' &&
+      error.message.includes("current status: 'read'") &&
+      error.message.includes('nothing was written'),
+  )
+  check('the stale resolve left the entry in the newer state', (await getEntry(root, entry.id)).status === 'read')
+  await assert.rejects(
+    () => reopenEntry(root, { id: entry.id, expected: read.revision }),
+    error => error.code === 'conflict' && error.message.includes("current status: 'read'"),
+  )
+  const unconditional = await resolveEntry(root, { id: entry.id })
+  check('omitting expected keeps the old unconditional resolve', unconditional.changed === true && unconditional.entry.status === 'resolved')
+
+  const actorEntry = await addEntry(root, { kind: KIND_ANOMALY, title: 'spv wrote this', actor: 'spv' })
+  check('add persists the actor it is given', actorEntry.actor === 'spv')
+  const tool = boxAddTool({ boxRoot: () => root, actor: 'subspv:tools/alpha' })
+  await tool.execute({ kind: 'todo', title: 'a subspv tool wrote this' })
+  const written = (await readBox(root)).at(-1)
+  check('the subspv add tool records subspv:<project> as the actor', written.actor === 'subspv:tools/alpha', JSON.stringify(written))
+  const legacy = { id: 'box-1-0000000000000000', kind: 'anomaly', status: 'open', title: 'old line', detail: '', createdAt: '2025-01-01T00:00:00.000Z' }
+  await writeFile(join(root, 'wca-box', 'box.jsonl'), `${(await readFile(join(root, 'wca-box', 'box.jsonl'), 'utf8')).trimEnd()}\n${JSON.stringify(legacy)}\n`)
+  const old = await getEntry(root, legacy.id)
+  check('an entry without actor still reads after the field was added', old.title === 'old line' && old.actor === undefined, JSON.stringify(old))
+}
+
 async function testRemindOnce() {
   const box = await sandbox()
   const root = box.root
@@ -613,8 +648,43 @@ async function testRecoveries() {
   check('blocked does not settle an anomaly', (await getEntry(root, blocked.id)).status === 'open')
   check('dropped settles the earlier anomaly as auto', (await getEntry(root, dropped.id)).status === 'auto')
 
+  const cursorFile = join(root, 'records', 'recoveries.json')
+  const cursor = JSON.parse(await readFile(cursorFile, 'utf8'))
+  check('the recovery cursor records each settled ticket at its success time',
+    cursor.settled['t-ok'] === '2026-01-02T00:00:00.000Z' &&
+      cursor.settled['t-dropped'] === '2026-01-02T00:00:00.000Z' &&
+      cursor.settled['t-fail'] === undefined,
+    JSON.stringify(cursor))
   const again = await recordRecoveries({ tickets, dataRoot: root, now: '2026-01-05T00:00:00.000Z' })
   check('a repeated success is idempotent', again.settled === 0 && again.tickets === 0, JSON.stringify(again))
+  check('a repeated success is skipped by the cursor instead of rescanned', again.skipped === 2, JSON.stringify(again))
+
+  // A damaged cursor must not silently drop this round: fall back to a full scan and say so.
+  await writeFile(cursorFile, '{not json')
+  const warnings = []
+  const repaired = await recordRecoveries({ tickets, dataRoot: root, now: '2026-01-05T00:00:00.000Z', log: line => warnings.push(line) })
+  check('a corrupt cursor falls back to a full scan with one warning',
+    warnings.filter(line => line.includes('not a recovery cursor')).length === 1 && repaired.skipped === 0,
+    JSON.stringify({ warnings, repaired }))
+  check('the fallback rewrites a valid cursor', JSON.parse(await readFile(cursorFile, 'utf8')).settled['t-ok'] === '2026-01-02T00:00:00.000Z')
+
+  // A missing cursor is the same deal: full scan, one warning, cursor recreated.
+  await rm(cursorFile)
+  const missing = []
+  const rescanned = await recordRecoveries({ tickets, dataRoot: root, now: '2026-01-05T00:00:00.000Z', log: line => missing.push(line) })
+  check('a missing cursor falls back to a full scan with one warning',
+    missing.filter(line => line.includes('is missing')).length === 1 && rescanned.skipped === 0,
+    JSON.stringify({ missing, rescanned }))
+  check('the fallback recreates the cursor', JSON.parse(await readFile(cursorFile, 'utf8')).settled['t-ok'] === '2026-01-02T00:00:00.000Z')
+
+  // A later success on the same ticket is a new turn: the cursor is older, so it processes again.
+  const late = await addEntry(root, { kind: KIND_ANOMALY, title: 'failure after the first success', ticket: 't-ok', eventAt: '2026-01-04T00:00:00.000Z' })
+  const laterTickets = tickets.map(ticket => ticket.id === 't-ok'
+    ? { ...ticket, assignments: [...ticket.assignments, { id: 'a3', state: 'ended', report: { state: 'ready', at: '2026-01-06T00:00:00.000Z' } }] }
+    : ticket)
+  const later = await recordRecoveries({ tickets: laterTickets, dataRoot: root, now: '2026-01-07T00:00:00.000Z' })
+  check('a later success on the same ticket is not skipped by the cursor', later.settled === 2 && later.skipped === 1, JSON.stringify(later))
+  check('the later success settles the anomaly that appeared after the first one', (await getEntry(root, late.id)).status === 'auto')
 }
 
 async function testLongDetail() {
@@ -652,12 +722,27 @@ async function testCli() {
   const secondRemind = cli(box, ['wca-box', 'remind'])
   check('the CLI remind does not repeat', secondRemind.status === 0 && secondRemind.stdout.includes('no new entries'), secondRemind.stdout)
 
+  const addedLine = (await readBox(box.root)).find(line => line.id === id)
+  check('the CLI add records operator as the actor by default', addedLine.actor === 'operator', JSON.stringify(addedLine))
+  const explicitActor = cli(box, ['wca-box', 'add', '--kind', 'todo', '--title', 'explicit actor', '--actor', 'worker:t-1'])
+  check('the CLI --actor overrides the default', explicitActor.status === 0, explicitActor.stderr)
+  check('the explicit actor is stored', (await readBox(box.root)).at(-1).actor === 'worker:t-1')
+
   const resolved = cli(box, ['wca-box', 'resolve', id])
   check('the CLI resolve exits 0', resolved.status === 0 && resolved.stdout.includes('resolved'), resolved.stdout)
   const resolvedAgain = cli(box, ['wca-box', 'resolve', id])
   check('the CLI resolve is idempotent', resolvedAgain.status === 0 && resolvedAgain.stdout.includes('already resolved'), resolvedAgain.stdout)
   const reopened = cli(box, ['wca-box', 'reopen', id])
   check('the CLI reopen exits 0', reopened.status === 0 && reopened.stdout.includes('open'), reopened.stdout)
+
+  const revision = (await getEntry(box.root, id)).revision
+  const stale = cli(box, ['wca-box', 'resolve', id, '--expected', '0000000000000000'])
+  check('a stale --expected exits 1 and names the current status',
+    stale.status === 1 && stale.stderr.includes("current status: 'open'") && stale.stderr.includes('nothing was written'),
+    `${stale.status} ${stale.stderr}`)
+  check('the stale CLI resolve wrote nothing', (await getEntry(box.root, id)).status === 'open')
+  const guarded = cli(box, ['wca-box', 'resolve', id, '--expected', revision])
+  check('a matching --expected lets the CLI resolve through', guarded.status === 0 && guarded.stdout.includes('resolved'), guarded.stderr)
 
   const counted = cli(box, ['wca-box', 'stats'])
   check('the CLI stats prints the counts', counted.status === 0 && counted.stdout.includes('open 1'), counted.stdout)
@@ -744,6 +829,14 @@ async function testTools() {
   check('wca_box_resolve closes the entry', resolved.changed === true && resolved.text.includes('resolved'), JSON.stringify(resolved))
   const twice = await resolveTool.execute({ id })
   check('wca_box_resolve is idempotent', twice.changed === false && twice.text.includes('unchanged'), JSON.stringify(twice))
+  const toolEntry = await addEntry(box.root, { kind: KIND_ANOMALY, title: 'tool guarded resolve' })
+  const toolRead = await getEntry(box.root, toolEntry.id)
+  const guarded = await resolveTool.execute({ id: toolEntry.id, status: 'read', expected: toolRead.revision })
+  check('wca_box_resolve accepts a matching expected revision', guarded.changed === true && guarded.text.includes(' is read'))
+  await assert.rejects(
+    () => resolveTool.execute({ id: toolEntry.id, expected: toolRead.revision }),
+    error => error.code === 'conflict' && error.message.includes("current status: 'read'"),
+  )
   const reopened = await resolveTool.execute({ id, reopen: true })
   check('wca_box_resolve reopens', reopened.changed === true && reopened.text.includes('open'))
   const afterReopen = await listTool.execute({})
@@ -768,6 +861,11 @@ async function testToolTable() {
   check('wca_box_add accepts the kinds as an open string', add.parameters.properties.kind.type === 'string')
   const resolve = tools.find(tool => tool.name === 'wca_box_resolve')
   check('wca_box_resolve requires the id', resolve.parameters.required.includes('id'))
+  check('wca_box_resolve accepts an optional expected revision', resolve.parameters.properties.expected?.type === 'string')
+  const box = await sandbox()
+  const spvAdd = boxAddTool({ boxRoot: () => box.root, actor: 'spv' })
+  await spvAdd.execute({ kind: 'todo', title: 'table actor' })
+  check('the spv add tool records the spv actor', (await readBox(box.root)).at(-1).actor === 'spv')
 }
 
 const started = new Date()
@@ -775,6 +873,7 @@ try {
   await testResolve()
   await testAddListSearch()
   await testResolveIdempotent()
+  await testExpectedRevision()
   await testRemindOnce()
   await testStateModel()
   await testUnknownStatus()

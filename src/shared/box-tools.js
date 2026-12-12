@@ -219,15 +219,16 @@ export function boxListTool({ boxRoot }) {
  * `wca_box_add`: append exactly one entry. It does not read back the box or move the reminder
  * cursor; the next `wca_box_list` reports the entry once if it is an unresolved anomaly.
  */
-export function boxAddTool({ boxRoot }) {
+export function boxAddTool({ boxRoot, actor }) {
   return {
     name: 'wca_box_add',
     description:
       'Append one entry to the wheelchair-agent mailbox shared by spv and subspv. Use it for a to-do, a ' +
       'runtime anomaly, or the decision taken after a subspv question expires; the reminder in ' +
       '`wca_box_list` reports each unresolved anomaly once. One call writes exactly one entry; it does not ' +
-      'list, search, or resolve anything. Keep the title to one line, put the reproduction or rationale in ' +
-      'detail, and close the entry later with wca_box_resolve.',
+      'list, search, or resolve anything. The writer identity is recorded automatically (spv or ' +
+      'subspv:<project>), so old and new entries can be traced to who wrote them. Keep the title to one line, ' +
+      'put the reproduction or rationale in detail, and close the entry later with wca_box_resolve.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -258,7 +259,7 @@ export function boxAddTool({ boxRoot }) {
     },
     async execute(args = {}) {
       const root = boxRoot()
-      const entry = await addEntry(root, { ...args, source: args.source ?? 'wca_box_add' })
+      const entry = await addEntry(root, { ...args, ...(actor === undefined ? {} : { actor }), source: args.source ?? 'wca_box_add' })
       return {
         id: entry.id,
         text: `added ${entry.id} [${entry.kind}] ${entry.status}  ${entry.title}`,
@@ -283,7 +284,8 @@ export function boxResolveTool({ boxRoot }) {
       'entry the system marked auto can be moved back to open/read/resolved. Marking an entry in the state it ' +
       'already has is not an error and changes nothing. Only open entries remind, so the next `wca_box_list` ' +
       'call stops reporting a read or resolved one. Pass note to record why (readNote for read, resolution for ' +
-      'resolved). Use wca_box_list to find the id first.',
+      'resolved). Pass expected with the revision from the read to get a conflict instead of overwriting ' +
+      'someone else\'s change; omitting it keeps the unconditional write. Use wca_box_list to find the id first.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -293,6 +295,7 @@ export function boxResolveTool({ boxRoot }) {
         status: { type: 'string', enum: RESOLVE_ENUM, description: 'resolved (default), read, or open.' },
         by: { type: 'string', description: 'Who changes it, e.g. "spv" or "subspv:<project>".' },
         note: { type: 'string', description: 'Why; stored as readNote or resolution.' },
+        expected: { type: 'string', description: 'Revision from the read (list/search/get): if it no longer matches, the call fails with a conflict and writes nothing.' },
         reopen: { type: 'boolean', description: 'Same as status:"open"; a status argument wins.' },
       },
     },
@@ -312,11 +315,12 @@ export function boxResolveTool({ boxRoot }) {
       const root = boxRoot()
       const id = String(args.id ?? '').trim()
       if (id === '') throw new Error('wca_box_resolve needs an id')
+      const fields = { id, expected: args.expected, by: args.by, note: args.note }
       const result = args.status !== undefined
-        ? await resolveEntry(root, { id, status: args.status, by: args.by, note: args.note })
+        ? await resolveEntry(root, { ...fields, status: args.status })
         : args.reopen === true
-          ? await reopenEntry(root, { id, by: args.by, note: args.note })
-          : await resolveEntry(root, { id, by: args.by, note: args.note })
+          ? await reopenEntry(root, fields)
+          : await resolveEntry(root, fields)
       const entry = result.entry
       return {
         text: `${entry.id} is ${entry.status}${result.changed ? '' : ' (unchanged)'}  [${entry.kind}] ${entry.title}`,

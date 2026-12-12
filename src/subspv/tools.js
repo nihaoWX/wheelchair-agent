@@ -115,7 +115,7 @@ export function defineSubspvTools({ root, project, config } = {}) {
   const boundProject = text(project) || projectOf(config)
   const boxTools = () => {
     const boxRoot = () => resolveBoxRoot(config).root
-    return [boxListTool({ boxRoot }), boxAddTool({ boxRoot }), boxResolveTool({ boxRoot })]
+    return [boxListTool({ boxRoot }), boxAddTool({ boxRoot, actor: boundProject === '' ? 'subspv' : `subspv:${boundProject}` }), boxResolveTool({ boxRoot })]
   }
   return [
     {
