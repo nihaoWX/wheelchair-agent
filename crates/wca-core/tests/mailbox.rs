@@ -984,3 +984,144 @@ fn concurrent_adds_both_land() {
         .collect();
     assert_ne!(ids[0], ids[1], "ids are unique per entry");
 }
+
+#[test]
+fn resolve_rejects_a_stale_expected_revision_and_names_the_current_state() {
+    let sandbox = Sandbox::new();
+    let id = add(&sandbox, "anomaly", "two resolvers")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let old = revision(&sandbox, &id);
+    let now = "2026-01-02T00:00:00.000Z";
+    let first = sandbox.run(json!({
+        "op": "resolve", "id": &id, "status": "read", "expected": old, "now": now,
+    }));
+    assert_eq!(first["entry"]["status"], json!("read"));
+
+    let error = sandbox.run_err(json!({
+        "op": "resolve", "id": &id, "status": "resolved", "expected": old,
+    }));
+    assert_eq!(error.code, "conflict");
+    assert!(
+        error.message.contains("current status: 'read'"),
+        "the conflict must name the current state: {}",
+        error.message
+    );
+    assert!(error.message.contains("nothing was written"), "{}", error.message);
+    let stored = sandbox.run(json!({ "op": "get", "id": &id }));
+    assert_eq!(stored["status"], json!("read"));
+    assert!(stored.get("resolvedAt").is_none());
+}
+
+#[test]
+fn reopen_rejects_a_stale_expected_revision_and_writes_nothing() {
+    let sandbox = Sandbox::new();
+    let id = add(&sandbox, "anomaly", "stale reopen")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let old = revision(&sandbox, &id);
+    set(&sandbox, &id, "resolved");
+    let error = sandbox.run_err(json!({
+        "op": "reopen", "id": &id, "expected": old,
+    }));
+    assert_eq!(error.code, "conflict");
+    assert!(error.message.contains("current status: 'resolved'"), "{}", error.message);
+    let stored = sandbox.run(json!({ "op": "get", "id": &id }));
+    assert_eq!(stored["status"], json!("resolved"));
+    assert!(stored.get("reopenedAt").is_none(), "the stale reopen must not write");
+}
+
+#[test]
+fn resolve_without_an_expected_revision_keeps_the_old_unconditional_behaviour() {
+    let sandbox = Sandbox::new();
+    let id = add(&sandbox, "anomaly", "legacy caller")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Another writer moves the entry first; a caller that omits `expected` still wins, exactly as
+    // before this contract change. This is the compatibility half of the optional field.
+    set(&sandbox, &id, "read");
+    let resolved = sandbox.run(json!({ "op": "resolve", "id": &id }));
+    assert_eq!(resolved["entry"]["status"], json!("resolved"));
+    assert_eq!(resolved["changed"], json!(true));
+    let reopened = sandbox.run(json!({ "op": "reopen", "id": &id }));
+    assert_eq!(reopened["entry"]["status"], json!("open"));
+}
+
+#[test]
+fn concurrent_resolves_with_the_same_revision_have_one_winner() {
+    let sandbox = Sandbox::new();
+    let id = add(&sandbox, "anomaly", "concurrent resolve")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let expected = revision(&sandbox, &id);
+    let root = sandbox.root_text();
+    let (first, second) = std::thread::scope(|scope| {
+        let spawn = |status: &'static str, now: &'static str| {
+            let root = root.clone();
+            let id = id.clone();
+            let expected = expected.clone();
+            scope.spawn(move || {
+                let request: BoxRequest = request(json!({
+                    "root": root,
+                    "op": "resolve",
+                    "id": id,
+                    "status": status,
+                    "expected": expected,
+                    "now": now,
+                }))
+                .unwrap();
+                mailbox::run(&request.root, &request.op)
+            })
+        };
+        let first = spawn("resolved", "2026-01-02T00:00:00.000Z");
+        let second = spawn("resolved", "2026-01-02T00:00:01.000Z");
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    let winners = [&first, &second].iter().filter(|result| result.is_ok()).count();
+    let conflicts = [&first, &second].iter().filter(|result| {
+        result.as_ref().err().map(|error| error.code.as_str()) == Some("conflict")
+    }).count();
+    assert_eq!((winners, conflicts), (1, 1), "first={first:?} second={second:?}");
+    let stored = sandbox.run(json!({ "op": "get", "id": &id }));
+    assert_eq!(stored["status"], json!("resolved"));
+}
+
+#[test]
+fn add_records_an_optional_actor_and_old_entries_without_one_stay_readable() {
+    let sandbox = Sandbox::new();
+    let with_actor = sandbox.run(json!({
+        "op": "add", "kind": "anomaly", "title": "actor recorded", "actor": "subspv:tools/alpha",
+    }));
+    assert_eq!(with_actor["actor"], json!("subspv:tools/alpha"));
+    let without_actor = add(&sandbox, "anomaly", "legacy writer");
+    assert!(without_actor.get("actor").is_none(), "the field stays optional");
+    assert_eq!(
+        sandbox.run(json!({ "op": "get", "id": without_actor["id"] }))["actor"],
+        Value::Null
+    );
+
+    // A file written before this field existed keeps working: put a real old line on disk and read it.
+    let legacy_id = "box-1-0123456789abcdef";
+    let path = sandbox.box_file();
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str(&format!(
+        "{}\n",
+        serde_json::to_string(&json!({
+            "id": legacy_id,
+            "kind": "anomaly",
+            "status": "open",
+            "title": "written by an older release",
+            "detail": "",
+            "createdAt": "2025-01-01T00:00:00.000Z",
+        }))
+        .unwrap()
+    ));
+    fs::write(&path, text).unwrap();
+    let legacy = sandbox.run(json!({ "op": "get", "id": legacy_id }));
+    assert_eq!(legacy["title"], json!("written by an older release"));
+    assert!(legacy.get("actor").is_none(), "an old entry has no actor and still reads");
+}

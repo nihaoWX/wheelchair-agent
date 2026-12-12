@@ -3,12 +3,12 @@ import { UsageError, load, preview } from './io.js'
 const USAGE = `wheelchair-agent wca-box — the spv/subspv mailbox (pending work and anomaly records)
 
 Usage:
-  wheelchair-agent wca-box add --kind <kind> --title <text> [--detail <text|@file>] [--project P] [--thread T] [--ticket T]
+  wheelchair-agent wca-box add --kind <kind> --title <text> [--detail <text|@file>] [--project P] [--thread T] [--ticket T] [--actor <who>]
   wheelchair-agent wca-box list [--kind <kind>] [--status open|read|resolved|auto|all] [--project P] [--limit N] [--json]
   wheelchair-agent wca-box search <query> [--kind <kind>] [--status open|read|resolved|auto|all] [--limit N] [--json]
   wheelchair-agent wca-box get <id> [--json]
-  wheelchair-agent wca-box resolve <id> [--status open|read|resolved] [--by <who>] [--note <text>]
-  wheelchair-agent wca-box reopen <id> [--by <who>] [--note <text>]
+  wheelchair-agent wca-box resolve <id> [--status open|read|resolved] [--expected <revision>] [--by <who>] [--note <text>]
+  wheelchair-agent wca-box reopen <id> [--expected <revision>] [--by <who>] [--note <text>]
   wheelchair-agent wca-box remind [--json]
   wheelchair-agent wca-box stats [--json]
 
@@ -20,7 +20,9 @@ Options:
   --kind <kind>     open string; "anomaly" is the first convention, others are allowed
   --status <s>      open (default), read, resolved, auto, or all
   --limit <n>       at most n entries (list/search)
-  --detail <text>   free text; "@file" reads the file; the core truncates past 1 KB and says so`
+  --detail <text>   free text; "@file" reads the file; the core truncates past 1 KB and says so
+  --actor <who>     who writes the entry (default "operator"); spv/subspv tools fill this themselves
+  --expected <rev>  revision from a read; a mismatch is a conflict (exit 1) and writes nothing`
 
 /** `--flag value` 只处理带值选项；`--json` 是布尔开关，所以这里单独扫一遍。 */
 function splitArgs(argv) {
@@ -92,17 +94,18 @@ const ADD_FLAGS = {
   '--ticket': 'ticket',
   '--assignment': 'assignment',
   '--source': 'source',
+  '--actor': 'actor',
 }
 const LIST_FLAGS = { '--kind': 'kind', '--status': 'status', '--project': 'project', '--limit': 'limit' }
 const SEARCH_FLAGS = { '--kind': 'kind', '--status': 'status', '--limit': 'limit' }
-const RESOLVE_FLAGS = { '--status': 'status', '--by': 'by', '--note': 'note' }
+const RESOLVE_FLAGS = { '--status': 'status', '--expected': 'expected', '--by': 'by', '--note': 'note' }
 
 async function commandAdd(root, argv, json) {
   const parsed = parse(argv, ADD_FLAGS)
   if (parsed.kind === undefined) throw new UsageError('wca-box add needs --kind <kind>')
   if (parsed.title === undefined) throw new UsageError('wca-box add needs --title <text>')
   const { addEntry } = await load('src', 'shared', 'box.js')
-  const entry = await addEntry(root, { ...parsed, detail: await detailText(parsed.detail) })
+  const entry = await addEntry(root, { actor: 'operator', ...parsed, detail: await detailText(parsed.detail) })
   if (json) return printJson({ ok: true, data: entry })
   process.stdout.write(`${entry.id}\n`)
 }
