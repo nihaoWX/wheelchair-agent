@@ -1,9 +1,9 @@
 /** The local `ticket-command/` queue as a Source: one file per person's stop command, consumed once and moved to `read/`. */
-import { mkdirSync, readFileSync, readdirSync, renameSync, statSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
-import type { Trigger } from '../core/index.ts'
+import type { Ticket, Trigger } from '../core/index.ts'
 import type { Localized, SourceKind } from './kind.ts'
 import { pause } from './poll.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
@@ -100,7 +100,7 @@ export async function watchTicketCommands(ctx: SourceContext, signal: AbortSigna
     try {
       directory = queueDirectory(config, ctx.deployment.stateDir)
       mkdirSync(directory, { recursive: true })
-      const count = await consume(ctx, directory)
+      const count = await consumeTicketCommands(ctx, directory)
       if (!signal.aborted) ctx.report(SOURCE, { state: 'ready', detail: count ? `Consumed ${count} command${count === 1 ? '' : 's'}` : `Watching ${directory}` })
     } catch (error) {
       if (!signal.aborted) ctx.report(SOURCE, { state: 'error', detail: String(error) })
@@ -117,8 +117,58 @@ function complain(path: string, signature: string, why: string): void {
   console.warn(`[${name}] skipped ${path}: ${why}`)
 }
 
+/**
+ * One Ticket lookup before the record is handed to the Engine. A Ticket that no longer exists is terminal: the record
+ * moves to `read/` with a `missing-ticket` marker instead of being skipped on every poll. A lookup that itself fails
+ * (say the service is down) is no verdict about the Ticket: the record stays queued for the next poll, and the same
+ * failure is warned about once per file state rather than on every round.
+ */
+function precheckTicket(
+  ctx: SourceContext,
+  directory: string,
+  file: string,
+  signature: string,
+  record: TicketCommandRecord,
+): Ticket | undefined {
+  let ticket: Ticket | undefined
+  try {
+    ticket = ctx.tickets.get(record.ticket)
+  } catch (error) {
+    complain(join(directory, file), signature, `could not check Ticket ${record.ticket}: ${String(error)}`)
+    return undefined
+  }
+  if (ticket) return ticket
+  archiveMissingTicket(directory, file, record)
+  return undefined
+}
+
+/**
+ * Moves a record whose Ticket no longer exists into `read/`, with the marker that says why, so it is a terminal
+ * outcome rather than a queue entry every poll retries. A failed move leaves the record in place (retried next poll)
+ * and writes no marker for a record that is not archived yet.
+ */
+function archiveMissingTicket(directory: string, file: string, record: TicketCommandRecord): void {
+  const read = join(directory, CONSUMED)
+  const meta = join(read, 'meta')
+  try {
+    mkdirSync(read, { recursive: true })
+    renameSync(join(directory, file), join(read, file))
+  } catch (error) {
+    console.warn(`[${name}] could not archive ${file} for missing Ticket ${record.ticket}: ${String(error)}`)
+    return
+  }
+  try {
+    mkdirSync(meta, { recursive: true })
+    writeFileSync(join(meta, `${file}.meta.json`),
+      `${JSON.stringify({ file, at: new Date().toISOString(), reason: 'missing-ticket', ticket: record.ticket }, null, 2)}\n`)
+  } catch (error) {
+    console.warn(`[${name}] archived ${file} for missing Ticket ${record.ticket} without a marker in ${meta}: ${String(error)}`)
+  }
+  console.warn(`[${name}] archived ${file}: Ticket ${record.ticket} no longer exists`)
+}
+
 /** Consumes every readable queue file, returning how many Triggered (a replay included); unreadable files are left in place. */
-async function consume(ctx: SourceContext, directory: string): Promise<number> {
+export async function consumeTicketCommands(ctx: SourceContext, directory: string): Promise<number> {
   const read = join(directory, CONSUMED)
   const actorId = operatorOf(ctx)
   let consumed = 0
@@ -135,10 +185,11 @@ async function consume(ctx: SourceContext, directory: string): Promise<number> {
     const record = recordOf(value)
     if (!record) { complain(path, signature, 'needs a non-empty id, ticket, action and reason'); continue }
     if (record.action !== 'stop') { complain(path, signature, `action "${record.action}" is not stop`); continue }
-    const ticket = ctx.tickets.get(record.ticket)
-    const origin = ticket ? ctx.triggers.get(ticket.origin.triggerId) : undefined
+    const ticket = precheckTicket(ctx, directory, entry.name, signature, record)
+    if (!ticket) continue
+    const origin = ctx.triggers.get(ticket.origin.triggerId)
     const channel = origin?.channel
-    if (!ticket || !origin || !channel) { complain(path, signature, `unknown Ticket ${record.ticket} or its origin has no Channel`); continue }
+    if (!origin || !channel) { complain(path, signature, `Ticket ${record.ticket} has no origin Trigger or Channel`); continue }
     const trigger: Trigger = { id: `${ID_PREFIX}:${record.id}`, source: SOURCE, threads: origin.threads,
       actor: { source: SPV_SOURCE, id: actorId }, human: true, addressed: 'mention', at: record.createdAt ?? new Date(stat.mtimeMs).toISOString(),
       text: record.reason, channel, meta: { kind: 'ticket-command', action: record.action, ticket: record.ticket,

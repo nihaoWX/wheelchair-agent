@@ -1,5 +1,5 @@
-/** The ticket-command queue Source and its consumer: a file alone stops the ticket, and every outcome is answered once. */
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+/** The ticket-command queue Source and its consumer: a file alone stops the ticket, every outcome is answered once, and a command for a gone Ticket is archived once. */
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -7,7 +7,8 @@ import { z } from 'zod'
 import { key, threadKey, type Ticket, type Trigger } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import type { SourceKind } from '../src/sources/kind.ts'
-import { ticketCommandKind, watchTicketCommands } from '../src/sources/ticket-command.ts'
+import type { SourceContext } from '../src/sources/host.ts'
+import { consumeTicketCommands, ticketCommandKind, watchTicketCommands } from '../src/sources/ticket-command.ts'
 import { startRuntime, feishu, type Host } from './fixtures/host.ts'
 
 /** The wheelchair-agent Source that reads `pending/`: its `spv` id must coexist with this queue's `ticket-command` id. */
@@ -54,9 +55,12 @@ function watch(h: Host): () => Promise<void> {
 }
 
 const queue = (h: Host): string => join(h.directory, 'spv', 'ticket-command')
+function commandIn(directory: string, name: string, record: unknown): void {
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(join(directory, name), JSON.stringify(record))
+}
 function command(h: Host, name: string, record: unknown): void {
-  mkdirSync(queue(h), { recursive: true })
-  writeFileSync(join(queue(h), name), JSON.stringify(record))
+  commandIn(queue(h), name, record)
 }
 const noticeOf = (h: Host, triggerId: string) => h.runtime.store.receipts.get(key('ticket-command-notice', triggerId))
 
@@ -143,6 +147,50 @@ it('skips unreadable and non-stop files without stopping the poll, and consumes 
   expect(existsSync(join(queue(h), 'read', 'stop-4.json'))).toBe(true)
   expect(h.runtime.store.get(KV.ticketCommands.outcome('spv:stop-4'))).toMatchObject({ state: 'stopped' })
   expect(h.runtime.health['ticket-command']).toMatchObject({ state: 'ready' })
+})
+
+it('archives a command for a Ticket that no longer exists on the first round, and does not process it again', async () => {
+  const h = await boot()
+  const ctx = h.runtime.context({ kind: 'ticket-command', health: ['ticket-command'] })
+  const directory = queue(h)
+  // A record written before the Ticket was deleted: nothing in the store answers for this id any more.
+  commandIn(directory, 'stop-gone.json', { id: 'stop-gone', ticket: 'ticket-deleted', action: 'stop', reason: '工单已删' })
+  // First round: the missing Ticket is a terminal outcome, not a record skipped for another poll.
+  expect(await consumeTicketCommands(ctx, directory)).toBe(0)
+  expect(existsSync(join(directory, 'stop-gone.json'))).toBe(false)
+  expect(existsSync(join(directory, 'read', 'stop-gone.json'))).toBe(true)
+  const marker = JSON.parse(readFileSync(join(directory, 'read', 'meta', 'stop-gone.json.meta.json'), 'utf8'))
+  expect(marker).toMatchObject({ file: 'stop-gone.json', reason: 'missing-ticket', ticket: 'ticket-deleted' })
+  // Second round: nothing is left in the queue, so the archived command is not replayed and its marker is not rewritten.
+  expect(await consumeTicketCommands(ctx, directory)).toBe(0)
+  expect(readdirSync(directory).filter(item => item.endsWith('.json'))).toEqual([])
+  expect(h.runtime.store.triggers.get('spv:stop-gone')).toBeUndefined()
+  expect(h.runtime.store.get(KV.ticketCommands.outcome('spv:stop-gone'))).toBeUndefined()
+  expect(noticeOf(h, 'spv:stop-gone')).toBeUndefined()
+  expect(h.runtime.store.tickets.get('ticket-deleted')).toBeUndefined()
+})
+
+it('keeps a command queued and warns once when the Ticket lookup itself fails', async () => {
+  const h = await boot()
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const directory = queue(h)
+  commandIn(directory, 'stop-down.json', { id: 'stop-down', ticket: 'ticket-x', action: 'stop', reason: '查询失败' })
+  let lookups = 0
+  // A lookup that throws is no verdict about the Ticket: the record is not consumed and the next poll retries it.
+  const ctx = {
+    config: () => undefined,
+    tickets: { get: () => { lookups += 1; throw new Error('service unavailable') } },
+    triggers: { get: () => undefined },
+    receive: () => 'filtered',
+  } as unknown as SourceContext
+  expect(await consumeTicketCommands(ctx, directory)).toBe(0)
+  expect(await consumeTicketCommands(ctx, directory)).toBe(0)
+  expect(lookups).toBe(2)
+  expect(existsSync(join(directory, 'stop-down.json'))).toBe(true)
+  expect(existsSync(join(directory, 'read', 'stop-down.json'))).toBe(false)
+  const reported = warn.mock.calls.map(([message]) => String(message)).filter(message => message.includes('stop-down.json'))
+  expect(reported).toHaveLength(1)
+  expect(reported[0]).toContain('service unavailable')
 })
 
 it('answers a replayed record id once after the Runtime restarts', async () => {
