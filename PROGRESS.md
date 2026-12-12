@@ -66,6 +66,9 @@ subspv 试点交回 `#158` 且我已复审合并。
    装后核：`install.sh --check` 全绿；`doctor` 0 failed；`queue_wca_status` 显示 `scope:` 与逐单状态；
    `subspv status --project tools/wheelchair-agent` 对新起的宿主报 `running`（心跳生效）；
    派一次单看 preflight 是否已被 flash 取代（`wheelchair-agent preflight --json` 的 `model` 字段）。
-2. **下一批（攒着一起装）**：box 写契约补全（`resolve`/`reopen` 可选 `expected`、记 actor、结算游标）；
-   `ticket-command` 预检前移；`dsh-superagent` 建 HARNESS 并拆 `007`；subspv 与 worker 的工作目录是否统一改成 worktree。
+2. **下一批（攒着一起装）**：① `dsh-superagent` 并入本仓（单 `8d67430e`，源 `~/opt/dsh-plugins/dsh-superagent@92540d0`
+   → `tools/wheelchair-agent/dsh-superagent/`，installer 接管构建与 link，doctor/CI 跟进，记录写进
+   `ARCHITECTURE/dsh-superagent.md`；合并后删旧克隆、注销 `tools/dsh-superagent` 部署）；② box 写契约补全
+   （`resolve`/`reopen` 可选 `expected`、记 actor、结算游标）；③ `ticket-command` 预检前移；
+   ④ 派单默认 thread "main" 会并进未关闭旧工单（静默合并把 worker 送去做旧 scope）——要么拒绝、要么回显并入 id。
 3. **再派一单 subspv 试点**（这次观察它"占着主树"时的副作用，以及 `stop` → 立即重派是否顺畅）。
