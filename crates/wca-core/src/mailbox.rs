@@ -254,7 +254,7 @@ impl BoxError {
         Self {
             code: "conflict".to_string(),
             message: format!(
-                "the entry changed since it was read by someone else (current status: {}); refresh and retry; nothing was written (expected revision {}, found {})",
+                "the entry changed since this page was loaded (current status: {}); refresh and retry; nothing was written (expected revision {}, found {})",
                 quote(current),
                 quote(expected),
                 quote(actual)
