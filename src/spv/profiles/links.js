@@ -17,6 +17,7 @@ import {
   readJson,
   writeIfChanged,
 } from './render.js'
+import { isLegacySuperagentTarget } from './superagent-source.js'
 
 function existsAsSymlink(path) {
   try {
@@ -137,7 +138,7 @@ function desiredLinks({ id, dir, dshHome, dependencies }) {
   return { links, problems, critical }
 }
 
-function applyLinks({ profileId, dir, links, problems }) {
+function applyLinks({ profileId, dir, links, problems, env = process.env }) {
   const result = { linked: [], kept: [], pruned: [], linksManifestChanged: false }
   const record = readLinkRecord(dir)
   mkdirSync(join(dir, 'node_modules'), { recursive: true })
@@ -152,14 +153,23 @@ function applyLinks({ profileId, dir, links, problems }) {
         result.kept.push({ name, target })
         continue
       }
+      // The pre-vendoring profile linked at ~/opt/dsh-plugins/dsh-superagent. That leftover is exactly what
+      // this install owns: replace it even when no profile-links.json record exists (a profile made by an
+      // older install before the record, or a hand-migrated one). A dangling link is not a working choice
+      // either (its checkout was deleted), so it is repaired too. Any other unrecorded link is the person's.
       if (recorded === undefined || recorded.target !== current) {
-        problems.push({
-          problem: `profile "${profileId}": ${path} points at ${current}, not ${target}`,
-          fix: 'remove it and rerun "wheelchair-agent profiles sync"',
-        })
-        continue
+        if (name === 'dsh-superagent' && (isLegacySuperagentTarget(current, { env }) || !existsSync(current))) {
+          unlinkSync(path)
+        } else {
+          problems.push({
+            problem: `profile "${profileId}": ${path} points at ${current}, not ${target}`,
+            fix: 'remove it and rerun "wheelchair-agent profiles sync"',
+          })
+          continue
+        }
+      } else {
+        unlinkSync(path)
       }
-      unlinkSync(path)
     } else if (existsSync(path)) {
       problems.push({
         problem: `profile "${profileId}": ${path} exists and is not a symlink`,

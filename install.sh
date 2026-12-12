@@ -47,6 +47,10 @@
 #   5. the data root          -> $WHEELCHAIR_AGENT_HOME, else ~/.wheelchair-agent
 #      (settings.json, inbox/, records/, logs/; created empty and never deleted. The superagent
 #       state directory still owns the spv/ queue and work/ root: that is the interface, not our data.)
+#   6. dsh-superagent         -> dsh-superagent/ in this checkout (npm dependencies + lib/ build output)
+#      (the plugin is vendored here; install builds it in place, and the interactive profiles link at
+#       this checkout. --check fails when the built lib/ no longer matches its sources, so a source
+#       merge cannot leave a stale plugin behind. pnpm is required for the build, never for --check.)
 #
 # The Rust planner runs as a separate process (`wheelchair-agent-core`, installed next to the thin
 # shell), because that keeps a Rust panic from aborting the service or SPV session. install.sh never runs
@@ -64,6 +68,9 @@
 #   - the core component fingerprint also includes `core-stamp.json`'s source digest (build/build-core.sh),
 #     so a stale artifact cannot look consistent with an equally stale installed copy, and --check fails
 #     when the artifact predates `crates/**` (mtime fallback for pre-stamp build trees).
+#   - the vendored dsh-superagent is a sixth install component: its fingerprint covers `src/**` and the
+#     built `lib/**` plus package.json/pnpm-lock.yaml/tsconfig/tsdown, so touching any source line makes
+#     --check fail until install rebuilds it. docs/ and tests/ are not build inputs and are not hashed.
 #
 # Usage: bash install.sh [--check] [--preset-dir ABS] [--project tools/<name>] [--allow-stale-core]
 #        bash install.sh --fingerprint [--preset-dir ABS]
@@ -117,6 +124,12 @@ PANEL_ARTIFACT_REL=build/artifacts/wheelchair-agent-panel-linux-x64
 CORE_ARTIFACT=${SPV_INSTALL_CORE_ARTIFACT:-$SELF_DIR/$CORE_ARTIFACT_REL}
 PANEL_ARTIFACT=${SPV_INSTALL_PANEL_ARTIFACT:-$SELF_DIR/$PANEL_ARTIFACT_REL}
 CORE_STAMP=${SPV_INSTALL_CORE_STAMP:-$SELF_DIR/build/artifacts/core-stamp.json}
+# The vendored dsh-superagent plugin (ARCHITECTURE/dsh-superagent.md). It is built in place from this
+# checkout, so install owns both its node_modules and its lib/ output.
+# Internal test seams: the sandbox tests fabricate a tiny vendor and a fake pnpm so they never fetch the
+# real dependency tree. Unset in every normal invocation.
+SUPERAGENT_DIR=${SPV_INSTALL_SUPERAGENT_DIR:-$SELF_DIR/dsh-superagent}
+SUPERAGENT_PNPM=${SPV_INSTALL_SUPERAGENT_PNPM:-pnpm}
 CORE_BIN=$BIN_DIR/wheelchair-agent-core
 PANEL_BIN=$BIN_DIR/wheelchair-agent-panel
 
@@ -562,7 +575,7 @@ render_into() {
     fix "check that $SELF_DIR/bin/wheelchair-agent.mjs exists and is readable, then rerun this script"
     return 1
   fi
-  for file in shared/box.js shared/box-tools.js shared/core-stamp.js shared/deployments.js shared/home.js shared/hook-events.js shared/hooks.js shared/hooks/payload.js shared/hooks/records.js shared/hooks/cursor.js shared/hooks/spool.js shared/hooks/exec.js shared/hooks/prompt.js shared/hooks/panel.js shared/install-stamp.js shared/queue.js shared/schema.js shared/settings.js shared/settings/specs.js shared/settings/templates.js shared/settings/hooks-schema.js shared/settings/values.js shared/settings/http.js shared/doctor.js shared/doctor/run.js shared/doctor/checks/instructions.js shared/doctor/checks/agents.js shared/doctor/checks/hooks.js shared/doctor/checks/reliability.js shared/doctor/checks/webui.js shared/doctor/checks/project.js shared/doctor/checks/prompts.js shared/registry-lock.js shared/spv-projects.js shared/subspv.js shared/subspv/messages.js shared/subspv/prompt.js shared/subspv/schema.js shared/subspv/state.js shared/subspv/tasks.js shared/tickets.js shared/subspv/release.js shared/subspv/pending-stale.js shared/subspv/heartbeat.js shared/subspv/waiting.js shared/work.js spv/spv-host.js spv/subspv-consumer.js spv/subspv-ensure.js spv/subspv-tools.js spv/subspv-host.js spv/subspv-watch.js spv/check.js spv/cron-plugin.js spv/cron.js spv/deployment-detach.js spv/deployment-github.js spv/deployment-policy.js spv/deployment-prompts.js spv/deployment-restart.js spv/deployment-setup.js spv/deployment.js spv/dispatch.js spv/queue-write.js spv/targets.js spv/thread-guard.js spv/ticket-command.js spv/health.js spv/hook.js spv/inbox.js spv/inbox/items.js spv/inbox/gates.js spv/inbox/notices.js spv/inbox/merge.js spv/inbox/watcher.js spv/inbox/failures.js spv/inbox/ends.js spv/inbox/recoveries.js spv/inbox/silent.js spv/inbox/idle.js spv/inbox/messages.js spv/injector.js spv/outbox.js spv/outbox-prune.js spv/replies.js spv/ownership.js spv/spv-identity.js spv/projects-view.js spv/queue-status.js spv/panel-routes.js spv/panel-instance.js spv/panel-json.js spv/profiles.js spv/profiles/bundles.js spv/profiles/render.js spv/profiles/links.js spv/profiles/migrate.js spv/profiles/check.js spv/spv-project.js spv/paths.js spv/restart-command.js spv/restart-ux.js spv/restart.js spv/restart/plan.js spv/restart/narrate.js spv/restart/lease.js spv/restart/spawn.js spv/restart/execute.js spv/restart/all.js spv/restart/command.js spv/service-instance.js spv/session.js spv/sys-prompt.js spv/tools.js cli/box.js cli/check.js cli/deployment.js cli/dispatch.js cli/doctor.js cli/hook.js cli/inbox.js cli/index.js cli/outbox.js cli/io.js cli/job.js cli/panel.js cli/prepare.js cli/profiles.js cli/restart.js cli/service.js cli/session.js cli/spv-project.js cli/spv.js cli/subspv.js cli/status.js cli/usage.js cli/where.js cli/work.js shared/llm-retry-stop.js shared/subspv/lifecycle.js spv/liveness/box-update.js spv/liveness/cause.js spv/liveness/gate.js spv/liveness/held.js spv/liveness/patrol.js spv/liveness/planes.js spv/liveness/preflight.js spv/liveness/release.js spv/liveness/retry.js spv/liveness/round.js spv/liveness/service-watch.js spv/liveness/tickets.js spv/llm-retry-always.js cli/preflight.js cli/retry.js spv/liveness/interrupt.js; do
+  for file in shared/box.js shared/box-tools.js shared/core-stamp.js shared/deployments.js shared/home.js shared/hook-events.js shared/hooks.js shared/hooks/payload.js shared/hooks/records.js shared/hooks/cursor.js shared/hooks/spool.js shared/hooks/exec.js shared/hooks/prompt.js shared/hooks/panel.js shared/install-stamp.js shared/vendored-superagent.js shared/queue.js shared/schema.js shared/settings.js shared/settings/specs.js shared/settings/templates.js shared/settings/hooks-schema.js shared/settings/values.js shared/settings/http.js shared/doctor.js shared/doctor/run.js shared/doctor/checks/instructions.js shared/doctor/checks/agents.js shared/doctor/checks/hooks.js shared/doctor/checks/reliability.js shared/doctor/checks/webui.js shared/doctor/checks/project.js shared/doctor/checks/prompts.js shared/registry-lock.js shared/spv-projects.js shared/subspv.js shared/subspv/messages.js shared/subspv/prompt.js shared/subspv/schema.js shared/subspv/state.js shared/subspv/tasks.js shared/tickets.js shared/subspv/release.js shared/subspv/pending-stale.js shared/subspv/heartbeat.js shared/subspv/waiting.js shared/work.js spv/spv-host.js spv/subspv-consumer.js spv/subspv-ensure.js spv/subspv-tools.js spv/subspv-host.js spv/subspv-watch.js spv/check.js spv/cron-plugin.js spv/cron.js spv/deployment-detach.js spv/deployment-github.js spv/deployment-policy.js spv/deployment-prompts.js spv/deployment-restart.js spv/deployment-setup.js spv/deployment.js spv/dispatch.js spv/queue-write.js spv/targets.js spv/thread-guard.js spv/ticket-command.js spv/health.js spv/hook.js spv/inbox.js spv/inbox/items.js spv/inbox/gates.js spv/inbox/notices.js spv/inbox/merge.js spv/inbox/watcher.js spv/inbox/failures.js spv/inbox/ends.js spv/inbox/recoveries.js spv/inbox/silent.js spv/inbox/idle.js spv/inbox/messages.js spv/injector.js spv/outbox.js spv/outbox-prune.js spv/replies.js spv/ownership.js spv/spv-identity.js spv/projects-view.js spv/queue-status.js spv/panel-routes.js spv/panel-instance.js spv/panel-json.js spv/profiles.js spv/profiles/bundles.js spv/profiles/render.js spv/profiles/links.js spv/profiles/superagent-source.js spv/profiles/migrate.js spv/profiles/check.js spv/spv-project.js spv/paths.js spv/restart-command.js spv/restart-ux.js spv/restart.js spv/restart/plan.js spv/restart/narrate.js spv/restart/lease.js spv/restart/spawn.js spv/restart/execute.js spv/restart/all.js spv/restart/command.js spv/service-instance.js spv/session.js spv/sys-prompt.js spv/tools.js cli/box.js cli/check.js cli/deployment.js cli/dispatch.js cli/doctor.js cli/hook.js cli/inbox.js cli/index.js cli/outbox.js cli/io.js cli/job.js cli/panel.js cli/prepare.js cli/profiles.js cli/restart.js cli/service.js cli/session.js cli/spv-project.js cli/spv.js cli/subspv.js cli/status.js cli/usage.js cli/where.js cli/work.js shared/llm-retry-stop.js shared/subspv/lifecycle.js spv/liveness/box-update.js spv/liveness/cause.js spv/liveness/gate.js spv/liveness/held.js spv/liveness/patrol.js spv/liveness/planes.js spv/liveness/preflight.js spv/liveness/release.js spv/liveness/retry.js spv/liveness/round.js spv/liveness/service-watch.js spv/liveness/tickets.js spv/llm-retry-always.js cli/preflight.js cli/retry.js spv/liveness/interrupt.js; do
     if ! cp "$SELF_DIR/src/$file" "$dest/src/$file"; then
       fail "cannot copy src/$file from this checkout"
       fix "check that $SELF_DIR/src/$file exists and is readable, then rerun this script"
@@ -674,7 +687,7 @@ render_webui_into() {
   done
   # `settings.js` lives in `lib/shared/` (not `lib/core/`) for the same reason `queue.js` does: the copied
   # `lib/core/inbox.js` imports `../shared/settings.js`, and `lib/core/` is for the src/spv files.
-  for pair in "spv/inbox.js:lib/core/inbox.js" "spv/inbox/items.js:lib/core/inbox/items.js" "spv/inbox/gates.js:lib/core/inbox/gates.js" "spv/inbox/notices.js:lib/core/inbox/notices.js" "spv/inbox/merge.js:lib/core/inbox/merge.js" "spv/inbox/watcher.js:lib/core/inbox/watcher.js" "spv/inbox/failures.js:lib/core/inbox/failures.js" "spv/inbox/messages.js:lib/core/inbox/messages.js" "spv/inbox/ends.js:lib/core/inbox/ends.js" "spv/inbox/recoveries.js:lib/core/inbox/recoveries.js" "spv/inbox/silent.js:lib/core/inbox/silent.js" "spv/inbox/idle.js:lib/core/inbox/idle.js" "spv/replies.js:lib/core/replies.js" "spv/outbox.js:lib/core/outbox.js" "shared/subspv/lifecycle.js:lib/shared/subspv/lifecycle.js" "spv/liveness/box-update.js:lib/core/liveness/box-update.js" "spv/liveness/cause.js:lib/core/liveness/cause.js" "spv/liveness/held.js:lib/core/liveness/held.js" "spv/liveness/interrupt.js:lib/core/liveness/interrupt.js" "spv/liveness/patrol.js:lib/core/liveness/patrol.js" "spv/liveness/planes.js:lib/core/liveness/planes.js" "spv/liveness/release.js:lib/core/liveness/release.js" "spv/liveness/preflight.js:lib/core/liveness/preflight.js" "spv/liveness/retry.js:lib/core/liveness/retry.js" "spv/liveness/round.js:lib/core/liveness/round.js" "spv/liveness/tickets.js:lib/core/liveness/tickets.js" "spv/subspv-host.js:lib/core/subspv-host.js" "spv/subspv-ensure.js:lib/core/subspv-ensure.js" "spv/panel-instance.js:lib/core/panel-instance.js" "shared/subspv/messages.js:lib/shared/subspv/messages.js" "shared/subspv/tasks.js:lib/shared/subspv/tasks.js" "shared/subspv/pending-stale.js:lib/shared/subspv/pending-stale.js" "shared/subspv/heartbeat.js:lib/shared/subspv/heartbeat.js" "shared/subspv/state.js:lib/shared/subspv/state.js" "shared/subspv/schema.js:lib/shared/subspv/schema.js" "shared/box.js:lib/shared/box.js" "spv/dispatch.js:lib/core/dispatch.js" "spv/queue-write.js:lib/core/queue-write.js" "spv/targets.js:lib/core/targets.js" "spv/ticket-command.js:lib/core/ticket-command.js" "spv/deployment-policy.js:lib/core/deployment-policy.js" "spv/health.js:lib/core/health.js" "spv/service-instance.js:lib/core/service-instance.js" "spv/hook-runner.js:lib/core/hook-runner.js" "spv/ownership.js:lib/core/ownership.js" "spv/spv-identity.js:lib/core/spv-identity.js" "spv/paths.js:lib/core/paths.js" "spv/archive-effect.js:lib/core/archive-effect.js" "shared/core-stamp.js:lib/shared/core-stamp.js" "shared/deployments.js:lib/shared/deployments.js" "shared/home.js:lib/shared/home.js" "shared/hook-events.js:lib/shared/hook-events.js" "shared/hooks.js:lib/shared/hooks.js" "shared/hooks/payload.js:lib/shared/hooks/payload.js" "shared/hooks/records.js:lib/shared/hooks/records.js" "shared/hooks/cursor.js:lib/shared/hooks/cursor.js" "shared/hooks/spool.js:lib/shared/hooks/spool.js" "shared/hooks/exec.js:lib/shared/hooks/exec.js" "shared/hooks/prompt.js:lib/shared/hooks/prompt.js" "shared/hooks/panel.js:lib/shared/hooks/panel.js" "shared/install-stamp.js:lib/shared/install-stamp.js" "shared/registry-lock.js:lib/shared/registry-lock.js" "shared/spv-projects.js:lib/shared/spv-projects.js" "shared/queue.js:lib/shared/queue.js" "shared/schema.js:lib/shared/schema.js" "shared/settings.js:lib/shared/settings.js" "shared/settings/specs.js:lib/shared/settings/specs.js" "shared/settings/templates.js:lib/shared/settings/templates.js" "shared/settings/hooks-schema.js:lib/shared/settings/hooks-schema.js" "shared/settings/values.js:lib/shared/settings/values.js" "shared/settings/http.js:lib/shared/settings/http.js" "shared/tickets.js:lib/shared/tickets.js" "shared/work.js:lib/shared/work.js"; do
+  for pair in "spv/inbox.js:lib/core/inbox.js" "spv/inbox/items.js:lib/core/inbox/items.js" "spv/inbox/gates.js:lib/core/inbox/gates.js" "spv/inbox/notices.js:lib/core/inbox/notices.js" "spv/inbox/merge.js:lib/core/inbox/merge.js" "spv/inbox/watcher.js:lib/core/inbox/watcher.js" "spv/inbox/failures.js:lib/core/inbox/failures.js" "spv/inbox/messages.js:lib/core/inbox/messages.js" "spv/inbox/ends.js:lib/core/inbox/ends.js" "spv/inbox/recoveries.js:lib/core/inbox/recoveries.js" "spv/inbox/silent.js:lib/core/inbox/silent.js" "spv/inbox/idle.js:lib/core/inbox/idle.js" "spv/replies.js:lib/core/replies.js" "spv/outbox.js:lib/core/outbox.js" "shared/subspv/lifecycle.js:lib/shared/subspv/lifecycle.js" "spv/liveness/box-update.js:lib/core/liveness/box-update.js" "spv/liveness/cause.js:lib/core/liveness/cause.js" "spv/liveness/held.js:lib/core/liveness/held.js" "spv/liveness/interrupt.js:lib/core/liveness/interrupt.js" "spv/liveness/patrol.js:lib/core/liveness/patrol.js" "spv/liveness/planes.js:lib/core/liveness/planes.js" "spv/liveness/release.js:lib/core/liveness/release.js" "spv/liveness/preflight.js:lib/core/liveness/preflight.js" "spv/liveness/retry.js:lib/core/liveness/retry.js" "spv/liveness/round.js:lib/core/liveness/round.js" "spv/liveness/tickets.js:lib/core/liveness/tickets.js" "spv/subspv-host.js:lib/core/subspv-host.js" "spv/subspv-ensure.js:lib/core/subspv-ensure.js" "spv/panel-instance.js:lib/core/panel-instance.js" "shared/subspv/messages.js:lib/shared/subspv/messages.js" "shared/subspv/tasks.js:lib/shared/subspv/tasks.js" "shared/subspv/pending-stale.js:lib/shared/subspv/pending-stale.js" "shared/subspv/heartbeat.js:lib/shared/subspv/heartbeat.js" "shared/subspv/state.js:lib/shared/subspv/state.js" "shared/subspv/schema.js:lib/shared/subspv/schema.js" "shared/box.js:lib/shared/box.js" "spv/dispatch.js:lib/core/dispatch.js" "spv/queue-write.js:lib/core/queue-write.js" "spv/targets.js:lib/core/targets.js" "spv/ticket-command.js:lib/core/ticket-command.js" "spv/deployment-policy.js:lib/core/deployment-policy.js" "spv/health.js:lib/core/health.js" "spv/service-instance.js:lib/core/service-instance.js" "spv/hook-runner.js:lib/core/hook-runner.js" "spv/ownership.js:lib/core/ownership.js" "spv/spv-identity.js:lib/core/spv-identity.js" "spv/paths.js:lib/core/paths.js" "spv/archive-effect.js:lib/core/archive-effect.js" "shared/core-stamp.js:lib/shared/core-stamp.js" "shared/deployments.js:lib/shared/deployments.js" "shared/home.js:lib/shared/home.js" "shared/hook-events.js:lib/shared/hook-events.js" "shared/hooks.js:lib/shared/hooks.js" "shared/hooks/payload.js:lib/shared/hooks/payload.js" "shared/hooks/records.js:lib/shared/hooks/records.js" "shared/hooks/cursor.js:lib/shared/hooks/cursor.js" "shared/hooks/spool.js:lib/shared/hooks/spool.js" "shared/hooks/exec.js:lib/shared/hooks/exec.js" "shared/hooks/prompt.js:lib/shared/hooks/prompt.js" "shared/hooks/panel.js:lib/shared/hooks/panel.js" "shared/install-stamp.js:lib/shared/install-stamp.js" "shared/vendored-superagent.js:lib/shared/vendored-superagent.js" "shared/registry-lock.js:lib/shared/registry-lock.js" "shared/spv-projects.js:lib/shared/spv-projects.js" "shared/queue.js:lib/shared/queue.js" "shared/schema.js:lib/shared/schema.js" "shared/settings.js:lib/shared/settings.js" "shared/settings/specs.js:lib/shared/settings/specs.js" "shared/settings/templates.js:lib/shared/settings/templates.js" "shared/settings/hooks-schema.js:lib/shared/settings/hooks-schema.js" "shared/settings/values.js:lib/shared/settings/values.js" "shared/settings/http.js:lib/shared/settings/http.js" "shared/tickets.js:lib/shared/tickets.js" "shared/work.js:lib/shared/work.js"; do
     src=${pair%%:*}
     target=${pair##*:}
     if ! cp "$SELF_DIR/src/$src" "$dest/$target"; then
@@ -755,7 +768,7 @@ check_preset() {
     fix 'run: bash tools/wheelchair-agent/install.sh'
   fi
   actual=$(find "$PRESET_DIR" -type f | sed "s|^$PRESET_DIR/||" | sort | tr '\n' ' ')
-  local expected="agent.cordis.yml panel.patch.yml cli.js commands/jobctl.py commands/superagent-service.py package.json prepare.sh preset-default.patch.yml preset.yml spv-launcher.sh profiles/wca.package.json profiles/wca.patch.yml profiles/wca-spv-tui.package.json profiles/wca-spv-tui.patch.yml profiles/wca-spv-web.package.json profiles/wca-spv-web.patch.yml profiles/wca-subspv.package.json profiles/wca-subspv.patch.yml spv-web.patch.yml src/shared/box.js src/shared/box-tools.js src/shared/core-stamp.js src/shared/deployments.js src/shared/home.js src/shared/hook-events.js src/shared/hooks.js src/shared/hooks/payload.js src/shared/hooks/records.js src/shared/hooks/cursor.js src/shared/hooks/spool.js src/shared/hooks/exec.js src/shared/hooks/prompt.js src/shared/hooks/panel.js src/shared/install-stamp.js src/shared/queue.js src/shared/schema.js src/shared/settings.js src/shared/settings/specs.js src/shared/settings/templates.js src/shared/settings/hooks-schema.js src/shared/settings/values.js src/shared/settings/http.js src/shared/doctor.js src/shared/doctor/run.js src/shared/doctor/checks/instructions.js src/shared/doctor/checks/agents.js src/shared/doctor/checks/hooks.js src/shared/doctor/checks/reliability.js src/shared/doctor/checks/webui.js src/shared/doctor/checks/project.js src/shared/doctor/checks/prompts.js src/shared/registry-lock.js src/shared/spv-projects.js src/shared/subspv.js src/shared/subspv/messages.js src/shared/subspv/prompt.js src/shared/subspv/schema.js src/shared/subspv/state.js src/shared/subspv/tasks.js src/shared/tickets.js src/shared/subspv/release.js src/shared/subspv/pending-stale.js src/shared/subspv/heartbeat.js src/shared/subspv/waiting.js src/shared/work.js src/spv/check.js src/spv/cron-plugin.js src/spv/cron.js src/spv/deployment-detach.js src/spv/deployment-github.js src/spv/deployment-policy.js src/spv/deployment-prompts.js src/spv/deployment-restart.js src/spv/deployment-setup.js src/spv/deployment.js src/spv/dispatch.js src/spv/queue-write.js src/spv/targets.js src/spv/thread-guard.js src/spv/ticket-command.js src/spv/health.js src/spv/hook.js src/spv/inbox.js src/spv/inbox/items.js src/spv/inbox/gates.js src/spv/inbox/notices.js src/spv/inbox/merge.js src/spv/inbox/watcher.js src/spv/inbox/failures.js src/spv/inbox/ends.js src/spv/inbox/recoveries.js src/spv/inbox/silent.js src/spv/inbox/idle.js src/spv/inbox/messages.js src/spv/injector.js src/spv/outbox.js src/spv/outbox-prune.js src/spv/replies.js src/spv/ownership.js src/spv/spv-identity.js src/spv/projects-view.js src/spv/spv-host.js src/spv/subspv-consumer.js src/spv/subspv-ensure.js src/spv/subspv-tools.js src/spv/subspv-host.js src/spv/subspv-watch.js src/spv/queue-status.js src/spv/panel-routes.js src/spv/panel-instance.js src/spv/panel-json.js src/spv/profiles.js src/spv/profiles/bundles.js src/spv/profiles/render.js src/spv/profiles/links.js src/spv/profiles/migrate.js src/spv/profiles/check.js src/spv/spv-project.js src/spv/paths.js src/spv/restart-command.js src/spv/restart-ux.js src/spv/restart.js src/spv/restart/plan.js src/spv/restart/narrate.js src/spv/restart/lease.js src/spv/restart/spawn.js src/spv/restart/execute.js src/spv/restart/all.js src/spv/restart/command.js src/spv/service-instance.js src/spv/session.js src/spv/sys-prompt.js src/spv/tools.js src/cli/box.js src/cli/check.js src/cli/deployment.js src/cli/dispatch.js src/cli/doctor.js src/cli/hook.js src/cli/inbox.js src/cli/index.js src/cli/outbox.js src/cli/io.js src/cli/job.js src/cli/panel.js src/cli/prepare.js src/cli/profiles.js src/cli/restart.js src/cli/service.js src/cli/session.js src/cli/spv-project.js src/cli/spv.js src/cli/subspv.js src/cli/status.js src/cli/usage.js src/cli/where.js src/cli/work.js sys-prompts/proj-dev-subspv-sys-prompts.md sys-prompts/proj-dev-orchestrator-sys-prompts.md sys-prompts/proj-dev-worker-sys-prompts.md sys-prompts/research-task-orchestrator-sys-prompts.md sys-prompts/research-task-subspv-sys-prompts.md sys-prompts/research-task-worker-sys-prompts.md sys-prompts/spv-sys-prompts.md src/shared/llm-retry-stop.js src/shared/subspv/lifecycle.js src/spv/llm-retry-always.js src/spv/liveness/box-update.js src/spv/liveness/cause.js src/spv/liveness/gate.js src/spv/liveness/held.js src/spv/liveness/patrol.js src/spv/liveness/planes.js src/spv/liveness/preflight.js src/spv/liveness/release.js src/spv/liveness/retry.js src/spv/liveness/round.js src/spv/liveness/service-watch.js src/spv/liveness/tickets.js src/cli/preflight.js src/cli/retry.js src/spv/liveness/interrupt.js"
+  local expected="agent.cordis.yml panel.patch.yml cli.js commands/jobctl.py commands/superagent-service.py package.json prepare.sh preset-default.patch.yml preset.yml spv-launcher.sh profiles/wca.package.json profiles/wca.patch.yml profiles/wca-spv-tui.package.json profiles/wca-spv-tui.patch.yml profiles/wca-spv-web.package.json profiles/wca-spv-web.patch.yml profiles/wca-subspv.package.json profiles/wca-subspv.patch.yml spv-web.patch.yml src/shared/box.js src/shared/box-tools.js src/shared/core-stamp.js src/shared/deployments.js src/shared/home.js src/shared/hook-events.js src/shared/hooks.js src/shared/hooks/payload.js src/shared/hooks/records.js src/shared/hooks/cursor.js src/shared/hooks/spool.js src/shared/hooks/exec.js src/shared/hooks/prompt.js src/shared/hooks/panel.js src/shared/install-stamp.js src/shared/vendored-superagent.js src/shared/queue.js src/shared/schema.js src/shared/settings.js src/shared/settings/specs.js src/shared/settings/templates.js src/shared/settings/hooks-schema.js src/shared/settings/values.js src/shared/settings/http.js src/shared/doctor.js src/shared/doctor/run.js src/shared/doctor/checks/instructions.js src/shared/doctor/checks/agents.js src/shared/doctor/checks/hooks.js src/shared/doctor/checks/reliability.js src/shared/doctor/checks/webui.js src/shared/doctor/checks/project.js src/shared/doctor/checks/prompts.js src/shared/registry-lock.js src/shared/spv-projects.js src/shared/subspv.js src/shared/subspv/messages.js src/shared/subspv/prompt.js src/shared/subspv/schema.js src/shared/subspv/state.js src/shared/subspv/tasks.js src/shared/tickets.js src/shared/subspv/release.js src/shared/subspv/pending-stale.js src/shared/subspv/heartbeat.js src/shared/subspv/waiting.js src/shared/work.js src/spv/check.js src/spv/cron-plugin.js src/spv/cron.js src/spv/deployment-detach.js src/spv/deployment-github.js src/spv/deployment-policy.js src/spv/deployment-prompts.js src/spv/deployment-restart.js src/spv/deployment-setup.js src/spv/deployment.js src/spv/dispatch.js src/spv/queue-write.js src/spv/targets.js src/spv/thread-guard.js src/spv/ticket-command.js src/spv/health.js src/spv/hook.js src/spv/inbox.js src/spv/inbox/items.js src/spv/inbox/gates.js src/spv/inbox/notices.js src/spv/inbox/merge.js src/spv/inbox/watcher.js src/spv/inbox/failures.js src/spv/inbox/ends.js src/spv/inbox/recoveries.js src/spv/inbox/silent.js src/spv/inbox/idle.js src/spv/inbox/messages.js src/spv/injector.js src/spv/outbox.js src/spv/outbox-prune.js src/spv/replies.js src/spv/ownership.js src/spv/spv-identity.js src/spv/projects-view.js src/spv/spv-host.js src/spv/subspv-consumer.js src/spv/subspv-ensure.js src/spv/subspv-tools.js src/spv/subspv-host.js src/spv/subspv-watch.js src/spv/queue-status.js src/spv/panel-routes.js src/spv/panel-instance.js src/spv/panel-json.js src/spv/profiles.js src/spv/profiles/bundles.js src/spv/profiles/render.js src/spv/profiles/links.js src/spv/profiles/superagent-source.js src/spv/profiles/migrate.js src/spv/profiles/check.js src/spv/spv-project.js src/spv/paths.js src/spv/restart-command.js src/spv/restart-ux.js src/spv/restart.js src/spv/restart/plan.js src/spv/restart/narrate.js src/spv/restart/lease.js src/spv/restart/spawn.js src/spv/restart/execute.js src/spv/restart/all.js src/spv/restart/command.js src/spv/service-instance.js src/spv/session.js src/spv/sys-prompt.js src/spv/tools.js src/cli/box.js src/cli/check.js src/cli/deployment.js src/cli/dispatch.js src/cli/doctor.js src/cli/hook.js src/cli/inbox.js src/cli/index.js src/cli/outbox.js src/cli/io.js src/cli/job.js src/cli/panel.js src/cli/prepare.js src/cli/profiles.js src/cli/restart.js src/cli/service.js src/cli/session.js src/cli/spv-project.js src/cli/spv.js src/cli/subspv.js src/cli/status.js src/cli/usage.js src/cli/where.js src/cli/work.js sys-prompts/proj-dev-subspv-sys-prompts.md sys-prompts/proj-dev-orchestrator-sys-prompts.md sys-prompts/proj-dev-worker-sys-prompts.md sys-prompts/research-task-orchestrator-sys-prompts.md sys-prompts/research-task-subspv-sys-prompts.md sys-prompts/research-task-worker-sys-prompts.md sys-prompts/spv-sys-prompts.md src/shared/llm-retry-stop.js src/shared/subspv/lifecycle.js src/spv/llm-retry-always.js src/spv/liveness/box-update.js src/spv/liveness/cause.js src/spv/liveness/gate.js src/spv/liveness/held.js src/spv/liveness/patrol.js src/spv/liveness/planes.js src/spv/liveness/preflight.js src/spv/liveness/release.js src/spv/liveness/retry.js src/spv/liveness/round.js src/spv/liveness/service-watch.js src/spv/liveness/tickets.js src/cli/preflight.js src/cli/retry.js src/spv/liveness/interrupt.js"
   local missing extras
   missing=$(comm -23 <(printf '%s' "$expected" | tr ' ' '\n' | sort) <(printf '%s' "$actual" | tr ' ' '\n' | sort) | tr '\n' ' ')
   extras=$(comm -13 <(printf '%s' "$expected" | tr ' ' '\n' | sort) <(printf '%s' "$actual" | tr ' ' '\n' | sort) | tr '\n' ' ')
@@ -1026,18 +1039,110 @@ check_install_stamp() {
   local core_stamp_args=()
   if [ -f "$CORE_STAMP" ]; then core_stamp_args=(--core-stamp "$CORE_STAMP"); fi
   out=$(node "$SELF_DIR/src/shared/install-stamp.js" verify \
-    --stamp "$stamp" --preset "$PRESET_DIR" --webui "$WEBUI_TARGET" --bin "$BIN_DIR" --core "$CORE_BIN" --panel "$PANEL_BIN" "${core_stamp_args[@]}" 2>&1)
+    --stamp "$stamp" --preset "$PRESET_DIR" --webui "$WEBUI_TARGET" --bin "$BIN_DIR" --core "$CORE_BIN" --panel "$PANEL_BIN" \
+    --superagent "$SUPERAGENT_DIR" "${core_stamp_args[@]}" 2>&1)
   status=$?
   case $status in
     0) ok 'install stamp matches the installed files' ;;
-    1) fail "the install stamp at $stamp does not match the installed files"
-       fix 'rerun: bash install.sh from this checkout' ;;
+    1)
+       case $out in
+         *superagent*)
+           fail "the vendored dsh-superagent build does not match its sources ($out)"
+           fix 'rerun: bash install.sh (it runs pnpm install/build in dsh-superagent)' ;;
+         *)
+           fail "the install stamp at $stamp does not match the installed files ($out)"
+           fix 'rerun: bash install.sh from this checkout' ;;
+       esac ;;
     3) fail "the install stamp at $stamp is unreadable"
        fix "delete $stamp, then rerun: bash install.sh" ;;
     4) note 'no install stamp yet; the next successful install writes one, and cold-install notices stay unconditional until then' ;;
     *) fail "the install stamp at $stamp could not be verified: $out"
        fix "delete $stamp, then rerun: bash install.sh" ;;
   esac
+}
+
+# The vendored dsh-superagent, as an install component: `--fingerprint`/`--check` and the stamp all go
+# through the same digest, so "built from these sources" means the same thing everywhere.
+superagent_digest() {
+  node "$SELF_DIR/src/shared/install-stamp.js" component superagent "$SUPERAGENT_DIR" 2>/dev/null
+}
+
+# The superagent digest recorded by the last successful install, or empty (no stamp / old stamp).
+stamp_superagent_digest() {
+  node -e '
+    const fs = require("node:fs")
+    try {
+      const stamp = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))
+      const value = stamp?.components?.superagent?.digest
+      if (typeof value === "string") process.stdout.write(value)
+    } catch {}
+  ' "$DATA_ROOT/installed.json" 2>/dev/null
+}
+
+# Build the vendored plugin in place when its lib/ is missing or its sources changed since the last
+# install. pnpm install runs only when node_modules is absent (the lockfile pins the tree); a build
+# failure is fatal rather than a warning: the installed profiles link at this checkout, so a stale lib/
+# would leave the running agent on old code while install claims success.
+ensure_superagent_build() {
+  if [ ! -d "$SUPERAGENT_DIR" ]; then
+    fail "the vendored dsh-superagent is missing at $SUPERAGENT_DIR"
+    fix 'restore it from git (git checkout -- dsh-superagent), then rerun: bash install.sh'
+    return 1
+  fi
+  if [ ! -f "$SUPERAGENT_DIR/package.json" ]; then
+    fail "the vendored dsh-superagent at $SUPERAGENT_DIR has no package.json"
+    fix 'restore it from git (git checkout -- dsh-superagent), then rerun: bash install.sh'
+    return 1
+  fi
+  if ! command -v "$SUPERAGENT_PNPM" >/dev/null 2>&1 && [ ! -x "$SUPERAGENT_PNPM" ]; then
+    fail "pnpm is required to build the vendored dsh-superagent, but $SUPERAGENT_PNPM is not on PATH"
+    fix 'install pnpm (https://pnpm.io/installation), or set SPV_INSTALL_SUPERAGENT_PNPM to its path, then rerun: bash install.sh'
+    return 1
+  fi
+  local current recorded
+  current=$(superagent_digest)
+  recorded=$(stamp_superagent_digest)
+  if [ -f "$SUPERAGENT_DIR/lib/index.js" ] && [ -n "$recorded" ] && [ "$current" = "$recorded" ]; then
+    ok "vendored dsh-superagent build is current ($SUPERAGENT_DIR/lib)"
+    return 0
+  fi
+  if [ ! -d "$SUPERAGENT_DIR/node_modules" ]; then
+    printf 'installing dsh-superagent dependencies...\n'
+    if ! ( cd "$SUPERAGENT_DIR" && "$SUPERAGENT_PNPM" install --frozen-lockfile ); then
+      fail "pnpm install --frozen-lockfile failed in $SUPERAGENT_DIR"
+      fix 'fix the dependency error above, then rerun: bash install.sh'
+      return 1
+    fi
+  fi
+  printf 'building dsh-superagent...\n'
+  if ! ( cd "$SUPERAGENT_DIR" && "$SUPERAGENT_PNPM" build ); then
+    fail "pnpm build failed in $SUPERAGENT_DIR"
+    fix 'fix the build error above, then rerun: bash install.sh'
+    return 1
+  fi
+  if [ ! -f "$SUPERAGENT_DIR/lib/index.js" ]; then
+    fail "pnpm build finished but $SUPERAGENT_DIR/lib/index.js is missing"
+    fix 'inspect the vendored build configuration, then rerun: bash install.sh'
+    return 1
+  fi
+  ok "built the vendored dsh-superagent ($SUPERAGENT_DIR/lib)"
+  return 0
+}
+
+# --check item: the vendored plugin must be present and built. Drift between the build and its sources is
+# reported by check_install_stamp, which compares this same digest against the install stamp.
+check_superagent_build() {
+  if [ ! -d "$SUPERAGENT_DIR" ]; then
+    fail "the vendored dsh-superagent is missing at $SUPERAGENT_DIR"
+    fix 'restore it from git (git checkout -- dsh-superagent)'
+    return
+  fi
+  if [ ! -f "$SUPERAGENT_DIR/lib/index.js" ]; then
+    fail "the vendored dsh-superagent has no build output ($SUPERAGENT_DIR/lib/index.js)"
+    fix 'rerun: bash install.sh (it runs pnpm install/build in dsh-superagent)'
+    return
+  fi
+  ok "vendored dsh-superagent build present ($SUPERAGENT_DIR/lib)"
 }
 
 # The first running superagent service PID, or empty.
@@ -1348,6 +1453,7 @@ write_install_stamp() {
   if ! node "$SELF_DIR/src/shared/install-stamp.js" write \
       --stamp "$stamp" \
       --preset "$root/preset" --webui "$root/webui" --bin "$root/bin" --core "$CORE_ARTIFACT" --panel "$PANEL_ARTIFACT" \
+      --superagent "$SUPERAGENT_DIR" \
       "${core_stamp_args[@]}" \
       --preset-dir "$PRESET_DIR" --commit "$commit" >/dev/null 2>&1; then
     rm -rf "$root"
@@ -1642,7 +1748,7 @@ if [ "$FINGERPRINT" -eq 1 ]; then
     --preset "$fingerprint_root/preset" \
     --webui "$fingerprint_root/webui" \
     --bin "$fingerprint_root/bin" \
-    --core "$CORE_ARTIFACT" --panel "$PANEL_ARTIFACT" "${fingerprint_core_args[@]}"
+    --core "$CORE_ARTIFACT" --panel "$PANEL_ARTIFACT" --superagent "$SUPERAGENT_DIR" "${fingerprint_core_args[@]}"
   exit $?
 fi
 
@@ -1683,6 +1789,7 @@ if [ "$CHECK" -eq 1 ]; then
   check_jobctl
   check_core_freshness
   check_core_binary
+  check_superagent_build
   check_install_stamp
   check_service_path
   check_deployment_registry
@@ -1733,6 +1840,10 @@ if ! create_data_root; then
   exit 1
 fi
 if ! ensure_settings_file; then
+  printf '\n1 problem(s) blocked the install.\n'
+  exit 1
+fi
+if ! ensure_superagent_build; then
   printf '\n1 problem(s) blocked the install.\n'
   exit 1
 fi

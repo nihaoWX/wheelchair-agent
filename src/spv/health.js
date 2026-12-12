@@ -235,7 +235,7 @@ export function serviceDown(result) {
       'dispatch. Its spv queue directory survives a stop, which is why this is checked against the health ' +
       `endpoint and not against the directory. Start it with "wheelchair-agent service start", run ` +
       `"wheelchair-agent service status" until it reports runtime ready at ${where}, then dispatch again. ` +
-      'This repo wraps the upstream launcher at `~/opt/dsh-plugins/dsh-superagent/scripts/dsh-superagent`: ' +
+      'This repo wraps the vendored launcher at `dsh-superagent/scripts/dsh-superagent`: ' +
       'upstream process detection uses `ps -o ucomm=`, which reports `MainThread` instead of `node` for a ' +
       'Node process on WSL2, so it sees no process and `restart` refuses while claiming the service already ' +
       'answers. `commands/superagent-service.py` keeps the upstream semantics (same exit codes, same tmux ' +

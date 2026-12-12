@@ -137,7 +137,7 @@ function alignedContext() {
       HOME: home,
       DSH_HOME: dsh,
       WHEELCHAIR_AGENT_HOME: data,
-      DSH_SUPERAGENT_PLUGIN_DIR: plugin,
+      DSH_SUPERAGENT_PLUGIN_DIR: join(ROOT, 'dsh-superagent'),
       DSH_WHEELCHAIR_AGENT_DIR: wheelchair,
     },
   })
@@ -185,7 +185,7 @@ try {
   assert.equal('stale' in report, false, 'the engine has no stale state: provenance is never looked up')
   assert.equal('uncovered' in report, false, 'the engine has no coverage ledger')
   assert.equal(report.ok, false)
-  assert.equal(report.checks.length, 46, 'the check inventory changed; update the golden test deliberately')
+  assert.equal(report.checks.length, 47, 'the check inventory changed; update the golden test deliberately')
 
   // Every row cites one of the engine's INSTRUCTIONS files and the operator sentence the check was written
   // from. The file is a structural fact and must exist; the sentence is provenance, shown as the operator
@@ -408,6 +408,18 @@ try {
     assert.equal(danglingRow.status, 'fail', 'a preset plugin file the profile references must not be ignored')
     assert.match(danglingRow.finding, /plugin files referenced by .* are missing under/, danglingRow.finding)
     assert.match(danglingRow.finding, /sys-prompt\.js/, danglingRow.finding)
+
+    // A profile that still links the pre-vendoring ~/opt copy (or any other path) is a real finding.
+    const wcaFile = join(aligned.dshHome, 'profiles', 'wca', 'package.json')
+    const wcaText = readFileSync(wcaFile, 'utf8')
+    const wcaManifest = JSON.parse(wcaText)
+    wcaManifest.dependencies['dsh-superagent'] = 'link:/outside/dsh-superagent'
+    writeFileSync(wcaFile, `${JSON.stringify(wcaManifest, null, 2)}\n`)
+    const foreign = await runChecks(aligned)
+    const foreignRow = foreign.checks.find(item => item.id === 'profiles.dsh-superagent')
+    assert.equal(foreignRow.status, 'fail', 'a profile link outside the vendored checkout must fail')
+    assert.match(foreignRow.finding, /instead of the vendored/, foreignRow.finding)
+    writeFileSync(wcaFile, wcaText)
   } finally {
     aligned.cleanup()
   }

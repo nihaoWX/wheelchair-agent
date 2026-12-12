@@ -17,6 +17,7 @@ import {
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { DSH_SUPERAGENT_PLACEHOLDER, superagentSource } from './superagent-source.js'
 
 /** The browser-surface profile that every deployment and the panel share. */
 const WCA_PROFILE_ID = 'wca'
@@ -72,7 +73,6 @@ const PROFILE_TEMPLATES = {
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
 const PACKAGE_ROOT = resolve(MODULE_DIR, '..', '..', '..')
-const DSH_SUPERAGENT_PLACEHOLDER = 'link:@DSH_SUPERAGENT@'
 const WHEELCHAIR_AGENT_PLACEHOLDER = 'link:@WHEELCHAIR_AGENT@'
 
 function homeOf(env) {
@@ -323,27 +323,6 @@ function renderProfilePackage(template, dependencies, bundles = template.bundles
   }
 }
 
-/** Where the dsh-superagent package lives: the existing link, the env seam, then the usual checkout. */
-function superagentSource({ env = process.env, profileDir } = {}) {
-  if (profileDir) {
-    const file = join(profileDir, 'package.json')
-    if (existsSync(file)) {
-      try {
-        const spec = readJson(file)?.dependencies?.['dsh-superagent']
-        if (typeof spec === 'string' && spec.startsWith('link:')) {
-          const target = spec.slice('link:'.length)
-          if (target !== DSH_SUPERAGENT_PLACEHOLDER && target !== '') return resolve(expandHome(target, env))
-        }
-      } catch {
-        // A broken package.json is reported by the caller; fall through to the machine default.
-      }
-    }
-  }
-  const configured = env.DSH_SUPERAGENT_PLUGIN_DIR
-  if (configured) return resolve(expandHome(String(configured), env))
-  return join(homeOf(env), 'opt', 'dsh-plugins', 'dsh-superagent')
-}
-
 /**
  * Where the wheelchair-agent package lives: an existing profile's link, the env seam, the usual
  * checkout, then this module's own package root (the checkout when run from `src/spv/profiles.js`).
@@ -423,7 +402,6 @@ export {
   renderPatch,
   readPackageOrNull,
   renderProfilePackage,
-  superagentSource,
   wheelchairAgentSource,
   readText,
   readJson,

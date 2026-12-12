@@ -97,7 +97,7 @@ try {
   assert.match(human.stdout, /^FAIL profiles\.wca-spv-web /m, 'one line per check: status, id, finding, source')
   assert.match(human.stdout, /← INSTRUCTIONS\/hook\.md "/, 'the source file is part of the line')
   assert.match(human.stdout, /← INSTRUCTIONS\/4_agent\.md "`dispatch_worker`: spv直接派遣worker/, 'the operator sentence is part of the line')
-  assert.match(human.stdout, /\b46 checks:/, 'the default report covers every check')
+  assert.match(human.stdout, /\b47 checks:/, 'the default report covers every check')
 
   const fromBasis = doctor(['--basis-root', ROOT], OUTSIDE)
   assert.equal(fromBasis.status, human.status, '--basis-root reproduces the checkout run')

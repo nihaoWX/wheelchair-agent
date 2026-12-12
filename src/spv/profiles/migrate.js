@@ -28,6 +28,7 @@ import {
   templateDependencies,
   writeIfChanged,
 } from './render.js'
+import { isLegacySuperagentTarget, superagentSource } from './superagent-source.js'
 import { diffProfileBundles } from './bundles.js'
 import { applyLinks, desiredLinks } from './links.js'
 
@@ -64,7 +65,20 @@ function syncOneProfile({ id, dshHome, env, template, stateDir, port, presetDir,
     Object.keys(current.dependencies).length > 0
       ? { ...current.dependencies }
       : null
-  const dependencies = preservedDependencies ?? templateDependencies(template, { env, profileDir: existed ? dir : null })
+  let dependencies = preservedDependencies ?? templateDependencies(template, { env, profileDir: existed ? dir : null })
+  // dsh-superagent is vendored now: a preserved link that is a placeholder, dangling or still points at
+  // the pre-vendoring ~/opt clone is re-rendered to the vendored checkout. Any other existing link is the
+  // person's own choice and survives. This runs even when dependencies are preserved, which is why an
+  // install migrates an old profile instead of leaving it where template rendering would never look.
+  if (Object.hasOwn(template.manifest.dependencies ?? {}, 'dsh-superagent')) {
+    const spec = dependencies['dsh-superagent']
+    let repoint = typeof spec !== 'string' || spec === 'link:@DSH_SUPERAGENT@'
+    if (!repoint && spec.startsWith('link:')) {
+      const target = spec.slice('link:'.length)
+      repoint = !existsSync(target) || isLegacySuperagentTarget(target, { env })
+    }
+    if (repoint) dependencies = { ...dependencies, 'dsh-superagent': `link:${superagentSource({ env, profileDir: existed ? dir : null })}` }
+  }
   // A profile is the person's too: keep bundle rows they added by hand (a third-party dsh plugin) while
   // restoring the template rows and order. A new profile starts from the template alone.
   const currentBundles = Array.isArray(current?.dsh?.profile?.bundles)
@@ -94,7 +108,7 @@ function syncOneProfile({ id, dshHome, env, template, stateDir, port, presetDir,
   if (!existsSync(join(dir, 'cordis.yml'))) writeIfChanged(join(dir, 'cordis.yml'), '[]\n')
 
   problems.push(...desired.problems)
-  const links = applyLinks({ profileId: id, dir, links: desired.links, problems })
+  const links = applyLinks({ profileId: id, dir, links: desired.links, problems, env })
   if (bundleDiff !== null && bundleDiff.extras.length > 0) {
     notes.push(
       `profile "${id}" keeps ${bundleDiff.extras.length} extra bundle(s) added by hand: ${bundleDiff.extras.join(', ')}`,
