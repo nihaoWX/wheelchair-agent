@@ -27,6 +27,7 @@ import {
 } from '../spv/dispatch.js'
 import { probe, serviceDown } from '../spv/health.js'
 import { missingQueue, resolveRoot } from '../spv/paths.js'
+import { checkThreadMerge } from '../spv/thread-guard.js'
 
 function text(value) {
   return String(value ?? '').trim()
@@ -69,14 +70,19 @@ async function dispatchWorker(config, { project, task, thread, preset }) {
     const health = await probe()
     if (!health.alive) throw serviceDown(health)
   }
+  // A new dispatch on the default "main" thread would attach to an old open ticket and the worker
+  // would continue that ticket's scope. Reject before writing; explicit threads still append but
+  // report the ticket they join.
+  const merged = await checkThreadMerge({ target, project, thread, openTickets: config?.openTickets })
   const admitted = await ensureDispatchAllowed(target)
   try {
     const record = await submitTask(dirsOf(targetRoot), { project, task, thread, preset, source: 'subspv_tools' })
+    const note = [merged, admitted.note].filter(item => item !== undefined).join('; ')
     return {
       id: record.id,
       thread: record.thread,
       project: record.project,
-      ...(admitted.note === undefined ? {} : { note: admitted.note }),
+      ...(note === '' ? {} : { note }),
     }
   } catch (error) {
     if (error.code === 'ENOENT') throw missingQueue(targetRoot)
@@ -285,14 +291,16 @@ export function defineSubspvTools({ root, project, config } = {}) {
         'branch, commit, tests and PR. The task is written into this project\'s deployment queue; the deployment ' +
         'that owns that queue (the SPV host) consumes the worker result, so it is not injected back into this ' +
         'subspv session. `task` must carry the outcome and how to verify it, because the worker cannot see this ' +
-        'conversation. Do not use it to talk to SPV (use `message_spv`).',
+        'conversation. New work must pass its own project-local thread: the default "main" thread is refused ' +
+        'when an open ticket already carries it, because the task would silently continue that ticket\'s old ' +
+        'scope. Do not use it to talk to SPV (use `message_spv`).',
       parameters: {
         type: 'object',
         additionalProperties: false,
         required: ['task'],
         properties: {
           task: { type: 'string', description: 'The instruction, with the outcome and how to verify it.' },
-          thread: { type: 'string', description: 'Work thread; defaults to "main". Replies return on it.' },
+          thread: { type: 'string', description: 'Project-local work thread. Pass your own name for new work; the default "main" is refused when an open ticket already carries it, since the task would continue that ticket\'s old scope. Replies return on it.' },
           preset: { type: 'string', description: 'dsh agent preset for the worker, e.g. "cordis"; omit for the default.' },
         },
       },
@@ -305,12 +313,13 @@ export function defineSubspvTools({ root, project, config } = {}) {
             id: { type: 'string' },
             thread: { type: 'string' },
             project: { type: 'string' },
-            note: { type: 'string' },
+            note: { type: 'string', description: 'Set when this dispatch joined an existing open ticket or had to add the sender to the deployment policy.' },
           },
         },
         render: (_args, value) => [{
           type: 'text',
           text: `Dispatched ${value.id} on thread "${value.thread}" for project ${value.project}. ` +
+            (value.note === undefined ? '' : `Note: ${value.note}. `) +
             'The worker result goes to the deployment queue owner, not back into this session; do not wait for it.',
         }],
       },
