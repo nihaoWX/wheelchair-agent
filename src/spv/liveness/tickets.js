@@ -39,9 +39,12 @@ export function orchestratorBase(port) {
 
 /**
  * Open tickets, with assignments. The list route may or may not carry assignments; when it does not,
- * each ticket is read once. Returns `{tickets}` or `{error}` — never throws.
+ * each ticket is read once. `detail: false` returns the list rows as they come (every row carries
+ * `threads`; `assignments` stays the list's count) and skips the per-ticket detail reads — the
+ * thread-merge guard only needs ids, titles, states and threads. Returns `{tickets}` or `{error}` —
+ * never throws.
  */
-export async function openTickets({ port, fetchImpl, timeoutMs = FETCH_TIMEOUT_MS } = {}) {
+export async function openTickets({ port, fetchImpl, timeoutMs = FETCH_TIMEOUT_MS, detail = true } = {}) {
   const base = orchestratorBase(port)
   try {
     const { response, body } = await getJson(`${base}/orchestrator/api/tickets?state=open&limit=${OPEN_LIMIT}`, {
@@ -53,14 +56,14 @@ export async function openTickets({ port, fetchImpl, timeoutMs = FETCH_TIMEOUT_M
     const list = Array.isArray(body?.tickets) ? body.tickets : Array.isArray(body?.items) ? body.items : []
     const tickets = []
     for (const item of list) {
-      if (Array.isArray(item?.assignments)) {
+      if (!detail || Array.isArray(item?.assignments)) {
         tickets.push(item)
         continue
       }
       const id = String(item?.id ?? '')
       if (id === '') continue
-      const detail = await ticketById({ port, id, fetchImpl, timeoutMs })
-      if (detail !== null) tickets.push(detail)
+      const ticketDetail = await ticketById({ port, id, fetchImpl, timeoutMs })
+      if (ticketDetail !== null) tickets.push(ticketDetail)
     }
     return { tickets }
   } catch (error) {

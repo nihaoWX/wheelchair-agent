@@ -35,6 +35,7 @@ import {
   readPolicy,
 } from '../src/spv/deployment-policy.js'
 import { defineSpvTools } from '../src/spv/tools.js'
+import { defineSubspvTools } from '../src/subspv/tools.js'
 
 const CLI = fileURLToPath(new URL('../bin/wheelchair-agent.mjs', import.meta.url))
 const SANDBOXES = []
@@ -125,12 +126,14 @@ async function panel({
   putStatus = 0,
   executorPutStatus = 0,
   settingsText = null,
+  tickets = [],
 } = {}) {
   const state = {
     policy: structuredClone(policy),
     prepare,
     revision,
     executorRevision,
+    tickets: structuredClone(tickets),
   }
   const calls = []
   const server = createServer(async (request, response) => {
@@ -183,6 +186,10 @@ async function panel({
       state.prepare = body.value.prepare
       state.executorRevision += 1
       json({ saved: true, revision: state.executorRevision })
+      return
+    }
+    if (request.method === 'GET' && request.url.startsWith('/orchestrator/api/tickets?')) {
+      json({ items: state.tickets, total: state.tickets.length })
       return
     }
     if (request.method === 'GET' && request.url === '/orchestrator/api/state') {
@@ -489,6 +496,148 @@ async function testAllowedIdsReadsOnlyTheNamedSource() {
   assert.deepEqual(allowedIds({ rules: [], sources: {} }), [])
 }
 
+
+/** 旧工单固定在 `main` 上；显式项目内 thread 上也放一张，用来验证「追加并回显」。 */
+function mergeTickets() {
+  return [
+    { id: 'old-ticket', title: 'Old scope from last week', state: 'open', threads: [{ key: 'spv:main' }] },
+    { id: 'parser-ticket', title: 'Parser follow-up', state: 'open', threads: [{ key: 'spv:parser' }] },
+  ]
+}
+
+async function subpending(box) {
+  try {
+    return (await readdir(join(box.state, 'subspv', 'pending'))).filter(name => name.endsWith('.json'))
+  } catch (error) {
+    if (error.code === 'ENOENT') return []
+    throw error
+  }
+}
+
+async function testDefaultThreadRefusesToMergeIntoAnOpenTicket() {
+  const box = await sandbox()
+  const p = await panel({ policy: { rules: [], sources: { spv: { allowed: [{ id: 'operator', name: 'Ops' }] } } } })
+  try {
+    const added = await cli(box, [
+      'deployment', 'add', 'tools/alpha', '--repo', 'nihaoWX/alpha', '--state-dir', box.state, '--queue-dir', box.queue, '--port', String(p.port),
+    ])
+    assert.equal(added.status, 0, added.stderr)
+    const config = { openTickets: async () => ({ tickets: mergeTickets() }) }
+    await withStateEnv(box, async () => {
+      const dispatch = defineSpvTools(join(box.state, 'spv'), {}, config).find(tool => tool.name === 'dispatch_worker')
+
+      // 省略 thread 与显式 "main" 都是默认 thread：旧工单还在，就必须拒绝并点名旧 scope 和绕开方式。
+      for (const args of [{ project: 'tools/alpha', task: 'new work' }, { project: 'tools/alpha', task: 'new work', thread: 'main' }]) {
+        await assert.rejects(
+          () => dispatch.execute(args, {}),
+          error => /old-ticket/.test(error.message) &&
+            /Old scope from last week/.test(error.message) &&
+            /"thread": "alpha-2"/.test(error.message) &&
+            /Nothing was queued/.test(error.message),
+        )
+      }
+      assert.deepEqual(await pendingFiles(box), [], 'a refused default-thread dispatch writes nothing')
+
+      // 显式项目内 thread 保持既有能力，但返回值必须让调用方看见追加到了哪张旧工单。
+      const record = await dispatch.execute({ project: 'tools/alpha', task: 'new work', thread: 'parser' }, {})
+      assert.equal(record.thread, 'parser')
+      assert.match(record.note, /new task appended to the existing open ticket parser-ticket/)
+      assert.match(record.note, /Parser follow-up/)
+      assert.match(dispatch.output.render({}, record)[0].text, /new task appended to the existing open ticket parser-ticket/,
+        'the model-visible render carries the merge, not only the raw value')
+      assert.equal((await pendingFiles(box)).length, 1)
+
+      // subspv 宿主的 dispatch_worker 是 12-12 事故的实际入口，同样拒绝默认 main、同样回显显式追加。
+      const subspvTools = defineSubspvTools({ root: join(box.state, 'spv'), project: 'tools/alpha', config })
+      const subspvDispatch = subspvTools.find(tool => tool.name === 'dispatch_worker')
+      await assert.rejects(
+        () => subspvDispatch.execute({ task: 'subspv new work' }, {}),
+        error => /old-ticket/.test(error.message) && /"thread": "alpha-2"/.test(error.message),
+      )
+      assert.equal((await pendingFiles(box)).length, 1, 'the subspv refusal writes nothing')
+      const subspvRecord = await subspvDispatch.execute({ task: 'subspv new work', thread: 'parser' }, {})
+      assert.match(subspvRecord.note, /new task appended to the existing open ticket parser-ticket/)
+      assert.match(subspvDispatch.output.render({}, subspvRecord)[0].text, /new task appended to the existing open ticket parser-ticket/)
+      assert.equal((await pendingFiles(box)).length, 2)
+
+      // dispatch_subspv 在启动宿主之前就拒绝；显式 thread 才继续并回显。
+      let starts = 0
+      const spvTools = defineSpvTools(
+        join(box.state, 'spv'),
+        {},
+        { ...config, startSubspvHost: async () => { starts += 1 } },
+      ).find(tool => tool.name === 'dispatch_subspv')
+      await assert.rejects(
+        () => spvTools.execute({ project: 'tools/alpha', goal: 'goal', acceptance: 'acceptance' }, {}),
+        error => /old-ticket/.test(error.message),
+      )
+      assert.equal(starts, 0, 'the default-thread refusal runs before the host start')
+      assert.deepEqual(await subpending(box), [], 'the subspv refusal writes nothing')
+      const subspvTask = await spvTools.execute({ project: 'tools/alpha', goal: 'goal', acceptance: 'acceptance', thread: 'parser' }, {})
+      assert.match(subspvTask.note, /new task appended to the existing open ticket parser-ticket/)
+      assert.match(spvTools.output.render({}, subspvTask)[0].text, /new task appended to the existing open ticket parser-ticket/)
+      assert.equal(starts, 1)
+      assert.equal((await subpending(box)).length, 1)
+    })
+  } finally {
+    await p.close()
+  }
+}
+
+
+async function testThreadGuardReadsTheDeploymentTicketApi() {
+  const box = await sandbox()
+  const p = await panel({
+    policy: { rules: [], sources: { spv: { allowed: [{ id: 'operator', name: 'Ops' }] } } },
+    tickets: [{ id: 'old-ticket', title: 'Old scope from last week', state: 'open', threads: [{ key: 'spv:main' }] }],
+  })
+  try {
+    const added = await cli(box, [
+      'deployment', 'add', 'tools/alpha', '--repo', 'nihaoWX/alpha', '--state-dir', box.state, '--queue-dir', box.queue, '--port', String(p.port),
+    ])
+    assert.equal(added.status, 0, added.stderr)
+    await withStateEnv(box, async () => {
+      // No injected `openTickets`: the guard must read the deployment API itself. The list route carries
+      // `threads`, so it must not fetch every ticket detail (that was the slow, N+1 path).
+      const dispatch = defineSpvTools(join(box.state, 'spv'), {}, {}).find(tool => tool.name === 'dispatch_worker')
+      await assert.rejects(
+        () => dispatch.execute({ project: 'tools/alpha', task: 'new work' }, {}),
+        error => /old-ticket/.test(error.message) && /Old scope from last week/.test(error.message),
+      )
+      assert.equal(
+        p.calls.filter(call => call.url.startsWith('/orchestrator/api/tickets/')).length,
+        0,
+        'the list rows already carry threads; no per-ticket detail read',
+      )
+      assert.deepEqual(await pendingFiles(box), [])
+    })
+  } finally {
+    await p.close()
+  }
+}
+
+async function testClosedTicketDoesNotBlockDefaultThread() {
+  const box = await sandbox()
+  const p = await panel({ policy: { rules: [], sources: { spv: { allowed: [{ id: 'operator', name: 'Ops' }] } } } })
+  try {
+    const added = await cli(box, [
+      'deployment', 'add', 'tools/alpha', '--repo', 'nihaoWX/alpha', '--state-dir', box.state, '--queue-dir', box.queue, '--port', String(p.port),
+    ])
+    assert.equal(added.status, 0, added.stderr)
+    await withStateEnv(box, async () => {
+      const dispatch = defineSpvTools(join(box.state, 'spv'), {}, {
+        openTickets: async () => ({ tickets: [{ id: 'closed-ticket', title: 'Done', state: 'ended', threads: [{ key: 'spv:main' }] }] }),
+      }).find(tool => tool.name === 'dispatch_worker')
+      const record = await dispatch.execute({ project: 'tools/alpha', task: 'new work' }, {})
+      assert.equal(record.thread, 'main')
+      assert.doesNotMatch(record.note ?? '', /new task appended to the existing open ticket/)
+      assert.equal((await pendingFiles(box)).length, 1)
+    })
+  } finally {
+    await p.close()
+  }
+}
+
 try {
   await testEmptyPolicyGetsOperatorAndPreservesEverythingElse()
   await testExistingIdentitiesAreAppendedNotReplaced()
@@ -501,6 +650,9 @@ try {
   await testDispatchFillsPrepareBeforeWritingTheTask()
   await testDispatchKeepsCustomPrepare()
   await testFailedPrepareAdmissionWritesNoQueueFile()
+  await testDefaultThreadRefusesToMergeIntoAnOpenTicket()
+  await testThreadGuardReadsTheDeploymentTicketApi()
+  await testClosedTicketDoesNotBlockDefaultThread()
   await testAllowedIdsReadsOnlyTheNamedSource()
   process.stdout.write('ok\n')
 } catch (error) {

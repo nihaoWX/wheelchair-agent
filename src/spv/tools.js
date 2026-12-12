@@ -56,6 +56,7 @@ import { startResultInjector } from './injector.js'
 import { missingQueue, resolveDeploymentEntry, resolveRoot, resolveRoots } from './paths.js'
 import { queueStatusTool } from './queue-status.js'
 import { ensureSubspvHostStarted } from './subspv-ensure.js'
+import { checkThreadMerge } from './thread-guard.js'
 
 
 /**
@@ -162,7 +163,9 @@ export function defineSpvTools(root, state, config = {}) {
         'queue. A project with no registered deployment fails with the exact "wheelchair-agent deployment ' +
         'add" command that creates one; deployments are never created automatically. The worker cannot see this ' +
         'conversation, so the task must carry everything it needs, including the outcome and how to verify it. ' +
-        'Reuse the thread name for follow-ups on the same line of work. For dsh plugin, dsh web UI or panel ' +
+        'Reuse the thread name for follow-ups on the same line of work. New work must pass its own ' +
+        'project-local thread name: the default "main" thread is refused when it already carries an open ' +
+        'ticket, because the new task would silently continue that ticket\'s old scope. For dsh plugin, dsh web UI or panel ' +
         'work pass preset "cordis" (creator mode); otherwise omit it. Do not use this for a project that has a ' +
         'subspv deployment and should be handled by that subspv: use `dispatch_subspv`. Do not use it to send ' +
         'a note: use `message_subspv`.\n\n' +
@@ -188,7 +191,7 @@ export function defineSpvTools(root, state, config = {}) {
           },
           thread: {
             type: 'string',
-            description: 'Conversation thread for this work; defaults to "main". Replies come back on the same thread.',
+            description: 'Project-local conversation thread for this work. Pass your own name (for example "parser" or "deploy-check") for new work; the default "main" is refused when an open ticket already carries it, since the task would continue that ticket\'s old scope. Replies come back on the same thread.',
           },
           preset: {
             type: 'string',
@@ -210,7 +213,7 @@ export function defineSpvTools(root, state, config = {}) {
             thread: { type: 'string' },
             project: { type: 'string' },
             state: { type: 'string', description: '"held" when the provider preflight held the task; it is persisted and released automatically.' },
-            note: { type: 'string', description: 'Set when this dispatch had to add the sender to the deployment policy, or explains a held task.' },
+            note: { type: 'string', description: 'Set when this dispatch joined an existing open ticket, had to add the sender to the deployment policy, or explains a held task.' },
           },
         },
         render: (_args, value) => [{
@@ -236,6 +239,9 @@ export function defineSpvTools(root, state, config = {}) {
           const health = await probe()
           if (!health.alive) throw serviceDown(health)
         }
+        // 默认 thread "main" 上还有未关闭的旧工单时，新任务会被 intake 追加进那张旧工单，worker 继续做旧
+        // scope。这里在写队列之前就拒绝；显式项目内 thread 仍可追加，但把加入的工单 id 回显出来。
+        const merged = await checkThreadMerge({ target, project, thread, openTickets: config.openTickets })
         // 策略检查必须在写队列之前：allowlist 没配上时，写进去的任务会被 Source 以 not_a_member 丢掉，
         // 而工具却报成功。ensureDispatchAllowed() 失败就不写、不报成功。
         const admitted = await ensureDispatchAllowed(target)
@@ -250,7 +256,15 @@ export function defineSpvTools(root, state, config = {}) {
           thread,
           payload: { task, preset },
         })
-        if (gate.held) return { id: gate.id, thread, project, state: 'held', note: gate.note }
+        if (gate.held) {
+          return {
+            id: gate.id,
+            thread,
+            project,
+            state: 'held',
+            note: merged === undefined ? gate.note : `${gate.note}; ${merged}`,
+          }
+        }
         if (gate.release !== undefined) {
           const released = await releaseHeldNow({
             record: gate.release,
@@ -262,7 +276,9 @@ export function defineSpvTools(root, state, config = {}) {
             id: released.releasedId,
             thread,
             project,
-            note: `released the held task on thread "${thread}"; it was queued exactly once`,
+            note: merged === undefined
+              ? `released the held task on thread "${thread}"; it was queued exactly once`
+              : `released the held task on thread "${thread}"; it was queued exactly once; ${merged}`,
           }
         }
         try {
@@ -271,7 +287,9 @@ export function defineSpvTools(root, state, config = {}) {
             id: record.id,
             thread: record.thread,
             project: record.project,
-            ...(admitted.note === undefined ? {} : { note: admitted.note }),
+            ...(merged === undefined && admitted.note === undefined
+              ? {}
+              : { note: [merged, admitted.note].filter(item => item !== undefined).join('; ') }),
           }
         } catch (error) {
           if (error.code === 'ENOENT') throw missingQueue(targetRoot)
@@ -287,7 +305,9 @@ export function defineSpvTools(root, state, config = {}) {
         'deployment, then writes the task into `<stateDir>/subspv/pending/` and returns immediately. At most two ' +
         'subspv tasks per SPV project are wakeable; a third is recorded as waiting for a slot (排队中：当前 2 个 ' +
         'subspv 在跑) and is promoted when one of the first two reports. Nothing is written when the project or ' +
-        'the admission check fails.',
+        'the admission check fails. New work must pass its own project-local thread: the default "main" thread is ' +
+        'refused when it already carries an open ticket, because the task would silently continue that ticket\'s ' +
+        'old scope.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -296,7 +316,7 @@ export function defineSpvTools(root, state, config = {}) {
           project: { type: 'string', description: 'Registered deployment project path, e.g. "tools/demo".' },
           goal: { type: 'string', description: 'What subspv should achieve (intent, not implementation steps).' },
           acceptance: { type: 'string', description: 'How subspv and the operator judge the result.' },
-          thread: { type: 'string', description: 'Thread inside the subspv queue; defaults to "main".' },
+          thread: { type: 'string', description: 'Project-local thread inside the subspv queue. Pass your own name for new work; the default "main" is refused when an open ticket already carries it, since the task would continue that ticket\'s old scope.' },
           allowMerge: { type: 'boolean', description: 'Whether subspv may merge its own PR; defaults to false.' },
           timeoutMs: { type: 'integer', description: 'Task budget in ms; defaults to 24h.' },
           preset: { type: 'string', description: 'dsh agent preset id for subspv (optional).' },
@@ -323,8 +343,10 @@ export function defineSpvTools(root, state, config = {}) {
             ? `${value.note ?? `Subspv task ${value.id} is held`}. Do not wait for it; it is released automatically once the provider recovers.`
             : value.state === 'waiting-slot'
             ? `Subspv task ${value.id} for "${value.project}" is recorded but waiting: ` +
-              '排队中：当前 2 个 subspv 在跑. It will be promoted when one of them reports; do not wait for it.'
+              '排队中：当前 2 个 subspv 在跑. It will be promoted when one of them reports; do not wait for it.' +
+              (value.note === undefined ? '' : ` Note: ${value.note}.`)
             : `Dispatched subspv task ${value.id} to "${value.project}" on thread "${value.thread}". ` +
+              (value.note === undefined ? '' : `Note: ${value.note}. `) +
               'The result will arrive later by itself; do not wait for it.',
         }],
       },
@@ -336,6 +358,8 @@ export function defineSpvTools(root, state, config = {}) {
         const thread = checkThread(args.thread)
         const preset = checkPreset(args.preset)
         const target = await ensureDeploymentStarted(entry.queueDir)
+        // Same default-thread merge guard as dispatch_worker; reject before starting the host or writing.
+        const merged = await checkThreadMerge({ target, project, thread, openTickets: config.openTickets })
         // The subspv host is a second process in the same project; it must be alive before the task
         // file exists, otherwise nobody is there to wake up and the task would look queued but never
         // run. An already-running host is left untouched — restarting it would drop its live session.
@@ -357,7 +381,16 @@ export function defineSpvTools(root, state, config = {}) {
           thread,
           payload: { goal, acceptance, allowMerge: args.allowMerge === true, timeoutMs: args.timeoutMs, preset },
         })
-        if (gate.held) return { id: gate.id, project, thread, queued: false, state: 'held', note: gate.note }
+        if (gate.held) {
+          return {
+            id: gate.id,
+            project,
+            thread,
+            queued: false,
+            state: 'held',
+            note: merged === undefined ? gate.note : `${gate.note}; ${merged}`,
+          }
+        }
         if (gate.release !== undefined) {
           const released = await releaseHeldNow({
             record: gate.release,
@@ -370,7 +403,9 @@ export function defineSpvTools(root, state, config = {}) {
             project,
             thread,
             queued: true,
-            note: `released the held task for ${project}; it was queued exactly once`,
+            note: merged === undefined
+              ? `released the held task for ${project}; it was queued exactly once`
+              : `released the held task for ${project}; it was queued exactly once; ${merged}`,
           }
         }
         const queueRoot = subspvRootOf({ project, entry })
@@ -415,14 +450,18 @@ export function defineSpvTools(root, state, config = {}) {
           },
           { eventId: `dispatchsubspv:${task.id}` },
         )
-        const note = dispatched.slot === 'waiting-slot' ? '排队中：当前 2 个 subspv 在跑' : admitted.note
+        const note = [
+          merged,
+          dispatched.slot === 'waiting-slot' ? '排队中：当前 2 个 subspv 在跑' : undefined,
+          admitted.note,
+        ].filter(item => item !== undefined).join('; ')
         return {
           id: task.id,
           project,
           thread,
           queued: true,
           state: dispatched.slot,
-          ...(note === undefined ? {} : { note }),
+          ...(note === '' ? {} : { note }),
         }
       },
     },
