@@ -243,11 +243,15 @@ preset 声明里的 include 行不挂载子行，也不报错。
 | spv Source | `<stateDir>/spv/` 文件队列，2s 轮询，健康条目 `spv` |
 | Policy allowed | github=`nihaoWX`；spv=`operator`（写死在 `src/spv/dispatch.js`，不接受参数） |
 | accept mode | `observe`（只影响 inferred 候选；explicit 请求始终直接接单） |
-| 模型路由 | `commandcode` / `deepseek/deepseek-v4-pro`（profile 的 `agent-default-model`） |
+| 模型路由 | `commandcode` / `deepseek/deepseek-v4.1-flash`（profile 的 `agent-default-model`） |
 | executor.directory | `/home/nihao/.dsh/state/superagent/work` |
 | executor.maxWorkers | 2 |
 | executor.prepare | `wheelchair-agent prepare --project tools/wheelchair-agent`（**命令名 + 部署自己的项目**，不是绝对路径；见 `ARCHITECTURE/cli.md`） |
 | 面板 | `http://127.0.0.1:3082/?token=<日志里的 token>` |
+
+Preflight 的探测模型默认也是这个便宜模型 `deepseek/deepseek-v4.1-flash`，可用环境变量
+`WCA_PREFLIGHT_MODEL` 覆盖（空白视为未设置）；显式 `--model`/`model` 参数优先于环境变量。
+`wheelchair-agent preflight` 的人类输出与 `--json` 的 `model` 字段都写明实际探测的模型。
 
 `prepare` 项目选择：项目身份属于部署，面板值写 `--project <部署项目>`。`prepare.sh` 在参数缺失时按
 `DSH_SUPERAGENT_DIR` 所属的注册表条目（最长 `stateDir` 匹配）取项目；`DSH_SUPERAGENT_SPV_PROJECT`
