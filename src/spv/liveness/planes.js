@@ -15,7 +15,9 @@
 import { readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { readHostRecord, processAlive, subspvLifecycle } from '../../shared/subspv/lifecycle.js'
+import { readHeartbeat } from '../../shared/subspv/heartbeat.js'
+import { readHostRecord, processAlive, processStartTime, subspvLifecycle } from '../../shared/subspv/lifecycle.js'
+import { subspvRootOf } from '../../shared/subspv/state.js'
 import { causeOfStale } from './cause.js'
 import { cmdlineOfProcess, portListenerPid, probePanelHttp } from '../panel-instance.js'
 import { subspvHostState, subspvPaths } from '../subspv-host.js'
@@ -172,16 +174,23 @@ export async function orchestratorPlane(entry, {
  * Plane 4: the subspv host, judged by the shared lifecycle words. `stopped`/`occupied`/unconfigured
  * are mapped to `stale` because a plane that is not running must not own a live assignment; the
  * original word stays in `facts.lifecycle` for the report.
+ *
+ * The heartbeat is read here too, from the deployment's own subspv root: `subspvLifecycle()` now
+ * needs it to tell the recorded `running` from the 12-05 "alive but the plugins never mounted" case.
+ * A plane that skipped it would call every healthy host stale and hand its assignments to the
+ * liveness retry path, so this reader must stay in step with `subspv status`.
  */
 export async function subspvPlane(entry, {
   dshHome,
   readHost = readHostRecord,
   hostState = subspvHostState,
   lifecycle = subspvLifecycle,
+  heartbeatOf = readHeartbeat,
   listenerPid = value => portListenerPid(value, process.env),
   cmdline = pid => cmdlineOfProcess(pid),
   probeImpl = value => probePanelHttp(value, { timeoutMs: 800 }),
   alive = processAlive,
+  startTime = processStartTime,
 } = {}) {
   const project = entry?.project
   if (typeof project !== 'string' || project === '') return plane('unknown', '部署条目没有 project，无法定位 subspv')
@@ -200,7 +209,19 @@ export async function subspvPlane(entry, {
   } catch (error) {
     return plane('unknown', `无法读取 subspv 宿主状态：${messageOf(error)}`, { path: paths.hostPath })
   }
-  const word = lifecycle({ project, portState: facts, record, alive })
+  // A beat that cannot be read is the same "cannot tell" as any other unreadable fact: pass `undefined`
+  // and let `subspvLifecycle` answer, never a guessed `ok` and never a fabricated `absent`.
+  let heartbeat
+  try {
+    heartbeat = await heartbeatOf(subspvRootOf({ project, entry }), {
+      pid: saved?.pid ?? undefined,
+      project,
+      stateDir: entry?.stateDir,
+    })
+  } catch {
+    heartbeat = undefined
+  }
+  const word = lifecycle({ project, portState: facts, record, alive, startTime, heartbeat })
   const base = { port: word.port, pid: word.pid, lifecycle: word.state, reason: word.reason }
   if (word.state === 'running') return plane('running', `subspv 宿主 pid ${word.pid} 存活且有 HTTP 应答`, base)
   if (word.state === 'unknown') return plane('unknown', word.reason ?? 'subspv 宿主状态无法确认', base)

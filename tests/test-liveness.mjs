@@ -117,6 +117,37 @@ async function planeChecks() {
   const unknown = await subspvPlane({}, {})
   assert.equal(unknown.state, 'unknown')
   ok('subspv plane: lifecycle running stays running, stopped becomes stale, missing project unknown')
+
+  // The plane must feed the real lifecycle the consumer's heartbeat, or every healthy host reads as
+  // crippled here and its live assignments are handed to the retry path (12-05 again, inverted).
+  const hostWorld = {
+    dshHome: dsh,
+    readHost: async () => ({ kind: 'record', record: { pid: 5, port: 3110, pidStart: 41 } }),
+    hostState: async () => ({ state: 'occupied', configured: true, port: 3110, pid: 5, check: 200, mine: true }),
+    alive: () => true,
+    startTime: () => 41,
+  }
+  const freshHost = await subspvPlane({ project: 'tools/demo', stateDir: join(root, 'state') }, {
+    ...hostWorld,
+    heartbeatOf: async () => ({ kind: 'ok', record: { pid: 5, project: 'tools/demo', at: new Date().toISOString() }, ageMs: 1000 }),
+  })
+  assert.equal(freshHost.state, 'running', JSON.stringify(freshHost))
+  const crippled = await subspvPlane({ project: 'tools/demo', stateDir: join(root, 'state') }, {
+    ...hostWorld,
+    heartbeatOf: async () => ({ kind: 'absent', record: null, ageMs: null, reason: 'no heartbeat at /x/heartbeat.json' }),
+  })
+  assert.equal(crippled.state, 'stale', JSON.stringify(crippled))
+  assert.match(crippled.reason, /never mounted/, crippled.reason)
+  const rootSeen = []
+  await subspvPlane({ project: 'tools/demo', stateDir: join(root, 'state') }, {
+    ...hostWorld,
+    heartbeatOf: async root => {
+      rootSeen.push(root)
+      return { kind: 'ok', record: null, ageMs: 0 }
+    },
+  })
+  assert.equal(rootSeen[0], join(root, 'state', 'subspv'), 'the beat is read from the deployment subspv root')
+  ok('subspv plane: a fresh heartbeat is running, a missing one is stale/crippled, read from the subspv root')
 }
 
 async function staleChecks() {
