@@ -41,6 +41,8 @@ subspv 试点交回 `#158` 且我已复审合并。
   `wca_box_resolve` 与 CLI 未防。
 - **`ticket-command` 的"工单被删"路径不给 notice**：`consume()` 先查工单再 `receive()`，记录会被反复跳过
   （生产 Store 无 delete API，暂不可达）。
+- **安装欠账（暂不装，攒着）**：`main` 已到 `7d9f508`（`#159` 默认 thread 守卫，改预设 6 文件 + webui 1 文件），
+  比已装副本新；`8d67430e`（vendoring，会改 `install.sh`）与 `cb139e69`（box 写契约）合完再一次性冷装。
 - **冷装提示会跟着工作树的临时状态走**：subspv 占着主树时，系统提示会把它的分支提交当成"checkout 已前进"来报。
   判断安装依据应当是 **main 的 HEAD**，不是工作树 HEAD。
 - **SPV 的验证与 subspv 的施工不能在同一棵树里并行**：subspv 直接在项目目录改（设计如此），它跑的时候整棵树是脏的，
