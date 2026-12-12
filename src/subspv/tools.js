@@ -12,6 +12,9 @@ import { boxAddTool, boxListTool, boxResolveTool } from '../shared/box-tools.js'
 import { dirsOf } from '../shared/queue.js'
 import { ageOf, ticketLine } from '../shared/tickets.js'
 import { subspvMessageSpv, subspvStatus, subspvTicketStatus } from '../shared/subspv/messages.js'
+import { waitedText } from '../shared/subspv/pending-stale.js'
+import { readPendingTasks } from '../shared/subspv/tasks.js'
+import { waitingHintOf, waitingSummaryOf } from '../shared/subspv/waiting.js'
 import {
   checkPreset,
   checkTask,
@@ -153,7 +156,8 @@ export function defineSubspvTools({ root, project, config } = {}) {
       name: 'runtime_status',
       description:
         'Report this subspv host\'s runtime without waiting, one line per component: the host process, the ' +
-        'queue (queued tasks, busy/idle, last report), the tickets on this deployment when its database is ' +
+        'queue (queued tasks with how long each has waited, busy/idle, last report, and a hint when one is ' +
+        'past its fuse), the tickets on this deployment when its database is ' +
         'readable (which are working, waiting for a trigger, ready for review, needing a person, failed or queued), open questions, and SPV ' +
         'messages buffered for this host. Each line is ready/paused/down/unknown plus one reason, not a full ' +
         'health tree. Pass `json` for the complete structured report, including every task and ticket. It is ' +
@@ -180,6 +184,14 @@ export function defineSubspvTools({ root, project, config } = {}) {
                 (component.detail === undefined ? '' : ` (${component.detail})`),
             )
           }
+          // One line per queued task, capped like the ticket list; the over-threshold ones are marked so
+          // the hint above can be traced to the task that caused it.
+          const ages = Array.isArray(value.waiting?.ages) ? value.waiting.ages : []
+          for (const age of ages.slice(0, 5)) {
+            const waited = age.waitedMs === null || age.waitedMs === undefined ? 'age unknown' : waitedText(age.waitedMs)
+            lines.push(`  task ${age.id} queued ${waited}${age.waitingTooLong === true ? ' (over threshold)' : ''}`)
+          }
+          if (ages.length > 5) lines.push(`  … and ${ages.length - 5} more queued`)
           if (args?.tickets === true) {
             for (const ticket of (value.tickets ?? []).slice(0, 10)) lines.push(`  ${ticketLine(ticket)}`)
           } else {
@@ -197,10 +209,17 @@ export function defineSubspvTools({ root, project, config } = {}) {
           uptimeSeconds: Math.round(process.uptime()),
         }
         try {
-          const [status, ticketStatus] = await Promise.all([
+          const [status, ticketStatus, pendingTasks] = await Promise.all([
             subspvStatus(queueRoot),
             subspvTicketStatus(queueRoot),
+            // The wait ages need the task files, not just the count: `subspvStatus` deliberately keeps its
+            // public shape, so this reads the same queue once more.
+            readPendingTasks(queueRoot),
           ])
+          // One helper, identical thresholds to the wca-box anomaly and to `queue_wca_status`: the two
+          // tools must never disagree about how long a task has waited.
+          const waiting = waitingSummaryOf(pendingTasks)
+          const waitingHint = waitingHintOf(waiting)
           const openQuestions = Array.isArray(status.openQuestions) ? status.openQuestions : []
           const inbox = Array.isArray(status.inbox) ? status.inbox : []
           const now = Date.now()
@@ -216,10 +235,12 @@ export function defineSubspvTools({ root, project, config } = {}) {
             },
             {
               name: 'queue',
-              state: 'ready',
+              state: waitingHint === null ? 'ready' : 'paused',
               detail:
-                `${status.queued ?? 0} queued, ${status.busy === true ? 'busy' : 'idle'}, ` +
-                lastRoundTail(status),
+                `${status.queued ?? 0} queued` +
+                (waiting.queued === 0 || waiting.oldestText === null ? '' : `, oldest ${waiting.oldestText}`) +
+                `, ${status.busy === true ? 'busy' : 'idle'}, ${lastRoundTail(status)}` +
+                (waitingHint === null ? '' : `, ${waitingHint}`),
             },
             {
               // Tickets, not queue files: the reason a deployment can look "idle" while a ticket is
@@ -241,7 +262,7 @@ export function defineSubspvTools({ root, project, config } = {}) {
               detail: `${inbox.length} buffered`,
             },
           ]
-          return { ...status, ...ticketStatus, host, components }
+          return { ...status, ...ticketStatus, host, components, waiting }
         } catch (error) {
           const reason = error?.message ?? String(error)
           return {

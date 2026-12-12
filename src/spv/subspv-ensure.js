@@ -17,9 +17,11 @@ import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { readHeartbeat } from '../shared/subspv/heartbeat.js'
 import { overlayPort, readHostRecord, subspvLifecycle } from '../shared/subspv/lifecycle.js'
+import { subspvRootOf } from '../shared/subspv/state.js'
 import { listDeployments } from '../shared/deployments.js'
-import { subspvHostState, subspvPaths, subspvSessionIdOf } from './subspv-host.js'
+import { resolveSubspvProject, subspvHostState, subspvPaths, subspvSessionIdOf } from './subspv-host.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -61,6 +63,25 @@ export async function subspvHostNow(project, { dshHome, env = process.env, deps 
   const sessionId = deps.sessionId ?? (() => safeSessionId(paths))
   // The `host` record is the lifecycle evidence; the startup token only supplies the URL.
   const record = deps.record ?? (await readHostRecord(paths))
+  // The heartbeat lives in the deployment's own queue root, beside the tasks the consumer polls, which
+  // is where that plugin writes it (its `WHEELCHAIR_SUBSPV_STATE_DIR` is the deployment's stateDir).
+  // `paths.subspvRoot` is the SPV instance's shared ledger dir and differs on a `deployment add`.
+  const entry = deps.entry ?? (() => {
+    try {
+      return resolveSubspvProject(project, { env })
+    } catch {
+      return null
+    }
+  })()
+  const heartbeat = deps.heartbeat ?? (
+    entry === null
+      ? undefined
+      : await readHeartbeat(subspvRootOf({ project, entry }), {
+        pid: record.record?.pid,
+        project,
+        stateDir: entry.stateDir,
+      })
+  )
   const configured = deps.port === undefined ? overlayPort(paths.overlay) : deps.port
   const port = configured ?? record.record?.port ?? 0
   const portState = await subspvHostState({
@@ -73,7 +94,7 @@ export async function subspvHostNow(project, { dshHome, env = process.env, deps 
     cmdline,
     sessionId,
   })
-  return { project, paths, port, state: subspvLifecycle({ project, portState, record, alive: deps.alive }) }
+  return { project, paths, port, state: subspvLifecycle({ project, portState, record, alive: deps.alive, heartbeat }) }
 }
 
 /** 起不来的统一文案：给手动命令和日志位置，并说明没有写任务。 */
@@ -146,6 +167,16 @@ export async function ensureSubspvHostStarted(project, {
   const before = await subspvHostNow(wanted.project, { dshHome, env, deps })
   if (before.state.state === 'running') {
     return { project: wanted.project, started: false, url: before.state.url, port: before.port, paths: before.paths }
+  }
+  // A live host whose plugins never mounted holds the port: `start` would collide with it, and it must not
+  // be killed from here (that is an operator decision, and the queue file must not be written either).
+  if (before.state.crippled === true) {
+    throw new Error(
+      `the subspv host for ${JSON.stringify(wanted.project)} is alive but crippled: ${before.state.reason}. ` +
+      `A second host cannot take port ${before.port}, so nothing was started. ` +
+      `Run "wheelchair-agent subspv stop --project ${wanted.project}"; the next dispatch starts a fresh host. ` +
+      'Nothing was queued.',
+    )
   }
   // `stale` and `stopped` both mean "not running": start repairs the record. Only a foreign holder of the
   // port is fatal here, because starting would collide with a process we must not stop.

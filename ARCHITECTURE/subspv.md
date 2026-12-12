@@ -58,6 +58,12 @@ claim（queue-op 把文件 rename 进 done/）→ ask(renderTaskPrompt(task)) �
 
 - **喂一次就够**：claim 是 rename，正常路径不再回 `pending/`。唯一会重复的是"claim 后宿主崩了"——
   那时文件停在 `done/` 里的 `processing`，只有超过该任务自己的 `timeoutMs` 且没打过 `refedAt` 才重喂一次。
+  `subspv stop` 释放槽位时会把已经进 `done/` 的文件一并收尾成 `done`（`releasedAt`/`releasedBy`），所以被
+  操作者停掉的任务不会再被当成崩溃重喂——前者是"不要再跑了"，后者才是"没跑完"。
+- **心跳**：consumer 用自己的定时器（`min(2×poll, 5s)`，独立于 `pollOnce`，因为后者会等整个任务）写
+  `<stateDir>/subspv/heartbeat.json`。`subspv status` 只有在"pid 活着且 `/proc` 的 start time 对得上、HTTP
+  应答、心跳新鲜"三条同时成立时才说 `running`；否则 `stale`（crippled）并给 `subspv stop` 再 `start` 的修法
+  ——进程活着但插件没挂上时，第二份 host 也占不到端口。
 - **失败不静默也不停链**：`ask` 抛错 → 仍然关闭任务（`state: done`）→ 把 `error`/`failedAt` 合并进
   `done/<id>.json`（不覆盖原记录）→ 写"执行失败"通知 → 照样提升下一个。
 - **不假报成功**：一轮结束若 `outbox/` 里没有同 `taskId` 的 `report`，往 outbox 写一条

@@ -25,19 +25,22 @@ import { fileURLToPath } from 'node:url'
 import * as render from '../src/spv/profiles/render.js'
 import * as writch from '../src/spv/subspv-watch.js'
 import * as host from '../src/spv/subspv-host.js'
-import { queueRootOf as consumerQueueRoot } from '../src/spv/subspv-consumer.js'
+import { pollOnce, queueRootOf as consumerQueueRoot } from '../src/spv/subspv-consumer.js'
 import { subspvRootOf } from '../src/shared/subspv/state.js'
-import { dispatchSubspvTask, readPendingTasks } from '../src/shared/subspv/tasks.js'
+import { claimSubspvTask, dispatchSubspvTask, readPendingTasks } from '../src/shared/subspv/tasks.js'
 import { subspvMessageSpv } from '../src/shared/subspv/messages.js'
 import { dirsOf } from '../src/shared/queue.js'
+import { HEARTBEAT_STALE_MS, readHeartbeat, writeHeartbeat } from '../src/shared/subspv/heartbeat.js'
 import { releaseStoppedProjectTasks } from '../src/shared/subspv/release.js'
-import { overlayPort, parseSubspvArgv, subspvLifecycle } from '../src/cli/subspv.js'
+import { overlayPort, parseSubspvArgv, processStartTime, recordSubspvHost, subspvLifecycle } from '../src/cli/subspv.js'
 import { spawnTracked } from './lib/hygiene.mjs'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const CLI = join(ROOT, 'bin', 'wheelchair-agent.mjs')
 const TEMPLATE_DIR = join(ROOT, 'preset', 'profiles')
 const SANDBOXES = []
+/** `pollOnce` logs through a console-shaped object; the tests keep the output free of expected warnings. */
+const quietLogger = { warn() {}, error() {}, info() {}, log() {}, debug() {} }
 
 let PASS = 0
 let FAIL = 0
@@ -582,10 +585,12 @@ async function testHostState() {
     check('a probed record port stays unconfigured', fromRecord.configured === false && fromRecord.state === 'free', JSON.stringify(fromRecord))
 
     // The lifecycle is honest about what it cannot see. These call it directly, with no process at all.
+    // Every "running" now also needs the consumer's heartbeat: alive + answering was exactly the 12-05 lie.
     const runningFacts = { state: 'running', configured: true, port: 3123, pid: 4242, url: 'http://127.0.0.1:3123/?token=t', check: 200, mine: true, holder: null }
+    const fresh = { kind: 'ok', record: { pid: 4242, project: 'tools/alpha', stateDir: '/state', at: new Date().toISOString() }, ageMs: 800, reason: null }
     check(
       'a live pid and an answer are running',
-      subspvLifecycle({ project: 'tools/alpha', portState: runningFacts, record: { kind: 'record', record: { pid: 4242, port: 3123, startedAt: null } }, alive: () => true }).state === 'running',
+      subspvLifecycle({ project: 'tools/alpha', portState: runningFacts, record: { kind: 'record', record: { pid: 4242, port: 3123, startedAt: null } }, alive: () => true, heartbeat: fresh }).state === 'running',
     )
     check(
       'a dead recorded pid is stale, never running',
@@ -609,11 +614,111 @@ async function testHostState() {
     )
     check(
       'a pid-less record with an answer is running',
-      subspvLifecycle({ project: 'tools/alpha', portState: { ...runningFacts, pid: null, mine: false }, record: { kind: 'record', record: { pid: null, port: 3123, startedAt: null } }, alive: () => true }).state === 'running',
+      subspvLifecycle({ project: 'tools/alpha', portState: { ...runningFacts, pid: null, mine: false }, record: { kind: 'record', record: { pid: null, port: 3123, startedAt: null } }, alive: () => true, heartbeat: fresh }).state === 'running',
     )
     check(
       'a pid-less record that answers nothing is stale, never unknown',
       subspvLifecycle({ project: 'tools/alpha', portState: { ...runningFacts, state: 'free', pid: null, url: null, check: null, mine: false }, record: { kind: 'record', record: { pid: null, port: 3123, startedAt: null } }, alive: () => true }).state === 'stale',
+    )
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/**
+ * Item 1a: a pid is not identity. The kernel reuses numbers, so the record carries the pid's start time
+ * and `subspvLifecycle` compares it with the live process before saying `running`. 1b: the heartbeat is
+ * the only evidence that the host's own plugins mounted — the other facts were all green on 12-05.
+ */
+async function testPidReuseAndHeartbeat() {
+  const box = await sandbox()
+  try {
+    // A fixture /proc, so no real process is needed: field 22 is the only field the parser reads.
+    // Fields 3..22 are 20 tokens after `comm`; the 19th of those is field 22 (the start time in ticks).
+    const rest = ticks => `S ${Array.from({ length: 18 }, (_, i) => i + 1).join(' ')} ${ticks} 23 24\n`
+    const statOf = (pid, ticks) => `${pid} (dsh --profile wca-subspv) ${rest(ticks)}`
+    const procRoot = join(box.base, 'proc')
+    await mkdir(join(procRoot, '4242'), { recursive: true })
+    await writeFile(join(procRoot, '4242', 'stat'), statOf(4242, 777001))
+    check('processStartTime reads field 22 of /proc/<pid>/stat', processStartTime(4242, { procRoot }) === 777001, String(processStartTime(4242, { procRoot })))
+    check('an unreadable pid has no start time', processStartTime(9999, { procRoot }) === null, String(processStartTime(9999, { procRoot })))
+    await writeFile(join(procRoot, '4242', 'stat'), `4242 (weird ) name (x)) ${rest(777002)}`)
+    check('a comm containing spaces and a paren does not shift field 22', processStartTime(4242, { procRoot }) === 777002, String(processStartTime(4242, { procRoot })))
+
+    const portFacts = { state: 'running', configured: true, port: 3123, pid: 4242, url: 'http://127.0.0.1:3123/?token=t', check: 200, mine: true, holder: null }
+    const fresh = { kind: 'ok', record: { pid: 4242, project: 'tools/alpha', stateDir: '/state', at: new Date().toISOString() }, ageMs: 500, reason: null }
+    const recordWith = pidStart => ({ kind: 'record', record: { pid: 4242, port: 3123, pidStart, startedAt: null } })
+    const reused = subspvLifecycle({
+      project: 'tools/alpha',
+      portState: portFacts,
+      record: recordWith(700000),
+      alive: () => true,
+      startTime: () => 777001,
+      heartbeat: fresh,
+    })
+    check(
+      'the same pid with a different kernel start time is stale, never running',
+      reused.state === 'stale',
+      JSON.stringify(reused),
+    )
+    check(
+      'the reused-pid reason names both start times',
+      /pid 4242 was reused/.test(reused.reason) && /700000/.test(reused.reason) && /777001/.test(reused.reason),
+      String(reused.reason),
+    )
+    check(
+      'a matching start time stays running',
+      subspvLifecycle({ project: 'tools/alpha', portState: portFacts, record: recordWith(777001), alive: () => true, startTime: () => 777001, heartbeat: fresh }).state === 'running',
+    )
+    check(
+      'an unreadable live start time does not invent a reuse',
+      subspvLifecycle({ project: 'tools/alpha', portState: portFacts, record: recordWith(777001), alive: () => true, startTime: () => null, heartbeat: fresh }).state === 'running',
+    )
+
+    // The record must carry the live pid's start time, or the reuse check has nothing to compare.
+    const pathsForRecord = pathsOf(box)
+    await recordSubspvHost(pathsForRecord, { pid: process.pid, port: 3123 })
+    const written = await hostRecordOf(pathsForRecord)
+    check(
+      'recordSubspvHost stores the pid start time',
+      written.pidStart === processStartTime(process.pid) && written.pidStart !== null,
+      JSON.stringify(written),
+    )
+
+    // The heartbeat reader's own five answers, against a real directory.
+    const root = join(box.base, 'beat')
+    const at = new Date('2026-12-05T00:00:00.000Z')
+    const absent = await readHeartbeat(root, { now: at })
+    check('no file at all is absent', absent.kind === 'absent' && /no heartbeat at /.test(absent.reason), JSON.stringify(absent))
+    await writeHeartbeat(root, { pid: 4242, project: 'tools/alpha', stateDir: '/state', now: at })
+    const ok = await readHeartbeat(root, { now: at.getTime() + 1_000, pid: 4242, project: 'tools/alpha', stateDir: '/state' })
+    check('a fresh matching heartbeat is ok', ok.kind === 'ok' && ok.ageMs === 1_000, JSON.stringify(ok))
+    const stale = await readHeartbeat(root, { now: at.getTime() + 60_000 })
+    check('a heartbeat older than the 15s fuse is stale', stale.kind === 'stale' && /last heartbeat was 1m 00s ago/.test(stale.reason), JSON.stringify(stale))
+    check('the fuse is 15 seconds', HEARTBEAT_STALE_MS === 15_000, String(HEARTBEAT_STALE_MS))
+    const otherPid = await readHeartbeat(root, { now: at.getTime() + 1_000, pid: 9999 })
+    check('a heartbeat from another pid is foreign', otherPid.kind === 'foreign' && /pid 4242, not the recorded pid 9999/.test(otherPid.reason), JSON.stringify(otherPid))
+    const otherProject = await readHeartbeat(root, { now: at.getTime() + 1_000, project: 'tools/beta' })
+    check('a heartbeat from another project is foreign', otherProject.kind === 'foreign' && /not tools\/beta/.test(otherProject.reason), JSON.stringify(otherProject))
+    const otherStateDir = await readHeartbeat(root, { now: at.getTime() + 1_000, stateDir: '/elsewhere' })
+    check('a heartbeat from another stateDir is foreign', otherStateDir.kind === 'foreign' && /not \/elsewhere/.test(otherStateDir.reason), JSON.stringify(otherStateDir))
+    await writeFile(join(root, 'heartbeat.json'), 'not json')
+    const corrupt = await readHeartbeat(root, { now: at })
+    check('an unreadable heartbeat is corrupt, never ok', corrupt.kind === 'corrupt', JSON.stringify(corrupt))
+
+    const b = (kind, reason) => ({ kind, record: null, ageMs: null, reason })
+    check(
+      'no heartbeat turns a would-be running host stale with the never-mounted reason',
+      subspvLifecycle({ project: 'tools/alpha', portState: portFacts, record: recordWith(777001), alive: () => true, startTime: () => 777001, heartbeat: b('absent', 'no heartbeat at /x/heartbeat.json') }).reason ===
+        'the host answers but its subspv plugins never mounted (no heartbeat at /x/heartbeat.json)',
+    )
+    check(
+      'the heartbeat never downgrades an already-stale verdict for another reason',
+      subspvLifecycle({ project: 'tools/alpha', portState: { ...portFacts, check: null }, record: recordWith(777001), alive: () => true, startTime: () => 777001, heartbeat: fresh }).reason.includes('nothing answers'),
+    )
+    check(
+      'the heartbeat never downgrades an unknown verdict',
+      subspvLifecycle({ project: 'tools/alpha', portState: portFacts, record: { kind: 'unknown', record: null, reason: 'corrupt' }, heartbeat: b('absent', 'no heartbeat') }).state === 'unknown',
     )
   } finally {
     await rm(box.base, { recursive: true, force: true })
@@ -695,6 +800,21 @@ function stopCli(box, extra = {}, words = []) {
 
 function pathsOf(box) {
   return host.subspvPaths('tools/alpha', { env: envFor(box), dshHome: box.dsh })
+}
+
+/** The deployment's own stateDir (what the registry names), which roots the subspv queue and heartbeat. */
+function deploymentStateDirOf(box) {
+  return join(box.data, 'state', 'superagent')
+}
+
+/** Write the consumer's heartbeat exactly where the CLI looks for it: the deployment queue root. */
+function writeFreshHeartbeat(box, { pid, project = 'tools/alpha', at = new Date().toISOString() } = {}) {
+  return writeHeartbeat(subspvRootOf({ stateDir: deploymentStateDirOf(box) }), {
+    pid,
+    project,
+    stateDir: deploymentStateDirOf(box),
+    now: new Date(at),
+  })
 }
 
 /** The ledger as the CLI writes it: the watcher's keys, or whatever a crashed host left behind. */
@@ -985,6 +1105,12 @@ async function testReleaseKeepsTheReportPath() {
       !remaining.includes('task-0001') && !remaining.includes('task-0002') && remaining.includes('task-0003'),
       JSON.stringify(remaining),
     )
+    const firstDone = JSON.parse(await readFile(join(dirsOf(root).done, 'task-0001.json'), 'utf8'))
+    check(
+      'the released done file is closed, not left looking like a crash',
+      firstDone.state === 'done' && firstDone.releasedBy === 'subspv stop' && typeof firstDone.releasedAt === 'string',
+      JSON.stringify(firstDone),
+    )
     const doneNames = await readdir(dirsOf(root).done)
     const consumed = doneNames.filter(name => name.endsWith('.json')).map(name => name.replace(/\.json$/, ''))
     check('the consumed files are in done/', consumed.includes('task-0001') && consumed.includes('task-0002'), JSON.stringify(consumed))
@@ -1121,6 +1247,105 @@ async function testReleaseUsesTheDeploymentQueueRoot() {
     check('a report after the release is accepted', report.released === true && report.taskId === 'task-0001', JSON.stringify(report))
     const after = await ledgerOf(paths)
     check('the report stamps reportAt on the shared ledger', typeof after.tasks['task-0001']?.reportAt === 'string', JSON.stringify(after.tasks['task-0001']))
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/**
+ * Item 2's residual defect: a CLAIMED task is already in `done/` when the operator stops, so the release
+ * had no pending file to consume and the done file kept `state: 'processing'` + `claimedAt`. A restarted
+ * consumer's crash-recovery path then re-fed it at `claimedAt + timeoutMs` — re-running the very task
+ * that was stopped. The release must stamp the done file itself, and `pollOnce` must stay silent after
+ * the full timeout has passed.
+ */
+async function testReleasedClaimIsNeverRefed() {
+  const box = await sandbox()
+  try {
+    await registryOf(box)
+    const paths = pathsOf(box)
+    const root = paths.subspvRoot
+    const task = {
+      id: 'task-0001',
+      project: 'tools/alpha',
+      thread: 'main',
+      goal: 'g',
+      acceptance: 'a',
+      createdAt: '2026-12-05T00:00:00.000Z',
+      requestedBy: 'spv',
+      timeoutMs: 60_000,
+    }
+    await dispatchSubspvTask({ root, spvProject: 'tools/alpha', task })
+    const claimed = await claimSubspvTask(root, task.id, { now: new Date().toISOString() })
+    const doneFile = join(dirsOf(root).done, `${task.id}.json`)
+    const before = JSON.parse(await readFile(doneFile, 'utf8'))
+    check('the fixture really is a claimed task left in processing', before.state === 'processing' && typeof before.claimedAt === 'string', JSON.stringify(before))
+
+    const released = await releaseStoppedProjectTasks(root, { project: 'tools/alpha' })
+    check('the claimed task is released by its ledger ownership', JSON.stringify(released.released) === JSON.stringify(['task-0001']), JSON.stringify(released))
+    const after = JSON.parse(await readFile(doneFile, 'utf8'))
+    check(
+      'the released claimed task is closed with the release stamps',
+      after.state === 'done' && after.releasedBy === 'subspv stop' && typeof after.releasedAt === 'string',
+      JSON.stringify(after),
+    )
+
+    // A full timeout past the claim: the crash-recovery path would re-feed a `processing` file here.
+    const asked = []
+    const watch = {
+      ask: async text => { asked.push(text); return { lastText: 'x' } },
+      prompt: async () => {},
+    }
+    const late = Date.parse(before.claimedAt) + 61_000
+    const round = await pollOnce({ root, project: 'tools/alpha', watch, logger: quietLogger, now: late })
+    check('pollOnce never re-feeds a released task, even past claimedAt + timeoutMs', asked.length === 0 && round.tasks.length === 0, JSON.stringify({ asked: asked.length, tasks: round.tasks }))
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/**
+ * The operator transcript behind item 2: `stop` must leave the deployment able to take work immediately.
+ *
+ * Seeds the real two-slot budget (two running, one waiting), runs the real `subspv stop` CLI, then calls
+ * `dispatchSubspvTask` — the function `dispatch_subspv` uses — and asserts the new task lands in
+ * `running` (not `waiting-slot`). The printed before/after ledgers are the PR's transcript.
+ */
+async function testStopFreesTheSlotForDispatch() {
+  const box = await sandbox()
+  try {
+    await registryOf(box)
+    const paths = pathsOf(box)
+    const task = id => ({
+      id,
+      project: 'tools/alpha',
+      thread: 'main',
+      goal: 'g',
+      acceptance: 'a',
+      createdAt: `2026-12-05T00:00:0${id.slice(-1)}.000Z`,
+      requestedBy: 'spv',
+    })
+    for (const id of ['task-0001', 'task-0002', 'task-0003']) {
+      await dispatchSubspvTask({ root: paths.subspvRoot, spvProject: 'tools/alpha', task: task(id) })
+    }
+    const before = await ledgerOf(paths)
+    process.stdout.write(`# stop->dispatch transcript: ledger before = ${JSON.stringify({ running: before.running, waiting: before.waiting })}\n`)
+    check(
+      'the fixture fills both slots and parks a third task',
+      JSON.stringify(before.running) === JSON.stringify(['task-0001', 'task-0002']) && JSON.stringify(before.waiting) === JSON.stringify(['task-0003']),
+      JSON.stringify(before),
+    )
+    const manager = await fakeManager(box)
+    const stop = stopCli(box, { PATH: `${manager.bin}:${process.env.PATH}` })
+    check('the real stop exits 0', stop.status === 0, `${stop.status}: ${stop.stdout}`)
+    const after = await ledgerOf(paths)
+    process.stdout.write(`# stop->dispatch transcript: ledger after  = ${JSON.stringify({ running: after.running, waiting: after.waiting })}\n`)
+    const dispatched = await dispatchSubspvTask({ root: paths.subspvRoot, spvProject: 'tools/alpha', task: task('task-0004') })
+    process.stdout.write(`# stop->dispatch transcript: dispatch = ${JSON.stringify({ id: dispatched.id, slot: dispatched.slot })}\n`)
+    const final = await ledgerOf(paths)
+    process.stdout.write(`# stop->dispatch transcript: ledger final  = ${JSON.stringify({ running: final.running, waiting: final.waiting })}\n`)
+    check('a task dispatched right after stop takes a real slot, never waiting-slot', dispatched.slot === 'queued-to-subspv', JSON.stringify(dispatched))
+    check('the freed slot is filled without a promotion wait', final.running.includes('task-0004'), JSON.stringify(final))
   } finally {
     await rm(box.base, { recursive: true, force: true })
   }
@@ -1313,6 +1538,7 @@ async function testRunningThenStale() {
     await writeFile(paths.log, 'ready: http://127.0.0.1:3137/?token=lifecycle\n')
     await writeLedger(paths, { running: [] })
     await writeHost(paths, { state: 'running', pid: holder.pid, port: 3137, startedAt: null })
+    await writeFreshHeartbeat(box, { pid: holder.pid })
     const seam = { SPV_INSTALL_PANEL_HOLDER: String(holder.pid) }
 
     const running = statusCli(box, seam)
@@ -1320,6 +1546,50 @@ async function testRunningThenStale() {
     check('the running line reports the real check', /check: http 200/.test(running.stdout), running.stdout)
     const runningJson = statusJsonOf(statusCli(box, seam, ['--json']))
     check('running JSON says running', runningJson.state === 'running' && runningJson.check === 200 && runningJson.record?.pid === holder.pid, JSON.stringify(runningJson))
+
+    // The 12-05 shape: the process lives and the port answers, but the consumer never mounted, so no
+    // heartbeat exists. Everything else is still green, which is exactly why this needs its own evidence.
+    const beatFile = join(subspvRootOf({ stateDir: deploymentStateDirOf(box) }), 'heartbeat.json')
+    await rm(beatFile, { force: true })
+    const crippled = statusCli(box, seam)
+    check(
+      'a live answering host with no heartbeat is stale, never running',
+      crippled.status === 1 && /port 3137 stale/.test(crippled.stdout),
+      `${crippled.status}: ${crippled.stdout}`,
+    )
+    check(
+      'the crippled note says the plugins never mounted and names the missing file',
+      /the host answers but its subspv plugins never mounted \(no heartbeat at .*heartbeat\.json\)/.test(crippled.stdout),
+      crippled.stdout,
+    )
+    check(
+      'the crippled fix is stop-then-start, because a second host cannot take the port',
+      /fix: "subspv stop --project tools\/alpha" then "subspv start --project tools\/alpha"; a second host cannot take port 3137/.test(crippled.stdout),
+      crippled.stdout,
+    )
+    const crippledJson = statusJsonOf(statusCli(box, seam, ['--json']))
+    check(
+      'crippled JSON says stale and marks the cause',
+      crippledJson.state === 'stale' && crippledJson.crippled === true && /never mounted/.test(crippledJson.reason),
+      JSON.stringify(crippledJson),
+    )
+    // A stale heartbeat is the same verdict, with its age in the reason.
+    await writeFreshHeartbeat(box, { pid: holder.pid, at: new Date(Date.now() - 60_000).toISOString() })
+    const oldBeat = statusCli(box, seam)
+    check(
+      'a heartbeat older than 15s is stale and says how old it is',
+      oldBeat.status === 1 && /its last heartbeat was 1m 0\ds ago/.test(oldBeat.stdout),
+      `${oldBeat.status}: ${oldBeat.stdout}`,
+    )
+    // A heartbeat from another project is not evidence for this host.
+    await writeFreshHeartbeat(box, { pid: holder.pid, project: 'tools/beta' })
+    const foreignBeat = statusCli(box, seam)
+    check(
+      'a heartbeat for another project is stale, not running',
+      foreignBeat.status === 1 && /its heartbeat is for project tools\/beta, not tools\/alpha/.test(foreignBeat.stdout),
+      `${foreignBeat.status}: ${foreignBeat.stdout}`,
+    )
+    await writeFreshHeartbeat(box, { pid: holder.pid })
 
     await killAndWait(holder)
     holder = null
@@ -1663,6 +1933,7 @@ async function main() {
   await testResolveProject()
   await testServiceArgs()
   await testHostState()
+  await testPidReuseAndHeartbeat()
   await testSessionIdOf()
   testParseArgv()
   await testOverlayPort()
@@ -1670,9 +1941,11 @@ async function main() {
   await testStaleRecordLifecycle()
   await testStopReleasesOwnSlots()
   await testReleaseKeepsTheReportPath()
+  await testReleasedClaimIsNeverRefed()
   await testReleaseUsesTheDeploymentQueueRoot()
   await testStopPromotesEveryFreedSlot()
   await testStopPromotesTheWaitingTask()
+  await testStopFreesTheSlotForDispatch()
   await testStopWithoutHostOrLedger()
   await testStartLeavesAHeldStalePort()
   await testRunningThenStale()
