@@ -89,6 +89,10 @@ pub enum BoxOp {
         assignment: Option<String>,
         #[serde(default)]
         source: Option<String>,
+        /// Who wrote this entry, when the writer knows: `spv`, `subspv:<project>`, `worker:<ticket>`
+        /// or `operator`. Optional, and old entries without it stay readable.
+        #[serde(default)]
+        actor: Option<String>,
         /// When the underlying event happened, if it differs from the recording time (`createdAt`).
         #[serde(default)]
         event_at: Option<String>,
@@ -137,6 +141,10 @@ pub enum BoxOp {
         id: String,
         #[serde(default)]
         status: Option<String>,
+        /// Optional content revision from the read. Omitted keeps the old unconditional write; a
+        /// value that no longer matches is a `conflict` and nothing is written.
+        #[serde(default)]
+        expected: Option<String>,
         #[serde(default)]
         by: Option<String>,
         #[serde(default)]
@@ -150,6 +158,9 @@ pub enum BoxOp {
     /// the next `remind` reports it once more.
     Reopen {
         id: String,
+        /// Optional content revision from the read; see [`BoxOp::Resolve`].
+        #[serde(default)]
+        expected: Option<String>,
         #[serde(default)]
         by: Option<String>,
         #[serde(default)]
@@ -237,12 +248,14 @@ impl BoxError {
         }
     }
 
-    /// The entry changed after the caller read it; nothing was written.
-    pub fn conflict(expected: &str, actual: &str) -> Self {
+    /// The entry changed after the caller read it; nothing was written. `current` is its present
+    /// status, so the caller can say what state it is in now without another read.
+    pub fn conflict(expected: &str, actual: &str, current: &str) -> Self {
         Self {
             code: "conflict".to_string(),
             message: format!(
-                "the entry changed since this page was loaded: refresh and retry; nothing was written (expected revision {}, found {})",
+                "the entry changed since it was read by someone else (current status: {}); refresh and retry; nothing was written (expected revision {}, found {})",
+                quote(current),
                 quote(expected),
                 quote(actual)
             ),
@@ -316,6 +329,7 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
             ticket,
             assignment,
             source,
+            actor,
             event_at,
             now,
         } => with_lock(root, || {
@@ -330,6 +344,7 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
                     ticket: ticket.as_deref(),
                     assignment: assignment.as_deref(),
                     source: source.as_deref(),
+                    actor: actor.as_deref(),
                     event_at: event_at.as_deref(),
                     now: now.as_deref(),
                 },
@@ -418,6 +433,7 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
         BoxOp::Resolve {
             id,
             status,
+            expected,
             by,
             note,
             now,
@@ -427,20 +443,26 @@ pub fn run(root: &str, request: &BoxOp) -> Result<Value, BoxError> {
                 Transition {
                     id,
                     status: status.as_deref().unwrap_or("resolved"),
-                    expected: None,
+                    expected: expected.as_deref(),
                     by: by.as_deref(),
                     note: note.as_deref(),
                     now: now.as_deref(),
                 },
             )
         }),
-        BoxOp::Reopen { id, by, note, now } => with_lock(root, || {
+        BoxOp::Reopen {
+            id,
+            expected,
+            by,
+            note,
+            now,
+        } => with_lock(root, || {
             transition(
                 root,
                 Transition {
                     id,
                     status: "open",
-                    expected: None,
+                    expected: expected.as_deref(),
                     by: by.as_deref(),
                     note: note.as_deref(),
                     now: now.as_deref(),
@@ -537,6 +559,7 @@ struct AddFields<'a> {
     ticket: Option<&'a str>,
     assignment: Option<&'a str>,
     source: Option<&'a str>,
+    actor: Option<&'a str>,
     event_at: Option<&'a str>,
     now: Option<&'a str>,
 }
@@ -740,6 +763,7 @@ fn add_entry(root: &str, fields: AddFields<'_>) -> Result<Value, BoxError> {
         ("ticket", fields.ticket),
         ("assignment", fields.assignment),
         ("source", fields.source),
+        ("actor", fields.actor),
     ] {
         if let Some(text) = non_empty(value) {
             entry.insert(key.to_string(), Value::String(text));
@@ -780,9 +804,15 @@ fn transition(root: &str, fields: Transition<'_>) -> Result<Value, BoxError> {
         .map(util::js_string)
         .unwrap_or_default();
     if let Some(expected) = fields.expected {
+        let expected = expected.trim();
+        if expected.is_empty() {
+            return Err(BoxError::invalid(
+                "expected revision must not be blank; omit it for an unconditional resolve/reopen",
+            ));
+        }
         let actual = revision(&entries[index]);
         if expected != actual {
-            return Err(BoxError::conflict(expected, &actual));
+            return Err(BoxError::conflict(expected, &actual, &current));
         }
     }
     if current == wanted {
