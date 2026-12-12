@@ -60,9 +60,10 @@ function pass(message) {
 }
 
 async function removeRaceSandboxes() {
+  // Only this run's private TMPDIR. WCA_TEST_SYSTEM_TMP is shared with concurrent suites, so a
+  // birth-time sweep there could delete a directory another run is still preparing and turn its suite
+  // red for no reason of its own. A leftover under the private root can only be this run's.
   const roots = [tmpdir()]
-  const systemTmp = String(process.env.WCA_TEST_SYSTEM_TMP ?? '').trim()
-  if (systemTmp !== '' && !roots.includes(systemTmp)) roots.push(systemTmp)
   for (const root of roots) {
     let names
     try {
