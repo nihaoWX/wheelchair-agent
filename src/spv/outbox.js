@@ -8,7 +8,7 @@
  * 消费标记沿用本包既有约定：`rename(outbox/x.json → outbox/read/x.json)` 是原子的"已读"，而 `consumeMessage`
  * 只在真正搬走文件时返回 id、被别的读者抢先时返回 undefined，所以同一条消息不会被读两次，跨进程也成立。
  */
-import { mkdir, readFile, readdir, rename, stat } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 
 /** 算作"结果"的消息种类。 */
@@ -82,6 +82,62 @@ export async function archiveNonDeliverable(dirs, { logger } = {}) {
   if (failed > 0) {
     logger?.warn?.(
       `[spv] could not archive ${failed} non-deliverable message(s) from ${dirs.outbox}: ` +
+        `${firstError?.message ?? firstError}`,
+    )
+  }
+  return archived
+}
+
+/**
+ * 把永久投不出去的消息移入 `outbox/read/superseded/`，返回本次搬走的条数。
+ *
+ * 这些文件既不是“投递成功”（不能把它们伪装成放进 `read/` 顶层的已投递消息，否则回信种子会把它们当成真回信），
+ * 也不是“待投递”。放在 `read/` 的子目录里，既保留在 `read/` 之下、便于人工按原文件名查找，又能让所有只扫
+ * `read/*.json` 的读者（回信种子、hooks outbox、结束通知去重）自然忽略它们。
+ *
+ * 每条旁边写一个 `meta/<原文件名>.meta.json` 标记：谁（by）、何时（at）、为什么（reason）。标记写失败只记一条
+ * warn，不把已经搬走的文件再搬回来，也不影响后面的文件。
+ */
+export async function archiveSuperseded(dirs, messages, { by, at, reason, logger } = {}) {
+  const target = join(dirs.read, 'superseded')
+  const meta = join(target, 'meta')
+  let archived = 0
+  let failed = 0
+  let markerFailed = 0
+  let firstError
+  for (const message of messages) {
+    if (message?.file === undefined) continue
+    const name = basename(message.file)
+    try {
+      await mkdir(target, { recursive: true })
+      await rename(message.file, join(target, name))
+    } catch (error) {
+      if (error.code === 'ENOENT') continue
+      failed += 1
+      firstError ??= error
+      continue
+    }
+    archived += 1
+    try {
+      await mkdir(meta, { recursive: true })
+      await writeFile(
+        join(meta, `${name}.meta.json`),
+        `${JSON.stringify({ file: name, by, at: at ?? new Date().toISOString(), reason }, null, 2)}\n`,
+      )
+    } catch (error) {
+      markerFailed += 1
+      firstError ??= error
+    }
+  }
+  if (failed > 0) {
+    logger?.warn?.(
+      `[spv] could not archive ${failed} superseded message(s) from ${dirs.outbox}: ` +
+        `${firstError?.message ?? firstError}`,
+    )
+  }
+  if (markerFailed > 0) {
+    logger?.warn?.(
+      `[spv] archived ${markerFailed} superseded message(s) without a marker in ${meta}: ` +
         `${firstError?.message ?? firstError}`,
     )
   }

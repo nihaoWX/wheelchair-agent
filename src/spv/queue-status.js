@@ -44,8 +44,9 @@ function isActionable(message) {
  */
 async function undeliveredCount(root) {
   // One broken outbox must not fail the whole status line: same contract as runningOf(). The count is a disk
-  // snapshot, so it also includes messages a restarted injector treats as baseline and never replays; a
-  // permanently stranded file can therefore keep the number > 0.
+  // snapshot of deliverable results. A restarted injector archives its baseline into `outbox/read/superseded/`, so
+  // results it will never replay do not stay here; a file stranded by a session that never ran the injector again
+  // can still show up until it does (or until `wheelchair-agent outbox prune --apply`).
   const counts = await Promise.all([root, join(dirname(root), 'subspv')].map(async queueRoot =>
     (await unreadMessages(dirsOf(queueRoot)).catch(() => [])).filter(isActionable).length))
   return counts.reduce((sum, count) => sum + count, 0)
@@ -179,8 +180,8 @@ export function queueStatusTool({ config }) {
     name: 'queue_wca_status',
     description:
       'Summarize the dispatch queue and the tickets behind it without waiting. The default is one line per ' +
-      'deployment: tasks waiting, actionable unread results, how many results are still undelivered (worker ' +
-      'outbox + subspv outbox), and how many tickets are working, waiting for a trigger, ready for review, needing a person, failed or queued ' +
+      'deployment: tasks waiting, actionable unread results, how many results are still undelivered (deliverable ' +
+      'results in the worker outbox + subspv outbox; results the injector never replays are archived instead), and how many tickets are working, waiting for a trigger, ready for review, needing a person, failed or queued ' +
       '(read-only from the deployment\'s orchestrator.sqlite; "unknown" when that database is missing), plus at ' +
       'most three lines that need attention (a ticket waiting for a trigger, stale unread, unresolved worker ' +
       'failures, paused/down deployments). It never injects results and acknowledgements are not results: they ' +
