@@ -1,28 +1,35 @@
 # Current State
 
-main 在 `5f13524`（2026-12-12）。本轮十二单落地：`#144`–`#153`（box 四态、面板 Box 页含乐观锁、doctor 出处只展示、
-`message_worker`、doctor-truth、worker 等触发通知、`stop_ticket`、逐单状态、doctor 工具扫描、`run-suite` 驱动）
-以及 `dsh-superagent` 的 `#5`/`#6`/`#7`（静默回合上报、`ticket-command` Source、队列命令以 `spv/operator` 身份）。
+main 在 `e4c20c7`（2026-12-12）。本轮十六单落地：`#144`–`#156`（box 四态、面板 Box 页含乐观锁、doctor 出处只展示、
+`message_worker`、doctor-truth、worker 等触发通知、`stop_ticket`、逐单状态、doctor 工具扫描、`run-suite` 驱动、
+`outbox` 归档 + `prune`、测试并发隔离、preflight 默认 v4.1 flash）以及 `#158`（subspv 宿主三条硬化，由 subspv
+自己做完交回来复审）；`dsh-superagent` 侧 `#5`/`#6`/`#7`（静默回合上报、`ticket-command` Source、队列命令身份）。
 
-本机已核：`node tests/run-suite.mjs` **57 条全绿**（`passed: 57 / failed: 0 / not run: 0`，`SUITE_EXIT:0`）、
-`doctor` `46 checks: 0 failed`、`stop_ticket` 在活部署上端到端跑通（工单 `17137c5e` 已 `ended { by: human,
-outcome: stopped }`）。
+本机已核（全部在 main 的干净树上或目标分支的独立 worktree 里跑）：`node tests/run-suite.mjs`
+`passed: 58 / failed: 0 / not run: 0`、`doctor` `46 checks: 0 failed`、`tests/test-guards.mjs` 9 passed、
+`stop_ticket` 端到端跑通（工单 `17137c5e` 已 `ended { by: human, outcome: stopped }`）、
+subspv 试点交回 `#158` 且我已复审合并。
 
-**已装副本落后 checkout**（`#152`/`#153` 改了预设里的 doctor 与 `tests/run-suite.mjs`），等操作者退会话后冷装一次。
-装完即用新的 `npm test` 语义：默认跑完全部、失败与"没跑"分开计、core stamp 只在 Rust 源码变化时才拦。
+**已装副本落后 checkout**（预设 14 个文件、webui 4 个文件），等操作者退会话后冷装一次。
+装完之后三件事才有真效果：preflight 不再打 V4 Pro、`outbox` 的 `undelivered` 语义恢复、subspv 宿主能识别"活着但瘫痪"。
 
 # Completed
 
-- `#153` `run-suite` 驱动：默认跑完所有套件再汇总（`passed` / `failed` / `not run` 分开，有失败或没跑即非 0 退出）；
-  `--fail-fast` 保留但收尾写明未运行条数；core stamp 前置检查——Rust 源码或 artifact 摘要不一致才阻断，
-  **仅 commit 不同只警告**（docs-only 提交是常态，不能因此拒跑 `npm test`）。变异验证：改成恒 fail-fast → 2 条
-  测试红；commit 警告改阻断 → 1 条测试红。
-- `#152` doctor 工具扫描：`SPV_TOOL_FILES` / `SUBSPV_TOOL_FILES` 是"工具住在哪个模块"的唯一清单，另加
-  `unlistedToolModules` 扫 `src/spv/`、`src/subspv/`、`src/shared/`，模块注册了工具却没登记 → FAIL 并点名。
-  实测把 `src/spv/queue-status.js` 从清单摘掉 → `FAIL spv.tool-set … src/spv/queue-status.js (queue_wca_status)`。
-- `dsh-superagent#7` 队列命令身份：`ticket-command` 的 Trigger 取 `spv` Source 自己的 actor（缺省 `operator`），
-  策略侧未改。实测改前 `refused: A stop needs an explicit request from a sender on the list`，改后 `state: stopped`。
-- 更早（同一轮）：`#144`–`#151`、`dsh-superagent#5`/`#6` 见各 PR 描述与更早的 PROGRESS 快照（git 历史）。
+- `#158` subspv 宿主硬化（subspv 自做、spv 复审）：`<stateDir>/subspv/heartbeat.json` 由 consumer 插件**独立定时器**
+  写（不进 `pollOnce`，否则长任务期间心跳会假过期），`subspv status` 要"pid 活 + `/proc` start time 一致 + HTTP
+  应答 + 心跳新鲜（15s）"四条才算 `running`，否则 `stale` 并区分 `crippled`（端口被占 → 必须先 stop 再 start）；
+  `subspv stop` 立即释放 `running` 槽位并把在跑的文件收尾成 `done`（`releasedAt`/`releasedBy`）；`waiting.js` 给
+  pending 条目算等待时长，`queue_wca_status` / `runtime_status` 显示并对超阈值给出提示。
+- `#155` 测试并发隔离：`tests/lib/test-resources.mjs` 提供 run-scoped 名字与跨进程锁（锁文件记 pid/runId/起始时间，
+  超时后**报出持有者**而不是挂住，死者锁可回收）；`test-concurrency.mjs` 在干净 worktree 里连跑两次 15 passed；
+  `test-install.sh` 的面板启动窗口从 2s 抬到 ~15s 且失败时打印 `ui-start.out`。
+- `#156` preflight 探测模型默认 `deepseek/deepseek-v4.1-flash`，`WCA_PREFLIGHT_MODEL` 覆盖（空白视为未设置），
+  显式 `--model` 最高；结论与 `--json` 都写明实际模型。实测：env→pro 生效、显式→覆盖 env。
+- `#154` `undelivered` 只算真正能投递的结果：baseline 判定后移入 `outbox/read/superseded/`（保留原名 + `meta/` 记
+  `{file, by, at, reason}`）；新增 `wheelchair-agent outbox prune [--older-than 7d] [--apply] [--json]`，默认 dry-run，
+  只归档"超期且工单已结束"的。真机 dry-run：13 条 → 9 可归档、4 保留并给理由。
+- `#153` `run-suite` 驱动改造 + `#152` doctor 工具模块清单（详见 git 历史里的上一版快照）。
+- 更早：`#144`–`#151` 与 `dsh-superagent#5`/`#6` 见各 PR 描述与更早快照。
 
 # In Progress
 
@@ -34,29 +41,31 @@ outcome: stopped }`）。
   `wca_box_resolve` 与 CLI 未防。
 - **`ticket-command` 的"工单被删"路径不给 notice**：`consume()` 先查工单再 `receive()`，记录会被反复跳过
   （生产 Store 无 delete API，暂不可达）。
-- **`queue_wca_status` 的 `undelivered` 把"注入器基线搁浅文件"也计入**（本机常驻 13 条，最早 2026-11-12）：
-  `src/spv/queue-status.js:45-51` 注释已承认，但语义从"还会投递"漂成"磁盘上没搬走"（已记 `box-1797004323677`）。
-- **两个 `run-suite` 进程并发跑会互撞**（共享临时根/端口）：单次运行内部已隔离，同时起两个仍会红或挂住。
+- **冷装提示会跟着工作树的临时状态走**：subspv 占着主树时，系统提示会把它的分支提交当成"checkout 已前进"来报。
+  判断安装依据应当是 **main 的 HEAD**，不是工作树 HEAD。
+- **SPV 的验证与 subspv 的施工不能在同一棵树里并行**：subspv 直接在项目目录改（设计如此），它跑的时候整棵树是脏的，
+  测试与冷装都必须等。要么给 subspv 也开 worktree，要么 SPV 期间只做只读的事。
+- **`queue_wca_status` 的 `undelivered` 现在只统计可投递条目**；`read/superseded/` 里的归档不再计数。
 - **wca-box 三处**：写入侧不记 actor；结算扫描无游标；同工单多条异常未合并。
 - **`message_worker` 四个小尾巴**：陈旧注释、`human:true` 会 resume 已结束票、提示词与闸门口径不一致、空锁文件。
 - **部署没跑时 inbox 轮询与冷装提醒不触发**（钩子在部署宿主里，不是 bug）。
 - **`dsh-superagent` 没有 HARNESS**：`docs/007-architecture.md`（71KB）在充当 ARCHITECTURE。
 - **裸 `spv` 薄壳没有身份**：绕过四路判定，拿不到 `WHEELCHAIR_SPV_PROJECT`。
-- **subspv 三处待硬化**：宿主存活只看 pid + HTTP；`subspv stop` 不释放 `running` 槽位；`pending` 无超时告警。
+- **升级过渡期**：装新代码后，用旧代码启动的 subspv 宿主会被判 `crippled`（它不会写心跳），需 `subspv stop` 再
+  `start` 一次才恢复正常判定。
 
 # Next Steps
 
 1. **冷装（操作者执行，顺序不能换）**：
-   1. `cd /home/nihao/bioagentforge/tools/wheelchair-agent && bash build/build-core.sh`（本轮 Rust 未变，可跳过；
-      跑一次可让装后不再有 commit 警告）
+   1. `cd /home/nihao/bioagentforge/tools/wheelchair-agent && bash build/build-core.sh`（本轮 Rust 未变，跑一次让 stamp 对齐）
    2. `wheelchair-agent service stop`
    3. 在本会话按 Ctrl-D 退出
    4. `bash install.sh --project tools/wheelchair-agent`
    5. `wheelchair-agent service start`
    6. `wheelchair-agent spv`（新会话接手，读本文件）
-   装后核：`install.sh --check` 全绿；`doctor` 0 failed；`queue_wca_status` 显示 `scope: spv project …` 与逐单状态；
-   `node tests/run-suite.mjs` 仍是 `failed: 0 / not run: 0`。
+   装后核：`install.sh --check` 全绿；`doctor` 0 failed；`queue_wca_status` 显示 `scope:` 与逐单状态；
+   `subspv status --project tools/wheelchair-agent` 对新起的宿主报 `running`（心跳生效）；
+   派一次单看 preflight 是否已被 flash 取代（`wheelchair-agent preflight --json` 的 `model` 字段）。
 2. **下一批（攒着一起装）**：box 写契约补全（`resolve`/`reopen` 可选 `expected`、记 actor、结算游标）；
-   `ticket-command` 预检前移；`undelivered` 语义修正（归档基线条目）；subspv 三处硬化；
-   `dsh-superagent` 建 HARNESS 并拆 `007`。
-3. **派一单真实 subspv 试点**（宿主自动拉起 + 汇报链路 + `stop_ticket` 各验证一次），再决定是否继续扩 subspv。
+   `ticket-command` 预检前移；`dsh-superagent` 建 HARNESS 并拆 `007`；subspv 与 worker 的工作目录是否统一改成 worktree。
+3. **再派一单 subspv 试点**（这次观察它"占着主树"时的副作用，以及 `stop` → 立即重派是否顺畅）。
