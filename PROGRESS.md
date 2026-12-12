@@ -37,21 +37,21 @@ subspv 试点交回 `#158` 且我已复审合并。
 
 # Known Issues
 
-- **box 的 `resolve`/`reopen` 仍无条件覆盖**（`crates/wca-core/src/mailbox.rs:418-449`）：面板走 `Set` 已防，
-  `wca_box_resolve` 与 CLI 未防。
 - **`ticket-command` 的"工单被删"路径不给 notice**：`consume()` 先查工单再 `receive()`，记录会被反复跳过
   （生产 Store 无 delete API，暂不可达）。
-- **安装欠账（暂不装，攒着）**：`main` 已到 `7d9f508`（`#159` 默认 thread 守卫，改预设 6 文件 + webui 1 文件），
-  比已装副本新；`8d67430e`（vendoring，会改 `install.sh`）与 `cb139e69`（box 写契约）合完再一次性冷装。
+- **安装欠账（现在该装了）**：`main` 到 `9e9fd8d`（含 `#159` thread 守卫、`#160` dsh-superagent 入库、
+  `#161` box 写契约），比已装副本新；本轮 Rust 与 installer 都变了，冷装必须 **先 `build-core.sh`**，
+  且 `install.sh` 会跑 `pnpm install`（需要网络）。
 - **冷装提示会跟着工作树的临时状态走**：subspv 占着主树时，系统提示会把它的分支提交当成"checkout 已前进"来报。
   判断安装依据应当是 **main 的 HEAD**，不是工作树 HEAD。
 - **SPV 的验证与 subspv 的施工不能在同一棵树里并行**：subspv 直接在项目目录改（设计如此），它跑的时候整棵树是脏的，
   测试与冷装都必须等。要么给 subspv 也开 worktree，要么 SPV 期间只做只读的事。
 - **`queue_wca_status` 的 `undelivered` 现在只统计可投递条目**；`read/superseded/` 里的归档不再计数。
-- **wca-box 三处**：写入侧不记 actor；结算扫描无游标；同工单多条异常未合并。
+- **wca-box 剩余一处**：同一工单的多条异常仍未合并（`#161` 只补了 `expected`/actor/结算游标）。
 - **`message_worker` 四个小尾巴**：陈旧注释、`human:true` 会 resume 已结束票、提示词与闸门口径不一致、空锁文件。
 - **部署没跑时 inbox 轮询与冷装提醒不触发**（钩子在部署宿主里，不是 bug）。
-- **`dsh-superagent` 没有 HARNESS**：`docs/007-architecture.md`（71KB）在充当 ARCHITECTURE。
+- **`dsh-superagent` 已入库**（`dsh-superagent/`，`#160`），构建/安装由 `install.sh` 接管；它的官方
+  `docs/007-architecture.md` 仍是上游文档，本仓的基线/补丁记录在 `ARCHITECTURE/dsh-superagent.md`。
 - **裸 `spv` 薄壳没有身份**：绕过四路判定，拿不到 `WHEELCHAIR_SPV_PROJECT`。
 - **升级过渡期**：装新代码后，用旧代码启动的 subspv 宿主会被判 `crippled`（它不会写心跳），需 `subspv stop` 再
   `start` 一次才恢复正常判定。
@@ -59,7 +59,7 @@ subspv 试点交回 `#158` 且我已复审合并。
 # Next Steps
 
 1. **冷装（操作者执行，顺序不能换）**：
-   1. `cd /home/nihao/bioagentforge/tools/wheelchair-agent && bash build/build-core.sh`（本轮 Rust 未变，跑一次让 stamp 对齐）
+   1. `cd /home/nihao/bioagentforge/tools/wheelchair-agent && bash build/build-core.sh`（本轮 Rust 变了：`#161` 的 mailbox）
    2. `wheelchair-agent service stop`
    3. 在本会话按 Ctrl-D 退出
    4. `bash install.sh --project tools/wheelchair-agent`
@@ -68,9 +68,8 @@ subspv 试点交回 `#158` 且我已复审合并。
    装后核：`install.sh --check` 全绿；`doctor` 0 failed；`queue_wca_status` 显示 `scope:` 与逐单状态；
    `subspv status --project tools/wheelchair-agent` 对新起的宿主报 `running`（心跳生效）；
    派一次单看 preflight 是否已被 flash 取代（`wheelchair-agent preflight --json` 的 `model` 字段）。
-2. **下一批（攒着一起装）**：① `dsh-superagent` 并入本仓（单 `8d67430e`，源 `~/opt/dsh-plugins/dsh-superagent@92540d0`
-   → `tools/wheelchair-agent/dsh-superagent/`，installer 接管构建与 link，doctor/CI 跟进，记录写进
-   `ARCHITECTURE/dsh-superagent.md`；合并后删旧克隆、注销 `tools/dsh-superagent` 部署）；② box 写契约补全
-   （`resolve`/`reopen` 可选 `expected`、记 actor、结算游标）；③ `ticket-command` 预检前移；
-   ④ 派单默认 thread "main" 会并进未关闭旧工单（静默合并把 worker 送去做旧 scope）——要么拒绝、要么回显并入 id。
+2. **装后清理**（冷装成功、`doctor` 与 `profiles check` 都绿之后才做）：删 `~/opt/dsh-plugins/dsh-superagent`
+   （旧克隆，回滚锚点）、`wheelchair-agent deployment remove tools/dsh-superagent` 并删该目录的克隆。
+3. **下一批**：① `ticket-command` 预检前移；② subspv 与 worker 的工作目录是否统一改成 worktree（SPV 现在
+   不能与 subspv 并行施工）；③ 同工单多条异常合并；④ `message_worker` 四个小尾巴。
 3. **再派一单 subspv 试点**（这次观察它"占着主树"时的副作用，以及 `stop` → 立即重派是否顺畅）。
