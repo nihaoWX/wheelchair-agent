@@ -36,6 +36,7 @@ const doctor = await import(pathToFileURL(join(ROOT, 'src', 'cli', 'doctor.js'))
 // `preflight` and `retry` are loaded the same way, for the same budget reason.
 const preflight = await import(pathToFileURL(join(ROOT, 'src', 'cli', 'preflight.js')).href)
 const retry = await import(pathToFileURL(join(ROOT, 'src', 'cli', 'retry.js')).href)
+const outbox = await import(pathToFileURL(join(ROOT, 'src', 'cli', 'outbox.js')).href)
 
 cli.configureCli(SELF_FILE)
 
@@ -107,6 +108,9 @@ try {
       break
     case 'wca-box':
       await cli.commandBox(rest)
+      break
+    case 'outbox':
+      await outbox.commandOutbox(rest)
       break
     case 'check':
       await cli.commandCheck()

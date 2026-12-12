@@ -8,8 +8,9 @@
  * 数据来源：superagent 的 `spv` Channel 把回信一条一个 `.json` 写在 `<queue>/outbox/`。「一仓一部署」之后
  * 会话可能同时要收多份部署的回信，所以 `queuesOf()` 每轮返回**所有**要监听的队列（注册表里每份部署的
  * `queueDir`，外加旧规则那个 `<stateDir>/spv`；见 `src/spv/paths.js` 的 `resolveRoots`）。本文件只做五件事：
- *   1. 挂载时取基线：每个根里此刻已在 outbox 的消息属于更早的会话，永远跳过、也永远不消费（它们仍能在
- *      `queue_wca_status` 里看到），否则新会话一开就会重放一堆积压结果；基线按根分开记，一个根读失败只影响它自己；
+ *   1. 挂载时取基线：每个根里此刻已在 outbox 的消息属于更早的会话，永远跳过；其中结果类消息（`reply` /
+ *      `notice` / `review` / `question` / `report`）移入 `outbox/read/superseded/` 并留下标记，不再算作
+ *      “待投递”。否则新会话一开就会重放一堆积压结果，而它们又会永久冒充未投递；基线按根分开记，一个根读失败只影响它自己；
  *      唯一的例外是 `synthetic: true` 的兜底 report——它是“这一轮没回话”的唯一证据，按基线跳过会在宿主重启
  *      跨过那次延迟 tick 时永久丢掉，所以基线里的 synthetic 仍走延迟注入；
  *   2. 每个 tick 读每个根的 outbox，只认 `reply` / `notice`；`acknowledgement` 只是「接单了」，不是结果；
@@ -38,7 +39,7 @@ import { access, rename } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { dirsOf } from '../shared/queue.js'
 import { KEY_SPECS, defaultSettings, renderTemplate, resolveSettings } from '../shared/settings.js'
-import { NON_DELIVERABLE_KINDS, RESULT_KINDS, archiveNonDeliverable, consumeMessage, threadOf, unreadMessages } from './outbox.js'
+import { NON_DELIVERABLE_KINDS, RESULT_KINDS, archiveNonDeliverable, archiveSuperseded, consumeMessage, threadOf, unreadMessages } from './outbox.js'
 import { recordReply, seedReplies } from './replies.js'
 
 /**
@@ -202,6 +203,7 @@ export function startResultInjector({
   timers = { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: id => clearTimeout(id) },
   unread = unreadMessages,
   consume = consumeMessage,
+  archive = archiveSuperseded,
 }) {
   if (typeof getAgent !== 'function') throw new Error('the spv result injector needs getAgent()')
   if (typeof inject !== 'function') throw new Error('the spv result injector needs inject(agent, text, message)')
@@ -396,6 +398,30 @@ export function startResultInjector({
         }),
       )
       if (stopped) return
+      // 基线里的结果本会话永远不会回放：把它们移出 outbox，否则 `undelivered` 会永久把“投不出去的文件”
+      // 当成“待投递”。synthetic 例外仍在基线里等延迟注入，不能归档。归档失败只 warn，下一轮重试。
+      for (const queue of queues) {
+        const skip = skipByQueue.get(queue)
+        if (skip === undefined) continue
+        const stranded = (messagesByQueue.get(queue) ?? []).filter(
+          message =>
+            message.synthetic !== true &&
+            RESULT_KINDS.has(String(message.kind)) &&
+            skip.has(identityOf(queue, message)),
+        )
+        if (stranded.length === 0) continue
+        try {
+          await archive(queue.dirs, stranded, {
+            by: 'spv injector',
+            reason: 'result belonged to the baseline when the injector took it; this session never replays it',
+            logger,
+          })
+        } catch (error) {
+          logger?.warn?.(
+            `[spv] the result injector could not archive baseline results at ${queue.root}: ${error?.message ?? error}`,
+          )
+        }
+      }
       // 每轮都读：模板/截断上限来自这一份快照，同一轮里所有消息用同一版本，改设置下一轮生效。
       const settings = currentSettings()
       const agent = getAgent()

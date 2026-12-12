@@ -215,12 +215,18 @@ await test('a deployment added while the session runs is picked up without repla
     await waitFor(() => injected.length >= 1, 'the newly registered deployment to inject')
     assert.equal(injected[0].id, 'beta-2')
     assert.deepEqual(warnings, [])
-    // alpha 没有新结果：不该凭空多注入一条；它自己那条旧消息也仍在原处（早已被基线跳过）。
+    // alpha 没有新结果：不该凭空多注入一条；它自己那条旧消息属于基线，已归档而不再冒充待投递。
     await sleep(150)
     assert.equal(injected.length, 1)
     assert.deepEqual(
       (await readdir(join(alpha.outbox)).catch(() => [])).filter(name => name.endsWith('.json')),
+      [],
+      'the baseline backlog left the outbox instead of staying undelivered',
+    )
+    assert.deepEqual(
+      (await readdir(join(alpha.read, 'superseded')).catch(() => [])).filter(name => name.endsWith('.json')),
       ['alpha.json'],
+      'the baseline backlog kept its original filename under read/superseded/',
     )
   } finally {
     stop()
