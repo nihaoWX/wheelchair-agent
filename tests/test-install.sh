@@ -497,18 +497,31 @@ check '(12) --fingerprint changed nothing, stamp included' "$(install_snapshot)"
 # check it answers 401 without a cookie, then stop it. No real port or service is touched.
 ui_port=$((41000 + $$ % 7000))
 ui_session="wca-install-test-$$"
+ui_start_status=0
 (
   cd /tmp || exit 1
   export HOME="$SB/home" DSH_HOME="$SB/dsh" SPV_BIN_DIR="$SB/local-bin" \
     WHEELCHAIR_AGENT_HOME="$SB/home/.wheelchair-agent" DSH_SUPERAGENT_STATE_DIR="$SB/dsh/state/superagent" \
     SPV_PANEL_UI_SESSION="$ui_session"
   "$SB/local-bin/wheelchair-agent" panel ui start --port "$ui_port" >"$SB/ui-start.out" 2>&1
-) || true
+) || ui_start_status=$?
+# A Rust panel cold start under a fully loaded machine can take well over 2 seconds; poll ~15s so the
+# concurrency load does not turn this into a false red. If the start already failed, stop early and
+# print what it said (for example "port N is already owned by pid ...") instead of only showing a
+# bare "expected 'yes', got 'no'".
 ui_ok=no
-for _ in 1 2 3 4 5 6 7 8 9 10; do
+ui_tries=0
+while [ "$ui_tries" -lt 60 ]; do
   if [ -s "$SB/home/.wheelchair-agent/panel-token" ]; then ui_ok=yes; break; fi
-  sleep 0.2
+  if [ "$ui_start_status" -ne 0 ]; then break; fi
+  ui_tries=$((ui_tries + 1))
+  sleep 0.25
 done
+if [ "$ui_ok" != yes ]; then
+  printf 'FAIL  (12b) panel ui start exited %s; tail of %s:
+' "$ui_start_status" "$SB/ui-start.out"
+  tail -n 8 "$SB/ui-start.out" 2>/dev/null || true
+fi
 check '(12b) the installed panel starts from /tmp' "$ui_ok" yes
 check '(12b) panel token is 0600' "$(stat -c '%a' "$SB/home/.wheelchair-agent/panel-token" 2>/dev/null)" 600
 ui_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$ui_port/" 2>/dev/null || true)
