@@ -503,7 +503,7 @@ async function testArchitectureSweepWording() {
   check(
     'the architecture says the sweep is always on and returns a snapshot when the lock is busy',
     architecture.includes('恒做一次懒清扫') &&
-      architecture.includes('max(createdAt, reopenedAt)') &&
+      architecture.includes('max(createdAt, reopenedAt, lastAt)') &&
       !architecture.includes('在调用方给出时钟') &&
       architecture.includes('旧快照'),
     architecture.match(/1\. \*\*过期\*\*[^\n]*/)?.[0] ?? 'missing expiry paragraph',
@@ -512,6 +512,15 @@ async function testArchitectureSweepWording() {
     'the architecture lists the reopen fields',
     architecture.includes('`reopenedAt`') && architecture.includes('`reopenedBy`') && architecture.includes('`reopenNote`'),
     architecture.match(/box\.jsonl[^\n]*/)?.[0] ?? 'missing box.jsonl row',
+  )
+  check(
+    'the architecture documents the same-ticket merge (window, key, canonical fields)',
+    architecture.includes('## 合并：同一工单的重复异常') &&
+      architecture.includes('24 小时') &&
+      architecture.includes('滑动') &&
+      architecture.includes('`count`') &&
+      architecture.includes('`lastAt`'),
+    architecture.includes('## 合并') ? 'merge section present but incomplete' : 'missing merge section',
   )
 }
 
