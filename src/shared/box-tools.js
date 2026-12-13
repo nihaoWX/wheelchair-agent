@@ -32,10 +32,16 @@ const STATE_ENUM = ['open', 'read', 'resolved', 'auto', 'all']
 /** Writing is manual: `auto` is system-only and never appears here. */
 const RESOLVE_ENUM = ['open', 'read', 'resolved']
 
+/** One entry as a line: the status carries `×N` when the same anomaly occurred N times. */
+function describeEntry(entry) {
+  const occurrences = typeof entry.count === 'number' && entry.count > 1 ? ` ×${entry.count}` : ''
+  return `${entry.id}  [${entry.kind}] ${entry.status}${occurrences}  ${entry.title}`
+}
+
 /** Turn the core's `{entries,total,returned}` into the few lines a model needs. */
 function describeEntries(entries, empty) {
   if (entries.length === 0) return empty
-  return entries.map(entry => `${entry.id}  [${entry.kind}] ${entry.status}  ${entry.title}`).join('\n')
+  return entries.map(describeEntry).join('\n')
 }
 
 /**
@@ -124,6 +130,7 @@ export function boxListTool({ boxRoot }) {
               resolved: totals.resolved,
               auto: totals.auto ?? 0,
               unknown: totals.unknown ?? 0,
+              occurrences: totals.occurrences,
               total: listed.total,
               returned: listed.entries.length,
               truncated: listed.total > listed.entries.length,
@@ -154,6 +161,9 @@ export function boxListTool({ boxRoot }) {
         } else {
           const body = entry.detail === undefined ? '' : `\n${entry.detail}`
           parts.push(`${entry.id}  [${entry.kind}] ${entry.status}  ${entry.title}${body}`)
+        }
+        if (entry?.kind !== undefined && typeof entry.count === 'number' && entry.count > 1) {
+          parts.push(`merged ×${entry.count}, last ${entry.lastAt ?? 'unknown'}  ${entry.title ?? ''}`.trimEnd())
         }
       } else if (args.query !== undefined) {
         const found = await searchEntries(root, {
@@ -202,7 +212,7 @@ export function boxListTool({ boxRoot }) {
         }
         lines.push(`unresolved=${totals.open} (${report.unresolvedAnomalies} anomalies)`)
         for (const entry of anomalies.entries) {
-          lines.push(`  ${entry.id}  [${entry.kind}] ${entry.status}  ${entry.title}`)
+          lines.push(`  ${describeEntry(entry)}`)
         }
         if (report.unresolvedAnomalies > anomalies.entries.length) {
           lines.push(`  … ${report.unresolvedAnomalies - anomalies.entries.length} more anomalies; use --all`)
@@ -225,10 +235,12 @@ export function boxAddTool({ boxRoot, actor }) {
     description:
       'Append one entry to the wheelchair-agent mailbox shared by spv and subspv. Use it for a to-do, a ' +
       'runtime anomaly, or the decision taken after a subspv question expires; the reminder in ' +
-      '`wca_box_list` reports each unresolved anomaly once. One call writes exactly one entry; it does not ' +
-      'list, search, or resolve anything. The writer identity is recorded automatically (spv or ' +
-      'subspv:<project>), so old and new entries can be traced to who wrote them. Keep the title to one line, ' +
-      'put the reproduction or rationale in detail, and close the entry later with wca_box_resolve.',
+      '`wca_box_list` reports each unresolved anomaly once. A repeated anomaly for the same ticket within ' +
+      '24 h is merged into the existing open/read entry and counted (×N) instead of appended, so the ' +
+      'return may name an existing id with `merged: true`. One call writes exactly one entry (or bumps one ' +
+      'count); it does not list, search, or resolve anything. The writer identity is recorded automatically ' +
+      '(spv or subspv:<project>), so old and new entries can be traced to who wrote them. Keep the title to ' +
+      'one line, put the reproduction or rationale in detail, and close the entry later with wca_box_resolve.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -248,11 +260,13 @@ export function boxAddTool({ boxRoot, actor }) {
       schema: {
         type: 'object',
         additionalProperties: false,
-        required: ['id', 'text', 'status'],
+        required: ['id', 'text', 'status', 'merged', 'count'],
         properties: {
           id: { type: 'string' },
           text: { type: 'string', description: 'The entry id, kind, title and its initial status.' },
           status: { type: 'string' },
+          merged: { type: 'boolean', description: 'True when this add was folded into an existing open/read anomaly for the same ticket.' },
+          count: { type: 'integer', description: 'Recorded occurrences for the entry: 1 for a new entry, N after a merge.' },
         },
       },
       render: (_args, value) => [{ type: 'text', text: value.text }],
@@ -260,10 +274,16 @@ export function boxAddTool({ boxRoot, actor }) {
     async execute(args = {}) {
       const root = boxRoot()
       const entry = await addEntry(root, { ...args, ...(actor === undefined ? {} : { actor }), source: args.source ?? 'wca_box_add' })
+      const merged = entry.merged === true
+      const count = typeof entry.count === 'number' ? entry.count : 1
       return {
         id: entry.id,
-        text: `added ${entry.id} [${entry.kind}] ${entry.status}  ${entry.title}`,
+        text: merged
+          ? `merged into ${entry.id} [${entry.kind}] ${entry.status}  ${entry.title} (×${count})`
+          : `added ${entry.id} [${entry.kind}] ${entry.status}  ${entry.title}`,
         status: entry.status,
+        merged,
+        count,
       }
     },
   }

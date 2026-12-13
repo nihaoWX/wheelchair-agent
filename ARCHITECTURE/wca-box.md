@@ -19,7 +19,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `box.jsonl` | 一行一条 JSON：`id`/`kind`/`status`/`title`，可选 `detail`/`project`/`thread`/`ticket`/`assignment`/`source`/`eventAt`，`createdAt`；`read` 加 `readAt`/`readBy`/`readNote`，`resolved` 加 `resolvedAt`/`resolvedBy`/`resolution`，`auto` 加 `autoAt`/`autoReason`，reopen 加 `reopenedAt`/`reopenedBy`/`reopenNote` |
+| `box.jsonl` | 一行一条 JSON：`id`/`kind`/`status`/`title`，可选 `detail`/`project`/`thread`/`ticket`/`assignment`/`source`/`eventAt`，`createdAt`；`read` 加 `readAt`/`readBy`/`readNote`，`resolved` 加 `resolvedAt`/`resolvedBy`/`resolution`，`auto` 加 `autoAt`/`autoReason`，reopen 加 `reopenedAt`/`reopenedBy`/`reopenNote`；**合并过的异常**另有 `count`（出现次数，缺省 1）与 `lastAt`（最近一次记录时间） |
 | `cursor.json` | 提醒游标 `{version, updatedAt, ids}`，`ids` 是"已提醒过的条目 id → 提醒时间" |
 | `box.lock` | `O_EXCL` 跨进程锁，30 s 未动视为崩溃遗留、10 s 等不到以 `busy` 失败 |
 
@@ -34,25 +34,39 @@
 - `unresolvedAnomalies` 是**整个信箱**里 open 的 `anomaly` 条数，与游标无关；`new` 才是本次增量。
 - 已报过的条目改状态再回到 `open`：回到 open 时会把 id 从游标里删掉，它重新变成"新"，下次再报一次。
 - 首次报之前就 `read`/`resolved`，之后回到 `open`：报一次（id 从未进游标）。
+- 合并过的条目仍是一条：`new`/`unresolvedAnomalies` 都按条目数，行尾用 `×N` 标出它代表几次出现。
 - 提醒正文（`reminderText`）只在 `new > 0` 时出现；没有新条目不重复唠叨，但 `unresolvedAnomalies`
   仍然如实反映信箱里还开着多少条 anomaly。
 - `cursor.json` 损坏或版本不符：重放一次，而不是丢掉提醒。
 - `detail` 截断到 1 KB 并注明 `…[truncated N bytes of M]`，一条异常不能撑爆提醒。
 - 默认列表最多 10 行：一行 `unresolved=N (M anomalies)`、最多 5 条 open anomaly，其余用 `--all`/`--json`；处理过的条目不进默认输出。
 
+## 合并：同一工单的重复异常
+
+同一张工单反复失败时，信箱只保留**一条** anomaly，而不是每次追加一行——否则一个来回抖动的工单就能把信箱刷满。
+
+- **键与条件**：`kind` 相同（只有 `anomaly`；`todo` 是一条请求而不是症状，永不合并）、`ticket` 相同且非空、旧条目仍 `open`/`read`（`resolved`/`auto` 表示已结算，再犯是新事件，另开一条）。
+- **窗口**：24 小时，**滑动**——从现在到旧条目**最近一次出现**（`lastAt`；没合并过的旧行用 `createdAt`）。所以长期抖动始终是一条（`count` 增长、`lastAt` 前移）；安静满 24 小时后再犯才算新事件、新条目。
+- **保留什么**：首条的 `id`/`createdAt`/`title`/`detail`/`status` 保持规范，新一次的正文不追加；`count` 从 2 起（旧行视为 1），`lastAt` 是最近一次的**记录**时间。返回给写者的那一份带 `merged: true`，**不落盘**。
+- **时间倒退**：新一次的 `now` 早于旧条目 `lastAt` 时不合并（那是更早的一次，不是本次重复），否则 `lastAt` 与过期窗口会被拉回去。
+- **不合并**：没有 `ticket` 的手工条目（`wca_box_add` 的常见用法）、`todo`、已结算条目、窗口外。
+- **过期与结算**：`lastAt` 参与过期判定（见下）；`auto-ticket` 按条目最新时刻比较，所以"成功后又被合并进来的复发"不会被误结算。
+- `stats` 的 `occurrences` 是 `count` 之和（条目数仍看 `total`）；`remind` 与 list/search/get 的行尾用 `×N` 标出。
+
 ## 自动解决（`auto`）
 
 两个系统入口，agent 都没有直接写 `auto` 的路径：
 
 1. **过期**：所有读（`list`/`search`/`get`/`stats`/`remind`，以及工具的 summary/json）恒做一次懒清扫——
-   `open` 且 `max(createdAt, reopenedAt)` 超过 7 天的 `anomaly` 改成 `auto`（`autoReason: "expired"`）。
+   `open` 且 `max(createdAt, reopenedAt, lastAt)` 超过 7 天的 `anomaly` 改成 `auto`（`autoReason: "expired"`）。
    工具与 CLI 传当前时间，测试/回放传模拟时钟。无候选时先无锁读、不写盘；只有存在过期候选才加锁重读并写。
    候选存在但 `box.lock` 被占时，读**降级返回刚读到的旧快照**、不报 `busy`（下轮再扫），因为调用方把读失败
    当"没有卡"，报错会让他们重复建卡。重开的条目从 `reopenedAt` 重新计时，不会被下一次读立刻打回 `auto`。
    不跑定时器；`todo`、`read`/`resolved` 不动。
 2. **同一工单后成功**：收件箱轮询拿到工单详情后，`src/spv/inbox/recoveries.js` 找出 `ended` 且
    `report.state` 为 `ready`/`dropped` 的 assignment（`dropped` 表示请求已在别处满足，不是失败；因此算成功收尾），用最晚成功时间作 `before` 调核心 `auto-ticket`，只把
-   更早的 open anomaly 改成 `auto`（`autoReason: "ticket-succeeded"`）。异常上的 `eventAt` 记失败发生时刻，
+   更早的 open anomaly 改成 `auto`（`autoReason: "ticket-succeeded"`）。异常上的 `eventAt` 记首次失败时刻、`lastAt` 记最近一次（合并条目），
+   `auto-ticket` 用条目的**最新**时刻 `max(eventAt, lastAt)`（都没有则 `createdAt`）与成功时刻比较，
    所以同一轮才入库的旧失败也能结算，而成功后新出现的失败仍保持 open。`blocked`/`failed` 不结算。
 
 `pending-stale` 对同一张卡即使被标成 `read`/`resolved`/`auto` 也会重新 `reopen`：卡住的派单任务本身仍是唯一

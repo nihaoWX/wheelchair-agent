@@ -2,7 +2,8 @@
  * 失败不许静默：worker/工单失败 → 先入 `wca-box` 的 anomaly，再立即注入派单方。
  *
  * 每个场景都在临时目录里跑一个假的本部署 HTTP API（`/orchestrator/api/tickets`）与假 `gh`，不碰真实
- * 收件箱、registry 或服务。覆盖：failed report、ended 但没有 report 的中断、幂等（第二轮 0 新增）、
+ * 收件箱、registry 或服务。覆盖：failed report、ended 但没有 report 的中断、同一工单的重复失败合并成
+ * 一条带 count 的 anomaly（§2）、幂等（第二轮 0 新增）、
  * subspv 派单（两种派单方都写 `kind: failure`，用 source 区分），以及投递失败时 anomaly 保持 open、
  * `wca_box` 的 remind 仍能报出来。
  */
@@ -247,7 +248,10 @@ async function testSpvInjectionAndIdempotency() {
     assert.ok(box.requests.some(request => request.query === 'open' && request.header === '1'))
 
     const boxEntries = await listEntries(box.data, { status: 'all' })
-    assert.equal(boxEntries.total, 2, 'both failures entered wca-box')
+    // 同一工单的重复异常合并成一条：两个失败都算发生次数，首条失败保持为规范记录（§2）。
+    assert.equal(boxEntries.total, 1, 'both same-ticket failures collapse into one wca-box anomaly')
+    assert.equal(boxEntries.entries[0].count, 2, 'the merged anomaly counts both failures')
+    assert.equal(boxEntries.entries[0].assignment, 'aaaa1111bbbb', 'the first failure stays canonical')
     for (const entry of boxEntries.entries) {
       assert.equal(entry.kind, 'anomaly')
       assert.equal(entry.status, 'open')
@@ -258,10 +262,6 @@ async function testSpvInjectionAndIdempotency() {
       assert.ok(!entry.detail.includes(SECRET), 'the box detail is redacted')
       assert.ok(!entry.detail.includes('supersecret-value'), 'the box detail hides tokens')
     }
-    assert.deepEqual(
-      boxEntries.entries.map(entry => entry.assignment).sort(),
-      ['aaaa1111bbbb', 'cccc2222dddd'],
-    )
 
     const items = await itemsIn(box)
     assert.equal(items.length, 2)
@@ -273,6 +273,8 @@ async function testSpvInjectionAndIdempotency() {
     assert.ok(items.every(item => !item.body.includes(SECRET)), 'the inbox body is redacted')
     assert.ok(items.every(item => /已先记入 wca-box：box-/.test(item.body)), 'the body names the anomaly id')
     assert.ok(items.every(item => /派单方：spv（q-alpha）/.test(item.body)), 'the body names the dispatcher')
+    const recorded = items.map(item => item.body.match(/已先记入 wca-box：([^\n（]+)/)?.[1])
+    assert.equal(new Set(recorded).size, 1, `both notices point at the same merged anomaly: ${JSON.stringify(recorded)}`)
     assert.deepEqual(
       items.map(item => item.title).sort(),
       ['worker 失败：Alpha 工单 (aaaa1111)', 'worker 失败：Alpha 工单 (cccc2222)'],
@@ -290,7 +292,8 @@ async function testSpvInjectionAndIdempotency() {
       detailsBefore,
       'an unchanged ticket is not fetched again (steady state is 0 detail requests)',
     )
-    assert.equal((await listEntries(box.data, { status: 'all' })).total, 2, 'the box stays at two anomalies')
+    assert.equal((await listEntries(box.data, { status: 'all' })).total, 1, 'the box keeps one merged anomaly')
+    assert.equal((await listEntries(box.data, { status: 'all' })).entries[0].count, 2, 'and the merge count is not bumped twice')
     assert.equal((await itemsIn(box)).length, 2, 'the inbox stays at two notices')
     ok('a failed worker enters wca-box first, is injected once, and the second poll is a no-op')
   } finally {
@@ -348,16 +351,17 @@ async function testInjectionFailureStaysOpen() {
     assert.equal(counts.failures, 0, 'no notification was written')
     assert.ok(logs.some(line => /stays open, injection to spv failed/.test(line)), `the failure is logged: ${JSON.stringify(logs)}`)
     const entries = (await listEntries(box.data, { status: 'open' })).entries
-    assert.equal(entries.length, 2, 'the anomalies are still there')
+    assert.equal(entries.length, 1, 'the two same-ticket failures are one merged anomaly')
+    assert.equal(entries[0].count, 2, 'and the merged anomaly still counts both failures')
     assert.ok(entries.every(entry => entry.status === 'open'), 'a failed injection never resolves the anomaly')
 
     const reminded = await remind(box.data)
-    assert.equal(reminded.new, 2, 'wca_box remind reports the two un-injected anomalies')
-    assert.equal(reminded.unresolvedAnomalies, 2)
+    assert.equal(reminded.new, 1, 'wca_box remind reports the un-injected merged anomaly')
+    assert.equal(reminded.unresolvedAnomalies, 1)
 
     const again = await pollOnce({ root: inboxFile, projectsRoot: box.projects, gh: ghNeverCalled(box), log: () => {}, dataRoot: box.data })
     assert.equal(again.failures, 0, 'the cursor prevents a duplicate notification on the next poll')
-    assert.equal((await listEntries(box.data, { status: 'all' })).total, 2)
+    assert.equal((await listEntries(box.data, { status: 'all' })).total, 1)
     ok('a failed injection keeps the anomaly open for wca_box remind and is not duplicated')
   } finally {
     await api.close()
@@ -463,7 +467,9 @@ async function testStaleBoxDoesNotMarkOrDuplicate() {
     })
     assert.equal(retry.recorded, 2, `the retry records both failures: ${JSON.stringify(retry)}`)
     assert.equal(retry.injected, 2, 'and injects both notices')
-    assert.equal((await listEntries(box.data, { status: 'all', now })).entries.length, 3, 'the trigger plus two failures')
+    const after = (await listEntries(box.data, { status: 'all', now })).entries
+    assert.equal(after.length, 2, 'the trigger plus one merged failure anomaly')
+    assert.equal(after.find(entry => entry.ticket === 't1').count, 2, 'both failures are counted on the merged anomaly')
     ok('a stale box snapshot makes the failure scan retry instead of marking or duplicating it')
   } finally {
     restore()

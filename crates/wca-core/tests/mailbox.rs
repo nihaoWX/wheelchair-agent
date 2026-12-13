@@ -826,7 +826,9 @@ fn auto_ticket_settles_only_earlier_open_anomalies_of_that_ticket() {
         "kind": "anomaly",
         "title": "failure two",
         "ticket": "t-1",
-        "now": "2026-01-05T00:00:00.000Z",
+        // 12 h after the success: still "newer", but far enough from the 01-06 late report that the
+        // two stay separate entries under the same-ticket merge window (see the merge test below).
+        "now": "2026-01-03T12:00:00.000Z",
     }))["id"]
         .as_str()
         .unwrap()
@@ -1124,4 +1126,61 @@ fn add_records_an_optional_actor_and_old_entries_without_one_stay_readable() {
     let legacy = sandbox.run(json!({ "op": "get", "id": legacy_id }));
     assert_eq!(legacy["title"], json!("written by an older release"));
     assert!(legacy.get("actor").is_none(), "an old entry has no actor and still reads");
+}
+
+#[test]
+fn repeated_same_ticket_anomalies_merge_inside_the_window_only() {
+    let sandbox = Sandbox::new();
+    let add = |now: &str, ticket: Option<&str>, kind: &str| {
+        let mut request = json!({
+            "op": "add",
+            "kind": kind,
+            "title": "job failed",
+            "now": now,
+        });
+        if let Some(ticket) = ticket {
+            request["ticket"] = json!(ticket);
+        }
+        sandbox.run(request)
+    };
+
+    let first = add("2026-02-01T00:00:00.000Z", Some("t-merge"), "anomaly");
+    let second = add("2026-02-01T01:00:00.000Z", Some("t-merge"), "anomaly");
+    assert_eq!(second["id"], first["id"]);
+    assert_eq!(second["count"], json!(2));
+    assert_eq!(second["lastAt"], json!("2026-02-01T01:00:00.000Z"));
+    assert_eq!(second["merged"], json!(true));
+    assert_eq!(second["createdAt"], first["createdAt"], "the first report stays canonical");
+
+    // The window slides from the last occurrence: 20 h later is still the same entry.
+    let third = add("2026-02-01T21:00:00.000Z", Some("t-merge"), "anomaly");
+    assert_eq!(third["id"], first["id"]);
+    assert_eq!(third["count"], json!(3));
+
+    // 25 h of silence starts a new entry.
+    let fourth = add("2026-02-03T00:00:00.000Z", Some("t-merge"), "anomaly");
+    assert_ne!(fourth["id"], first["id"]);
+    assert_eq!(fourth["count"], json!(null), "a fresh entry has no count yet");
+
+    // A todo, a ticket-less anomaly and a different ticket never merge into it.
+    let todo = add("2026-02-03T00:10:00.000Z", Some("t-merge"), "todo");
+    assert_ne!(todo["id"], fourth["id"]);
+    let no_ticket = add("2026-02-03T00:20:00.000Z", None, "anomaly");
+    assert_eq!(no_ticket["count"], json!(null));
+    let other = add("2026-02-03T00:30:00.000Z", Some("t-other"), "anomaly");
+    assert_eq!(other["count"], json!(null));
+
+    // The stored lines carry the merge fields; `merged` is a response-only flag.
+    let stats = sandbox.run(json!({ "op": "stats", "now": "2026-02-03T01:00:00.000Z" }));
+    assert_eq!(stats["occurrences"], json!(7), "3 + 1 + 1 + 1 + 1 occurrences across five entries");
+    let listed = sandbox.run(json!({ "op": "list", "status": "all", "now": "2026-02-03T01:00:00.000Z" }));
+    let merged = listed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == first["id"])
+        .unwrap();
+    assert_eq!(merged["count"], json!(3));
+    assert_eq!(merged["lastAt"], json!("2026-02-01T21:00:00.000Z"));
+    assert_eq!(merged.get("merged"), None, "merged is never stored");
 }
