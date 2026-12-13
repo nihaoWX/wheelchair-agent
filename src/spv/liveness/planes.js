@@ -18,6 +18,7 @@ import { join } from 'node:path'
 import { readHeartbeat } from '../../shared/subspv/heartbeat.js'
 import { readHostRecord, processAlive, processStartTime, subspvLifecycle } from '../../shared/subspv/lifecycle.js'
 import { subspvRootOf } from '../../shared/subspv/state.js'
+import { ticketDirectory } from '../../shared/tickets.js'
 import { causeOfStale } from './cause.js'
 import { cmdlineOfProcess, portListenerPid, probePanelHttp } from '../panel-instance.js'
 import { subspvHostState, subspvPaths } from '../subspv-host.js'
@@ -297,7 +298,7 @@ export function ownerOf(ticket) {
 
 function projectOf(ticket) {
   const scope = ticket?.mandate?.basis?.scope
-  return String(scope?.project ?? ticket?.execution?.directory ?? '')
+  return String(scope?.project ?? '').trim() || ticketDirectory(ticket)
 }
 
 function threadOf(ticket) {

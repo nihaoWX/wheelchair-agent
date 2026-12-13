@@ -30,6 +30,7 @@ import { dirname, join } from 'node:path'
 
 import { dirsOf, subspvQueueOp, writeMessage } from '../../shared/queue.js'
 import { readSpvMessages } from '../../shared/subspv/messages.js'
+import { ticketDirectory } from '../../shared/tickets.js'
 import { END_NOTICE_PREFIX, readReplies, replyReached } from '../replies.js'
 import { queueKind, safeSummary } from './failures.js'
 
@@ -75,7 +76,7 @@ export function endNoticesOf(ticket, { replies, spvQueueDir, subspvQueueDir, end
   if (ticketId === '') return []
   const scope = ticket?.mandate?.basis?.scope ?? {}
   const ticketTitle = text(ticket?.title) || ticketId
-  const project = text(scope.project) || text(ticket?.execution?.directory)
+  const project = text(scope.project) || ticketDirectory(ticket)
   const thread = threadOf(scope, ticket)
   const dispatcher = queueKind({ scope, spvQueueDir, subspvQueueDir })
   const since = text(endsSince)

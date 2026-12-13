@@ -31,6 +31,7 @@ import { dirname, join } from 'node:path'
 import { addEntry, KIND_ANOMALY, searchEntries } from '../../shared/box.js'
 import { dirsOf, subspvQueueOp, writeMessage } from '../../shared/queue.js'
 import { readSpvMessages } from '../../shared/subspv/messages.js'
+import { ticketDirectory } from '../../shared/tickets.js'
 import { replyReached } from '../replies.js'
 import { alreadyDelivered } from './ends.js'
 import { queueKind, safeSummary } from './failures.js'
@@ -119,7 +120,7 @@ export function silentNoticesOf(ticket, { replies, spvQueueDir, subspvQueueDir, 
   if (hasOutput(ticket)) return []
   const scope = ticket?.mandate?.basis?.scope ?? {}
   const ticketTitle = text(ticket?.title) || ticketId
-  const project = text(scope.project) || text(ticket?.execution?.directory)
+  const project = text(scope.project) || ticketDirectory(ticket)
   const thread = threadOf(scope, ticket)
   const dispatcher = queueKind({ scope, spvQueueDir, subspvQueueDir })
   const notices = []
