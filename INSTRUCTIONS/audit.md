@@ -4,6 +4,10 @@
 
 # 待办
 
+## `<stateDir>/work`残留clone太多了
+
+`83c346c`这个版本我仍看到`<stateDir>/worker`残留了很多clone，按照设计原则，这些clone应该在ticket ended后自动删除才对。
+
 ## worker的等待新触发这个状态似乎没有注入信息给spv/subspv
 
 我在superagent的webui上看到两个等待新触发状态的worker，一个是PR#145对应的worker
@@ -13,15 +17,17 @@
 
 截至到PR#143之前，用户的收件箱会记录失败信息，可以取消了。
 
-## subspv做完事情后report spv没有收到和subspv没有挂hindsight
-
-PR#142（cb66b9e）是由subspv完成的，它声称调用了report，但是我在spv会话里没看到信息注入。我看了hindsight的上下文，发现它没挂hindsight。
-
 ## worker中断问题没有解决
 
 截至到commit id`e4ea210d`, `Command Code returned no answer text or tool call and reported a token-limit...`这个中断仍然会发生。其实这个中断常发生在command code上游压力大才断的，重试多几次就行了。
 
 # 已办
+
+## subspv做完事情后report spv没有收到和subspv没有挂hindsight
+
+PR#142（cb66b9e）是由subspv完成的，它声称调用了report，但是我在spv会话里没看到信息注入。我看了hindsight的上下文，发现它没挂hindsight。
+
+解决方式：2026-12-13，我决定撤掉hindsight，因此这条问题也不复存在。
 
 ## doctor引用`INSTRUCTIONS/4_agent.md`，如果源`4_agent.md`稍微修改，doctor会失败
 

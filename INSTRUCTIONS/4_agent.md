@@ -126,11 +126,18 @@ agent在开发wheelchair-agent的时候用户会叫agent帮忙修改一下系统
 
 ## 4种agent的记忆和上下文管理
 
-目前正在用的记忆就是hindsight，上下文管理用的是billion-context
-- spv和subspv给hindsight完全功能，含读写记忆(也就是给hindsight全部工具)。worker和orchestrator只读（只给hindsight的读工具不给写的工具）。4种agent它们派的subagent先不动，它的现状就是我们虽然给spv/subspv/orchestrator/worker挂了hindsight，但是subagent还是是没挂上hindsight的，不过我感觉这个问题不大，没挂就没挂。
+记忆：暂无
+上下文管理：billion-context
 - 4种agent全部挂billion-context
 
 ### billion-context配置
 
 billion的作者提议如果感觉压缩太频繁可以`compress.nudgeGrowthTokens=100000`, 我在web端修改的时候改了这个`compress.tierNudgeTokens`也会同步修改，就直接默认算了。
 `compress.preserveRecentMessages`作者提议3就行了，也就是默认设置。
+
+### 已放弃的hindsight记忆方案
+
+在`83c346c`之前一段时间用了hindsight，但是这个东西记忆来源主要源自git记录，我们这里git的管理跟hindsight不太契合，同时hindsight依赖工具调用才能召回，实际上spv的工具调用记录几乎是没用过hindsight的，所以权衡之下，我在2026-12-13决定撤掉它。
+以下是旧hindsight的配置计划
+- spv和subspv给hindsight完全功能，含读写记忆(也就是给hindsight全部工具)。worker和orchestrator只读（只给hindsight的读工具不给写的工具）。4种agent它们派的subagent先不动，它的现状就是我们虽然给spv/subspv/orchestrator/worker挂了hindsight，但是subagent还是是没挂上hindsight的，不过我感觉这个问题不大，没挂就没挂。
+-
