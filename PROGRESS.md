@@ -1,9 +1,11 @@
 # Current State
 
-main 在 `83c346c`（2026-12-13），已冷装到 `83c346c`（`installedSha` 一致）。本轮十四单落地：`#159`–`#162`
-（默认 thread 守卫、`dsh-superagent` 入库、box 写契约、`ticket-command` 缺票归档）以及此前的 `#144`–`#158`。
+main 在 `6fee8c4`（2026-12-13）。**已冷装的是 `a651b27`**：`#163`/`#164` 又改了 `src/`，`install.sh --check` 现在报
+2 处 `FAIL`（preset 与 webui 与 checkout 不一致），对齐需要再冷装一次。本轮十六单落地：`#159`–`#164`
+（默认 thread 守卫、`dsh-superagent` 入库、box 写契约、`ticket-command` 缺票归档、工单克隆终态清理、清理读对顶层
+`directory`）以及此前的 `#144`–`#158`。
 
-装后核过：`install.sh --check` `All checks passed.`、`doctor` `47 checks: 0 failed, 0 warnings`、
+装后核过（`a651b27` 那次）：`install.sh --check` `All checks passed.`、`doctor` `47 checks: 0 failed, 0 warnings`、
 `preflight --json` `result: ok`、`subspv status` 报 stopped、`outbox` 未投递 0 条、`profiles check` 只剩提示。
 
 装后清理已完成（2026-12-13）：`~/opt/dsh-plugins/dsh-superagent` 与 `tools/dsh-superagent` 两份克隆已删

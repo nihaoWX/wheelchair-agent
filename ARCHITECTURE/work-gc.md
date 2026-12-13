@@ -21,8 +21,10 @@ A directory is reclaimed only when **all three reconstructibility facts** hold:
    forever; without an upstream the `origin/main` fallback above stays the only proof.
 
 The cwd fact alone is not enough for a live Ticket: a worker's process cwd does not sit in the ticket directory between
-tool calls. Both the CLI and the mount hook therefore ask for the open Tickets and keep every
-`execution.directory` they report. The CLI asks the running service
+tool calls. Both the CLI and the mount hook therefore ask for the open Tickets and keep every directory they
+report — `execution.directory`, or the top-level `directory` the management API actually returns; `src/shared/tickets.js`
+resolves both shapes in one place, so no module re-implements the lookup (the bug `#164` fixed was exactly such a copy).
+The CLI asks the running service
 (`GET <url>/orchestrator/api/tickets?state=open`); the mount hook reads the same list in process. They share one
 resolver in `src/shared/work.js`, so the two paths cannot drift. A service that is not running is not a reason to keep
 everything — nothing can be working — and the pass says the check was skipped. Any other failure (unreadable answer,
@@ -37,8 +39,9 @@ A directory that fails one is kept and the operator sees the reason (`18 commits
 ## Terminal cleanup
 
 When the inbox poller records a Ticket that just reached a terminal state (`ended`: `completed`, `merged`, `stopped`,
-`dropped`, `closed`), it runs the same planner over **only that Ticket's recorded `execution.directory`** and deletes the
-clone if the three gates hold. It does not rescan the whole work root: at 32 clones and 8.4 GB, a full git pass on
+`dropped`, `closed`), it runs the same planner over **only that Ticket's recorded directory** (`ticketDirectory()` in
+`src/shared/tickets.js`: the top-level `directory` the management API returns, falling back to `execution.directory`) and
+deletes the clone if the three gates hold. It does not rescan the whole work root: at 32 clones and 8.4 GB, a full git pass on
 every poll would slow the inbox down. The trigger is the ended-Ticket list the poller already fetched, so the
 dsh-superagent package needs no change.
 
