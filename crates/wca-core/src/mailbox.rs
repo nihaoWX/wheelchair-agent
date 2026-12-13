@@ -45,6 +45,12 @@ pub const CURSOR_VERSION: u64 = 1;
 pub const DETAIL_LIMIT: usize = 1024;
 /// How long an open anomaly may sit untouched before a read marks it `auto`.
 pub const AUTO_EXPIRE_MS: f64 = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
+/// How long a repeated anomaly on the same ticket keeps merging into the existing entry.
+///
+/// A **sliding** window: it is measured from the entry's last occurrence (`lastAt`, or `createdAt`
+/// for an entry that never merged), not from its first report, so a symptom that keeps recurring
+/// stays one entry instead of opening a new one every day.
+pub const MERGE_WINDOW_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 /// The states an `anomaly` entry may be in: only `open` reminds.
 pub const ANOMALY_STATUSES: &[&str] = &["open", "read", "resolved", "auto"];
 /// The states every other section (`todo`, ...) may be in.
@@ -775,9 +781,91 @@ fn add_entry(root: &str, fields: AddFields<'_>) -> Result<Value, BoxError> {
     entry.insert("createdAt".to_string(), Value::String(created_at));
     let entry = Value::Object(entry);
     let mut entries = read_entries(root)?;
+    // A repeated anomaly for the same ticket is the same problem recurring: fold it into the
+    // unresolved entry instead of appending a line per occurrence. The first report stays canonical
+    // and only `count`/`lastAt` move; `merged` is returned to the caller, never persisted.
+    if let Some(merged) = merge_anomaly(&mut entries, &entry) {
+        write_entries(root, &entries)?;
+        return Ok(merged);
+    }
     entries.push(entry.clone());
     write_entries(root, &entries)?;
     Ok(entry)
+}
+
+/// Fold one new anomaly into an unresolved entry for the same ticket, returning the merged entry
+/// with `merged: true` added, or `None` when the caller must append a fresh entry.
+///
+/// Only `anomaly` merges: a repeated `todo` is a new request, not a symptom. The candidate must be
+/// `open` or `read` (a `resolved`/`auto` entry means the issue was settled, so a new occurrence is a
+/// new entry) and its last occurrence must be inside [`MERGE_WINDOW_MS`]. Several candidates can
+/// qualify; the most recent occurrence wins.
+fn merge_anomaly(entries: &mut [Value], entry: &Value) -> Option<Value> {
+    if !kind_is(entry, "anomaly") {
+        return None;
+    }
+    let ticket = entry
+        .get("ticket")
+        .map(util::js_string)
+        .filter(|text| !text.trim().is_empty())?;
+    let now_ms = entry
+        .get("createdAt")
+        .map(util::js_string)
+        .and_then(|text| parse_iso_ms(&text))?;
+    let mut best: Option<(usize, f64)> = None;
+    for (index, existing) in entries.iter().enumerate() {
+        if !kind_is(existing, "anomaly") {
+            continue;
+        }
+        if existing.get("ticket").map(util::js_string).as_deref() != Some(ticket.as_str()) {
+            continue;
+        }
+        if !(status_is(existing, "open") || status_is(existing, "read")) {
+            continue;
+        }
+        let Some(occurred_ms) = last_occurrence_ms(existing) else {
+            continue;
+        };
+        if now_ms - occurred_ms > MERGE_WINDOW_MS {
+            continue;
+        }
+        if best.map_or(true, |(_, best_ms)| occurred_ms > best_ms) {
+            best = Some((index, occurred_ms));
+        }
+    }
+    let (index, _) = best?;
+    let object = entries[index]
+        .as_object_mut()
+        .expect("every stored entry is a JSON object");
+    // An entry written before this feature has no `count`; its single report is occurrence one.
+    let count = object.get("count").and_then(Value::as_u64).unwrap_or(1) + 1;
+    object.insert("count".to_string(), json!(count));
+    object.insert(
+        "lastAt".to_string(),
+        Value::String(
+            entry
+                .get("createdAt")
+                .map(util::js_string)
+                .unwrap_or_default(),
+        ),
+    );
+    let mut merged = entries[index].clone();
+    if let Some(object) = merged.as_object_mut() {
+        // Returned only: `revision`, `merged` and friends are response decoration, not file state.
+        object.insert("merged".to_string(), json!(true));
+    }
+    Some(merged)
+}
+
+/// The last moment an entry occurred: `lastAt` for a merged anomaly, `createdAt` otherwise.
+fn last_occurrence_ms(entry: &Value) -> Option<f64> {
+    for key in ["lastAt", "createdAt"] {
+        let raw = entry.get(key).map(util::js_string).unwrap_or_default();
+        if let Some(ms) = parse_iso_ms(&raw) {
+            return Some(ms);
+        }
+    }
+    None
 }
 
 fn transition(root: &str, fields: Transition<'_>) -> Result<Value, BoxError> {
@@ -907,13 +995,16 @@ fn apply_status(
     }
 }
 
-/// The newest moment the agent touched this entry: creation, or a later `reopen`.
+/// The newest moment the agent touched this entry: creation, a later `reopen`, or the latest merged
+/// occurrence (`lastAt`).
 ///
 /// A reopened entry is a new unresolved message again, so expiry must measure from `reopenedAt`;
-/// looking only at `createdAt` would turn it straight back into `auto` on the next read.
+/// looking only at `createdAt` would turn it straight back into `auto` on the next read. A recurring
+/// anomaly measured only from `createdAt` would expire seven days after its first report even while
+/// it keeps happening, so `lastAt` counts too.
 fn last_activity_ms(entry: &Value) -> Option<f64> {
     let mut newest: Option<f64> = None;
-    for key in ["createdAt", "reopenedAt"] {
+    for key in ["createdAt", "reopenedAt", "lastAt"] {
         let raw = entry.get(key).map(util::js_string).unwrap_or_default();
         let Some(ms) = parse_iso_ms(&raw) else {
             continue;
@@ -1227,9 +1318,13 @@ fn stats(root: &str, entries: &[Value]) -> Value {
     let mut resolved = 0_u64;
     let mut auto = 0_u64;
     let mut unknown = 0_u64;
+    let mut occurrences = 0_u64;
     let mut by_kind = Map::new();
     let mut open_by_kind = Map::new();
     for entry in entries {
+        // `total`/`open`/... count entries; `occurrences` counts reports, so a merged anomaly counts
+        // its `count`. An entry without `count` was reported once.
+        occurrences += entry.get("count").and_then(Value::as_u64).unwrap_or(1);
         let kind = entry.get("kind").map(util::js_string).unwrap_or_default();
         let status = entry.get("status").map(util::js_string).unwrap_or_default();
         let counter = by_kind.entry(kind.clone()).or_insert_with(|| json!(0));
@@ -1256,6 +1351,7 @@ fn stats(root: &str, entries: &[Value]) -> Value {
         "resolved": resolved,
         "auto": auto,
         "unknown": unknown,
+        "occurrences": occurrences,
         "byKind": by_kind,
         "openByKind": open_by_kind,
         "dir": box_dir(root),
@@ -1308,7 +1404,15 @@ fn remind(root: &str) -> Result<Value, BoxError> {
             let id = entry.get("id").map(util::js_string).unwrap_or_default();
             let kind = entry.get("kind").map(util::js_string).unwrap_or_default();
             let title = entry.get("title").map(util::js_string).unwrap_or_default();
-            format!("{}  [{}] {}", id, kind, title)
+            // `unresolvedAnomalies`/`new` stay per-entry counts; only the line says how often the
+            // same anomaly has occurred.
+            let count = entry.get("count").and_then(Value::as_u64).unwrap_or(1);
+            let occurrences = if count > 1 {
+                format!(" (×{})", count)
+            } else {
+                String::new()
+            };
+            format!("{}  [{}] {}{}", id, kind, title, occurrences)
         })
         .collect();
     Ok(json!({
