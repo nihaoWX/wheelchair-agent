@@ -1,9 +1,10 @@
 # Current State
 
-main 在 `6fee8c4`（2026-12-13）。**已冷装的是 `a651b27`**：`#163`/`#164` 又改了 `src/`，`install.sh --check` 现在报
-2 处 `FAIL`（preset 与 webui 与 checkout 不一致），对齐需要再冷装一次。本轮十六单落地：`#159`–`#164`
-（默认 thread 守卫、`dsh-superagent` 入库、box 写契约、`ticket-command` 缺票归档、工单克隆终态清理、清理读对顶层
-`directory`）以及此前的 `#144`–`#158`。
+main 在 `e800349`（2026-12-13，含本轮 `#165`）。**已冷装的是 `a651b27`**：`#163`/`#164`/`#165` 又改了 `src/`
+与 Rust 源，`install.sh --check` 现在报 6 处 `FAIL`（preset、webui、profiles/overlays 三处内容不一致；核心与面板
+二进制都比 checkout 旧，`installed.json` 的戳随之不符），对齐需要再冷装一次（**先 `build-core.sh`**）。本轮十七单
+落地：`#159`–`#165`（默认 thread 守卫、`dsh-superagent` 入库、box 写契约、`ticket-command` 缺票归档、工单克隆终态
+清理、清理读对顶层 `directory`、box 同工单异常合并）以及此前的 `#144`–`#158`。
 
 装后核过（`a651b27` 那次）：`install.sh --check` `All checks passed.`、`doctor` `47 checks: 0 failed, 0 warnings`、
 `preflight --json` `result: ok`、`subspv status` 报 stopped、`outbox` 未投递 0 条、`profiles check` 只剩提示。
@@ -14,6 +15,12 @@ main 在 `6fee8c4`（2026-12-13）。**已冷装的是 `a651b27`**：`#163`/`#16
 
 # Completed
 
+- `#165` wca-box 同一工单异常合并（subspv 试点自做自合并）：数据面在 Rust——`anomaly` 且 `ticket` 非空时，距旧条目
+  最近一次出现（`lastAt`，旧行用 `createdAt`）**24 小时滑动窗口**内再次 add，只把 `count` 加一、`lastAt` 前移，保留
+  首条的 `id`/`createdAt`/`title`/`detail`/`status`（新正文不追加）；`merged: true` 只回给写者、不落盘。`todo`、
+  无 ticket、已 `resolved`/`auto`、窗口外、以及时间倒退的新一次都不合并。`lastAt` 参与过期判定
+  `max(createdAt, reopenedAt, lastAt)`，`auto-ticket` 按条目最新时刻比较；`stats.occurrences` 是次数之和，
+  `remind`/list/search/get 与 CLI 用 `×N` 标出。旧行零迁移。
 - `#158` subspv 宿主硬化（subspv 自做、spv 复审）：`<stateDir>/subspv/heartbeat.json` 由 consumer 插件**独立定时器**
   写（不进 `pollOnce`，否则长任务期间心跳会假过期），`subspv status` 要"pid 活 + `/proc` start time 一致 + HTTP
   应答 + 心跳新鲜（15s）"四条才算 `running`，否则 `stale` 并区分 `crippled`（端口被占 → 必须先 stop 再 start）；
@@ -36,17 +43,18 @@ main 在 `6fee8c4`（2026-12-13）。**已冷装的是 `a651b27`**：`#163`/`#16
 
 # Known Issues
 
-- **安装欠账（现在该装了）**：`main` 到 `9e9fd8d`（含 `#159` thread 守卫、`#160` dsh-superagent 入库、
-  `#161` box 写契约），比已装副本新；本轮 Rust 与 installer 都变了，冷装必须 **先 `build-core.sh`**，
-  且 `install.sh` 会跑 `pnpm install`（需要网络）。
+- **安装欠账（现在该装了）**：`main` 到 `e800349`（含 `#159`–`#165`），比已装副本 `a651b27` 新；本轮 Rust 与
+  installer 都变了，冷装必须 **先 `build-core.sh`**，且 `install.sh` 会跑 `pnpm install`（需要网络）。
 - **冷装提示会跟着工作树的临时状态走**：subspv 占着主树时，系统提示会把它的分支提交当成"checkout 已前进"来报。
   判断安装依据应当是 **main 的 HEAD**，不是工作树 HEAD。
 - **subspv 在跑的时候，SPV 不要拿主树做验证**：这不是 subspv 的问题（它开工前 `prepare` 过的树是干净的，
   在项目目录里干活是设计），而是**同一份检出被两边同时读**——subspv 的中间态会让 `run-suite`/`doctor`/
   `install.sh --check` 读到假红，冷装提示还会把它的分支提交当成"checkout 已前进"（12-12 两次实测）。
-  规避方式：SPV 的验证一律在独立 worktree 或临时克隆里做；必须动主树时，等 subspv 收工。
+  规避方式：SPV 的验证一律在独立 worktree 或临时克隆里做；必须动主树时，等 subspv 收工。反过来，subspv 在
+  独立 worktree 里跑 `doctor` 会有 1 条必错 `profiles.dsh-superagent`（已装 profile 指向主树的 vendored 副本），
+  它建议的 `install.sh` 会把操作者的 profile 指到一次性 worktree，**不要照做**——以主树的 `doctor` 为准
+  （`#165` 试点实测：worktree 4 个脏文件时主树 0 脏、`doctor` 47/0；worktree 自己的 doctor 47/1）。
 - **`queue_wca_status` 的 `undelivered` 现在只统计可投递条目**；`read/superseded/` 里的归档不再计数。
-- **wca-box 剩余一处**：同一工单的多条异常仍未合并（`#161` 只补了 `expected`/actor/结算游标）。
 - **`<stateDir>/work` 里 29 份克隆按设计不会被自动删**（`#163` 三道闸保留"有未推送提交"的克隆）：
   它们大多带着从未 push 的本地提交（例：`subspv-queue-e53f7a0cf09f` 有 6 个），要回收需要人工判断。
 - **`message_worker` 四个小尾巴**：陈旧注释、`human:true` 会 resume 已结束票、提示词与闸门口径不一致、空锁文件。
