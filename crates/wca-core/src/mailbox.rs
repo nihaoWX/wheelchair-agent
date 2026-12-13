@@ -195,9 +195,10 @@ pub enum BoxOp {
     },
     /// System-only: mark the open anomalies of one ticket `auto` after that ticket succeeded.
     ///
-    /// `before` limits the transition to entries created at or before the successful report, so a
-    /// later regression on the same ticket still reminds. Callers never set `auto` by hand; this op
-    /// is the only way into the state.
+    /// `before` limits the transition to entries whose latest occurrence is at or before the
+    /// successful report, so a later regression on the same ticket still reminds even when it was
+    /// merged into the entry the success superseded. Callers never set `auto` by hand; this op is the
+    /// only way into the state.
     AutoTicket {
         ticket: String,
         #[serde(default)]
@@ -826,6 +827,11 @@ fn merge_anomaly(entries: &mut [Value], entry: &Value) -> Option<Value> {
         let Some(occurred_ms) = last_occurrence_ms(existing) else {
             continue;
         };
+        if now_ms < occurred_ms {
+            // A backdated add is an earlier occurrence, not this episode repeating: merging it would
+            // move `lastAt` (and the expiry window) backwards.
+            continue;
+        }
         if now_ms - occurred_ms > MERGE_WINDOW_MS {
             continue;
         }
@@ -866,6 +872,22 @@ fn last_occurrence_ms(entry: &Value) -> Option<f64> {
         }
     }
     None
+}
+
+/// The newest moment an entry stands for: its first report's event time or the latest merged
+/// occurrence, whichever is newer. Hand-written rows may carry neither.
+fn latest_occurrence_ms(entry: &Value) -> Option<f64> {
+    let mut newest: Option<f64> = None;
+    for key in ["eventAt", "lastAt"] {
+        let raw = entry.get(key).map(util::js_string).unwrap_or_default();
+        let Some(ms) = parse_iso_ms(&raw) else {
+            continue;
+        };
+        if newest.map_or(true, |current| ms > current) {
+            newest = Some(ms);
+        }
+    }
+    newest
 }
 
 fn transition(root: &str, fields: Transition<'_>) -> Result<Value, BoxError> {
@@ -1121,8 +1143,11 @@ fn sweep_expired(root: &str, now_ms: f64, at: &str) -> Result<usize, BoxError> {
 
 /// System-only bulk transition: mark one ticket's open anomalies `auto` after it succeeded.
 ///
-/// `before` keeps a later regression open: only anomalies created at or before the successful
-/// report are settled. A missing or unparseable `before` means "every open anomaly of the ticket".
+/// `before` keeps a later regression open: only anomalies whose latest occurrence is at or before
+/// the successful report are settled. A merged entry stands for every occurrence up to `lastAt`, so
+/// it is compared by its newest moment (`max(eventAt, lastAt)`, falling back to `createdAt`) instead
+/// of the first report's event time. A missing or unparseable `before` means "every open anomaly of
+/// the ticket".
 fn auto_ticket(
     root: &str,
     ticket: &str,
@@ -1153,15 +1178,16 @@ fn auto_ticket(
             continue;
         }
         if let Some(limit) = before_ms {
-            // Prefer the event time when the recorder stored it; `createdAt` is only the fallback for
-            // older entries. That keeps a failure recorded by a later poll comparable with the
-            // success that followed it.
-            let occurred = entry
-                .get("eventAt")
-                .or_else(|| entry.get("createdAt"))
-                .map(util::js_string)
-                .unwrap_or_default();
-            match parse_iso_ms(&occurred) {
+            // The entry stands for its newest occurrence, not just its first report: after a merge,
+            // settling by `eventAt` would also swallow a recurrence that happened after the success.
+            // `createdAt` is the fallback for hand-written rows where neither stamps parse.
+            let occurred = latest_occurrence_ms(entry).or_else(|| {
+                entry
+                    .get("createdAt")
+                    .map(util::js_string)
+                    .and_then(|text| parse_iso_ms(&text))
+            });
+            match occurred {
                 Some(occurred_ms) if occurred_ms <= limit => {}
                 _ => continue,
             }

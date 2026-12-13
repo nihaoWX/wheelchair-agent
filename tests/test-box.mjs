@@ -283,6 +283,53 @@ async function testAnomalyMerge() {
   check('an auto entry is not merged into', afterAuto.merged === undefined && afterAuto.id !== autoEntry.id, JSON.stringify(afterAuto))
   check('the auto entry stays untouched', (await getEntry(stateRoot, autoEntry.id, { now: '2026-05-02T02:00:00.000Z' })).status === 'auto')
 
+  // A backdated add is an earlier occurrence, not this episode repeating: it never merges and must
+  // not pull the candidate's lastAt (and therefore its expiry window) backwards.
+  const clockBox = await sandbox()
+  const clockRoot = clockBox.root
+  const clockStart = await addEntry(clockRoot, { kind: KIND_ANOMALY, title: 'clock start', ticket: 't-clock', now: '2026-03-10T00:00:00.000Z' })
+  await addEntry(clockRoot, { kind: KIND_ANOMALY, title: 'clock repeat', ticket: 't-clock', now: '2026-03-10T01:00:00.000Z' })
+  const backdated = await addEntry(clockRoot, { kind: KIND_ANOMALY, title: 'clock backdated', ticket: 't-clock', now: '2026-03-09T23:00:00.000Z' })
+  check(
+    'a backdated add never merges',
+    backdated.merged === undefined && backdated.id !== clockStart.id && backdated.createdAt === '2026-03-09T23:00:00.000Z',
+    JSON.stringify(backdated),
+  )
+  const clockEntry = await getEntry(clockRoot, clockStart.id, { now: '2026-03-10T02:00:00.000Z' })
+  check(
+    'a backdated add leaves the last occurrence alone',
+    clockEntry.count === 2 && clockEntry.lastAt === '2026-03-10T01:00:00.000Z',
+    JSON.stringify(clockEntry),
+  )
+
+  // A merged entry stands for its latest occurrence: a success between the first report (T1) and
+  // the recurrence (T3) must not settle it, while a success after T3 must.
+  const recurBox = await sandbox()
+  const recurRoot = recurBox.root
+  const t1 = '2026-07-01T00:00:00.000Z'
+  const t2 = '2026-07-01T12:00:00.000Z'
+  const t3 = '2026-07-02T00:00:00.000Z'
+  const t4 = '2026-07-03T00:00:00.000Z'
+  const firstReport = await addEntry(recurRoot, { kind: KIND_ANOMALY, title: 'recurring failure', ticket: 't-recur', eventAt: t1, now: t1 })
+  const recurrence = await addEntry(recurRoot, { kind: KIND_ANOMALY, title: 'recurred after success', ticket: 't-recur', eventAt: t3, now: t3 })
+  check(
+    'the recurrence merged into the first report',
+    recurrence.id === firstReport.id && recurrence.count === 2 && recurrence.lastAt === t3,
+    JSON.stringify(recurrence),
+  )
+  const earlySuccess = await autoResolveTicket(recurRoot, { ticket: 't-recur', before: t2, now: t3 })
+  check(
+    'a success before the latest occurrence leaves the merged entry open',
+    earlySuccess.updated === 0 && (await getEntry(recurRoot, firstReport.id, { now: t3 })).status === 'open',
+    JSON.stringify(earlySuccess),
+  )
+  const lateSuccess = await autoResolveTicket(recurRoot, { ticket: 't-recur', before: t4, now: t4 })
+  check(
+    'a success after the latest occurrence settles the merged entry',
+    lateSuccess.updated === 1 && (await getEntry(recurRoot, firstReport.id, { now: t4 })).status === 'auto',
+    JSON.stringify(lateSuccess),
+  )
+
   // Expiry measures the last occurrence: a recurring anomaly whose first report is old but whose
   // lastAt is recent must stay open; a legacy entry with only an old createdAt still expires.
   const expiryBox = await sandbox()
