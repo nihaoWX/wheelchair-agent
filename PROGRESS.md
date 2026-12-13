@@ -39,8 +39,10 @@ main 在 `83c346c`（2026-12-13），已冷装到 `83c346c`（`installedSha` 一
   且 `install.sh` 会跑 `pnpm install`（需要网络）。
 - **冷装提示会跟着工作树的临时状态走**：subspv 占着主树时，系统提示会把它的分支提交当成"checkout 已前进"来报。
   判断安装依据应当是 **main 的 HEAD**，不是工作树 HEAD。
-- **SPV 的验证与 subspv 的施工不能在同一棵树里并行**：subspv 直接在项目目录改（设计如此），它跑的时候整棵树是脏的，
-  测试与冷装都必须等。要么给 subspv 也开 worktree，要么 SPV 期间只做只读的事。
+- **subspv 在跑的时候，SPV 不要拿主树做验证**：这不是 subspv 的问题（它开工前 `prepare` 过的树是干净的，
+  在项目目录里干活是设计），而是**同一份检出被两边同时读**——subspv 的中间态会让 `run-suite`/`doctor`/
+  `install.sh --check` 读到假红，冷装提示还会把它的分支提交当成"checkout 已前进"（12-12 两次实测）。
+  规避方式：SPV 的验证一律在独立 worktree 或临时克隆里做；必须动主树时，等 subspv 收工。
 - **`queue_wca_status` 的 `undelivered` 现在只统计可投递条目**；`read/superseded/` 里的归档不再计数。
 - **wca-box 剩余一处**：同一工单的多条异常仍未合并（`#161` 只补了 `expected`/actor/结算游标）。
 - **`message_worker` 四个小尾巴**：陈旧注释、`human:true` 会 resume 已结束票、提示词与闸门口径不一致、空锁文件。
