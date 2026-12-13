@@ -948,6 +948,22 @@ async function testCli() {
   const counted = cli(box, ['wca-box', 'stats'])
   check('the CLI stats prints the counts', counted.status === 0 && counted.stdout.includes('open 1'), counted.stdout)
 
+  // Every CLI surface shows the merged count: the id is the same, the line still names it once.
+  const mergedFirst = cli(box, ['wca-box', 'add', '--kind', 'anomaly', '--title', 'repeated', '--ticket', 'cli-merge'])
+  const mergedSecond = cli(box, ['wca-box', 'add', '--kind', 'anomaly', '--title', 'repeated again', '--ticket', 'cli-merge'])
+  const mergedId = mergedFirst.stdout.trim()
+  check(
+    'a same-ticket repeat prints the merged id, not a new one',
+    mergedFirst.status === 0 && mergedSecond.status === 0 && mergedSecond.stdout.trim() === mergedId,
+    `${mergedFirst.stdout}${mergedSecond.stdout}${mergedSecond.stderr}`,
+  )
+  const mergedList = cli(box, ['wca-box', 'list'])
+  check('the CLI list shows the merge count', mergedList.status === 0 && mergedList.stdout.includes('×2'), mergedList.stdout)
+  const mergedGet = cli(box, ['wca-box', 'get', mergedId])
+  check('the CLI get explains the merge', mergedGet.status === 0 && /merged ×2, last \S+/.test(mergedGet.stdout), mergedGet.stdout)
+  const mergedStats = cli(box, ['wca-box', 'stats'])
+  check('the CLI stats reports the occurrence sum', mergedStats.status === 0 && /occurrences 4/.test(mergedStats.stdout), mergedStats.stdout)
+
   // Three malformed invocations: each must be a usage error (exit 2) and must not add an entry.
   const before = (await readBox(box.root)).length
   const missingKind = cli(box, ['wca-box', 'add', '--title', 'no kind'])
