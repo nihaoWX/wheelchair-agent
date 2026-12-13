@@ -45,6 +45,8 @@ main 在 `83c346c`（2026-12-13），已冷装到 `83c346c`（`installedSha` 一
   规避方式：SPV 的验证一律在独立 worktree 或临时克隆里做；必须动主树时，等 subspv 收工。
 - **`queue_wca_status` 的 `undelivered` 现在只统计可投递条目**；`read/superseded/` 里的归档不再计数。
 - **wca-box 剩余一处**：同一工单的多条异常仍未合并（`#161` 只补了 `expected`/actor/结算游标）。
+- **`<stateDir>/work` 里 29 份克隆按设计不会被自动删**（`#163` 三道闸保留"有未推送提交"的克隆）：
+  它们大多带着从未 push 的本地提交（例：`subspv-queue-e53f7a0cf09f` 有 6 个），要回收需要人工判断。
 - **`message_worker` 四个小尾巴**：陈旧注释、`human:true` 会 resume 已结束票、提示词与闸门口径不一致、空锁文件。
 - **部署没跑时 inbox 轮询与冷装提醒不触发**（钩子在部署宿主里，不是 bug）。
 - **`dsh-superagent` 已入库**（`dsh-superagent/`，`#160`），构建/安装由 `install.sh` 接管；它的官方
