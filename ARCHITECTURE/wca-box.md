@@ -19,7 +19,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `box.jsonl` | 一行一条 JSON：`id`/`kind`/`status`/`title`，可选 `detail`/`project`/`thread`/`ticket`/`assignment`/`source`/`eventAt`，`createdAt`；`read` 加 `readAt`/`readBy`/`readNote`，`resolved` 加 `resolvedAt`/`resolvedBy`/`resolution`，`auto` 加 `autoAt`/`autoReason`，reopen 加 `reopenedAt`/`reopenedBy`/`reopenNote`；**合并过的异常**另有 `count`（出现次数，缺省 1）与 `lastAt`（最近一次记录时间） |
+| `box.jsonl` | 一行一条 JSON：`id`/`kind`/`status`/`title`，可选 `detail`/`project`/`thread`/`ticket`/`assignment`/`source`/`eventAt`，`createdAt`；`read` 加 `readAt`/`readBy`/`readNote`，`resolved` 加 `resolvedAt`/`resolvedBy`/`resolution`，`auto` 加 `autoAt`/`autoReason`，reopen 加 `reopenedAt`/`reopenedBy`/`reopenNote`；**合并过的异常**另有 `count`（出现次数，缺省 1）、`lastAt`（最近一次记录时间）与 `assignments`/`lastAssignment`（合并进来的每个 assignment，去重追加，上限 64；`assignment` 仍是首条规范值） |
 | `cursor.json` | 提醒游标 `{version, updatedAt, ids}`，`ids` 是"已提醒过的条目 id → 提醒时间" |
 | `box.lock` | `O_EXCL` 跨进程锁，30 s 未动视为崩溃遗留、10 s 等不到以 `busy` 失败 |
 
@@ -45,11 +45,11 @@
 
 同一张工单反复失败时，信箱只保留**一条** anomaly，而不是每次追加一行——否则一个来回抖动的工单就能把信箱刷满。
 
-- **键与条件**：`kind` 相同（只有 `anomaly`；`todo` 是一条请求而不是症状，永不合并）、`ticket` 相同且非空、旧条目仍 `open`/`read`（`resolved`/`auto` 表示已结算，再犯是新事件，另开一条）。
+- **键与条件**：`kind` 相同（只有 `anomaly`；`todo` 是一条请求而不是症状，永不合并）、`ticket` 相同且非空、**`project` 两边都非空且相同**（一边缺失或不同都不合并——否则 `tools/a` 与 `tools/b` 下同名 ticket 会串成一条，B 项目在自己的视图里看不见它）、旧条目仍 `open`/`read`（`resolved`/`auto` 表示已结算，再犯是新事件，另开一条）。
 - **窗口**：24 小时，**滑动**——从现在到旧条目**最近一次出现**（`lastAt`；没合并过的旧行用 `createdAt`）。所以长期抖动始终是一条（`count` 增长、`lastAt` 前移）；安静满 24 小时后再犯才算新事件、新条目。
-- **保留什么**：首条的 `id`/`createdAt`/`title`/`detail`/`status` 保持规范，新一次的正文不追加；`count` 从 2 起（旧行视为 1），`lastAt` 是最近一次的**记录**时间。返回给写者的那一份带 `merged: true`，**不落盘**。
+- **保留什么**：首条的 `id`/`createdAt`/`title`/`detail` 保持规范，新一次的正文不追加；`count` 从 2 起（旧行视为 1），`lastAt` 是最近一次的**记录**时间。**每个 assignment 的身份都留下**：新值去重追加进 `assignments`、`lastAssignment` 指最新，所以 `alreadyInBox` 对同票的任意一次失败都能查到自己的卡。合并进 `read` 条目时条目改回 `open` 并清掉提醒游标——「看过但没处理」的条目再次复发要重新提醒，不能静默吸收。返回给写者的那一份带 `merged: true`，**不落盘**。
 - **时间倒退**：新一次的 `now` 早于旧条目 `lastAt` 时不合并（那是更早的一次，不是本次重复），否则 `lastAt` 与过期窗口会被拉回去。
-- **不合并**：没有 `ticket` 的手工条目（`wca_box_add` 的常见用法）、`todo`、已结算条目、窗口外。
+- **不合并**：没有 `ticket` 的手工条目（`wca_box_add` 的常见用法）、没有 `project` 的条目（`#165` 之前的历史行，两个方向都不合并，所以也不会补 `count`/`lastAt`）、`todo`、已结算条目、窗口外。
 - **过期与结算**：`lastAt` 参与过期判定（见下）；`auto-ticket` 按条目最新时刻比较，所以"成功后又被合并进来的复发"不会被误结算。
 - `stats` 的 `occurrences` 是 `count` 之和（条目数仍看 `total`）；`remind` 与 list/search/get 的行尾用 `×N` 标出。
 
@@ -158,8 +158,7 @@ worker 不会立刻又算「静置很久」）。**`deliveredAt >= report.at` �
 ## 不做什么
 
 - **不做部署隔离**：信箱在数据根下，一个数据根一个信箱。
-- **暂不合并同一工单的多条 anomaly**：现有失败去重、重试卡认领、结束通知都以 `ticket+assignment` 为键，
-  在写入时合并会破坏这些查询（一个 assignment 找不到自己的卡）；留作下一单，先保证状态模型正确。
+- **不只按 ticket 合并**：键必须带 `project`（见「合并」一节），否则跨项目的同名 ticket 会互相吞掉。
 - **不解析 `subspv/inbox/` 里的失败**：subspv 派的失败写成同一份 `kind: failure` 收件箱信
   （`source: subspv:<queueId>`）。该目录现在由 `deliverSpvInbox()` 消费，但只消费 `#116` 的结束通知。
 
