@@ -44,8 +44,8 @@ commands:
                                push one SPV decision letter into the inbox and print its id
   inbox watch [--once] [--interval <seconds>]
                                poll the tools repos and write PR items into the inbox (default 60s)
-  work gc [--dry-run] [--keep <n>] [--keep-days <d>]
-                               reclaim ticket clones that are clean, unused and fully pushed
+  work gc|prune [--dry-run] [--keep <n>] [--keep-days <d>]
+                               reclaim clean, unused, pushed ticket clones; prune needs --apply
   work restored <ticket>       print the commands that rebuild a reclaimed ticket clone
   restart-all [--dry-run] [--force] [--no-install] [--detach] [--project <p>|--all]
                                restart the superagent service, cold-install the preset and bring the SPV TUI
@@ -109,8 +109,8 @@ options:
 const WORK_USAGE = `usage: wheelchair-agent work <command>
 
 Reclaim ticket clones under the execution root. A clone is reclaimed only when nothing has its cwd
-inside it, its working tree is clean, and every commit is already pushed. The record it leaves in
-<root>/records/work-reclaimed.jsonl (default ~/.wheelchair-agent) is enough to rebuild it.
+inside it, its working tree is clean, every commit is pushed, and no open ticket owns it. The record
+in <root>/records/work-reclaimed.jsonl (default ~/.wheelchair-agent) is enough to rebuild it.
 
 environment:
   WHEELCHAIR_AGENT_HOME     our data root for records and logs (default ~/.wheelchair-agent)
@@ -121,8 +121,8 @@ environment:
   SPV_SUPERAGENT_PORT       management API port when no URL is set (default 3082)
 
 commands:
-  gc [--dry-run] [--keep <n>] [--keep-days <d>]
-                               print the plan, or reclaim every directory that passes the gate
+  gc [...] | prune [--dry-run] [--older-than <span>] [--apply]
+                               plan or reclaim passing directories; prune is a dry run unless --apply
   restored <ticket>            print the commands that clone the source repo at the recorded commit`
 
 const WORK_GC_USAGE = `usage: wheelchair-agent work gc [--dry-run] [--keep <n>] [--keep-days <d>]
