@@ -22,6 +22,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 import { KIND_ANOMALY, addEntry, searchEntries } from '../../shared/box.js'
+import { ticketDirectory } from '../../shared/tickets.js'
 import { messageOf } from './items.js'
 import { createFailureMessage } from './messages.js'
 
@@ -103,7 +104,7 @@ export function failuresOf(ticket, { spvQueueDir, subspvQueueDir, log = () => {}
   const ticketTitle = text(ticket?.title) || ticketId
   if (ticketId === '') return []
   const scope = ticket?.mandate?.basis?.scope ?? {}
-  const project = text(scope.project) || text(ticket?.execution?.directory)
+  const project = text(scope.project) || ticketDirectory(ticket)
   const thread = inboxThread(scope.thread || ticket?.threads?.[0]?.key)
   const queue = queueKind({ scope, spvQueueDir, subspvQueueDir })
   const notices = []

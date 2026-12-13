@@ -32,6 +32,7 @@ import { addEntry, KIND_ANOMALY, searchEntries } from '../../shared/box.js'
 import { updateEntry } from '../liveness/box-update.js'
 import { dirsOf, subspvQueueOp, writeMessage } from '../../shared/queue.js'
 import { readSpvMessages } from '../../shared/subspv/messages.js'
+import { ticketDirectory } from '../../shared/tickets.js'
 import { FETCH_TIMEOUT_MS, OPEN_LIMIT, orchestratorBase, ticketById } from '../liveness/tickets.js'
 import { queueKind, safeSummary } from './failures.js'
 import { readSilentCursor } from './silent.js'
@@ -182,7 +183,7 @@ export function idleNoticesOf(
   if (ticket?.ended !== undefined && ticket?.ended !== null) return []
   const scope = ticket?.mandate?.basis?.scope ?? {}
   const ticketTitle = text(ticket?.title) || ticketId
-  const project = text(scope.project) || text(ticket?.execution?.directory)
+  const project = text(scope.project) || ticketDirectory(ticket)
   const thread = threadOf(scope, ticket)
   // 派单方判定与 silent/ends 完全一致；`queueKind` 需要队列目录，测试传 '/nonexistent' 即可。
   const dispatcher = queueKind({ scope, spvQueueDir, subspvQueueDir })

@@ -177,6 +177,11 @@ function testPureSelector() {
   assert.equal(notices[0].dispatcher, 'spv')
   assert.equal(notices[0].thread, 'alpha')
   assert.equal(notices[0].id, 'end-t1-a1')
+  // Without a mandate project, the clone directory fills in; the management view puts it at the top level.
+  const view = { ...clean, mandate: undefined, directory: '/work/alpha-0123456789ab' }
+  assert.equal(endNoticesOf(view, { ...args, replies: { replies: {} } })[0].project, '/work/alpha-0123456789ab')
+  const domain = { ...view, directory: undefined, execution: { directory: '/work/nested-0123456789ab' } }
+  assert.equal(endNoticesOf(domain, { ...args, replies: { replies: {} } })[0].project, '/work/nested-0123456789ab')
   assert.match(notices[0].text, /ended without a reply from the worker \(report: dropped\)/)
   assert.ok(notices[0].text.includes('Follow-up already satisfied elsewhere.'), 'the first summary line is kept')
   assert.ok(!notices[0].text.includes('third line'), 'only two summary lines are kept')
