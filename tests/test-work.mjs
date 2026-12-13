@@ -19,7 +19,11 @@
  *   - the mount hook runs through `apply()` before setup, uses the same defaults, logs one summary line and only
  *     sweeps once; its fallback path uses the orchestrator service, not plugin-context members;
  *   - the mount pass prunes stale workspace rows with strict path/inside/exists guards, fails soft on a bad registry,
- *     and logs the summary plus one line per pruned path.
+ *     and logs the summary plus one line per pruned path;
+ *   - `work prune` defaults to a dry run, `--apply` deletes only gate-passing clones, `--older-than` only delays one,
+ *     and the three safety gates keep unfinished clones even under `--apply`;
+ *   - terminal cleanup seeds on its first run and deletes nothing, then reclaims exactly a newly ended ticket's clean
+ *     clone once, keeping dirty / unpushed / reused / outside-root / uncertain clones with a readable log.
  *
  * Everything is offline: local bare repositories are exposed as `https://github.com/testowner/<name>` through
  * `url.<local-bare>.insteadOf` in a throwaway GIT_CONFIG_GLOBAL, so no credential or network is involved.
@@ -53,6 +57,7 @@ import {
   restoreCommands,
   shellQuote,
 } from '../src/shared/work.js'
+import { cleanupEndedClones } from '../src/spv/inbox/work-cleanup.js'
 import { fetchOpenTickets } from '../src/spv/health.js'
 import {
   apply,
@@ -1050,6 +1055,230 @@ function testHelpers() {
   }
 }
 
+
+/** `work prune` is a dry run by default; `--apply` deletes the same eligible clone and records it. */
+async function testPruneDryRunAndApply() {
+  const box = await sandbox()
+  const dir = await cloneTicket(box, 'alpha')
+  const url = await serveTickets({ body: JSON.stringify({ items: [] }) })
+
+  const dry = await cliAsync(box, ['work', 'prune'], { env: { SPV_SUPERAGENT_URL: url } })
+  assert.equal(dry.status, 0)
+  assert.match(dry.stdout, /work root: .* \(dry run; nothing is deleted\)/)
+  assert.match(dry.stdout, /would reclaim 1, kept 0/)
+  assert.match(dry.stdout, /run with --apply to delete the eligible clones/)
+  assert.ok((await gitIn(box, dir, 'rev-parse', 'HEAD')).length > 0, 'the dry run keeps the clone')
+  assert.deepEqual(await records(box), [])
+
+  const applied = await cliAsync(box, ['work', 'prune', '--apply'], { env: { SPV_SUPERAGENT_URL: url } })
+  assert.equal(applied.status, 0)
+  assert.match(applied.stdout, /reclaimed 1, kept 0/)
+  await assert.rejects(readFile(join(dir, '.git', 'HEAD')), { code: 'ENOENT' })
+  const written = await records(box)
+  assert.equal(written.length, 1, 'the applied prune writes one reclaim record')
+  assert.equal(written[0].name, 'alpha-0123456789ab')
+  assert.equal(written[0].head.length, 40)
+}
+
+/** The three safety gates protect an unfinished clone from `prune --apply` just as they protect it from `gc`. */
+async function testPruneKeepsUnsafeClones() {
+  const box = await sandbox()
+  const unpushed = await cloneTicket(box, 'beta')
+  await writeFile(join(unpushed, 'local.txt'), 'unpublished\n', 'utf8')
+  gitIn(box, unpushed, 'add', '-A')
+  gitIn(box, unpushed, 'commit', '-qm', 'local only')
+  const dirty = await cloneTicket(box, 'gamma')
+  await writeFile(join(dirty, 'untracked.txt'), 'dirty\n', 'utf8')
+  const reused = await cloneTicket(box, 'delta')
+  const url = await serveTickets({
+    body: JSON.stringify({ items: [{ id: 'ticket-open-1', title: 'active work', directory: reused }] }),
+  })
+
+  const result = await cliAsync(box, ['work', 'prune', '--apply'], { env: { SPV_SUPERAGENT_URL: url } })
+  assert.equal(result.status, 0)
+  assert.match(result.stdout, /open tickets: 1 directory\(s\) in use/)
+  assert.match(result.stdout, /keep\s+[\d.]+ [KMG]?B\s+beta-0123456789ab \(1 commit not pushed\)/)
+  assert.match(result.stdout, /keep\s+[\d.]+ [KMG]?B\s+gamma-0123456789ab \(1 untracked path\)/)
+  assert.match(result.stdout, /keep\s+[\d.]+ [KMG]?B\s+delta-0123456789ab \(open ticket ticket-open-1 is using this directory\)/)
+  assert.match(result.stdout, /reclaimed 0, kept 3/)
+  for (const dir of [unpushed, dirty, reused]) {
+    assert.ok((await gitIn(box, dir, 'rev-parse', 'HEAD')).length > 0, `${dir} survives the unsafe prune`)
+  }
+  assert.deepEqual(await records(box), [])
+}
+
+/** `--older-than` is only a scheduling filter: an eligible clone newer than the cutoff is kept with a reason. */
+async function testPruneOlderThan() {
+  const box = await sandbox()
+  const fresh = await cloneTicket(box, 'iota')
+  const old = await cloneTicket(box, 'kappa')
+  await setAge(old, 30)
+  const url = await serveTickets({ body: JSON.stringify({ items: [] }) })
+
+  const result = await cliAsync(box, ['work', 'prune', '--older-than', '7d', '--apply'], {
+    env: { SPV_SUPERAGENT_URL: url },
+  })
+  assert.equal(result.status, 0)
+  assert.match(result.stdout, /age filter: older than 7d/)
+  assert.match(result.stdout, /keep\s+[\d.]+ [KMG]?B\s+iota-0123456789ab \(modified less than 7d ago \(--older-than\)\)/)
+  assert.match(result.stdout, /reclaimed 1, kept 1/)
+  await assert.rejects(readFile(join(old, '.git', 'HEAD')), { code: 'ENOENT' })
+  assert.ok((await gitIn(box, fresh, 'rev-parse', 'HEAD')).length > 0, 'the fresh clone is kept')
+}
+
+/** First run only seeds; a later terminal event reclaims exactly that ended ticket's clean clone once. */
+async function testTerminalCleanupSeedsAndReclaims() {
+  const box = await sandbox()
+  const first = await cloneTicket(box, 'finish')
+  const ended = {
+    id: 'ticket-ended-1',
+    title: 'finished work',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    ended: { at: '2026-12-01T00:00:00.000Z', outcome: 'completed' },
+    execution: { directory: first },
+  }
+  const lines = []
+  const seeded = await cleanupEndedClones({
+    tickets: [ended],
+    dataRoot: box.root,
+    stateDir: box.state,
+    home: box.root,
+    env: box.env,
+    workRoot: box.work,
+    now: '2026-12-02T00:00:00.000Z',
+    log: line => lines.push(line),
+  })
+  assert.equal(seeded.seeded, 1)
+  assert.equal(seeded.reclaimed, 0)
+  assert.ok((await gitIn(box, first, 'rev-parse', 'HEAD')).length > 0, 'the upgrade seed deletes nothing')
+  assert.match(lines.join('\n'), /first run seeded 1 ended ticket\(s\); no clone deleted/)
+
+  const second = await cloneTicket(box, 'next')
+  const next = {
+    id: 'ticket-ended-2',
+    title: 'next work',
+    updatedAt: '2026-12-03T00:00:00.000Z',
+    ended: { at: '2026-12-03T00:00:00.000Z', outcome: 'merged' },
+    execution: { directory: second },
+  }
+  const cleaned = await cleanupEndedClones({
+    tickets: [next],
+    dataRoot: box.root,
+    stateDir: box.state,
+    home: box.root,
+    env: box.env,
+    workRoot: box.work,
+    now: '2026-12-04T00:00:00.000Z',
+    log: line => lines.push(line),
+  })
+  assert.equal(cleaned.reclaimed, 1)
+  assert.equal(cleaned.kept, 0)
+  await assert.rejects(readFile(join(second, '.git', 'HEAD')), { code: 'ENOENT' })
+  assert.match(lines.join('\n'), /work cleanup: reclaimed next-0123456789ab \(ticket ticket-ended-2, merged\)/)
+  const written = await records(box)
+  assert.equal(written.length, 1)
+  assert.equal(written[0].name, 'next-0123456789ab')
+
+  const again = await cleanupEndedClones({
+    tickets: [next],
+    dataRoot: box.root,
+    stateDir: box.state,
+    home: box.root,
+    env: box.env,
+    workRoot: box.work,
+    now: '2026-12-05T00:00:00.000Z',
+  })
+  assert.equal(again.reclaimed, 0)
+  assert.equal(again.duplicates, 1, 'a repeated terminal event is not processed twice')
+  assert.ok((await gitIn(box, first, 'rev-parse', 'HEAD')).length > 0, 'the seeded historical clone stays')
+}
+
+/** Terminal cleanup keeps every clone whose gates cannot be proven, and logs the reason. */
+async function testTerminalCleanupKeepsUnsafe() {
+  const box = await sandbox()
+  const seed = {
+    id: 'ticket-seed',
+    ended: { at: '2026-11-30T00:00:00.000Z', outcome: 'completed' },
+    updatedAt: '2026-11-30T00:00:00.000Z',
+    execution: {},
+  }
+  await cleanupEndedClones({
+    tickets: [seed],
+    dataRoot: box.root,
+    stateDir: box.state,
+    home: box.root,
+    env: box.env,
+    workRoot: box.work,
+    now: '2026-12-01T00:00:00.000Z',
+  })
+
+  const unpushed = await cloneTicket(box, 'beta')
+  await writeFile(join(unpushed, 'local.txt'), 'unpublished\n', 'utf8')
+  gitIn(box, unpushed, 'add', '-A')
+  gitIn(box, unpushed, 'commit', '-qm', 'local only')
+  const dirty = await cloneTicket(box, 'gamma')
+  await writeFile(join(dirty, 'untracked.txt'), 'dirty\n', 'utf8')
+  const reused = await cloneTicket(box, 'delta')
+  const gone = join(box.work, 'gone-0123456789ab')
+  const outside = join(box.base, 'outside-0123456789ab')
+  await mkdir(outside, { recursive: true })
+  const ticket = (id, directory) => ({
+    id,
+    ended: { at: '2026-12-02T00:00:00.000Z', outcome: 'stopped' },
+    updatedAt: '2026-12-02T00:00:00.000Z',
+    execution: { directory },
+  })
+  const lines = []
+  const summary = await cleanupEndedClones({
+    tickets: [
+      ticket('ticket-unpushed', unpushed),
+      ticket('ticket-dirty', dirty),
+      ticket('ticket-reused', reused),
+      ticket('ticket-gone', gone),
+      ticket('ticket-outside', outside),
+    ],
+    openTickets: [{ id: 'ticket-open-1', execution: { directory: reused } }],
+    dataRoot: box.root,
+    stateDir: box.state,
+    home: box.root,
+    env: box.env,
+    workRoot: box.work,
+    now: '2026-12-03T00:00:00.000Z',
+    log: line => lines.push(line),
+  })
+  assert.equal(summary.reclaimed, 0)
+  assert.equal(summary.kept, 4)
+  assert.equal(summary.skipped, 1)
+  for (const dir of [unpushed, dirty, reused]) {
+    assert.ok((await gitIn(box, dir, 'rev-parse', 'HEAD')).length > 0, `${dir} survives`)
+  }
+  const text = lines.join('\n')
+  assert.match(text, /kept beta-0123456789ab: 1 commit not pushed/)
+  assert.match(text, /kept gamma-0123456789ab: 1 untracked path/)
+  assert.match(text, /kept delta-0123456789ab: open ticket ticket-open-1 is using this directory/)
+  assert.match(text, /kept outside-0123456789ab: not under the work root/)
+  assert.match(text, /skipped gone-0123456789ab: the clone is already gone/)
+  assert.deepEqual(await records(box), [])
+
+  // An incomplete open-ticket read fails closed for an otherwise eligible clone.
+  const clean = await cloneTicket(box, 'epsilon')
+  const uncertain = await cleanupEndedClones({
+    tickets: [ticket('ticket-uncertain', clean)],
+    openComplete: false,
+    dataRoot: box.root,
+    stateDir: box.state,
+    home: box.root,
+    env: box.env,
+    workRoot: box.work,
+    now: '2026-12-03T00:00:00.000Z',
+    log: line => lines.push(line),
+  })
+  assert.equal(uncertain.reclaimed, 0)
+  assert.equal(uncertain.kept, 1)
+  assert.ok((await gitIn(box, clean, 'rev-parse', 'HEAD')).length > 0, 'unknown open tickets keep the clone')
+  assert.match(lines.join('\n'), /kept epsilon-0123456789ab: cannot read every open ticket/)
+}
+
 // ------------------------------------------------------------------- main
 
 try {
@@ -1080,7 +1309,12 @@ try {
   await testPruneSymlinkRoot()
   await testPruneRegistryAcquiredLate()
   await testPruneAfterReclaim()
+  await testPruneDryRunAndApply()
+  await testPruneKeepsUnsafeClones()
+  await testPruneOlderThan()
   await testPruneDoesNotBreakMount()
+  await testTerminalCleanupSeedsAndReclaims()
+  await testTerminalCleanupKeepsUnsafe()
   await testMountApply()
   testHelpers()
   process.stdout.write('ok\n')

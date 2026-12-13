@@ -42,6 +42,8 @@ pub struct PlanOptions {
     /// `Map`/iterable adaptation and the `resolve()` normalisation; the planner only looks up.
     pub skip_directories: HashMap<String, String>,
     pub blocked_reason: Option<String>,
+    /// Plan exactly these directories instead of every child of `root`; `None` scans the root.
+    pub only: Option<Vec<String>>,
 }
 
 impl PlanOptions {
@@ -53,6 +55,7 @@ impl PlanOptions {
             now: time::now_ms(),
             skip_directories: HashMap::new(),
             blocked_reason: None,
+            only: None,
         }
     }
 }
@@ -136,33 +139,10 @@ struct Unpublished {
 /// root, for example); per-entry failures are `keep` entries, exactly like the `try/catch` around each
 /// child in the original loop.
 pub fn plan(options: &PlanOptions) -> Result<Plan, String> {
-    let mut children: Vec<(String, bool)> = Vec::new();
-    match fs::read_dir(&options.root) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry.map_err(|error| {
-                    format!(
-                        "cannot read the work root {}: {}",
-                        options.root,
-                        util::error_code(&error)
-                    )
-                })?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let is_directory = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-                children.push((name, is_directory));
-            }
-        }
-        // A missing root is an empty plan, not an error.
-        Err(error) if error.raw_os_error() == Some(2) => {}
-        Err(error) => {
-            return Err(format!(
-                "cannot read the work root {}: {}",
-                options.root,
-                util::error_code(&error)
-            ));
-        }
-    }
-    children.sort_by(|left, right| left.0.cmp(&right.0));
+    let children = match &options.only {
+        Some(paths) => explicit_children(options, paths)?,
+        None => read_children(&options.root)?,
+    };
 
     let mut entries = Vec::with_capacity(children.len());
     for (name, is_directory) in children {
@@ -251,6 +231,79 @@ pub fn plan(options: &PlanOptions) -> Result<Plan, String> {
         kept,
         unknown,
     })
+}
+
+/// Every direct child of `root`, sorted by name. A missing root is an empty plan, not an error.
+fn read_children(root: &str) -> Result<Vec<(String, bool)>, String> {
+    let mut children = Vec::new();
+    match fs::read_dir(root) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    format!("cannot read the work root {}: {}", root, util::error_code(&error))
+                })?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let is_directory = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+                children.push((name, is_directory));
+            }
+        }
+        Err(error) if error.raw_os_error() == Some(2) => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot read the work root {}: {}",
+                root,
+                util::error_code(&error)
+            ));
+        }
+    }
+    children.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(children)
+}
+
+/// The explicit-directory mode used by terminal cleanup. Only a direct, ticket-shaped child of the
+/// root is planned; a path outside the root is refused rather than passed to the normal scanner.
+/// A directory already gone is skipped, because that is the state a previous reclaim leaves behind.
+fn explicit_children(options: &PlanOptions, paths: &[String]) -> Result<Vec<(String, bool)>, String> {
+    let root = util::resolve(&options.root);
+    let mut children = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in paths {
+        let path = util::resolve(raw);
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let name = util::basename(&path);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.raw_os_error() == Some(2) => continue,
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect {}: {}",
+                    path,
+                    util::error_code(&error)
+                ));
+            }
+        };
+        let parent = Path::new(&path)
+            .parent()
+            .map(|parent| parent.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if parent != root {
+            return Err(format!(
+                "refusing {}: it is not a direct child of the work root {}",
+                path, options.root
+            ));
+        }
+        if !metadata.file_type().is_dir() {
+            return Err(format!("refusing {}: it is not a directory", path));
+        }
+        if !util::is_ticket_name(&name) {
+            return Err(format!("refusing {}: the name is not <name>-<hex>", path));
+        }
+        children.push((name, true));
+    }
+    children.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(children)
 }
 
 fn inspect_entry(
@@ -451,6 +504,17 @@ fn unpublished_reason(path: &str) -> Unpublished {
         }
         let commits = parse_count(&count.out);
         if commits > 0.0 {
+            // The branch's upstream can be misconfigured (a clone made from `origin/main` keeps
+            // main's upstream even after the worker checks out `agent/<ticket>`). If HEAD is on a
+            // remote-tracking ref for the *same* branch, those commits are on the remote and the
+            // clone is rebuildable. Without an upstream this does not apply: the origin/main
+            // fallback below stays the only proof, as before.
+            if published_on_its_branch(path) {
+                return Unpublished {
+                    reason: None,
+                    upstream: Some(upstream_name),
+                };
+            }
             return Unpublished {
                 reason: Some(unpushed_reason(commits)),
                 upstream: None,
@@ -486,6 +550,26 @@ fn unpublished_reason(path: &str) -> Unpublished {
         reason: None,
         upstream: None,
     }
+}
+
+/// Whether HEAD is reachable from a remote-tracking ref for the same local branch. That is the fact
+/// "this branch's commit exists on the remote", independent of which upstream it happens to track.
+fn published_on_its_branch(path: &str) -> bool {
+    let branch = git::run(path, &["symbolic-ref", "--short", "-q", "HEAD"]);
+    if !branch.ok {
+        return false;
+    }
+    let name = branch.out.trim();
+    if name.is_empty() {
+        return false;
+    }
+    let refs = git::run(path, &["branch", "--remotes", "--contains", "HEAD"]);
+    refs.ok
+        && refs
+            .out
+            .lines()
+            .map(|line| line.trim().trim_start_matches("* ").trim())
+            .any(|remote_ref| matches!(remote_ref.split_once('/'), Some((_, branch)) if branch == name))
 }
 
 /// Mirror `Number(text)`: a value that does not parse is `NaN`, and `NaN > 0` is false.

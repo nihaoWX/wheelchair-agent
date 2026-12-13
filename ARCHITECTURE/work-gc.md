@@ -14,7 +14,11 @@ A directory is reclaimed only when **all three reconstructibility facts** hold:
    mount makes the whole scan unprovable, so nothing is reclaimed;
 2. `git status --porcelain` is empty;
 3. every commit is published: `git log @{u}..HEAD` is empty, or, without an upstream,
-   `git rev-list origin/main..HEAD` counts zero. A clone with no remote at all is kept: it is the only copy.
+   `git rev-list origin/main..HEAD` counts zero. A clone with no remote at all is kept: it is the only copy. A clone made
+   from `origin/main` keeps main as its upstream even after the worker checks out `agent/<ticket>`; when that upstream
+   is set but behind, HEAD also counts as published when it is on the remote-tracking ref for the same branch
+   (`origin/agent/<ticket>`), because `work restored` can fetch it. This is what stops PR-pushed clones from being kept
+   forever; without an upstream the `origin/main` fallback above stays the only proof.
 
 The cwd fact alone is not enough for a live Ticket: a worker's process cwd does not sit in the ticket directory between
 tool calls. Both the CLI and the mount hook therefore ask for the open Tickets and keep every
@@ -29,6 +33,35 @@ A directory that fails one is kept and the operator sees the reason (`18 commits
 `.git`, a name that is not `<name>-<hex>`, or a plain file — is reported as `unknown` and never deleted.
 
 `--dry-run` prints every directory, its size, and `reclaim` or the reason it is kept, and changes nothing.
+
+## Terminal cleanup
+
+When the inbox poller records a Ticket that just reached a terminal state (`ended`: `completed`, `merged`, `stopped`,
+`dropped`, `closed`), it runs the same planner over **only that Ticket's recorded `execution.directory`** and deletes the
+clone if the three gates hold. It does not rescan the whole work root: at 32 clones and 8.4 GB, a full git pass on
+every poll would slow the inbox down. The trigger is the ended-Ticket list the poller already fetched, so the
+dsh-superagent package needs no change.
+
+- Cursor `<data root>/records/work-cleanup.json`, keyed by `ticketId@ended.at`; a resumed Ticket that ends again gets a
+  new key. A duplicate poll is a no-op.
+- **First run after upgrade only seeds**: every ended Ticket visible at that moment is recorded as handled and **no
+  clone is deleted**. Historical leftovers are the operator's decision, through `work prune` below.
+- Any gate failure keeps the directory and logs one readable line (`work cleanup: kept <name>: <reason> (ticket …)`).
+  An ended Ticket whose directory is gone, or has no recorded directory, is skipped. A directory outside the work root
+  is kept (not guessed). If the open-Ticket list could not be read completely, everything in that round is kept.
+- Cleanup errors never stop the poller: the line is logged and the clone stays; the next terminal event or
+  `work prune` handles it. `counts.clones` in the poll summary counts only real deletions.
+- The root is resolved like the CLI (`DSH_SUPERAGENT_WORK_DIR`, else `<stateDir>/work`); set the variable on the
+  service when the deployment uses a custom `settings.executor.directory`, as the mount hook does read that setting.
+
+## Manual prune for history
+
+`wheelchair-agent work prune [--dry-run] [--older-than <span>] [--apply]` is the explicit exit for clones that ended
+before the cursor was seeded, or that the poller kept. It is the **inverse default** of `work gc`: a dry run unless
+`--apply` is given, and it never applies the panel's `--keep`/`--keep-days` settings (built-in 0/0), so it plans
+against exactly the safety gates and the age filter. `--older-than 7d` / `24h` / `30m` / an ISO timestamp only
+postpones an otherwise eligible clone; it cannot make an unsafe one eligible. Output is the same table as `gc`, and a
+dry run with eligible clones ends with `run with --apply to delete the eligible clones`.
 
 ## Optional guards
 

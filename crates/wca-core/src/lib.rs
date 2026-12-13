@@ -47,6 +47,11 @@ pub struct WorkPlanRequest {
     pub skip_directories: HashMap<String, String>,
     #[serde(default)]
     pub blocked_reason: Option<String>,
+    /// Plan exactly these clone directories instead of every child of `root`. A named path outside
+    /// the root (or one that is not a ticket-shaped directory) is refused, not inspected. Omitted or
+    /// `null` scans the whole root; an explicit empty list plans nothing.
+    #[serde(default)]
+    pub only: Option<Vec<String>>,
 }
 
 /// The one JSON envelope: `{"ok":true,"data":…}` or `{"ok":false,"code":…,"message":…}`.
@@ -93,6 +98,7 @@ pub fn plan_from_request(request: &WorkPlanRequest) -> Result<plan::Plan, String
     options.now = request.now.unwrap_or_else(time::now_ms);
     options.skip_directories = request.skip_directories.clone();
     options.blocked_reason = request.blocked_reason.clone();
+    options.only = request.only.clone();
     plan::plan(&options)
 }
 

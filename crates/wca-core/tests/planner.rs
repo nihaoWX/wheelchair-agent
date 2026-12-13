@@ -362,3 +362,100 @@ fn blocked_open_ticket_answer_keeps_every_passing_entry() {
     );
     assert_eq!(result.reclaimable, 0);
 }
+
+#[test]
+fn only_plans_exactly_the_named_directories() {
+    let boxed = Sandbox::new();
+    let root = boxed.root();
+    let one = boxed.clone_ticket(&root, "one", "0123456789ab");
+    let _two = boxed.clone_ticket(&root, "two", "0123456789ab");
+
+    let mut options = options(&root);
+    options.only = Some(vec![one.to_string_lossy().into_owned()]);
+    let result = plan(&options).unwrap();
+    assert_eq!(result.entries.len(), 1);
+    assert_eq!(result.entries[0].name, "one-0123456789ab");
+    assert_eq!(result.entries[0].action, Action::Reclaim);
+}
+
+#[test]
+fn only_refuses_a_path_outside_the_root() {
+    let boxed = Sandbox::new();
+    let root = boxed.root();
+    let outside_root = boxed.base.join("elsewhere");
+    let outside = boxed.clone_ticket(&outside_root, "outside", "0123456789ab");
+
+    let mut options = options(&root);
+    options.only = Some(vec![outside.to_string_lossy().into_owned()]);
+    let error = plan(&options).unwrap_err();
+    assert!(
+        error.contains("not a direct child of the work root"),
+        "unexpected refusal: {}",
+        error
+    );
+}
+
+#[test]
+fn only_skips_a_directory_that_is_already_gone() {
+    let boxed = Sandbox::new();
+    let root = boxed.root();
+    boxed.clone_ticket(&root, "present", "0123456789ab");
+    let gone = root.join("gone-0123456789ab");
+
+    let mut options = options(&root);
+    options.only = Some(vec![gone.to_string_lossy().into_owned()]);
+    let result = plan(&options).unwrap();
+    assert!(result.entries.is_empty());
+}
+
+#[test]
+fn a_commit_pushed_to_the_ticket_branch_counts_as_published_despite_main_upstream() {
+    let boxed = Sandbox::new();
+    let root = boxed.root();
+    let directory = boxed.clone_ticket(&root, "crossbranch", "0123456789ab");
+    boxed.git(&directory, &["switch", "-q", "-c", "agent/crossbranch"]);
+    fs::write(directory.join("work.txt"), "ticket work\n").unwrap();
+    boxed.git(&directory, &["add", "-A"]);
+    boxed.git(&directory, &["commit", "-qm", "ticket work"]);
+    boxed.git(
+        &directory,
+        &["push", "-q", "origin", "HEAD:refs/heads/agent/crossbranch"],
+    );
+    boxed.git(&directory, &["fetch", "-q", "origin"]);
+    // The clone came from `origin/main`, so its upstream is the wrong branch; the commit is still
+    // published on the ticket branch and the clone is rebuildable.
+    boxed.git(
+        &directory,
+        &["branch", "--set-upstream-to=origin/main", "agent/crossbranch"],
+    );
+
+    let result = plan(&options(&root)).unwrap();
+    let reclaimed = entry(&result.entries, "crossbranch-0123456789ab");
+    assert_eq!(reclaimed.action, Action::Reclaim);
+    assert!(
+        reclaimed.reason.is_none(),
+        "a published commit is not kept for being unpushed: {:?}",
+        reclaimed.reason
+    );
+}
+
+#[test]
+fn without_an_upstream_a_pushed_ticket_branch_still_uses_the_main_fallback() {
+    let boxed = Sandbox::new();
+    let root = boxed.root();
+    let directory = boxed.clone_ticket(&root, "fallback", "0123456789ab");
+    boxed.git(&directory, &["switch", "-q", "-c", "agent/fallback"]);
+    fs::write(directory.join("work.txt"), "ticket work\n").unwrap();
+    boxed.git(&directory, &["add", "-A"]);
+    boxed.git(&directory, &["commit", "-qm", "ticket work"]);
+    boxed.git(
+        &directory,
+        &["push", "-q", "origin", "HEAD:refs/heads/agent/fallback"],
+    );
+    boxed.git(&directory, &["fetch", "-q", "origin"]);
+
+    let result = plan(&options(&root)).unwrap();
+    let kept = entry(&result.entries, "fallback-0123456789ab");
+    assert_eq!(kept.action, Action::Keep);
+    assert_eq!(kept.reason.as_deref(), Some("1 commit not pushed"));
+}

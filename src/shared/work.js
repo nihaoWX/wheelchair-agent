@@ -30,6 +30,7 @@ import { resolveData } from './home.js'
 import { SchemaError } from './schema.js'
 
 export { RECLAIMED_FILE } from './home.js'
+export { readReclaimed, restoreCommands, shellQuote } from './work-restore.js'
 
 /** No age retention by default: the reconstructibility gate, not age, is what makes a delete safe. */
 export const KEEP_DAYS_DEFAULT = 0
@@ -149,11 +150,6 @@ export function formatBytes(bytes) {
 /** A size in binary megabytes with one decimal place, for the mount log line (same unit as `formatBytes`). */
 export function megabytes(bytes) {
   return (Number(bytes || 0) / 1024 / 1024).toFixed(1)
-}
-
-/** Quote one value for a POSIX shell. The rebuild commands are meant to be pasted, so this matters. */
-export function shellQuote(value) {
-  return `'${String(value).replace(/'/g, `'\\''`)}'`
 }
 
 // ------------------------------------------------------------- open tickets
@@ -377,6 +373,7 @@ export async function planWork({
   now = Date.now(),
   skipDirectories = new Map(),
   blockedReason,
+  only,
 }) {
   const pairs = skipDirectories instanceof Map
     ? [...skipDirectories]
@@ -386,6 +383,7 @@ export async function planWork({
   )
   const request = { root, keep, keepDays, now, skipDirectories: skip }
   if (blockedReason !== undefined) request.blockedReason = blockedReason
+  if (Array.isArray(only) && only.length > 0) request.only = only
   const data = runCore(['work-plan'], JSON.stringify(request))
   try {
     return checkPlan(data)
@@ -419,8 +417,28 @@ export async function reclaimWork({
   now = Date.now(),
   skipDirectories = new Map(),
   blockedReason,
+  only,
+  olderThanMs = 0,
+  olderThanLabel = '',
 }) {
-  const plan = await planWork({ root, keep, keepDays, now, skipDirectories, blockedReason })
+  const plan = await planWork({ root, keep, keepDays, now, skipDirectories, blockedReason, only })
+  // `--older-than` is a scheduling filter on top of the same safety gates: an entry the gate passed
+  // but that is newer than the cutoff is kept with a reason the operator can read.
+  if (olderThanMs > 0) {
+    const label = olderThanLabel || `${olderThanMs} ms`
+    for (const entry of plan.entries) {
+      if (entry.action !== 'reclaim') continue
+      if (now - Number(entry.mtimeMs) < olderThanMs) {
+        entry.action = 'keep'
+        entry.reason = `modified less than ${label} ago (--older-than)`
+      }
+    }
+    plan.reclaimable = plan.entries.filter(entry => entry.action === 'reclaim').length
+    plan.reclaimableBytes = plan.entries
+      .filter(entry => entry.action === 'reclaim')
+      .reduce((total, entry) => total + entry.bytes, 0)
+    plan.kept = plan.entries.length - plan.reclaimable
+  }
   if (dryRun) {
     return {
       root,
@@ -479,58 +497,4 @@ export async function reclaimWork({
     unknown: plan.unknown,
     freedBytes,
   }
-}
-
-// ------------------------------------------------------------------ restore
-
-/**
- * The last record for `ticket`, or an error that names the exact file that was searched. A retraction line
- * (`retracted: true`) cancels the record before it, so a failed delete never produces rebuild instructions.
- */
-export async function readReclaimed({ home, stateDir, env = process.env, ticket }) {
-  const file = resolveData({ env, home, stateDir }).reclaimed
-  let text
-  try {
-    text = await readFile(file, 'utf8')
-  } catch (error) {
-    if (error.code === 'ENOENT') throw new Error(`no reclaim record at ${file}`)
-    throw error
-  }
-  const records = []
-  for (const line of text.split('\n')) {
-    if (line.trim() === '') continue
-    try {
-      records.push(JSON.parse(line))
-    } catch {
-      // A truncated final line from a crash is skipped rather than hiding earlier records.
-    }
-  }
-  let chosen
-  for (const record of records) {
-    if (record?.name !== ticket) continue
-    if (record.retracted === true) chosen = undefined
-    else chosen = record
-  }
-  if (chosen === undefined) throw new Error(`no reclaim record for ${ticket} in ${file}`)
-  return { file, record: chosen }
-}
-
-/** Copy-paste commands that clone the source repository at the recorded commit. */
-export function restoreCommands(record, { root = process.cwd() } = {}) {
-  if (typeof record?.remote !== 'string' || record.remote === '') {
-    throw new Error(`the record for ${record?.name ?? 'this ticket'} has no remote URL`)
-  }
-  if (typeof record.head !== 'string' || record.head === '') {
-    throw new Error(`the record for ${record.name} has no HEAD commit`)
-  }
-  const target = typeof record.path === 'string' && record.path !== '' ? record.path : join(root, record.name)
-  const lines = [
-    `mkdir -p ${shellQuote(dirname(target))}`,
-    `git clone ${shellQuote(record.remote)} ${shellQuote(target)}`,
-    `cd ${shellQuote(target)}`,
-  ]
-  // The clone's `origin` is exactly `record.remote`, whatever the original remote was named.
-  lines.push(record.branch ? `git fetch origin ${shellQuote(record.branch)}` : 'git fetch origin')
-  lines.push(`git checkout --detach ${shellQuote(record.head)}`)
-  return lines.join('\n')
 }
