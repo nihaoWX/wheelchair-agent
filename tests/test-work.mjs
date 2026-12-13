@@ -23,7 +23,9 @@
  *   - `work prune` defaults to a dry run, `--apply` deletes only gate-passing clones, `--older-than` only delays one,
  *     and the three safety gates keep unfinished clones even under `--apply`;
  *   - terminal cleanup seeds on its first run and deletes nothing, then reclaims exactly a newly ended ticket's clean
- *     clone once, keeping dirty / unpushed / reused / outside-root / uncertain clones with a readable log.
+ *     clone once from the management-view shape (top-level `directory`, no `execution`) or the domain shape, records
+ *     `action: "reclaim"` in its cursor, and keeps dirty / unpushed / reused / outside-root / directory-less /
+ *     uncertain clones with a readable log.
  *
  * Everything is offline: local bare repositories are exposed as `https://github.com/testowner/<name>` through
  * `url.<local-bare>.insteadOf` in a throwaway GIT_CONFIG_GLOBAL, so no credential or network is involved.
@@ -57,7 +59,7 @@ import {
   restoreCommands,
   shellQuote,
 } from '../src/shared/work.js'
-import { cleanupEndedClones } from '../src/spv/inbox/work-cleanup.js'
+import { cleanupEndedClones, WORK_CLEANUP_CURSOR } from '../src/spv/inbox/work-cleanup.js'
 import { fetchOpenTickets } from '../src/spv/health.js'
 import {
   apply,
@@ -222,6 +224,24 @@ async function records(box) {
     if (error.code === 'ENOENT') return []
     throw error
   }
+}
+
+/** The terminal-cleanup cursor, which records the action taken for each `ticketId@endedAt`. */
+async function cleanupCursor(box) {
+  return JSON.parse(await readFile(join(box.root, 'records', WORK_CLEANUP_CURSOR), 'utf8'))
+}
+
+/** Run one upgrade-seeding pass so the next terminal-cleanup call actually processes its tickets. */
+async function seedCleanup(box) {
+  await cleanupEndedClones({
+    tickets: [{ id: 'ticket-seed', updatedAt: '2026-11-30T00:00:00.000Z', ended: { at: '2026-11-30T00:00:00.000Z', outcome: 'completed' } }],
+    dataRoot: box.root,
+    stateDir: box.state,
+    home: box.root,
+    env: box.env,
+    workRoot: box.work,
+    now: '2026-12-01T00:00:00.000Z',
+  })
 }
 
 /** Fake management API for open tickets; returns its base URL. The caller closes it via SERVERS. */
@@ -483,7 +503,7 @@ async function testSharedOpenTickets() {
   assert.deepEqual([...queued.directories], [['/work/api-0123456789ab', 'ticket-api']])
   const invalid = await openTicketDirectories(async () => ({ tickets: [{ id: 'bad', directory: 42 }] }))
   assert.equal(invalid.ok, false)
-  assert.match(invalid.reason, /unusable execution\.directory/)
+  assert.match(invalid.reason, /unusable clone directory/)
   const notObject = await openTicketDirectories(async () => ({ tickets: [null] }))
   assert.equal(notObject.ok, false)
   const thrown = await openTicketDirectories(async () => { throw new Error('boom') })
@@ -1130,12 +1150,13 @@ async function testPruneOlderThan() {
 async function testTerminalCleanupSeedsAndReclaims() {
   const box = await sandbox()
   const first = await cloneTicket(box, 'finish')
+  // The management API's ticket detail: the clone directory is top-level and `execution` is absent.
   const ended = {
     id: 'ticket-ended-1',
     title: 'finished work',
     updatedAt: '2026-12-01T00:00:00.000Z',
     ended: { at: '2026-12-01T00:00:00.000Z', outcome: 'completed' },
-    execution: { directory: first },
+    directory: first,
   }
   const lines = []
   const seeded = await cleanupEndedClones({
@@ -1159,7 +1180,7 @@ async function testTerminalCleanupSeedsAndReclaims() {
     title: 'next work',
     updatedAt: '2026-12-03T00:00:00.000Z',
     ended: { at: '2026-12-03T00:00:00.000Z', outcome: 'merged' },
-    execution: { directory: second },
+    directory: second,
   }
   const cleaned = await cleanupEndedClones({
     tickets: [next],
@@ -1178,6 +1199,8 @@ async function testTerminalCleanupSeedsAndReclaims() {
   const written = await records(box)
   assert.equal(written.length, 1)
   assert.equal(written[0].name, 'next-0123456789ab')
+  const cursor = await cleanupCursor(box)
+  assert.equal(cursor.handled['ticket-ended-2@2026-12-03T00:00:00.000Z']?.action, 'reclaim')
 
   const again = await cleanupEndedClones({
     tickets: [next],
@@ -1193,14 +1216,93 @@ async function testTerminalCleanupSeedsAndReclaims() {
   assert.ok((await gitIn(box, first, 'rev-parse', 'HEAD')).length > 0, 'the seeded historical clone stays')
 }
 
+/** Both recorded shapes are accepted; when both are present the nested domain field wins. */
+async function testTerminalCleanupBothShapes() {
+  const box = await sandbox()
+  await seedCleanup(box)
+  const nested = await cloneTicket(box, 'nested')
+  const ignored = await cloneTicket(box, 'ignored')
+  const topOnly = await cloneTicket(box, 'toplevel')
+  const domainOnly = await cloneTicket(box, 'domain')
+  const summary = await cleanupEndedClones({
+    tickets: [
+      // Conflicting shapes: `execution.directory` must win, so `ignored` is not the clone cleaned up.
+      {
+        id: 'ticket-both',
+        updatedAt: '2026-12-02T00:00:00.000Z',
+        ended: { at: '2026-12-02T00:00:00.000Z', outcome: 'merged' },
+        execution: { directory: nested },
+        directory: ignored,
+      },
+      // Management view only, the shape the deployment actually returns.
+      {
+        id: 'ticket-top',
+        updatedAt: '2026-12-02T00:00:00.000Z',
+        ended: { at: '2026-12-02T00:00:00.000Z', outcome: 'merged' },
+        directory: topOnly,
+      },
+      // Domain record only, the shape the in-process source exposes.
+      {
+        id: 'ticket-domain',
+        updatedAt: '2026-12-02T00:00:00.000Z',
+        ended: { at: '2026-12-02T00:00:00.000Z', outcome: 'merged' },
+        execution: { directory: domainOnly },
+      },
+    ],
+    dataRoot: box.root,
+    stateDir: box.state,
+    home: box.root,
+    env: box.env,
+    workRoot: box.work,
+    now: '2026-12-03T00:00:00.000Z',
+  })
+  assert.equal(summary.reclaimed, 3)
+  for (const dir of [nested, topOnly, domainOnly]) {
+    await assert.rejects(readFile(join(dir, '.git', 'HEAD')), { code: 'ENOENT' }, `${dir} is reclaimed`)
+  }
+  assert.ok((await gitIn(box, ignored, 'rev-parse', 'HEAD')).length > 0, 'the losing field is never read')
+  const cursor = await cleanupCursor(box)
+  assert.equal(cursor.handled['ticket-both@2026-12-02T00:00:00.000Z']?.action, 'reclaim')
+  assert.equal(cursor.handled['ticket-top@2026-12-02T00:00:00.000Z']?.action, 'reclaim')
+  assert.equal(cursor.handled['ticket-domain@2026-12-02T00:00:00.000Z']?.action, 'reclaim')
+}
+
+/** A ticket that records no clone directory is skipped with a reason an operator can read. */
+async function testTerminalCleanupNoDirectory() {
+  const box = await sandbox()
+  await seedCleanup(box)
+  const lines = []
+  const summary = await cleanupEndedClones({
+    tickets: [{
+      id: 'ticket-none',
+      updatedAt: '2026-12-02T00:00:00.000Z',
+      ended: { at: '2026-12-02T00:00:00.000Z', outcome: 'dropped' },
+    }],
+    dataRoot: box.root,
+    stateDir: box.state,
+    home: box.root,
+    env: box.env,
+    workRoot: box.work,
+    now: '2026-12-03T00:00:00.000Z',
+    log: line => lines.push(line),
+  })
+  assert.equal(summary.skipped, 1)
+  assert.equal(summary.reclaimed, 0)
+  const cursor = await cleanupCursor(box)
+  const entry = cursor.handled['ticket-none@2026-12-02T00:00:00.000Z']
+  assert.equal(entry?.action, 'skip')
+  assert.match(entry?.reason ?? '', /no clone directory recorded/)
+  assert.match(lines.join('\n'), /without a recorded clone directory; nothing to reclaim/)
+}
+
 /** Terminal cleanup keeps every clone whose gates cannot be proven, and logs the reason. */
 async function testTerminalCleanupKeepsUnsafe() {
   const box = await sandbox()
+  // Management-view shape with no clone recorded at all.
   const seed = {
     id: 'ticket-seed',
     ended: { at: '2026-11-30T00:00:00.000Z', outcome: 'completed' },
     updatedAt: '2026-11-30T00:00:00.000Z',
-    execution: {},
   }
   await cleanupEndedClones({
     tickets: [seed],
@@ -1226,7 +1328,7 @@ async function testTerminalCleanupKeepsUnsafe() {
     id,
     ended: { at: '2026-12-02T00:00:00.000Z', outcome: 'stopped' },
     updatedAt: '2026-12-02T00:00:00.000Z',
-    execution: { directory },
+    directory,
   })
   const lines = []
   const summary = await cleanupEndedClones({
@@ -1237,7 +1339,8 @@ async function testTerminalCleanupKeepsUnsafe() {
       ticket('ticket-gone', gone),
       ticket('ticket-outside', outside),
     ],
-    openTickets: [{ id: 'ticket-open-1', execution: { directory: reused } }],
+    // The open-ticket list is the management view too, so the third gate must read the top-level field.
+    openTickets: [{ id: 'ticket-open-1', directory: reused }],
     dataRoot: box.root,
     stateDir: box.state,
     home: box.root,
@@ -1259,6 +1362,10 @@ async function testTerminalCleanupKeepsUnsafe() {
   assert.match(text, /kept outside-0123456789ab: not under the work root/)
   assert.match(text, /skipped gone-0123456789ab: the clone is already gone/)
   assert.deepEqual(await records(box), [])
+  // The cursor must record the same reasons, not just the log lines.
+  const cursor = await cleanupCursor(box)
+  assert.equal(cursor.handled['ticket-reused@2026-12-02T00:00:00.000Z']?.action, 'keep')
+  assert.match(cursor.handled['ticket-reused@2026-12-02T00:00:00.000Z']?.reason ?? '', /open ticket ticket-open-1 is using this directory/)
 
   // An incomplete open-ticket read fails closed for an otherwise eligible clone.
   const clean = await cloneTicket(box, 'epsilon')
@@ -1314,6 +1421,8 @@ try {
   await testPruneOlderThan()
   await testPruneDoesNotBreakMount()
   await testTerminalCleanupSeedsAndReclaims()
+  await testTerminalCleanupBothShapes()
+  await testTerminalCleanupNoDirectory()
   await testTerminalCleanupKeepsUnsafe()
   await testMountApply()
   testHelpers()

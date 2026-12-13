@@ -28,6 +28,7 @@ import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { coreHint, runCore } from './queue.js'
 import { resolveData } from './home.js'
 import { SchemaError } from './schema.js'
+import { ticketDirectory, ticketDirectoryField } from './tickets.js'
 
 export { RECLAIMED_FILE } from './home.js'
 export { readReclaimed, restoreCommands, shellQuote } from './work-restore.js'
@@ -164,7 +165,8 @@ export function megabytes(bytes) {
  * The result is deliberately three-state: `{ ok: true, directories }`, `{ ok: false, down: true }` when nothing is
  * listening (nothing can be working, so the caller proceeds), and `{ ok: false, reason }` for every other failure
  * (malformed response, unexpected shape, thrown provider), which must keep everything. A ticket may expose its
- * directory as `execution.directory` (the domain record) or `directory` (the management API view).
+ * directory as `execution.directory` (the domain record) or `directory` (the management API view);
+ * `ticketDirectoryField()` is the one resolver for both.
  */
 export async function openTicketDirectories(provider) {
   let value
@@ -182,12 +184,13 @@ export async function openTicketDirectories(provider) {
     if (ticket === null || typeof ticket !== 'object') {
       return { ok: false, reason: 'a ticket is not an object' }
     }
-    const directory = ticket.execution?.directory ?? ticket.directory
+    const field = ticketDirectoryField(ticket)
+    const directory = ticketDirectory(ticket)
     // A queued ticket may have no execution yet; it owns no clone, so there is nothing to protect. A *present* but
     // unusable directory is a different thing: the answer cannot be trusted, so keep everything.
-    if (directory === undefined || directory === null) continue
-    if (typeof directory !== 'string' || directory === '') {
-      return { ok: false, reason: 'a ticket has an unusable execution.directory' }
+    if (field === undefined || field === null) continue
+    if (directory === '') {
+      return { ok: false, reason: 'a ticket has an unusable clone directory' }
     }
     directories.set(directory, String(ticket.id ?? ticket.title ?? directory))
   }

@@ -22,6 +22,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 
 import { reclaimWork, resolveWorkRoot } from '../../shared/work.js'
+import { ticketDirectory } from '../../shared/tickets.js'
 
 /** 终态清理的游标；与失败/结束通知的游标分开，各记各的事件。 */
 export const WORK_CLEANUP_CURSOR = 'work-cleanup.json'
@@ -39,7 +40,7 @@ export function endedCloneKey(ticket) {
 
 /** 工单记录的克隆目录；没有记录时返回空串。 */
 function directoryOf(ticket) {
-  const raw = text(ticket?.execution?.directory)
+  const raw = ticketDirectory(ticket)
   return raw === '' ? '' : resolve(raw)
 }
 
@@ -147,7 +148,7 @@ export async function cleanupEndedClones({
     }
     if (directory === '') {
       counts.skipped += 1
-      mark('skip', 'no execution directory recorded')
+      mark('skip', 'no clone directory recorded')
       log(`work cleanup: ticket ${id} ended (${outcome}) without a recorded clone directory; nothing to reclaim`)
       continue
     }

@@ -199,6 +199,11 @@ async function testPureHelpers() {
   assert.equal(notices[1].state, 'ended without report')
   assert.equal(notices[1].thread, 'alpha', 'the thread comes from the dispatch scope, not the prefixed key')
   assert.equal(notices[0].project, 'tools/alpha')
+  // Without a mandate project, the clone directory fills in; the management view puts it at the top level.
+  const view = { ...failedTicket(), mandate: undefined, directory: '/work/alpha-0123456789ab' }
+  assert.equal(failuresOf(view)[0].project, '/work/alpha-0123456789ab')
+  const domain = { ...view, directory: undefined, execution: { directory: '/work/nested-0123456789ab' } }
+  assert.equal(failuresOf(domain)[0].project, '/work/nested-0123456789ab')
   assert.match(notices[0].detail, /工单：t1 Alpha 工单/)
   assert.match(notices[0].detail, /来源：spv \/ q-alpha/)
   const logs = []

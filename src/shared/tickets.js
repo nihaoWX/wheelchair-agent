@@ -19,6 +19,24 @@ import { copyFile, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+/**
+ * The clone directory recorded on a ticket, in whichever shape exposed it: dsh-superagent's domain record
+ * nests it under `execution.directory`, while the management API's ticket detail puts the same path at the
+ * top level (`directory`). Both are accepted everywhere; the nested field wins when both are present.
+ *
+ * Returns the field as found so a caller can tell "no directory recorded" (`undefined`/`null`) from
+ * "something unusable is recorded" (a non-string, or an empty string), which must fail closed.
+ */
+export function ticketDirectoryField(ticket) {
+  return ticket?.execution?.directory ?? ticket?.directory
+}
+
+/** `ticketDirectoryField()` as trimmed text; '' when the ticket records no usable clone directory. */
+export function ticketDirectory(ticket) {
+  const value = ticketDirectoryField(ticket)
+  return typeof value === 'string' ? value.trim() : ''
+}
+
 /** One day, the default window for `includeEnded`. */
 export const DAY_MS = 24 * 60 * 60 * 1000
 
