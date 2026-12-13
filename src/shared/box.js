@@ -98,10 +98,12 @@ function request(root, op) {
 /**
  * 追加一条；`kind` 与 `title` 必填，`detail` 超过 1 KB 由 Rust 截断。`actor` 可记谁写的。
  *
- * 重复的 anomaly 会被数据面合并：同一 `kind` + `ticket` 且仍 `open`/`read` 的条目，在距它上次出现
- * （`lastAt`，旧条目用 `createdAt`）不超过 24 小时的滑动窗口内，再次 add 不会新增一行，而是把该条目的
- * `count` 加一、`lastAt` 前移，并返回原条目的 clone 加 `merged: true`。保留首次的 `id`/`createdAt`/
- * `title`/`detail`/`status`，新的正文不会被追加。`todo` 永不合并，没有 `ticket` 的条目也不合并。
+ * 重复的 anomaly 会被数据面合并：同一 `kind` + `ticket` + `project`（`project` 两边都必须非空且相同）
+ * 且仍 `open`/`read` 的条目，在距它上次出现（`lastAt`，旧条目用 `createdAt`）不超过 24 小时的滑动窗口
+ * 内，再次 add 不会新增一行，而是把该条目的 `count` 加一、`lastAt` 前移，并把新的 `assignment` 记进
+ * `assignments`，返回原条目的 clone 加 `merged: true`。保留首次的 `id`/`createdAt`/`title`/`detail`；
+ * 首次是 `read` 时复发会重新变 `open` 并重新提醒。`todo` 永不合并；没有 `ticket` 或没有 `project`
+ * 的条目（手写/历史行）也按最保守处理、不合并。
  * 因此调用方**不能假设每次 add 都得到一个新 id**：要判断是否合并看返回值的 `merged`，出现次数看 `count`。
  */
 export async function addEntry(root, fields = {}) {
@@ -132,7 +134,7 @@ export async function listEntries(root, fields = {}) {
   )
 }
 
-/** 大小写不敏感的子串匹配 `title` / `detail`。 */
+/** 大小写不敏感的子串匹配 `title` / `detail` / `assignment` / `lastAssignment` / `assignments`。 */
 export async function searchEntries(root, fields = {}) {
   const query = requiredText(fields.query, 'query')
   return mailboxOp(

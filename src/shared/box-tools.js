@@ -82,7 +82,7 @@ export function boxListTool({ boxRoot }) {
       additionalProperties: false,
       properties: {
         id: { type: 'string', description: 'Read one entry by id instead of summarizing.' },
-        query: { type: 'string', description: 'Case-insensitive substring of title or detail.' },
+        query: { type: 'string', description: 'Case-insensitive substring of title, detail, or an assignment id.' },
         list: { type: 'boolean', description: 'List open entries instead of the summary.' },
         all: { type: 'boolean', description: 'List up to `limit` entries (open by default) instead of the summary.' },
         kind: { type: 'string', description: 'Only entries of this kind, e.g. "anomaly" or "todo"; any string is accepted.' },
@@ -235,9 +235,11 @@ export function boxAddTool({ boxRoot, actor }) {
     description:
       'Append one entry to the wheelchair-agent mailbox shared by spv and subspv. Use it for a to-do, a ' +
       'runtime anomaly, or the decision taken after a subspv question expires; the reminder in ' +
-      '`wca_box_list` reports each unresolved anomaly once. A repeated anomaly for the same ticket within ' +
-      '24 h is merged into the existing open/read entry and counted (×N) instead of appended, so the ' +
-      'return may name an existing id with `merged: true`. One call writes exactly one entry (or bumps one ' +
+      '`wca_box_list` reports each unresolved anomaly once. A repeated anomaly for the same ticket and ' +
+      'project (both projects present and equal) within 24 h is merged into the existing open/read entry ' +
+      'and counted (×N) instead of appended, so the return may name an existing id with `merged: true`; ' +
+      'a recurrence of a read entry reopens it and reminds again. A missing project or a settled entry ' +
+      'never merges. One call writes exactly one entry (or bumps one ' +
       'count); it does not list, search, or resolve anything. The writer identity is recorded automatically ' +
       '(spv or subspv:<project>), so old and new entries can be traced to who wrote them. Keep the title to ' +
       'one line, put the reproduction or rationale in detail, and close the entry later with wca_box_resolve.',
@@ -265,7 +267,7 @@ export function boxAddTool({ boxRoot, actor }) {
           id: { type: 'string' },
           text: { type: 'string', description: 'The entry id, kind, title and its initial status.' },
           status: { type: 'string' },
-          merged: { type: 'boolean', description: 'True when this add was folded into an existing open/read anomaly for the same ticket.' },
+          merged: { type: 'boolean', description: 'True when this add was folded into an existing open/read anomaly for the same ticket and project.' },
           count: { type: 'integer', description: 'Recorded occurrences for the entry: 1 for a new entry, N after a merge.' },
         },
       },
