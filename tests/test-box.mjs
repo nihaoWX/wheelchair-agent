@@ -203,8 +203,8 @@ async function testAnomalyMerge() {
   const root = box.root
   const firstAt = '2026-03-01T00:00:00.000Z'
   const secondAt = '2026-03-01T01:00:00.000Z'
-  const first = await addEntry(root, { kind: KIND_ANOMALY, title: 'job failed', detail: 'first detail', ticket: 't-merge', now: firstAt })
-  const second = await addEntry(root, { kind: KIND_ANOMALY, title: 'job failed again', detail: 'second detail', ticket: 't-merge', now: secondAt })
+  const first = await addEntry(root, { kind: KIND_ANOMALY, title: 'job failed', detail: 'first detail', project: 'tools/alpha', ticket: 't-merge', now: firstAt })
+  const second = await addEntry(root, { kind: KIND_ANOMALY, title: 'job failed again', detail: 'second detail', project: 'tools/alpha', ticket: 't-merge', now: secondAt })
   check('a repeat within 24h merges and returns merged:true', second.merged === true, JSON.stringify(second))
   check(
     'the merged entry keeps the first report identity and text',
@@ -219,12 +219,12 @@ async function testAnomalyMerge() {
 
   // 20 h after `lastAt` is still inside the sliding window: it measures from the last occurrence.
   const thirdAt = '2026-03-01T21:00:00.000Z'
-  const third = await addEntry(root, { kind: KIND_ANOMALY, title: 'job failed once more', ticket: 't-merge', now: thirdAt })
+  const third = await addEntry(root, { kind: KIND_ANOMALY, title: 'job failed once more', project: 'tools/alpha', ticket: 't-merge', now: thirdAt })
   check('the window slides from lastAt', third.merged === true && third.count === 3 && third.lastAt === thirdAt, JSON.stringify(third))
 
   // 25 h after `lastAt` is past the window edge: a new entry, in today's unmerged shape.
   const fourthAt = '2026-03-02T22:00:00.000Z'
-  const fourth = await addEntry(root, { kind: KIND_ANOMALY, title: 'job failed after a day', ticket: 't-merge', now: fourthAt })
+  const fourth = await addEntry(root, { kind: KIND_ANOMALY, title: 'job failed after a day', project: 'tools/alpha', ticket: 't-merge', now: fourthAt })
   check(
     'an add past the window starts a new entry',
     fourth.merged === undefined && fourth.id !== first.id && fourth.count === undefined && fourth.createdAt === fourthAt,
@@ -232,7 +232,7 @@ async function testAnomalyMerge() {
   )
   check('the past-window add is a second stored line', (await readBox(root)).length === 2)
 
-  const other = await addEntry(root, { kind: KIND_ANOMALY, title: 'different ticket', ticket: 't-other', now: secondAt })
+  const other = await addEntry(root, { kind: KIND_ANOMALY, title: 'different ticket', project: 'tools/alpha', ticket: 't-other', now: secondAt })
   check('a different ticket never merges', other.merged === undefined && other.id !== first.id)
   const todoOnce = await addEntry(root, { kind: 'todo', title: 'todo once', ticket: 't-merge', now: secondAt })
   const todoTwice = await addEntry(root, { kind: 'todo', title: 'todo twice', ticket: 't-merge', now: secondAt })
@@ -241,8 +241,9 @@ async function testAnomalyMerge() {
   const bareTwice = await addEntry(root, { kind: KIND_ANOMALY, title: 'no ticket two', now: secondAt })
   check('an anomaly without a ticket never merges', bareOnce.merged === undefined && bareTwice.merged === undefined && bareTwice.id !== bareOnce.id)
 
-  // Rows written before this feature have no `count`/`lastAt`; they stay readable and gain both on
-  // the next matching add.
+  // Rows written before the project field existed have no project: the conservative merge rule leaves
+  // them alone, because a project could not be confirmed. Rows with a project but no `count`/`lastAt`
+  // (written after project, before this feature) are still readable and gain both on a matching add.
   const legacyBox = await sandbox()
   const legacyRoot = legacyBox.root
   const legacyLine = { id: 'box-legacy-merge', kind: KIND_ANOMALY, status: 'open', title: 'legacy report', detail: 'legacy detail', ticket: 't-legacy', createdAt: '2026-04-01T00:00:00.000Z' }
@@ -250,36 +251,46 @@ async function testAnomalyMerge() {
   await writeFile(join(legacyRoot, 'wca-box', 'box.jsonl'), `${JSON.stringify(legacyLine)}\n`)
   const readable = await getEntry(legacyRoot, legacyLine.id, { now: '2026-04-01T01:00:00.000Z' })
   check('a legacy entry reads before count/lastAt exist', readable.count === undefined && readable.lastAt === undefined, JSON.stringify(readable))
-  const mergedLegacy = await addEntry(legacyRoot, { kind: KIND_ANOMALY, title: 'legacy repeat', ticket: 't-legacy', now: '2026-04-01T02:00:00.000Z' })
+  const unmergedLegacy = await addEntry(legacyRoot, { kind: KIND_ANOMALY, title: 'legacy repeat', project: 'tools/legacy', ticket: 't-legacy', now: '2026-04-01T02:00:00.000Z' })
   check(
-    'a legacy entry receives count 2 and lastAt on the next matching add',
-    mergedLegacy.merged === true && mergedLegacy.id === legacyLine.id && mergedLegacy.count === 2 && mergedLegacy.lastAt === '2026-04-01T02:00:00.000Z',
+    'a project-less historical row is never merged into',
+    unmergedLegacy.merged === undefined && unmergedLegacy.id !== legacyLine.id,
+    JSON.stringify(unmergedLegacy),
+  )
+  check('the project-less legacy row stays untouched', (await getEntry(legacyRoot, legacyLine.id, { now: '2026-04-01T02:00:00.000Z' })).count === undefined)
+
+  const preMergeLine = { id: 'box-pre-merge', kind: KIND_ANOMALY, status: 'open', title: 'pre merge report', detail: 'pre merge detail', project: 'tools/premerge', ticket: 't-premerge', createdAt: '2026-04-01T00:00:00.000Z' }
+  await writeFile(join(legacyRoot, 'wca-box', 'box.jsonl'), `${JSON.stringify(legacyLine)}\n${JSON.stringify(preMergeLine)}\n`)
+  const mergedLegacy = await addEntry(legacyRoot, { kind: KIND_ANOMALY, title: 'legacy repeat', project: 'tools/premerge', ticket: 't-premerge', now: '2026-04-01T02:00:00.000Z' })
+  check(
+    'a project row without count/lastAt receives both on the next matching add',
+    mergedLegacy.merged === true && mergedLegacy.id === preMergeLine.id && mergedLegacy.count === 2 && mergedLegacy.lastAt === '2026-04-01T02:00:00.000Z',
     JSON.stringify(mergedLegacy),
   )
-  check('the merged legacy row keeps its single detail', mergedLegacy.detail === 'legacy detail')
+  check('the merged pre-feature row keeps its single detail', mergedLegacy.detail === 'pre merge detail')
 
   // Several qualifying candidates: the one with the greatest last occurrence wins.
   const multiBox = await sandbox()
   const multiRoot = multiBox.root
   await mkdir(join(multiRoot, 'wca-box'), { recursive: true })
-  const olderLine = { id: 'box-multi-old', kind: KIND_ANOMALY, status: 'open', title: 'older', ticket: 't-multi', createdAt: '2026-04-02T00:00:00.000Z' }
-  const newerLine = { id: 'box-multi-new', kind: KIND_ANOMALY, status: 'open', title: 'newer', ticket: 't-multi', createdAt: '2026-04-02T06:00:00.000Z' }
+  const olderLine = { id: 'box-multi-old', kind: KIND_ANOMALY, status: 'open', title: 'older', project: 'tools/multi', ticket: 't-multi', createdAt: '2026-04-02T00:00:00.000Z' }
+  const newerLine = { id: 'box-multi-new', kind: KIND_ANOMALY, status: 'open', title: 'newer', project: 'tools/multi', ticket: 't-multi', createdAt: '2026-04-02T06:00:00.000Z' }
   await writeFile(join(multiRoot, 'wca-box', 'box.jsonl'), `${JSON.stringify(olderLine)}\n${JSON.stringify(newerLine)}\n`)
-  const picked = await addEntry(multiRoot, { kind: KIND_ANOMALY, title: 'pick the newest', ticket: 't-multi', now: '2026-04-02T12:00:00.000Z' })
+  const picked = await addEntry(multiRoot, { kind: KIND_ANOMALY, title: 'pick the newest', project: 'tools/multi', ticket: 't-multi', now: '2026-04-02T12:00:00.000Z' })
   check('the candidate with the greatest last occurrence wins', picked.merged === true && picked.id === newerLine.id && picked.count === 2, JSON.stringify(picked))
 
   // A settled entry means the issue was handled: the next occurrence is a new entry, untouched old.
   const stateBox = await sandbox()
   const stateRoot = stateBox.root
-  const resolvedEntry = await addEntry(stateRoot, { kind: KIND_ANOMALY, title: 'resolved before', ticket: 't-resolved', now: '2026-05-01T00:00:00.000Z' })
+  const resolvedEntry = await addEntry(stateRoot, { kind: KIND_ANOMALY, title: 'resolved before', project: 'tools/state', ticket: 't-resolved', now: '2026-05-01T00:00:00.000Z' })
   await resolveEntry(stateRoot, { id: resolvedEntry.id, now: '2026-05-01T00:30:00.000Z' })
-  const afterResolved = await addEntry(stateRoot, { kind: KIND_ANOMALY, title: 'resolved repeat', ticket: 't-resolved', now: '2026-05-01T01:00:00.000Z' })
+  const afterResolved = await addEntry(stateRoot, { kind: KIND_ANOMALY, title: 'resolved repeat', project: 'tools/state', ticket: 't-resolved', now: '2026-05-01T01:00:00.000Z' })
   check('a resolved entry is not merged into', afterResolved.merged === undefined && afterResolved.id !== resolvedEntry.id, JSON.stringify(afterResolved))
   check('the resolved entry stays untouched', (await getEntry(stateRoot, resolvedEntry.id, { now: '2026-05-01T01:00:00.000Z' })).status === 'resolved')
-  const autoEntry = await addEntry(stateRoot, { kind: KIND_ANOMALY, title: 'auto before', ticket: 't-auto', now: '2026-05-02T00:00:00.000Z' })
+  const autoEntry = await addEntry(stateRoot, { kind: KIND_ANOMALY, title: 'auto before', project: 'tools/state', ticket: 't-auto', now: '2026-05-02T00:00:00.000Z' })
   await autoResolveTicket(stateRoot, { ticket: 't-auto', now: '2026-05-02T00:30:00.000Z' })
   check('the setup entry is auto', (await getEntry(stateRoot, autoEntry.id, { now: '2026-05-02T01:00:00.000Z' })).status === 'auto')
-  const afterAuto = await addEntry(stateRoot, { kind: KIND_ANOMALY, title: 'auto repeat', ticket: 't-auto', now: '2026-05-02T02:00:00.000Z' })
+  const afterAuto = await addEntry(stateRoot, { kind: KIND_ANOMALY, title: 'auto repeat', project: 'tools/state', ticket: 't-auto', now: '2026-05-02T02:00:00.000Z' })
   check('an auto entry is not merged into', afterAuto.merged === undefined && afterAuto.id !== autoEntry.id, JSON.stringify(afterAuto))
   check('the auto entry stays untouched', (await getEntry(stateRoot, autoEntry.id, { now: '2026-05-02T02:00:00.000Z' })).status === 'auto')
 
@@ -287,9 +298,9 @@ async function testAnomalyMerge() {
   // not pull the candidate's lastAt (and therefore its expiry window) backwards.
   const clockBox = await sandbox()
   const clockRoot = clockBox.root
-  const clockStart = await addEntry(clockRoot, { kind: KIND_ANOMALY, title: 'clock start', ticket: 't-clock', now: '2026-03-10T00:00:00.000Z' })
-  await addEntry(clockRoot, { kind: KIND_ANOMALY, title: 'clock repeat', ticket: 't-clock', now: '2026-03-10T01:00:00.000Z' })
-  const backdated = await addEntry(clockRoot, { kind: KIND_ANOMALY, title: 'clock backdated', ticket: 't-clock', now: '2026-03-09T23:00:00.000Z' })
+  const clockStart = await addEntry(clockRoot, { kind: KIND_ANOMALY, title: 'clock start', project: 'tools/clock', ticket: 't-clock', now: '2026-03-10T00:00:00.000Z' })
+  await addEntry(clockRoot, { kind: KIND_ANOMALY, title: 'clock repeat', project: 'tools/clock', ticket: 't-clock', now: '2026-03-10T01:00:00.000Z' })
+  const backdated = await addEntry(clockRoot, { kind: KIND_ANOMALY, title: 'clock backdated', project: 'tools/clock', ticket: 't-clock', now: '2026-03-09T23:00:00.000Z' })
   check(
     'a backdated add never merges',
     backdated.merged === undefined && backdated.id !== clockStart.id && backdated.createdAt === '2026-03-09T23:00:00.000Z',
@@ -310,8 +321,8 @@ async function testAnomalyMerge() {
   const t2 = '2026-07-01T12:00:00.000Z'
   const t3 = '2026-07-02T00:00:00.000Z'
   const t4 = '2026-07-03T00:00:00.000Z'
-  const firstReport = await addEntry(recurRoot, { kind: KIND_ANOMALY, title: 'recurring failure', ticket: 't-recur', eventAt: t1, now: t1 })
-  const recurrence = await addEntry(recurRoot, { kind: KIND_ANOMALY, title: 'recurred after success', ticket: 't-recur', eventAt: t3, now: t3 })
+  const firstReport = await addEntry(recurRoot, { kind: KIND_ANOMALY, title: 'recurring failure', project: 'tools/recur', ticket: 't-recur', eventAt: t1, now: t1 })
+  const recurrence = await addEntry(recurRoot, { kind: KIND_ANOMALY, title: 'recurred after success', project: 'tools/recur', ticket: 't-recur', eventAt: t3, now: t3 })
   check(
     'the recurrence merged into the first report',
     recurrence.id === firstReport.id && recurrence.count === 2 && recurrence.lastAt === t3,
@@ -334,11 +345,11 @@ async function testAnomalyMerge() {
   // lastAt is recent must stay open; a legacy entry with only an old createdAt still expires.
   const expiryBox = await sandbox()
   const expiryRoot = expiryBox.root
-  const recurring = await addEntry(expiryRoot, { kind: KIND_ANOMALY, title: 'recurring', ticket: 't-expiry', now: '2026-06-01T00:00:00.000Z' })
+  const recurring = await addEntry(expiryRoot, { kind: KIND_ANOMALY, title: 'recurring', project: 'tools/expiry', ticket: 't-expiry', now: '2026-06-01T00:00:00.000Z' })
   // One occurrence per day: each is exactly 24 h after the previous `lastAt`, so the window keeps
   // sliding while `createdAt` stays eight days behind the read below.
   for (let day = 2; day <= 6; day += 1) {
-    await addEntry(expiryRoot, { kind: KIND_ANOMALY, title: `recurring day ${day}`, ticket: 't-expiry', now: `2026-06-0${day}T00:00:00.000Z` })
+    await addEntry(expiryRoot, { kind: KIND_ANOMALY, title: `recurring day ${day}`, project: 'tools/expiry', ticket: 't-expiry', now: `2026-06-0${day}T00:00:00.000Z` })
   }
   const stillOpen = await getEntry(expiryRoot, recurring.id, { now: '2026-06-09T00:00:00.000Z' })
   check(
@@ -357,9 +368,9 @@ async function testAnomalyMerge() {
   const listTool = boxListTool({ boxRoot: () => uiRoot })
   const toolFirstAt = recent(60 * 60 * 1000)
   const toolSecondAt = recent(30 * 60 * 1000)
-  const one = await addTool.execute({ kind: KIND_ANOMALY, title: 'tool anomaly', ticket: 't-tool', now: toolFirstAt })
+  const one = await addTool.execute({ kind: KIND_ANOMALY, title: 'tool anomaly', project: 'tools/tool', ticket: 't-tool', now: toolFirstAt })
   check('a plain add tool result keeps the merged/count shape', one.merged === false && one.count === 1 && one.text.includes('added box-'), JSON.stringify(one))
-  const two = await addTool.execute({ kind: KIND_ANOMALY, title: 'tool anomaly again', ticket: 't-tool', now: toolSecondAt })
+  const two = await addTool.execute({ kind: KIND_ANOMALY, title: 'tool anomaly again', project: 'tools/tool', ticket: 't-tool', now: toolSecondAt })
   check(
     'the add tool reports a merge with ×N',
     two.merged === true && two.count === 2 && two.text.startsWith(`merged into ${one.id} [anomaly] open`) && two.text.includes('tool anomaly (×2)'),
@@ -377,9 +388,9 @@ async function testAnomalyMerge() {
   check('the list json branch carries occurrences', totals.occurrences === 2 && totals.unresolved === 1, JSON.stringify(totals))
 
   const cliBox = await sandbox()
-  const cliFirst = cli(cliBox, ['wca-box', 'add', '--kind', 'anomaly', '--title', 'cli one', '--ticket', 't-cli'])
+  const cliFirst = cli(cliBox, ['wca-box', 'add', '--kind', 'anomaly', '--title', 'cli one', '--project', 'tools/cli', '--ticket', 't-cli'])
   check('the CLI add exits 0', cliFirst.status === 0, cliFirst.stderr)
-  const cliSecond = cli(cliBox, ['wca-box', 'add', '--kind', 'anomaly', '--title', 'cli two', '--ticket', 't-cli', '--json'])
+  const cliSecond = cli(cliBox, ['wca-box', 'add', '--kind', 'anomaly', '--title', 'cli two', '--project', 'tools/cli', '--ticket', 't-cli', '--json'])
   check('the CLI add --json exits 0', cliSecond.status === 0, cliSecond.stderr)
   const envelope = JSON.parse(cliSecond.stdout)
   check('the CLI add --json envelope shows merged and count', envelope.ok === true && envelope.data.merged === true && envelope.data.count === 2, cliSecond.stdout)
@@ -958,8 +969,8 @@ async function testCli() {
   check('the CLI stats prints the counts', counted.status === 0 && counted.stdout.includes('open 1'), counted.stdout)
 
   // Every CLI surface shows the merged count: the id is the same, the line still names it once.
-  const mergedFirst = cli(box, ['wca-box', 'add', '--kind', 'anomaly', '--title', 'repeated', '--ticket', 'cli-merge'])
-  const mergedSecond = cli(box, ['wca-box', 'add', '--kind', 'anomaly', '--title', 'repeated again', '--ticket', 'cli-merge'])
+  const mergedFirst = cli(box, ['wca-box', 'add', '--kind', 'anomaly', '--title', 'repeated', '--project', 'tools/cli', '--ticket', 'cli-merge'])
+  const mergedSecond = cli(box, ['wca-box', 'add', '--kind', 'anomaly', '--title', 'repeated again', '--project', 'tools/cli', '--ticket', 'cli-merge'])
   const mergedId = mergedFirst.stdout.trim()
   check(
     'a same-ticket repeat prints the merged id, not a new one',
@@ -1094,6 +1105,72 @@ async function testToolTable() {
   check('the spv add tool records the spv actor', (await readBox(box.root)).at(-1).actor === 'spv')
 }
 
+async function testAnomalyMergeProjectAndAssignment() {
+  // The merge key includes the project: the same ticket string in two projects is two facts, and a
+  // historical row without a project is never merged (the conservative direction both ways).
+  const projectBox = await sandbox()
+  const projectRoot = projectBox.root
+  const alpha = await addEntry(projectRoot, { kind: KIND_ANOMALY, title: 'alpha failure', project: 'tools/a', ticket: 'same-1', now: '2026-02-01T00:00:00.000Z' })
+  const beta = await addEntry(projectRoot, { kind: KIND_ANOMALY, title: 'beta failure', project: 'tools/b', ticket: 'same-1', now: '2026-02-01T01:00:00.000Z' })
+  check('the same ticket in a different project does not merge', beta.merged === undefined && beta.id !== alpha.id, JSON.stringify(beta))
+  check('list --project tools/b now finds its own entry', (await listEntries(projectRoot, { project: 'tools/b', now: '2026-02-01T03:00:00.000Z' })).entries.map(entry => entry.id).join() === beta.id)
+  check('list --project tools/a only finds alpha', (await listEntries(projectRoot, { project: 'tools/a', now: '2026-02-01T03:00:00.000Z' })).entries.map(entry => entry.id).join() === alpha.id)
+  const alphaAgain = await addEntry(projectRoot, { kind: KIND_ANOMALY, title: 'alpha again', project: 'tools/a', ticket: 'same-1', now: '2026-02-01T02:00:00.000Z' })
+  check('the same ticket in the same project still merges', alphaAgain.merged === true && alphaAgain.id === alpha.id && alphaAgain.count === 2, JSON.stringify(alphaAgain))
+  check('the merged entry keeps the project', alphaAgain.project === 'tools/a')
+
+  const noProject = await addEntry(projectRoot, { kind: KIND_ANOMALY, title: 'no project one', ticket: 'same-2', now: '2026-02-01T03:00:00.000Z' })
+  const noProjectAgain = await addEntry(projectRoot, { kind: KIND_ANOMALY, title: 'no project two', ticket: 'same-2', now: '2026-02-01T04:00:00.000Z' })
+  check('two project-less rows do not merge', noProjectAgain.merged === undefined && noProjectAgain.id !== noProject.id, JSON.stringify(noProjectAgain))
+  const projectAdded = await addEntry(projectRoot, { kind: KIND_ANOMALY, title: 'project appears', project: 'tools/a', ticket: 'same-2', now: '2026-02-01T05:00:00.000Z' })
+  check('a project-less candidate is never merged into', projectAdded.merged === undefined && projectAdded.id !== noProject.id, JSON.stringify(projectAdded))
+  const projectFirst = await addEntry(projectRoot, { kind: KIND_ANOMALY, title: 'project first', project: 'tools/c', ticket: 'same-3', now: '2026-02-01T06:00:00.000Z' })
+  const projectMissing = await addEntry(projectRoot, { kind: KIND_ANOMALY, title: 'project missing', ticket: 'same-3', now: '2026-02-01T07:00:00.000Z' })
+  check('a project-less add never merges into a project row', projectMissing.merged === undefined && projectMissing.id !== projectFirst.id, JSON.stringify(projectMissing))
+
+  // A merge keeps each assignment: the first stays canonical, the newest is `lastAssignment`, and both
+  // are searchable so a later failure of either assignment can still find the card.
+  const assignBox = await sandbox()
+  const assignRoot = assignBox.root
+  const first = await addEntry(assignRoot, { kind: KIND_ANOMALY, title: 'first failure', project: 'tools/alpha', ticket: 't-assign', assignment: 'a-1', now: '2026-02-01T00:00:00.000Z' })
+  const second = await addEntry(assignRoot, { kind: KIND_ANOMALY, title: 'second failure', project: 'tools/alpha', ticket: 't-assign', assignment: 'a-2', now: '2026-02-01T01:00:00.000Z' })
+  check('two assignments of one ticket merge into one entry', second.id === first.id && second.count === 2, JSON.stringify(second))
+  check('the canonical assignment is the first one', second.assignment === 'a-1' && second.lastAssignment === 'a-2', JSON.stringify(second))
+  check('the merged entry lists both assignments', Array.isArray(second.assignments) && second.assignments.join() === 'a-1,a-2', JSON.stringify(second.assignments))
+  check('search finds the merged entry by the newest assignment', (await searchEntries(assignRoot, { query: 'a-2', now: '2026-02-01T02:00:00.000Z' })).entries[0]?.id === first.id)
+  check('search finds the merged entry by the canonical assignment', (await searchEntries(assignRoot, { query: 'a-1', now: '2026-02-01T02:00:00.000Z' })).entries[0]?.id === first.id)
+
+  // A recurrence while the entry is read reopens it, so the reminder reports it again instead of
+  // silently absorbing the second failure.
+  const readBox = await sandbox()
+  const readRoot = readBox.root
+  const readFirst = await addEntry(readRoot, { kind: KIND_ANOMALY, title: 'read then failed again', project: 'tools/alpha', ticket: 't-read', now: '2026-02-01T00:00:00.000Z' })
+  const firstRemind = await remind(readRoot, { now: '2026-02-01T00:00:00.000Z' })
+  check('the first read-recurrence fixture is reported once', firstRemind.new === 1)
+  await resolveEntry(readRoot, { id: readFirst.id, status: 'read', now: '2026-02-01T00:30:00.000Z' })
+  const reopened = await addEntry(readRoot, { kind: KIND_ANOMALY, title: 'recurred after read', project: 'tools/alpha', ticket: 't-read', now: '2026-02-01T01:00:00.000Z' })
+  check(
+    'a recurrence reopens a read entry instead of silently absorbing it',
+    reopened.id === readFirst.id && reopened.status === 'open' && reopened.count === 2 && reopened.reopenedBy === 'merge',
+    JSON.stringify(reopened),
+  )
+  const secondRemind = await remind(readRoot, { now: '2026-02-01T01:00:00.000Z' })
+  check('the reopened recurrence is reported again', secondRemind.new === 1 && secondRemind.unresolvedAnomalies === 1, JSON.stringify(secondRemind))
+  check('the reopened reminder carries the ×N count', reminderText(secondRemind).includes('(×2)'), reminderText(secondRemind))
+
+  // A stale revision from before the merge conflicts, and the message says the entry was merged
+  // rather than implying the status alone changed.
+  const stale = await getEntry(readRoot, readFirst.id, { now: '2026-02-01T01:00:00.000Z' })
+  await addEntry(readRoot, { kind: KIND_ANOMALY, title: 'third failure', project: 'tools/alpha', ticket: 't-read', now: '2026-02-01T02:00:00.000Z' })
+  await assert.rejects(
+    () => resolveEntry(readRoot, { id: readFirst.id, expected: stale.revision, now: '2026-02-01T02:00:00.000Z' }),
+    error => error.code === 'conflict' &&
+      error.message.includes('3 merged occurrences') &&
+      error.message.includes('nothing was written'),
+    'a merged entry explains the conflict as a merge',
+  )
+}
+
 const started = new Date()
 try {
   await testResolve()
@@ -1101,6 +1178,7 @@ try {
   await testResolveIdempotent()
   await testExpectedRevision()
   await testAnomalyMerge()
+  await testAnomalyMergeProjectAndAssignment()
   await testRemindOnce()
   await testStateModel()
   await testUnknownStatus()

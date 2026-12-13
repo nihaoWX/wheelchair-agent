@@ -45,12 +45,16 @@ pub const CURSOR_VERSION: u64 = 1;
 pub const DETAIL_LIMIT: usize = 1024;
 /// How long an open anomaly may sit untouched before a read marks it `auto`.
 pub const AUTO_EXPIRE_MS: f64 = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
-/// How long a repeated anomaly on the same ticket keeps merging into the existing entry.
+/// How long a repeated anomaly on the same ticket and project keeps merging into the existing entry.
 ///
 /// A **sliding** window: it is measured from the entry's last occurrence (`lastAt`, or `createdAt`
 /// for an entry that never merged), not from its first report, so a symptom that keeps recurring
 /// stays one entry instead of opening a new one every day.
 pub const MERGE_WINDOW_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+/// How many assignments one merged anomaly keeps: the canonical first report plus the newest 63.
+/// The reminder/notification cursor already remembers long-past notices, so the bound keeps a
+/// flapping ticket's single row from growing without limit.
+const ASSIGNMENT_LIMIT: usize = 64;
 /// The states an `anomaly` entry may be in: only `open` reminds.
 pub const ANOMALY_STATUSES: &[&str] = &["open", "read", "resolved", "auto"];
 /// The states every other section (`todo`, ...) may be in.
@@ -121,7 +125,8 @@ pub enum BoxOp {
         #[serde(default)]
         now: Option<String>,
     },
-    /// Case-insensitive substring match over `title` and `detail`.
+    /// Case-insensitive substring match over `title`, `detail`, and the assignment identity
+    /// (`assignment`, `lastAssignment`, `assignments`).
     Search {
         query: String,
         #[serde(default)]
@@ -256,13 +261,30 @@ impl BoxError {
     }
 
     /// The entry changed after the caller read it; nothing was written. `current` is its present
-    /// status, so the caller can say what state it is in now without another read.
-    pub fn conflict(expected: &str, actual: &str, current: &str) -> Self {
+    /// status, and `merged` states how many occurrences the entry now stands for (when a recurrence
+    /// was folded into it), so a stale page learns that the revision may have moved because of a
+    /// merge rather than only seeing that its status still happens to be `open`.
+    pub fn conflict(
+        expected: &str,
+        actual: &str,
+        current: &str,
+        merged: Option<(u64, Option<&str>)>,
+    ) -> Self {
+        let merged_note = match merged {
+            Some((count, Some(last_at))) => format!(
+                ", this entry has {} merged occurrences, last at {}",
+                count,
+                quote(last_at)
+            ),
+            Some((count, None)) => format!(", this entry has {} merged occurrences", count),
+            None => String::new(),
+        };
         Self {
             code: "conflict".to_string(),
             message: format!(
-                "the entry changed since this page was loaded (current status: {}); refresh and retry; nothing was written (expected revision {}, found {})",
+                "the entry changed since this page was loaded (current status: {}{}); refresh and retry; nothing was written (expected revision {}, found {})",
                 quote(current),
+                merged_note,
                 quote(expected),
                 quote(actual)
             ),
@@ -784,8 +806,22 @@ fn add_entry(root: &str, fields: AddFields<'_>) -> Result<Value, BoxError> {
     let mut entries = read_entries(root)?;
     // A repeated anomaly for the same ticket is the same problem recurring: fold it into the
     // unresolved entry instead of appending a line per occurrence. The first report stays canonical
-    // and only `count`/`lastAt` move; `merged` is returned to the caller, never persisted.
-    if let Some(merged) = merge_anomaly(&mut entries, &entry) {
+    // and only `count`/`lastAt`/`assignments` move; `merged` is returned to the caller, never
+    // persisted. A recurrence in a `read` entry reopens it and re-arms its reminder, so an anomaly
+    // acknowledged earlier is not silently absorbed when it happens again.
+    if let Some(MergeOutcome {
+        entry: merged,
+        reopened,
+    }) = merge_anomaly(&mut entries, &entry)
+    {
+        if reopened {
+            // Forget before writing the box: if the cursor write fails, nothing has been written
+            // yet, so the caller can retry the merge. If the box write then fails, the entry is
+            // still `read` (remind only reports `open`), so the retained cursor id cannot hide an
+            // unresolved anomaly.
+            let id = merged.get("id").map(util::js_string).unwrap_or_default();
+            forget_cursor_id(root, &id)?;
+        }
         write_entries(root, &entries)?;
         return Ok(merged);
     }
@@ -794,21 +830,37 @@ fn add_entry(root: &str, fields: AddFields<'_>) -> Result<Value, BoxError> {
     Ok(entry)
 }
 
+/// What one merge did: the entry returned to the writer, and whether a `read` entry was reopened.
+struct MergeOutcome {
+    entry: Value,
+    reopened: bool,
+}
+
 /// Fold one new anomaly into an unresolved entry for the same ticket, returning the merged entry
 /// with `merged: true` added, or `None` when the caller must append a fresh entry.
 ///
 /// Only `anomaly` merges: a repeated `todo` is a new request, not a symptom. The candidate must be
 /// `open` or `read` (a `resolved`/`auto` entry means the issue was settled, so a new occurrence is a
-/// new entry) and its last occurrence must be inside [`MERGE_WINDOW_MS`]. Several candidates can
-/// qualify; the most recent occurrence wins.
-fn merge_anomaly(entries: &mut [Value], entry: &Value) -> Option<Value> {
+/// new entry), carry the same non-empty `project`, and its last occurrence must be inside
+/// [`MERGE_WINDOW_MS`]. A missing `project` (a hand-written or pre-project row) never merges: two
+/// projects may legitimately reuse the same ticket string, so guessing would cross them. Several
+/// candidates can qualify; the most recent occurrence wins.
+fn merge_anomaly(entries: &mut [Value], entry: &Value) -> Option<MergeOutcome> {
     if !kind_is(entry, "anomaly") {
         return None;
     }
     let ticket = entry
         .get("ticket")
-        .map(util::js_string)
-        .filter(|text| !text.trim().is_empty())?;
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())?;
+    // A project-less entry is the conservative case: it never merges, and a project-less candidate
+    // is never merged into.
+    let project = entry
+        .get("project")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())?;
     let now_ms = entry
         .get("createdAt")
         .map(util::js_string)
@@ -818,7 +870,10 @@ fn merge_anomaly(entries: &mut [Value], entry: &Value) -> Option<Value> {
         if !kind_is(existing, "anomaly") {
             continue;
         }
-        if existing.get("ticket").map(util::js_string).as_deref() != Some(ticket.as_str()) {
+        if existing.get("ticket").and_then(Value::as_str) != Some(ticket) {
+            continue;
+        }
+        if existing.get("project").and_then(Value::as_str) != Some(project) {
             continue;
         }
         if !(status_is(existing, "open") || status_is(existing, "read")) {
@@ -840,27 +895,104 @@ fn merge_anomaly(entries: &mut [Value], entry: &Value) -> Option<Value> {
         }
     }
     let (index, _) = best?;
+    let reopened = status_is(&entries[index], "read");
     let object = entries[index]
         .as_object_mut()
         .expect("every stored entry is a JSON object");
     // An entry written before this feature has no `count`; its single report is occurrence one.
     let count = object.get("count").and_then(Value::as_u64).unwrap_or(1) + 1;
     object.insert("count".to_string(), json!(count));
-    object.insert(
-        "lastAt".to_string(),
-        Value::String(
-            entry
-                .get("createdAt")
-                .map(util::js_string)
-                .unwrap_or_default(),
-        ),
+    let occurred_at = entry
+        .get("createdAt")
+        .map(util::js_string)
+        .unwrap_or_default();
+    object.insert("lastAt".to_string(), Value::String(occurred_at.clone()));
+    // The canonical `assignment` stays the first report's id; `assignments` remembers every failure
+    // folded into this entry so a later `alreadyInBox`/search can still find its own card.
+    record_assignment(
+        object,
+        entry
+            .get("assignment")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     );
+    if reopened {
+        // `read` means "acknowledged, do not remind again" — a new occurrence is a new event, so
+        // reopen the entry; `add_entry` forgets its cursor id afterwards so `remind` reports it again.
+        apply_status(
+            object,
+            "open",
+            &occurred_at,
+            None,
+            Some("merge"),
+            Some("the same anomaly recurred while read"),
+        );
+    }
     let mut merged = entries[index].clone();
     if let Some(object) = merged.as_object_mut() {
         // Returned only: `revision`, `merged` and friends are response decoration, not file state.
         object.insert("merged".to_string(), json!(true));
     }
-    Some(merged)
+    Some(MergeOutcome {
+        entry: merged,
+        reopened,
+    })
+}
+
+/// Remember one more assignment on a merged anomaly, without changing the canonical `assignment`.
+///
+/// The first merged occurrence seeds the array from that canonical field, so `assignments` is a
+/// chronological list capped at [`ASSIGNMENT_LIMIT`]: the canonical first report plus the newest
+/// occurrences. An empty or repeated assignment is ignored for the array (the occurrence still
+/// counts); `lastAssignment` always names the newest non-empty one.
+fn record_assignment(object: &mut Map<String, Value>, assignment: Option<String>) {
+    let Some(assignment) = assignment
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let mut ids: Vec<String> = object
+        .get("assignments")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if ids.is_empty() {
+        if let Some(first) = object
+            .get("assignment")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+        {
+            ids.push(first);
+        }
+    }
+    if !ids.iter().any(|id| id == &assignment) {
+        ids.push(assignment.clone());
+    }
+    if ids.len() > ASSIGNMENT_LIMIT {
+        let keep = ASSIGNMENT_LIMIT - 1;
+        let canonical = ids.remove(0);
+        let start = ids.len().saturating_sub(keep);
+        let mut bounded = Vec::with_capacity(ASSIGNMENT_LIMIT);
+        bounded.push(canonical);
+        bounded.extend(ids[start..].iter().cloned());
+        ids = bounded;
+    }
+    object.insert(
+        "assignments".to_string(),
+        Value::Array(ids.into_iter().map(Value::String).collect()),
+    );
+    object.insert("lastAssignment".to_string(), Value::String(assignment));
 }
 
 /// The last moment an entry occurred: `lastAt` for a merged anomaly, `createdAt` otherwise.
@@ -922,7 +1054,25 @@ fn transition(root: &str, fields: Transition<'_>) -> Result<Value, BoxError> {
         }
         let actual = revision(&entries[index]);
         if expected != actual {
-            return Err(BoxError::conflict(expected, &actual, &current));
+            let merged = entries[index]
+                .get("count")
+                .and_then(Value::as_u64)
+                .filter(|count| *count > 1)
+                .map(|count| {
+                    let last_at = entries[index]
+                        .get("lastAt")
+                        .map(util::js_string)
+                        .filter(|text| !text.is_empty());
+                    (count, last_at)
+                });
+            return Err(BoxError::conflict(
+                expected,
+                &actual,
+                &current,
+                merged
+                    .as_ref()
+                    .map(|(count, last_at)| (*count, last_at.as_deref())),
+            ));
         }
     }
     if current == wanted {
@@ -1205,6 +1355,35 @@ fn auto_ticket(
     Ok(json!({ "updated": updated, "ids": ids, "status": "auto" }))
 }
 
+/// Case-insensitive substring match for `search`: the human fields plus the assignment identity.
+///
+/// A merged anomaly keeps its first report's `assignment` canonical and lists every folded
+/// assignment in `assignments`, so searching for a later assignment id must match there too.
+fn matches_query(entry: &Value, needle: &str) -> bool {
+    for key in ["title", "detail", "assignment", "lastAssignment"] {
+        if entry
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_lowercase()
+            .contains(needle)
+        {
+            return true;
+        }
+    }
+    entry
+        .get("assignments")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.as_str()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(needle)
+            })
+        })
+}
+
 fn select(entries: &[Value], filter: Select<'_>) -> Vec<Value> {
     let needle = filter.query.map(str::to_lowercase);
     let mut selected: Vec<(usize, Value)> = entries
@@ -1228,17 +1407,7 @@ fn select(entries: &[Value], filter: Select<'_>) -> Vec<Value> {
                 }
             }
             if let Some(needle) = &needle {
-                let title = entry
-                    .get("title")
-                    .map(util::js_string)
-                    .unwrap_or_default()
-                    .to_lowercase();
-                let detail = entry
-                    .get("detail")
-                    .map(util::js_string)
-                    .unwrap_or_default()
-                    .to_lowercase();
-                if !title.contains(needle) && !detail.contains(needle) {
+                if !matches_query(entry, needle) {
                     return false;
                 }
             }

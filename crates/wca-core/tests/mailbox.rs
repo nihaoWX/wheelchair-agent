@@ -1136,6 +1136,7 @@ fn repeated_same_ticket_anomalies_merge_inside_the_window_only() {
             "op": "add",
             "kind": kind,
             "title": "job failed",
+            "project": "tools/alpha",
             "now": now,
         });
         if let Some(ticket) = ticket {
@@ -1183,4 +1184,229 @@ fn repeated_same_ticket_anomalies_merge_inside_the_window_only() {
     assert_eq!(merged["count"], json!(3));
     assert_eq!(merged["lastAt"], json!("2026-02-01T21:00:00.000Z"));
     assert_eq!(merged.get("merged"), None, "merged is never stored");
+}
+
+#[test]
+fn a_merge_requires_the_same_non_empty_project() {
+    let sandbox = Sandbox::new();
+    let add = |now: &str, ticket: &str, project: Option<&str>| {
+        let mut request = json!({
+            "op": "add",
+            "kind": "anomaly",
+            "title": "job failed",
+            "ticket": ticket,
+            "now": now,
+        });
+        if let Some(project) = project {
+            request["project"] = json!(project);
+        }
+        sandbox.run(request)
+    };
+
+    // The same ticket string in two projects is two facts, not one repeating.
+    let alpha = add("2026-02-01T00:00:00.000Z", "same-1", Some("tools/a"));
+    let beta = add("2026-02-01T01:00:00.000Z", "same-1", Some("tools/b"));
+    assert_ne!(beta["id"], alpha["id"], "a different project never merges");
+    assert_eq!(beta["count"], json!(null));
+
+    // The same project still merges, and the project stays part of the canonical entry.
+    let alpha_again = add("2026-02-01T02:00:00.000Z", "same-1", Some("tools/a"));
+    assert_eq!(alpha_again["id"], alpha["id"]);
+    assert_eq!(alpha_again["count"], json!(2));
+    assert_eq!(alpha_again["project"], json!("tools/a"));
+
+    // A project-less row is the conservative case: it never merges, and nothing merges into it.
+    let no_project = add("2026-02-01T03:00:00.000Z", "same-1", None);
+    let no_project_again = add("2026-02-01T04:00:00.000Z", "same-1", None);
+    assert_ne!(no_project_again["id"], no_project["id"], "two project-less rows stay separate");
+    assert_eq!(no_project_again["count"], json!(null));
+    // Past alpha's 2 h window, so this is a fresh row rather than a merge into alpha; the recent
+    // project-less row is skipped because it has no project.
+    let with_project = add("2026-02-03T00:00:00.000Z", "same-1", Some("tools/a"));
+    assert_ne!(with_project["id"], no_project["id"], "a project-less candidate is never merged into");
+    assert_ne!(with_project["id"], alpha["id"], "alpha's window closed, so this is fresh");
+}
+
+#[test]
+fn a_merge_keeps_every_assignment_and_reopens_a_read_entry() {
+    let sandbox = Sandbox::new();
+    let add = |now: &str, title: &str, assignment: &str| {
+        sandbox.run(json!({
+            "op": "add",
+            "kind": "anomaly",
+            "title": title,
+            "project": "tools/alpha",
+            "ticket": "t-assign",
+            "assignment": assignment,
+            "now": now,
+        }))
+    };
+    let first = add("2026-02-01T00:00:00.000Z", "first failure", "a-1");
+    let reminded = sandbox.run(json!({ "op": "remind", "now": "2026-02-01T00:00:00.000Z" }));
+    assert_eq!(reminded["new"], json!(1), "the first occurrence reminds once");
+    let id = first["id"].as_str().unwrap().to_string();
+    sandbox.run(json!({
+        "op": "resolve", "id": &id, "status": "read", "now": "2026-02-01T00:30:00.000Z",
+    }));
+
+    let second = add("2026-02-01T01:00:00.000Z", "second failure", "a-2");
+    assert_eq!(second["id"], first["id"]);
+    assert_eq!(second["count"], json!(2));
+    assert_eq!(second["assignment"], json!("a-1"), "the first assignment stays canonical");
+    assert_eq!(second["lastAssignment"], json!("a-2"));
+    assert_eq!(second["assignments"], json!(["a-1", "a-2"]));
+    assert_eq!(second["status"], json!("open"), "a recurrence reopens a read entry");
+    assert_eq!(second["reopenedBy"], json!("merge"));
+    assert_eq!(
+        second["reopenedAt"],
+        json!("2026-02-01T01:00:00.000Z")
+    );
+
+    // Both assignments can still find their own card, and the reopened entry reminds again.
+    let by_second = sandbox.run(json!({
+        "op": "search", "query": "a-2", "status": "all", "now": "2026-02-01T01:00:00.000Z",
+    }));
+    assert_eq!(by_second["entries"][0]["id"], first["id"]);
+    let again = sandbox.run(json!({ "op": "remind", "now": "2026-02-01T01:00:00.000Z" }));
+    assert_eq!(again["new"], json!(1), "the reopened recurrence is reported again");
+    assert_eq!(again["unresolvedAnomalies"], json!(1));
+}
+
+#[test]
+fn a_stale_revision_after_a_merge_says_the_entry_was_merged() {
+    let sandbox = Sandbox::new();
+    let first = sandbox.run(json!({
+        "op": "add", "kind": "anomaly", "title": "flapping job",
+        "project": "tools/alpha", "ticket": "t-conflict", "now": "2026-02-01T00:00:00.000Z",
+    }));
+    let id = first["id"].as_str().unwrap().to_string();
+    let stale = sandbox.run(json!({
+        "op": "get", "id": &id, "now": "2026-02-01T00:30:00.000Z",
+    }))["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sandbox.run(json!({
+        "op": "add", "kind": "anomaly", "title": "flapping job again",
+        "project": "tools/alpha", "ticket": "t-conflict", "now": "2026-02-01T01:00:00.000Z",
+    }));
+
+    let error = sandbox.run_err(json!({
+        "op": "resolve", "id": &id, "expected": stale, "now": "2026-02-01T01:00:00.000Z",
+    }));
+    assert_eq!(error.code, "conflict");
+    assert!(
+        error.message.contains("current status: 'open'"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("2 merged occurrences"),
+        "the conflict explains the merge instead of only the unchanged status: {}",
+        error.message
+    );
+    assert!(error.message.contains("nothing was written"), "{}", error.message);
+}
+
+#[test]
+fn a_merge_without_a_canonical_assignment_still_records_the_new_one() {
+    let sandbox = Sandbox::new();
+    let first = sandbox.run(json!({
+        "op": "add", "kind": "anomaly", "title": "no assignment yet",
+        "project": "tools/alpha", "ticket": "t-noassign",
+        "now": "2026-02-01T00:00:00.000Z",
+    }));
+    assert_eq!(first.get("assignment"), None, "the first report has no assignment");
+    let merged = sandbox.run(json!({
+        "op": "add", "kind": "anomaly", "title": "assignment appears",
+        "project": "tools/alpha", "ticket": "t-noassign", "assignment": "a-9",
+        "now": "2026-02-01T01:00:00.000Z",
+    }));
+    assert_eq!(merged["id"], first["id"]);
+    assert_eq!(merged.get("assignment"), None, "the canonical field stays absent");
+    assert_eq!(merged["assignments"], json!(["a-9"]));
+    assert_eq!(merged["lastAssignment"], json!("a-9"));
+    let found = sandbox.run(json!({
+        "op": "search", "query": "a-9", "status": "all", "now": "2026-02-01T02:00:00.000Z",
+    }));
+    assert_eq!(found["entries"][0]["id"], first["id"]);
+
+    // An occurrence with no assignment still counts and keeps the last assignment name.
+    let third = sandbox.run(json!({
+        "op": "add", "kind": "anomaly", "title": "no assignment again",
+        "project": "tools/alpha", "ticket": "t-noassign",
+        "now": "2026-02-01T02:00:00.000Z",
+    }));
+    assert_eq!(third["count"], json!(3));
+    assert_eq!(third["assignments"], json!(["a-9"]));
+    assert_eq!(third["lastAssignment"], json!("a-9"));
+}
+
+#[test]
+fn the_assignment_history_is_capped_but_keeps_the_canonical_and_newest_ids() {
+    let sandbox = Sandbox::new();
+    let first = sandbox.run(json!({
+        "op": "add", "kind": "anomaly", "title": "flapping job",
+        "project": "tools/alpha", "ticket": "t-cap", "assignment": "a-0",
+        "now": "2026-02-01T00:00:00.000Z",
+    }));
+    for index in 1..70_u32 {
+        let at = format!("2026-02-01T{:02}:{:02}:00.000Z", index / 60, index % 60);
+        sandbox.run(json!({
+            "op": "add", "kind": "anomaly", "title": "flapping job again",
+            "project": "tools/alpha", "ticket": "t-cap", "assignment": format!("a-{index}"),
+            "now": at,
+        }));
+    }
+    let listed = sandbox.run(json!({
+        "op": "get", "id": first["id"], "now": "2026-02-01T01:30:00.000Z",
+    }));
+    assert_eq!(listed["count"], json!(70));
+    let assignments = listed["assignments"].as_array().unwrap();
+    assert_eq!(assignments.len(), 64, "canonical plus newest 63");
+    assert_eq!(assignments[0], json!("a-0"), "the canonical id is kept");
+    assert_eq!(assignments[63], json!("a-69"), "the newest id is kept");
+    assert_eq!(assignments[1], json!("a-7"), "the oldest non-canonical ids are dropped");
+    assert_eq!(listed["lastAssignment"], json!("a-69"));
+}
+
+#[test]
+fn concurrent_same_ticket_adds_still_merge_into_one_counted_entry() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.root_text().to_string();
+    let mut handles = Vec::new();
+    for index in 0..16 {
+        let root = root.clone();
+        handles.push(std::thread::spawn(move || {
+            let reply: BoxRequest = serde_json::from_value(json!({
+                "root": root,
+                "op": "add",
+                "kind": "anomaly",
+                "title": "concurrent flapping job",
+                "project": "tools/alpha",
+                "ticket": "t-concurrent-merge",
+                "assignment": format!("a-{index}"),
+                "now": "2026-02-01T00:00:00.000Z",
+            }))
+            .unwrap();
+            mailbox::run(&root, &reply.op)
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap().expect("every concurrent add succeeds");
+    }
+    let entries = sandbox.lines();
+    assert_eq!(entries.len(), 1, "the lock serializes every merge");
+    assert_eq!(entries[0]["count"], json!(16), "sixteen occurrences, one line");
+    let assignments = entries[0]["assignments"].as_array().unwrap();
+    assert_eq!(assignments.len(), 16, "every assignment keeps its identity");
+    for index in 0..16 {
+        let wanted = format!("a-{index}");
+        assert!(
+            assignments
+                .iter()
+                .any(|value| value.as_str() == Some(wanted.as_str())),
+            "assignment {wanted} is still findable"
+        );
+    }
 }

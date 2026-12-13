@@ -248,15 +248,46 @@ async function writeCursor(path, { handled, seen }) {
   await rename(temporary, path)
 }
 
-/** 游标之外的第二道幂等：同一个 assignment 已经在信箱里（任何状态）就不再追加。 */
-async function alreadyInBox(root, notice, now) {
+/**
+ * 合并键包含 project：两边都非空且不同，就不是同一张卡；一边为空时按历史行保守处理、仍然命中。
+ */
+function entryMatchesProject(entry, project) {
+  const wanted = typeof project === 'string' ? project.trim() : ''
+  const actual = typeof entry?.project === 'string' ? entry.project.trim() : ''
+  // An empty side is the historical/conservative case; only two different non-empty projects
+  // prove the card belongs to another project.
+  return wanted === '' || actual === '' || wanted === actual
+}
+
+/**
+ * 一个合并过的 anomaly 代表多个 assignment：首次失败在 `assignment`（保持规范），之后并入的
+ * 都在 `assignments`；`lastAssignment` 是最近一次。三者任一命中就算「这张卡记过这个 assignment」。
+ */
+function entryHasAssignment(entry, assignmentId) {
+  const wanted = typeof assignmentId === 'string' ? assignmentId.trim() : ''
+  if (wanted === '' || entry === null || typeof entry !== 'object') return false
+  if (entry.assignment === wanted || entry.lastAssignment === wanted) return true
+  return Array.isArray(entry.assignments) && entry.assignments.includes(wanted)
+}
+
+/**
+ * 游标之外的第二道幂等：同一个 assignment 已经在信箱里（任何状态）就不再追加。
+ *
+ * 同一工单的重复异常会合并成一条：第二次失败的 assignment 不在规范的 `assignment` 上，只能靠
+ * `assignments` 找到自己那张卡。`searchEntries` 也按这两个字段匹配，所以这里的查询能命中合并条目。
+ * 导出给测试直接钉住「同一工单两个 assignment 都返回真」。
+ */
+export async function alreadyInBox(root, notice, now) {
   try {
     const found = await searchEntries(root, { query: notice.assignmentId, status: 'all', now })
     if (found?.stale === true) return { stale: true, present: false }
     return {
       stale: false,
       present: (Array.isArray(found?.entries) ? found.entries : []).some(
-        entry => entry?.ticket === notice.ticketId && entry?.assignment === notice.assignmentId,
+        entry =>
+          entry?.ticket === notice.ticketId &&
+          entryMatchesProject(entry, notice.project) &&
+          entryHasAssignment(entry, notice.assignmentId),
       ),
     }
   } catch {
@@ -278,7 +309,8 @@ function bodyOf(notice, entryId) {
 }
 
 /**
- * 入库 + 投递。返回本轮计数；`recorded` 只统计真正新写入的 anomaly，`injected` 只统计写进收件箱的通知。
+ * 入库 + 投递。返回本轮计数；`recorded` 统计入库成功的失败条数（新建一条，或并入同一工单已有的
+ * anomaly），`injected` 只统计写进收件箱的通知。
  *
  * `dataRoot` 是数据根字符串（信箱 `addEntry(root)` 要的就是它），`inboxRoot` 是 spv 收件箱目录。
  * `cursor` 可由 `scanFailures()` 传入（同一轮已经读过共享的 `seen`）；不传就自己读。

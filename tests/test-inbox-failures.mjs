@@ -17,7 +17,7 @@ import { addEntry, getEntry, listEntries, remind } from '../src/shared/box.js'
 import { pollOnce } from '../src/spv/inbox.js'
 import { readItems } from '../src/spv/inbox/items.js'
 import { coreHint, mailboxOp } from '../src/shared/queue.js'
-import { failuresOf, recordFailures, safeSummary } from '../src/spv/inbox/failures.js'
+import { alreadyInBox, failuresOf, recordFailures, safeSummary } from '../src/spv/inbox/failures.js'
 
 const PASS = []
 function ok(name) {
@@ -252,6 +252,8 @@ async function testSpvInjectionAndIdempotency() {
     assert.equal(boxEntries.total, 1, 'both same-ticket failures collapse into one wca-box anomaly')
     assert.equal(boxEntries.entries[0].count, 2, 'the merged anomaly counts both failures')
     assert.equal(boxEntries.entries[0].assignment, 'aaaa1111bbbb', 'the first failure stays canonical')
+    assert.equal(boxEntries.entries[0].lastAssignment, 'cccc2222dddd', 'the newest merge is the last assignment')
+    assert.deepEqual(boxEntries.entries[0].assignments, ['aaaa1111bbbb', 'cccc2222dddd'], 'the merged entry lists both assignments')
     for (const entry of boxEntries.entries) {
       assert.equal(entry.kind, 'anomaly')
       assert.equal(entry.status, 'open')
@@ -477,6 +479,47 @@ async function testStaleBoxDoesNotMarkOrDuplicate() {
   }
 }
 
+async function testMergedEntryAnswersEveryAssignment() {
+  const box = makeBox()
+  const restore = withEnv(box)
+  try {
+    const now = '2026-02-01T00:00:00.000Z'
+    await addEntry(box.data, {
+      kind: 'anomaly', title: 'first direct failure', project: 'tools/alpha', ticket: 't-direct', assignment: 'a-1', now,
+    })
+    await addEntry(box.data, {
+      kind: 'anomaly', title: 'second direct failure', project: 'tools/alpha', ticket: 't-direct', assignment: 'a-2', now: '2026-02-01T01:00:00.000Z',
+    })
+    const first = await alreadyInBox(box.data, { ticketId: 't-direct', assignmentId: 'a-1' }, '2026-02-01T02:00:00.000Z')
+    const second = await alreadyInBox(box.data, { ticketId: 't-direct', assignmentId: 'a-2' }, '2026-02-01T02:00:00.000Z')
+    const otherTicket = await alreadyInBox(box.data, { ticketId: 't-other', assignmentId: 'a-1' }, '2026-02-01T02:00:00.000Z')
+    const otherProject = await alreadyInBox(box.data, { ticketId: 't-direct', assignmentId: 'a-2', project: 'tools/beta' }, '2026-02-01T02:00:00.000Z')
+    const sameProject = await alreadyInBox(box.data, { ticketId: 't-direct', assignmentId: 'a-2', project: 'tools/alpha' }, '2026-02-01T02:00:00.000Z')
+    const unknown = await alreadyInBox(box.data, { ticketId: 't-direct', assignmentId: 'a-3' }, '2026-02-01T02:00:00.000Z')
+    assert.equal(first.present, true, 'the canonical assignment finds the merged card')
+    assert.equal(second.present, true, 'the later assignment finds the same merged card')
+    assert.equal(otherTicket.present, false, 'a different ticket with the same assignment id does not match')
+    assert.equal(otherProject.present, false, 'a different non-empty project with the same ticket and assignment does not match')
+    assert.equal(sameProject.present, true, 'the same project still matches')
+    assert.equal(unknown.present, false, 'an assignment that was never recorded does not match')
+
+    // The first failure could have no assignment at all; the merged card then has only `assignments`
+    // and must still answer for the assignment that did arrive.
+    await addEntry(box.data, {
+      kind: 'anomaly', title: 'first without assignment', project: 'tools/alpha', ticket: 't-noassign', now,
+    })
+    await addEntry(box.data, {
+      kind: 'anomaly', title: 'assignment arrives', project: 'tools/alpha', ticket: 't-noassign', assignment: 'n-1', now: '2026-02-01T01:00:00.000Z',
+    })
+    const noCanonical = await alreadyInBox(box.data, { ticketId: 't-noassign', assignmentId: 'n-1' }, '2026-02-01T02:00:00.000Z')
+    assert.equal(noCanonical.present, true, 'a card with no canonical assignment still answers from assignments')
+    ok('a merged anomaly answers yes for every assignment it absorbed, and only for its ticket')
+  } finally {
+    restore()
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
 async function main() {
   probeMailbox()
   await testPureHelpers()
@@ -485,6 +528,7 @@ async function main() {
   await testInjectionFailureStaysOpen()
   await testRecoveryAfterFailure()
   await testStaleBoxDoesNotMarkOrDuplicate()
+  await testMergedEntryAnswersEveryAssignment()
   console.log(`\n${PASS.length} passed`)
 }
 
