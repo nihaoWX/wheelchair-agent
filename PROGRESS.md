@@ -1,17 +1,14 @@
 # Current State
 
-main 在 `e4c20c7`（2026-12-12）。本轮十六单落地：`#144`–`#156`（box 四态、面板 Box 页含乐观锁、doctor 出处只展示、
-`message_worker`、doctor-truth、worker 等触发通知、`stop_ticket`、逐单状态、doctor 工具扫描、`run-suite` 驱动、
-`outbox` 归档 + `prune`、测试并发隔离、preflight 默认 v4.1 flash）以及 `#158`（subspv 宿主三条硬化，由 subspv
-自己做完交回来复审）；`dsh-superagent` 侧 `#5`/`#6`/`#7`（静默回合上报、`ticket-command` Source、队列命令身份）。
+main 在 `83c346c`（2026-12-13），已冷装到 `83c346c`（`installedSha` 一致）。本轮十四单落地：`#159`–`#162`
+（默认 thread 守卫、`dsh-superagent` 入库、box 写契约、`ticket-command` 缺票归档）以及此前的 `#144`–`#158`。
 
-本机已核（全部在 main 的干净树上或目标分支的独立 worktree 里跑）：`node tests/run-suite.mjs`
-`passed: 58 / failed: 0 / not run: 0`、`doctor` `46 checks: 0 failed`、`tests/test-guards.mjs` 9 passed、
-`stop_ticket` 端到端跑通（工单 `17137c5e` 已 `ended { by: human, outcome: stopped }`）、
-subspv 试点交回 `#158` 且我已复审合并。
+装后核过：`install.sh --check` `All checks passed.`、`doctor` `47 checks: 0 failed, 0 warnings`、
+`preflight --json` `result: ok`、`subspv status` 报 stopped、`outbox` 未投递 0 条、`profiles check` 只剩提示。
 
-**已装副本落后 checkout**（预设 14 个文件、webui 4 个文件），等操作者退会话后冷装一次。
-装完之后三件事才有真效果：preflight 不再打 V4 Pro、`outbox` 的 `undelivered` 语义恢复、subspv 宿主能识别"活着但瘫痪"。
+装后清理已完成（2026-12-13）：`~/opt/dsh-plugins/dsh-superagent` 与 `tools/dsh-superagent` 两份克隆已删
+（历史打包在 `/tmp/dsh-superagent-92540d0.bundle`，fork `nihaoWX/dsh-superagent@92540d0` 仍在），
+`tools/dsh-superagent` 的部署注册已 `deployment remove`，它留下的旧服务（3088）已停。
 
 # Completed
 
@@ -56,7 +53,7 @@ subspv 试点交回 `#158` 且我已复审合并。
 
 # Next Steps
 
-1. **冷装（操作者执行，顺序不能换）**：
+1. ~~冷装~~（2026-12-13 完成）。**装后核清单**留作复用：
    1. `cd /home/nihao/bioagentforge/tools/wheelchair-agent && bash build/build-core.sh`（本轮 Rust 变了：`#161` 的 mailbox）
    2. `wheelchair-agent service stop`
    3. 在本会话按 Ctrl-D 退出
@@ -66,8 +63,12 @@ subspv 试点交回 `#158` 且我已复审合并。
    装后核：`install.sh --check` 全绿；`doctor` 0 failed；`queue_wca_status` 显示 `scope:` 与逐单状态；
    `subspv status --project tools/wheelchair-agent` 对新起的宿主报 `running`（心跳生效）；
    派一次单看 preflight 是否已被 flash 取代（`wheelchair-agent preflight --json` 的 `model` 字段）。
-2. **装后清理**（冷装成功、`doctor` 与 `profiles check` 都绿之后才做）：删 `~/opt/dsh-plugins/dsh-superagent`
-   （旧克隆，回滚锚点）、`wheelchair-agent deployment remove tools/dsh-superagent` 并删该目录的克隆。
-3. **下一批**：① `ticket-command` 预检前移；② subspv 与 worker 的工作目录是否统一改成 worktree（SPV 现在
-   不能与 subspv 并行施工）；③ 同工单多条异常合并；④ `message_worker` 四个小尾巴。
+2. **下一批**：① 同工单多条异常合并；② `message_worker` 四个小尾巴；③ 派单/汇报链路上还没走到的分支
+   （`waiting` 报告从外部不可见，见 Known Issues）。
+
+**已决定不做（2026-12-13）**：不给 subspv 也开 worktree。它与 worker 的差异是有意的——worker 拿一份
+独立克隆，subspv 直接在项目目录改（它是项目的负责人）。改成 worktree 会连带打碎两件事：subspv 的
+hindsight 记忆是按项目根路径映射的（`~/.hindsight/coding-agent.json` 的 `optInPaths` 只含项目 work 目录与
+spv 根），以及"它在项目目录里"是它身份判定的一部分。代价用流程规避：SPV 施工/验证期间不派 subspv；
+subspv 在跑时 SPV 只做只读，或去 worker 的克隆里验。
 3. **再派一单 subspv 试点**（这次观察它"占着主树"时的副作用，以及 `stop` → 立即重派是否顺畅）。
