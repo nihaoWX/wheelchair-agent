@@ -46,6 +46,8 @@ async function sandbox() {
     queue: join(base, 'state', 'spv'),
   }
   for (const dir of [box.home, box.dsh, box.data]) await mkdir(dir, { recursive: true })
+  // Each sandbox gets its own dispatch ledger; several cases deliberately reuse task ids.
+  process.env.WCA_DISPATCH_DB = join(box.data, 'dispatch.db')
   box.root = join(box.state, 'subspv')
   return box
 }
