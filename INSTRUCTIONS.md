@@ -64,3 +64,5 @@ superagent在多部署的语境下，不同subspv项目会共享一个我们自�
 - `INSTRUCTIONS/reliability.md`: wheelchair-agent的一些可靠性，让它更稳定
 - `INSTRUCTIONS/hook.md`: wheelchair-agent的一些可配置的hook
 - `INSTRUCTIONS/webui.md`: webui怎么做
+- `INSTRUCTIONS/architecture.md`: 具体写了一些wca的架构设计
+- `INSTRUCTIONS/audit.md`: 记录一些我的检查内容，有未办和待办，但是我会更新不及时，所以agent看到未办不一定是真的没办
