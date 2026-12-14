@@ -1,6 +1,10 @@
 # Current State
 
-main 在 `e800349`（2026-12-13，含本轮 `#165`）。**已冷装的是 `a651b27`**：`#163`/`#164`/`#165` 又改了 `src/`
+main 在 `29864fb`（2026-12-14）。`#167` 落地了 `crates/wca-tools`：派活账的库 + `wca-tools register|transition|get`
+命令行契约（stdin 一行 JSON、stdout 一行 JSON、退出码 0/1/2、`deny_unknown_fields`、WAL 冷启动重试、
+`event(dispatch_id)` 索引；50 个测试）。它**还没有任何调用点**——JS 工具仍走旧的四处文件。下一步是"双写"（见 Next Steps 2）。
+
+**已冷装的是 `a651b27`**：`#163`/`#164`/`#165` 又改了 `src/`
 与 Rust 源，`install.sh --check` 现在报 6 处 `FAIL`（preset、webui、profiles/overlays 三处内容不一致；核心与面板
 二进制都比 checkout 旧，`installed.json` 的戳随之不符），对齐需要再冷装一次（**先 `build-core.sh`**）。本轮十七单
 落地：`#159`–`#165`（默认 thread 守卫、`dsh-superagent` 入库、box 写契约、`ticket-command` 缺票归档、工单克隆终态
@@ -77,7 +81,11 @@ main 在 `e800349`（2026-12-13，含本轮 `#165`）。**已冷装的是 `a651b
    装后核：`install.sh --check` 全绿；`doctor` 0 failed；`queue_wca_status` 显示 `scope:` 与逐单状态；
    `subspv status --project tools/wheelchair-agent` 对新起的宿主报 `running`（心跳生效）；
    派一次单看 preflight 是否已被 flash 取代（`wheelchair-agent preflight --json` 的 `model` 字段）。
-2. **下一批**：① 同工单多条异常合并；② `message_worker` 四个小尾巴；③ 派单/汇报链路上还没走到的分支
+2. **派活登记表第二步（双写）**：在 `src/spv/queue-write.js` 的 `writeTaskRecord` 前后加一次
+   `wca-tools register`（走 `child_process`，stdin 传 JSON），读的一侧一行不动；失败时按 `code` 决定
+   "拒绝派单"还是"照旧派但记异常"。先只覆盖 spv→worker 与 spv→subspv 两条，`subspv→worker` 同构再加。
+   验收：同一单在库里一行、在 `pending/` 仍是原来那个文件、派单失败可回滚。
+3. **下一批**：① 同工单多条异常合并；② `message_worker` 四个小尾巴；③ 派单/汇报链路上还没走到的分支
    （`waiting` 报告从外部不可见，见 Known Issues）。
 
 **已决定不做（2026-12-13）**：不给 subspv 也开 worktree。它与 worker 的差异是有意的——worker 拿一份
