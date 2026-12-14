@@ -1,8 +1,13 @@
 # Current State
 
-main 在 `29864fb`（2026-12-14）。`#167` 落地了 `crates/wca-tools`：派活账的库 + `wca-tools register|transition|get`
-命令行契约（stdin 一行 JSON、stdout 一行 JSON、退出码 0/1/2、`deny_unknown_fields`、WAL 冷启动重试、
-`event(dispatch_id)` 索引；50 个测试）。它**还没有任何调用点**——JS 工具仍走旧的四处文件。下一步是"双写"（见 Next Steps 2）。
+main 在 `3d3e72c`（2026-12-14）。`#167` 落了账本本体（`crates/wca-tools`，`register|transition|get`，50 个测试），
+`#168` 落了**双写**：`submitTask`（`src/spv/dispatch.js:128`）与 subspv 派单（`src/shared/subspv/tasks.js:154` 起）
+都在写 `pending/<id>.json` **之前**先记账，三条派单路径（spv→worker、spv→subspv、subspv→worker）都覆盖；库是
+**一个**——`<数据根>/dispatch.db`（由进程环境 `$WHEELCHAIR_AGENT_HOME`/`$HOME` 决定，不同环境会静默分叉，客户端
+头部注释里有写）。失败语义：语义拒绝（`duplicate_id` 字段不同 / `parent_missing` / `bad_input`）不投递；账本故障
+（缺失 / 超时 / `storage_error` / `invalid_path`）重试一次后**照旧投递**并记一条去重 anomaly；`pending/` 写失败则
+`transition(failed)`。`wca-tools` 由 `install.sh` 装进 `BIN_DIR`，doctor 新增一条账本可用性检查（装后生效）。
+**读侧仍走旧文件**——这一步只写不读。
 
 **已冷装的是 `a651b27`**：`#163`/`#164`/`#165` 又改了 `src/`
 与 Rust 源，`install.sh --check` 现在报 6 处 `FAIL`（preset、webui、profiles/overlays 三处内容不一致；核心与面板
@@ -81,11 +86,12 @@ main 在 `29864fb`（2026-12-14）。`#167` 落地了 `crates/wca-tools`：派�
    装后核：`install.sh --check` 全绿；`doctor` 0 failed；`queue_wca_status` 显示 `scope:` 与逐单状态；
    `subspv status --project tools/wheelchair-agent` 对新起的宿主报 `running`（心跳生效）；
    派一次单看 preflight 是否已被 flash 取代（`wheelchair-agent preflight --json` 的 `model` 字段）。
-2. **派活登记表第二步（双写）**：在 `src/spv/queue-write.js` 的 `writeTaskRecord` 前后加一次
-   `wca-tools register`（走 `child_process`，stdin 传 JSON），读的一侧一行不动；失败时按 `code` 决定
-   "拒绝派单"还是"照旧派但记异常"。先只覆盖 spv→worker 与 spv→subspv 两条，`subspv→worker` 同构再加。
-   验收：同一单在库里一行、在 `pending/` 仍是原来那个文件、派单失败可回滚。
-3. **下一批**：① 同工单多条异常合并；② `message_worker` 四个小尾巴；③ 派单/汇报链路上还没走到的分支
+2. ~~派活登记表第二步（双写）~~（2026-12-14 完成，`#168`）。留下来的是：装一次（新增 `src/shared/dispatch-ledger.js`、
+   `src/shared/doctor/checks/ledger.js`、`install.sh`、`build/build-core.sh`，Rust 侧也是新的）。
+3. **派活登记表第三步（读侧）**：注入器/队列/面板改读账本，`parent_id` 跨层串联（`submitTask` 已能透传，缺的是
+   调用点把"上一跳的 dispatch id"带下来）；跑几天对账（文件 vs 库行数、状态）确认无差再删 `tasks/<id>.json`
+   与 `state.json` 的汇总副本。
+4. **下一批**4. **下一批**：① 同工单多条异常合并；② `message_worker` 四个小尾巴；③ 派单/汇报链路上还没走到的分支
    （`waiting` 报告从外部不可见，见 Known Issues）。
 
 **已决定不做（2026-12-13）**：不给 subspv 也开 worktree。它与 worker 的差异是有意的——worker 拿一份
