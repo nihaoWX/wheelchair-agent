@@ -1,10 +1,11 @@
 # wca-tools — the dispatch ledger CLI
 
 `wca-tools` is the single write entry point for wheelchair-agent's own dispatch ledger (the "派活
-登记表"). The first milestone is deliberately narrow: a library plus the command-line contract. No
-JavaScript file calls it yet; the future JS shim will spawn this binary once per operation. The
-library lives in this crate for now (per `INSTRUCTIONS/architecture.md`); moving it into `wca-core`
-later must keep this CLI contract unchanged.
+登记表"). The JS dispatch path (`src/shared/dispatch-ledger.js`) now spawns this binary on every
+worker and subspv dispatch; `install.sh` places it beside `wheelchair-agent-core` in `BIN_DIR`
+(`$SPV_BIN_DIR` or `~/.local/bin`) and the client searches that directory before a checkout build or
+`PATH`. The library lives in this crate for now (per `INSTRUCTIONS/architecture.md`); moving it into
+`wca-core` later must keep this CLI contract unchanged.
 
 ## Commands
 

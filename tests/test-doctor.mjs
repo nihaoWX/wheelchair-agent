@@ -185,7 +185,7 @@ try {
   assert.equal('stale' in report, false, 'the engine has no stale state: provenance is never looked up')
   assert.equal('uncovered' in report, false, 'the engine has no coverage ledger')
   assert.equal(report.ok, false)
-  assert.equal(report.checks.length, 47, 'the check inventory changed; update the golden test deliberately')
+  assert.equal(report.checks.length, 48, 'the check inventory changed; update the golden test deliberately')
 
   // Every row cites one of the engine's INSTRUCTIONS files and the operator sentence the check was written
   // from. The file is a structural fact and must exist; the sentence is provenance, shown as the operator
@@ -213,6 +213,12 @@ try {
   const github = report.checks.find(item => item.id === 'deploy.github-repository')
   assert.equal(github.source.file, 'INSTRUCTIONS/audit.md')
   assert.match(github.source.quote, /worker在哪个subspv项目就是哪个仓/, 'the citation is the archived operator record')
+
+  // --- the ledger availability check fails closed with a remedy when the binary cannot run ---
+  const missingLedger = await withContext({ wcaToolsBin: join(tmpdir(), 'no-such-wca-tools') }, runChecks)
+  const missingLedgerRow = missingLedger.checks.find(item => item.id === 'ledger.wca-tools-version')
+  assert.equal(missingLedgerRow.status, 'fail', 'a missing wca-tools must fail the ledger check')
+  assert.match(missingLedgerRow.finding, /WCA_TOOLS_BIN|reinstall/, 'the finding tells the operator how to fix it')
 
   // --- mutation 1: remove a documented event -> the set check names the missing id, by id (not by count) ---
   const hookDoc = READ('INSTRUCTIONS/hook.md').split('\n').filter(line => !line.startsWith('- `inbox.merged`')).join('\n')

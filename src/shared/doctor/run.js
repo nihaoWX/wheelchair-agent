@@ -23,6 +23,7 @@ import { join } from 'node:path'
 import { CHECKS as AGENT_CHECKS } from './checks/agents.js'
 import { CHECKS as HOOK_CHECKS } from './checks/hooks.js'
 import { CHECKS as INSTRUCTION_CHECKS } from './checks/instructions.js'
+import { CHECKS as LEDGER_CHECKS } from './checks/ledger.js'
 import { CHECKS as PROJECT_CHECKS } from './checks/project.js'
 import { CHECKS as PROMPT_CHECKS } from './checks/prompts.js'
 import { CHECKS as RELIABILITY_CHECKS } from './checks/reliability.js'
@@ -37,6 +38,7 @@ export const CHECKS = [
   ...AGENT_CHECKS,
   ...PROMPT_CHECKS,
   ...HOOK_CHECKS,
+  ...LEDGER_CHECKS,
   ...RELIABILITY_CHECKS,
   ...WEBUI_CHECKS,
   ...PROJECT_CHECKS,

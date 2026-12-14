@@ -67,6 +67,8 @@ async function sandbox() {
   }
   const prompts = join(box.dsh, '.agent-presets', 'spv', 'sys-prompts')
   for (const dir of [box.home, box.dsh, box.data, box.project, prompts]) await mkdir(dir, { recursive: true })
+  // Each case gets its own dispatch ledger; several cases deliberately reuse task-0001.
+  process.env.WCA_DISPATCH_DB = join(box.data, 'dispatch.db')
   for (const name of ['spv', 'proj-dev-subspv', 'research-task-subspv']) {
     await writeFile(join(prompts, `${name}-sys-prompts.md`), `# ${name}\n\nfixture prompt\n`)
   }

@@ -33,6 +33,7 @@ SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 REPO=$(CDPATH= cd -- "$SELF_DIR/.." && pwd -P)
 INSTALL=$REPO/install.sh
 PANEL_ARTIFACT=$REPO/build/artifacts/wheelchair-agent-panel-linux-x64
+WCA_TOOLS_ARTIFACT=$REPO/build/artifacts/wca-tools-linux-x64
 KEEP=0
 [ "${1:-}" = "--keep" ] && KEEP=1
 
@@ -513,6 +514,7 @@ PRESET_DIR_TEST=$SB/dsh/.agent-presets/spv
 check '(12) the install wrote the stamp' "$([ -f "$STAMP" ] && echo yes || echo no)" yes
 check '(12) the stamp is mode 0644' "$(stat -c '%a' "$STAMP" 2>/dev/null)" 644
 check '(12) the panel binary was installed beside the core' "$(test -x "$SB/local-bin/wheelchair-agent-panel" && echo yes)" yes
+check '(12) the wca-tools binary was installed beside the core' "$(test -x "$SB/local-bin/wca-tools" && echo yes)" yes
 check '(12) the stamp has version 1, five components and the sandbox preset dir' \
   "$(node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const names=["preset","webui","bin","core","panel"]; const okc=names.every(n=>s.components[n]&&typeof s.components[n].digest==="string"&&s.components[n].files&&typeof s.components[n].files==="object"); process.stdout.write(s.version===1&&okc&&s.targets&&s.targets.presetDir===process.argv[2]?"yes":"no")' "$STAMP" "$PRESET_DIR_TEST" 2>/dev/null)" yes
 before=$(install_snapshot)
@@ -1000,6 +1002,22 @@ run_install_raw --check --project tools/wheelchair-agent
 check '(24) --check is clean after restoring the panel' "$?" 0
 check '(24) the restored panel reports no difference' \
   "$(grep -c 'the Rust panel binary at .* differs from this checkout' "$SB/stdout")" 0
+
+# ---- case 24b: --check compares the installed wca-tools bytes with the checkout artifact.
+set_state
+run_install_raw --project tools/wheelchair-agent
+check '(24b) the pre-tamper wca-tools install exits 0' "$?" 0
+printf 'x' >> "$SB/local-bin/wca-tools"
+run_install_raw --check --project tools/wheelchair-agent
+check '(24b) --check exits 2 on a stale wca-tools binary' "$?" 2
+check '(24b) --check reports the wca-tools binary differs exactly once' \
+  "$(grep -c 'the wca-tools at .* differs from this checkout' "$SB/stdout")" 1
+cp "$WCA_TOOLS_ARTIFACT" "$SB/local-bin/wca-tools"
+chmod 0755 "$SB/local-bin/wca-tools"
+run_install_raw --check --project tools/wheelchair-agent
+check '(24b) --check is clean after restoring wca-tools' "$?" 0
+check '(24b) the restored wca-tools reports no difference' \
+  "$(grep -c 'the wca-tools at .* differs from this checkout' "$SB/stdout")" 0
 
 # ---- case 25: --port is the way out of a shared machine. It is validated before any work, it shows up
 # in --help, and it is authoritative: the probe still reports 3082 here, but an explicit --port must

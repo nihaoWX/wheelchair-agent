@@ -29,7 +29,7 @@ async function commandDispatch(argv) {
   // 与 spv_dispatch 工具一样：策略检查先于写队列。补不上允许身份就失败，不会留下一个必被 ignore 的任务。
   const admitted = await ensureDispatchAllowed(target)
   try {
-    const record = await submitTask(dirsOf(root), { project, task, thread, preset })
+    const record = await submitTask(dirsOf(root), { project, task, thread, preset, target: 'worker', ledgerActor: 'operator' })
     if (admitted.note !== undefined) process.stdout.write(`note: ${admitted.note}\n`)
     process.stdout.write(`dispatched ${record.id} on thread "${record.thread}" for project ${record.project}\n`)
   } catch (error) {

@@ -25,6 +25,7 @@ import { defineSpvTools } from '../src/spv/tools.js'
 import { unreadMessages } from '../src/spv/outbox.js'
 import { createSubspvMessage } from '../src/subspv/notify.js'
 import { dirsOf } from '../src/shared/queue.js'
+import { get } from '../src/shared/dispatch-ledger.js'
 import { TASK_STATES, claimSubspvTask, dispatchSubspvTask, markSubspvTaskDone, readPendingTasks, writeTaskFile, promoteWaitingTasks } from '../src/shared/subspv/tasks.js'
 import { emptyState, readState, statePathOf, subspvRootOf } from '../src/shared/subspv/state.js'
 import { QUESTION_TIMEOUT_MS, expireQuestions, readQuestions, readSpvMessages, subspvMessageSpv, subspvStatus, writeSpvMessage, writeSyntheticReport } from '../src/shared/subspv/messages.js'
@@ -45,6 +46,8 @@ async function sandbox() {
     queue: join(base, 'state', 'spv'),
   }
   for (const dir of [box.home, box.dsh, box.data]) await mkdir(dir, { recursive: true })
+  // Each sandbox gets its own dispatch ledger; several cases deliberately reuse task ids.
+  process.env.WCA_DISPATCH_DB = join(box.data, 'dispatch.db')
   box.root = join(box.state, 'subspv')
   return box
 }
@@ -580,6 +583,48 @@ async function testToolDispatchAndWaitingNote() {
   }
 }
 
+async function testDispatchSubspvRecordsTheProductionLedger() {
+  const real = fileURLToPath(new URL('../target/release/wca-tools', import.meta.url))
+  try {
+    await access(real)
+  } catch {
+    process.stdout.write('SKIP real wca-tools binary is not built\n')
+    return
+  }
+  const box = await sandbox()
+  const p = await panel()
+  const savedBin = process.env.WCA_TOOLS_BIN
+  try {
+    const added = await cli(box, ['deployment', 'add', 'tools/alpha', '--repo', 'nihaoWX/alpha', '--state-dir', box.state, '--queue-dir', box.queue, '--port', String(p.port)])
+    assert.equal(added.status, 0, added.stderr)
+    await withStateEnv(box, async () => {
+      process.env.WCA_TOOLS_BIN = real
+      const tools = defineSpvTools(undefined, {}, { stateDir: box.state, startSubspvHost: async () => ({ started: false }) })
+      const dispatch = tools.find(tool => tool.name === 'dispatch_subspv')
+      const sent = await dispatch.execute({
+        project: 'tools/alpha',
+        goal: 'record the subspv production path',
+        acceptance: 'the ledger row exists',
+        thread: 'main',
+      }, {})
+      assert.equal(sent.state, 'queued-to-subspv')
+      const row = await get(sent.id, { dataRoot: box.data, env: { WHEELCHAIR_AGENT_HOME: box.data } })
+      assert.equal(row.ok, true, JSON.stringify(row))
+      assert.equal(row.dispatch.actor, 'spv')
+      assert.equal(row.dispatch.target, 'subspv')
+      assert.equal(row.dispatch.project, 'tools/alpha')
+      assert.equal(row.dispatch.thread, 'main')
+      assert.equal(row.dispatch.ask, 'record the subspv production path')
+      assert.ok((await readdir(dirsOf(box.root).pending)).includes(`${sent.id}.json`), 'the task file and the row coexist')
+    })
+    process.stdout.write('PASS dispatch_subspv records the real ledger through the production tool\n')
+  } finally {
+    if (savedBin === undefined) delete process.env.WCA_TOOLS_BIN
+    else process.env.WCA_TOOLS_BIN = savedBin
+    await p.close()
+  }
+}
+
 async function testDispatchWritesNoFileWhenProjectResolutionFails() {
   const box = await sandbox()
   await withStateEnv(box, async () => {
@@ -779,6 +824,7 @@ try {
   await testFirstDispatchSubspvRecordsTheSessionAgent()
   await testEveryToolRecordsTheFirstAgent()
   await testToolDispatchAndWaitingNote()
+  await testDispatchSubspvRecordsTheProductionLedger()
   await testToolSharesSlotBudgetAcrossDeployments()
   await testDispatchWritesNoFileWhenProjectResolutionFails()
   await testDispatchWritesNoFileWhenAdmissionFails()
