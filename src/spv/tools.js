@@ -282,7 +282,7 @@ export function defineSpvTools(root, state, config = {}) {
           }
         }
         try {
-          const record = await submitTask(dirsOf(targetRoot), { project, task, thread, preset })
+          const record = await submitTask(dirsOf(targetRoot), { project, task, thread, preset, target: 'worker' })
           return {
             id: record.id,
             thread: record.thread,
@@ -433,6 +433,7 @@ export function defineSpvTools(root, state, config = {}) {
           root: queueRoot,
           spvProject,
           task,
+          target: 'subspv',
           stateFile: statePathOf(join(spvStateDir, 'subspv')),
         })
         const summary = goal.length <= 200 ? goal : `${goal.slice(0, 197)}...`

@@ -58,7 +58,7 @@ export const CORE_COMPONENT_FILE = 'wheelchair-agent-core'
 /** The panel binary installed beside the core. */
 const PANEL_COMPONENT_FILE = 'wheelchair-agent-panel'
 /** The fixed compatibility names an install places in BIN_DIR, in install order. */
-export const BIN_COMPONENT_FILES = ['wheelchair-agent', 'spv', 'superagent-service', 'jobctl']
+export const BIN_COMPONENT_FILES = ['wheelchair-agent', 'spv', 'superagent-service', 'jobctl', 'wca-tools']
 /** The components, in notice/report order. */
 export const COMPONENT_NAMES = ['preset', 'webui', 'bin', 'core', 'panel', 'superagent']
 

@@ -55,6 +55,7 @@ export async function releaseHeldTask(record, {
       root: queueRoot,
       spvProject: record.project,
       task,
+      target: 'subspv',
       stateFile: statePathOf(join(spvStateDir, 'subspv')),
     })
     return { ok: true, id: task.id, slot: dispatched.slot }

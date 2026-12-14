@@ -76,7 +76,7 @@ async function dispatchWorker(config, { project, task, thread, preset }) {
   const merged = await checkThreadMerge({ target, project, thread, openTickets: config?.openTickets })
   const admitted = await ensureDispatchAllowed(target)
   try {
-    const record = await submitTask(dirsOf(targetRoot), { project, task, thread, preset, source: 'subspv_tools' })
+    const record = await submitTask(dirsOf(targetRoot), { project, task, thread, preset, target: 'worker', source: 'subspv_tools' })
     const note = [merged, admitted.note].filter(item => item !== undefined).join('; ')
     return {
       id: record.id,

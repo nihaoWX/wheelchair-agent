@@ -10,10 +10,16 @@
  *
  * This module is intentionally dependency-free apart from the local box/home helpers; `install.sh`
  * copies it next to `dispatch.js` in both the preset and the webui package.
+ *
+ * One ledger per data root, but the root is chosen from the process environment: `$WCA_DISPATCH_DB`
+ * wins, otherwise `< $WHEELCHAIR_AGENT_HOME or $HOME/.wheelchair-agent >/dispatch.db`. Two processes
+ * started with different HOME/WHEELCHAIR_AGENT_HOME values therefore write two different ledgers
+ * silently; the launcher or systemd unit must pin both variables for the same deployment.
  */
 import { spawn } from 'node:child_process'
 import { accessSync, constants } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { KIND_ANOMALY, addEntry, searchEntries } from './box.js'
@@ -21,30 +27,53 @@ import { resolveData } from './home.js'
 
 /** The anomaly title is stable: the de-dupe search and the operator-facing box both use it. */
 export const ANOMALY_TITLE = '派活已投递但未记账'
+/** A row that was written but whose pending file could not be written: the ledger says `failed`. */
+export const QUEUE_ANOMALY_TITLE = '派活已记账但投递失败'
+/** The ledger contract this client understands; doctor compares a binary's `--version` with it. */
+export const EXPECTED_VERSION = 1
 const TIMEOUT_MS = 10_000
 const MAX_STDOUT = 1024 * 1024
+const BIN_NAME = 'wca-tools'
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 
 function envOf(options) {
   return { ...process.env, ...(options.env ?? {}) }
 }
 
-function binaryOf(options) {
+function executable(file) {
+  try {
+    accessSync(file, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Resolve the binary the way a real install needs it: an explicit override, the installed BIN_DIR,
+ * a checkout build, then PATH. The installed BIN_DIR is `$SPV_BIN_DIR` or `$HOME/.local/bin`, the
+ * same pair `install.sh` uses; the checkout fallback keeps `npm test` working without an install.
+ */
+export function resolveBinary(options = {}) {
   const env = envOf(options)
   if (typeof options.binary === 'string' && options.binary.trim() !== '') return options.binary
   const configured = String(env.WCA_TOOLS_BIN ?? '').trim()
   if (configured !== '') return configured.includes('/') ? resolve(configured) : configured
-  for (const candidate of [join(REPO_ROOT, 'target/release/wca-tools'), join(REPO_ROOT, 'target/debug/wca-tools')]) {
-    try {
-      accessSync(candidate, constants.X_OK)
-      return candidate
-    } catch {
-      // Try the next build profile; a missing binary is handled by `recordDispatch` as a storage
-      // failure, not by throwing out of the dispatch path.
-    }
+  const binDir = String(env.SPV_BIN_DIR ?? '').trim() || join(env.HOME || homedir(), '.local/bin')
+  for (const candidate of [
+    resolve(binDir, BIN_NAME),
+    join(REPO_ROOT, `target/release/${BIN_NAME}`),
+    join(REPO_ROOT, `target/debug/${BIN_NAME}`),
+  ]) {
+    if (executable(candidate)) return candidate
   }
-  return join(REPO_ROOT, 'target/release/wca-tools')
+  for (const dir of String(env.PATH ?? '').split(delimiter)) {
+    if (dir !== '' && executable(join(dir, BIN_NAME))) return join(dir, BIN_NAME)
+  }
+  return BIN_NAME
 }
+
+const binaryOf = resolveBinary
 
 function dbOf(options) {
   const env = envOf(options)
@@ -74,7 +103,21 @@ function invoke(subcommand, input, options) {
     let stderr = ''
     let settled = false
     let timer
-    const child = spawn(binary, args, { env, stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn(binary, args, { env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] })
+    const killTree = () => {
+      // `detached` puts the child in its own process group, so a shell wrapper's `sleep` grandchild
+      // dies with it instead of keeping the ledger call's stderr pipe open.
+      try {
+        process.kill(-child.pid, 'SIGKILL')
+      } catch {
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          // the child is already gone
+        }
+      }
+    }
+
     const finish = result => {
       if (settled) return
       settled = true
@@ -100,7 +143,7 @@ function invoke(subcommand, input, options) {
       }
     }
     timer = setTimeout(() => {
-      child.kill('SIGKILL')
+      killTree()
       finish(storageError(`wca-tools ${subcommand} timed out after ${timeoutMs} ms`, { stderr }))
     }, timeoutMs)
     child.on('error', error => {
@@ -113,7 +156,7 @@ function invoke(subcommand, input, options) {
     child.stdout.on('data', chunk => {
       stdout += chunk
       if (stdout.length > MAX_STDOUT) {
-        child.kill('SIGKILL')
+        killTree()
         finish(storageError(`wca-tools ${subcommand} printed more than ${MAX_STDOUT} bytes`, { stderr }))
       }
     })
@@ -139,6 +182,11 @@ export function get(id, options = {}) {
   return invoke('get', { id }, options)
 }
 
+/** Move one dispatch to a new state. The caller never supplies the current state. */
+export function transition(id, to, options = {}) {
+  return invoke('transition', { id, to, ...(options.note === undefined ? {} : { note: options.note }) }, options)
+}
+
 function refusal(code, message) {
   const error = new Error(message)
   error.code = code
@@ -149,15 +197,20 @@ function retryable(result) {
   return result.code === 'storage_error' || result.code === 'invalid_path'
 }
 
+const DISPATCH_FIELDS = ['id', 'parent_id', 'actor', 'target', 'project', 'thread', 'ask']
+
+/** The fields that differ between a stored row and the requested one, in contract order. */
+function differingFields(row, input) {
+  if (row === null || typeof row !== 'object') return [...DISPATCH_FIELDS]
+  return DISPATCH_FIELDS.filter(field => {
+    const left = field === 'parent_id' ? (row[field] ?? null) : row[field]
+    const right = field === 'parent_id' ? (input[field] ?? null) : input[field]
+    return String(left) !== String(right)
+  })
+}
+
 function sameDispatch(row, input) {
-  if (row === null || typeof row !== 'object') return false
-  return String(row.id) === String(input.id)
-    && (row.parent_id ?? null) === (input.parent_id ?? null)
-    && row.actor === input.actor
-    && row.target === input.target
-    && row.project === input.project
-    && row.thread === input.thread
-    && row.ask === input.ask
+  return differingFields(row, input).length === 0
 }
 
 /**
@@ -171,10 +224,17 @@ export async function recordDispatch(input, options = {}) {
   if (result.ok) return result
   if (result.code === 'duplicate_id') {
     const existing = await get(input.id, options)
-    if (existing.ok && sameDispatch(existing.dispatch, input)) return { ok: true, duplicate: true, dispatch: existing.dispatch }
+    if (!existing.ok) {
+      // The row exists, but we cannot read it to prove the fields are identical. A read that is down
+      // must not block delivery; degrade exactly like a failed register and let the box explain.
+      await recordAnomaly(input, existing, options)
+      return { ok: false, degraded: true, code: existing.code ?? 'storage_error', message: existing.message, binaryMissing: existing.binaryMissing }
+    }
+    const differing = differingFields(existing.dispatch, input)
+    if (differing.length === 0) return { ok: true, duplicate: true, dispatch: existing.dispatch }
     throw refusal(
       'duplicate_id',
-      `dispatch ${input.id} already exists with different fields; nothing was queued`,
+      `dispatch ${input.id} already exists with different fields: ${differing.join(', ')}; nothing was queued`,
     )
   }
   if (retryable(result)) {
@@ -187,8 +247,19 @@ export async function recordDispatch(input, options = {}) {
   )
 }
 
+/**
+ * Mark a recorded dispatch `failed` after the pending file could not be written, and leave one
+ * anomaly. The caller still rethrows the queue-write error: delivery failed, but the ledger now
+ * explains why instead of keeping a phantom `dispatched` row.
+ */
+export async function markDispatchFailed(input, message, options = {}) {
+  const moved = await transition(input.id, 'failed', { ...options, note: message })
+  await recordAnomaly(input, { code: 'queue_write_failed', message }, options, QUEUE_ANOMALY_TITLE)
+  return moved
+}
+
 /** Best-effort anomaly, de-duplicated by title+project+thread so a broken binary cannot spam the box. */
-async function recordAnomaly(input, result, options) {
+async function recordAnomaly(input, result, options, title = ANOMALY_TITLE) {
   const env = envOf(options)
   let dataRoot
   try {
@@ -197,16 +268,18 @@ async function recordAnomaly(input, result, options) {
     return
   }
   try {
-    const found = await searchEntries(dataRoot, { query: ANOMALY_TITLE, status: 'all', limit: 50 })
-    if ((found?.entries ?? []).some(entry => entry.title === ANOMALY_TITLE && entry.project === input.project && entry.thread === input.thread)) return
+    const found = await searchEntries(dataRoot, { query: title, status: 'all', limit: 50 })
+    if ((found?.entries ?? []).some(entry => entry.title === title && entry.project === input.project && entry.thread === input.thread)) return
   } catch {
     // If the box cannot be searched, still try to add; the Rust mailbox merges where it can.
   }
   try {
     await addEntry(dataRoot, {
       kind: KIND_ANOMALY,
-      title: ANOMALY_TITLE,
-      detail: `dispatch ${input.id} was delivered but not recorded (${result.code}): ${result.message ?? 'no detail'}`,
+      title,
+      detail: title === QUEUE_ANOMALY_TITLE
+        ? `dispatch ${input.id} was recorded but its pending file could not be written (${result.code}): ${result.message ?? 'no detail'}`
+        : `dispatch ${input.id} was delivered but not recorded (${result.code}): ${result.message ?? 'no detail'}`,
       project: input.project,
       thread: input.thread,
       source: 'dispatch',

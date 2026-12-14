@@ -11,6 +11,7 @@ import { access, readdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 import { resolveLegacyStateDir } from '../home.js'
+import { recordDispatch, markDispatchFailed } from '../dispatch-ledger.js'
 import { dirsOf, readTask, subspvQueueOp } from '../queue.js'
 import { MAX_RUNNING, SUBSPV_DIR, readState, statePathOf, withStateLock, writeState } from './state.js'
 
@@ -154,34 +155,62 @@ export async function claimSubspvTask(root, taskId, { now = new Date().toISOStri
  * that order so a crashed second write leaves at worst an orphaned task file, never a slot pointing
  * at nothing.
  */
-export async function dispatchSubspvTask({ root, spvProject = null, task, now = new Date().toISOString(), stateFile } = {}) {
+export async function dispatchSubspvTask({
+  root,
+  spvProject = null,
+  task,
+  now = new Date().toISOString(),
+  stateFile,
+  target = 'subspv',
+  parentId = null,
+  ledger = {},
+} = {}) {
+  const ledgerInput = {
+    id: task.id,
+    parent_id: parentId ?? task.parentId ?? null,
+    actor: 'spv',
+    target,
+    project: task.project ?? '',
+    thread: task.thread ?? '',
+    ask: task.goal ?? task.task ?? '',
+  }
+  await recordDispatch(ledgerInput, ledger ?? {})
   const ledgerFile = stateFile ?? statePathOf(root)
   let slot = TASK_STATES.queued
   let file
   let snapshot
-  await withStateLock(ledgerFile, async () => {
-    const state = await readState(ledgerFile)
-    slot = state.running.length < MAX_RUNNING ? TASK_STATES.queued : TASK_STATES.waiting
-    // Remember the shared ledger on the task itself: a report is written from the subspv
-    // deployment's queue root, which cannot otherwise find the SPV project's `<stateDir>/subspv/`.
-    const record = { ...task, state: slot, ...(stateFile === undefined ? {} : { spvStateFile: ledgerFile }) }
-    file = await writeTaskFile(root, record)
-    if (state.spvProject === null) state.spvProject = spvProject ?? task.project ?? null
-    if (slot === TASK_STATES.queued) state.running.push(record.id)
-    else state.waiting.push(record.id)
-    state.tasks[record.id] = {
-      project: record.project ?? null,
-      file,
-      createdAt: record.createdAt ?? now,
-      state: slot,
-      // Also keep the shared ledger on the ledger entry: a promotion or a later report may only have
-      // this record to follow, and falling back to the queue-local `statePathOf(root)` would undo #138.
-      spvStateFile: ledgerFile,
-    }
-    state.updatedAt = now
-    await writeState(ledgerFile, state)
-    snapshot = { task: record, file, slot, state }
-  })
+  try {
+    await withStateLock(ledgerFile, async () => {
+      const state = await readState(ledgerFile)
+      slot = state.running.length < MAX_RUNNING ? TASK_STATES.queued : TASK_STATES.waiting
+      // Remember the shared ledger on the task itself: a report is written from the subspv
+      // deployment's queue root, which cannot otherwise find the SPV project's `<stateDir>/subspv/`.
+      const record = { ...task, state: slot, ...(stateFile === undefined ? {} : { spvStateFile: ledgerFile }) }
+      file = await writeTaskFile(root, record)
+      if (state.spvProject === null) state.spvProject = spvProject ?? task.project ?? null
+      if (slot === TASK_STATES.queued) state.running.push(record.id)
+      else state.waiting.push(record.id)
+      state.tasks[record.id] = {
+        project: record.project ?? null,
+        file,
+        createdAt: record.createdAt ?? now,
+        state: slot,
+        // Also keep the shared ledger on the ledger entry: a promotion or a later report may only have
+        // this record to follow, and falling back to the queue-local `statePathOf(root)` would undo #138.
+        spvStateFile: ledgerFile,
+      }
+      state.updatedAt = now
+      await writeState(ledgerFile, state)
+      snapshot = { task: record, file, slot, state }
+    })
+  } catch (error) {
+    await markDispatchFailed(
+      ledgerInput,
+      `cannot write subspv pending/${task.id}.json: ${error?.message ?? error}`,
+      ledger ?? {},
+    )
+    throw error
+  }
   return snapshot
 }
 

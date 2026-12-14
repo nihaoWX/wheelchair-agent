@@ -17,9 +17,9 @@
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { access, link, mkdir, open, readFile, rm, stat, writeFile } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { join } from 'node:path'
 
-import { recordDispatch } from '../shared/dispatch-ledger.js'
+import { markDispatchFailed, recordDispatch } from '../shared/dispatch-ledger.js'
 import { writeHookSpoolEvent } from '../shared/hooks.js'
 import { dirsOf } from '../shared/queue.js'
 import { PROJECT_PATTERN } from '../shared/deployments.js'
@@ -125,7 +125,7 @@ export function checkTask(value) {
  */
 export async function submitTask(
   dirs,
-  { project, task, thread, preset, source = 'spv_tools', target, ledgerActor, ledger = {} },
+  { project, task, thread, preset, source = 'spv_tools', target = 'worker', ledgerActor, parentId = null, ledger = {} },
 ) {
   const id = randomUUID().replaceAll('-', '')
   const record = {
@@ -142,21 +142,33 @@ export async function submitTask(
   // The ledger row is the durable "this dispatch exists" record; write it BEFORE the pending file so
   // a refused ledger row cannot leave a task the Source would accept behind our back. A degraded
   // ledger (binary missing, storage error) deliberately falls through to the queue write.
-  await recordDispatch(
-    {
-      id,
-      parent_id: null,
-      actor:
-        ledgerActor ??
-        (source === 'cli' ? 'operator' : source === 'subspv_tools' ? `subspv:${project}` : 'spv'),
-      target: target ?? (basename(dirs.root) === 'subspv' ? 'subspv' : 'worker'),
-      project,
-      thread,
-      ask: task,
-    },
-    ledger ?? {},
-  )
-  await writeTaskRecord(dirs, record)
+  const ledgerInput = {
+    id,
+    parent_id: parentId ?? null,
+    actor:
+      ledgerActor ??
+      (source === 'cli' ? 'operator' : source === 'subspv_tools' ? `subspv:${project}` : 'spv'),
+    target,
+    project,
+    thread,
+    ask: task,
+  }
+  await recordDispatch(ledgerInput, ledger ?? {})
+  try {
+    await writeTaskRecord(dirs, record)
+  } catch (error) {
+    // The row exists but the Source will never see the task. Mark it failed and leave an anomaly so
+    // the ledger cannot keep a phantom `dispatched` row that only a manual `get` would reveal.
+    await markDispatchFailed(
+      ledgerInput,
+      `cannot write pending/${id}.json: ${error?.message ?? error}`,
+      ledger ?? {},
+    )
+    // The caller cannot otherwise name the row a failed queue write left behind; the id is the
+    // handle `get` needs to show its state.
+    if (error !== null && typeof error === 'object') error.dispatchId = id
+    throw error
+  }
   // 任务已经原子落盘（core path 完成），spool 只是额外副作用：写不进去也不影响派活，writer 永不抛。
   writeHookSpoolEvent(
     'spv.dispatch',

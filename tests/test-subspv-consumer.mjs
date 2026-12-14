@@ -58,6 +58,8 @@ async function sandbox() {
   SANDBOXES.push(base)
   const box = { base, home: join(base, 'home'), dsh: join(base, 'dsh'), data: join(base, 'data'), state: join(base, 'state') }
   for (const dir of [box.home, box.dsh, box.data, box.state]) await mkdir(dir, { recursive: true })
+  // Each sandbox gets its own dispatch ledger; several cases deliberately reuse task-0001.
+  process.env.WCA_DISPATCH_DB = join(box.data, 'dispatch.db')
   box.root = join(box.state, 'subspv')
   return box
 }

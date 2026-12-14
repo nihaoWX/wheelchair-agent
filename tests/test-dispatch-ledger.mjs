@@ -9,13 +9,13 @@
  * anomaly for a broken ledger, and no ledger call at all for a message to a live worker.
  */
 import assert from 'node:assert/strict'
-import { access, chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { access, chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { get, recordDispatch, ANOMALY_TITLE } from '../src/shared/dispatch-ledger.js'
+import { get, recordDispatch, ANOMALY_TITLE, QUEUE_ANOMALY_TITLE } from '../src/shared/dispatch-ledger.js'
 import { submitMessage, submitTask } from '../src/spv/dispatch.js'
 import { dirsOf } from '../src/shared/queue.js'
 import { searchEntries } from '../src/shared/box.js'
@@ -162,11 +162,14 @@ async function testSubspvActorAndTarget() {
     task: 'do it',
     thread: 'main',
     source: 'subspv_tools',
+    target: 'subspv',
+    parentId: 'parent-1',
     ledger: ledgerOptions(dataRoot, binary),
   })
   const calls = await jsonLines(join(dir, 'calls.jsonl'))
   assert.equal(calls[0].input.actor, 'subspv:tools/demo')
   assert.equal(calls[0].input.target, 'subspv')
+  assert.equal(calls[0].input.parent_id, 'parent-1')
   assert.ok(record.id)
   ok('a subspv queue gets actor subspv:<project> and target subspv')
 }
@@ -236,7 +239,7 @@ async function testDuplicateDifferentFieldsRefuses() {
         actor: 'spv',
         target: 'worker',
         project: 'tools/demo',
-        thread: 'main',
+        thread: 'other',
         ask: 'different ask',
         state: 'dispatched',
         ticket_id: null,
@@ -247,12 +250,28 @@ async function testDuplicateDifferentFieldsRefuses() {
   })
   await assert.rejects(
     submitTask(dirs, { project: 'tools/demo', task: 'do it', thread: 'main', ledger: ledgerOptions(dataRoot, binary) }),
-    error => error.code === 'duplicate_id',
+    error => error.code === 'duplicate_id' && /different fields: .*thread.*ask/.test(error.message),
   )
   assert.deepEqual(await readdir(dirs.pending), [])
   const calls = await jsonLines(join(dir, 'calls.jsonl'))
   assert.deepEqual(calls.map(call => call.sub), ['register', 'get'])
   ok('a duplicate id with different fields is refused before anything is queued')
+}
+
+async function testDuplicateGetFailureDegrades() {
+  const dir = await tempDir('wca-dl-dupe-get-')
+  const dataRoot = await tempDir('wca-dl-data-')
+  const dirs = await queue()
+  const binary = await fakeBinary(dir, {
+    register: [{ ok: false, code: 'duplicate_id', message: 'already there' }],
+    get: [{ ok: false, code: 'storage_error', message: 'database is busy' }],
+  })
+  const record = await submitTask(dirs, { project: 'tools/demo', task: 'do it', thread: 'main', ledger: ledgerOptions(dataRoot, binary) })
+  assert.ok((await readdir(dirs.pending)).includes(`${record.id}.json`), 'a failed duplicate check still delivers')
+  assert.deepEqual((await jsonLines(join(dir, 'calls.jsonl'))).map(call => call.sub), ['register', 'get'])
+  const found = await searchEntries(dataRoot, { query: ANOMALY_TITLE, status: 'all' })
+  assert.equal((found.entries ?? []).length, 1, 'the read failure is degraded, not a refusal')
+  ok('a duplicate_id whose get() fails degrades to delivery plus one anomaly')
 }
 
 async function testBadInputRefuses() {
@@ -335,6 +354,70 @@ async function testTimeoutDegrades() {
   ok('a timeout is a degraded ledger: the dispatch is still delivered')
 }
 
+async function testInstalledBinDirIsFound() {
+  const real = join(REPO_ROOT, 'target/release/wca-tools')
+  try {
+    await access(real, constants.X_OK)
+  } catch {
+    process.stdout.write('SKIP real wca-tools binary is not built\n')
+    return
+  }
+  const dataRoot = await tempDir('wca-dl-installed-')
+  const binDir = await tempDir('wca-dl-bin-')
+  const installed = join(binDir, 'wca-tools')
+  await copyFile(real, installed)
+  await chmod(installed, 0o755)
+  const dirs = await queue()
+  const env = { SPV_BIN_DIR: binDir, WHEELCHAIR_AGENT_HOME: dataRoot, PATH: '', HOME: dataRoot }
+  const record = await submitTask(dirs, {
+    project: 'tools/demo',
+    task: 'installed layout',
+    thread: 'main',
+    ledger: { dataRoot, env },
+  })
+  assert.ok((await readdir(dirs.pending)).includes(`${record.id}.json`))
+  const db = await access(join(dataRoot, 'dispatch.db')).then(() => true, () => false)
+  assert.equal(db, true, 'the installed layout really creates dispatch.db')
+  const readBack = await get(record.id, { dataRoot, env })
+  assert.equal(readBack.ok, true)
+  assert.equal(readBack.dispatch.ask, 'installed layout')
+  ok('an installed BIN_DIR layout (src/ + wca-tools) really records and reads back')
+}
+
+async function testTimeoutKillsTheProcessGroup() {
+  const dir = await tempDir('wca-dl-timeout-group-')
+  const dataRoot = await tempDir('wca-dl-data-')
+  const dirs = await queue()
+  const marker = join(dir, 'grandchild.pid')
+  const binary = join(dir, 'wrapper.sh')
+  await writeFile(binary, '#!/bin/sh\nsleep 30 &\nprintf "%s" "$!" > "$WCA_TIMEOUT_MARKER"\nwait\n', { mode: 0o755 })
+  await chmod(binary, 0o755)
+  const record = await submitTask(dirs, {
+    project: 'tools/demo',
+    task: 'timeout group',
+    thread: 'main',
+    ledger: {
+      ...ledgerOptions(dataRoot, binary),
+      env: { ...ledgerOptions(dataRoot, binary).env, WCA_TIMEOUT_MARKER: marker },
+      timeoutMs: 100,
+    },
+  })
+  assert.ok((await readdir(dirs.pending)).includes(`${record.id}.json`))
+  const pid = Number(await readFile(marker, 'utf8'))
+  assert.ok(pid > 0)
+  let alive = true
+  for (let attempt = 0; attempt < 20 && alive; attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 100))
+    try {
+      process.kill(pid, 0)
+    } catch {
+      alive = false
+    }
+  }
+  assert.equal(alive, false, 'the shell wrapper grandchild is gone within 2 s')
+  ok('a timeout kills the whole process group, including the shell wrapper child')
+}
+
 async function testSubmitMessageNeverUsesTheLedger() {
   const dir = await tempDir('wca-dl-message-')
   const dataRoot = await tempDir('wca-dl-data-')
@@ -351,6 +434,46 @@ async function testSubmitMessageNeverUsesTheLedger() {
   }
   assert.equal((await jsonLines(join(dir, 'calls.jsonl'))).length, 0, 'submitMessage never writes a ledger row')
   ok('submitting a message to a live worker makes zero ledger calls')
+}
+
+async function testPendingWriteFailureMarksTheRowFailed() {
+  const real = join(REPO_ROOT, 'target/release/wca-tools')
+  try {
+    await access(real, constants.X_OK)
+  } catch {
+    process.stdout.write('SKIP real wca-tools binary is not built\n')
+    return
+  }
+  if (process.getuid?.() === 0) {
+    process.stdout.write('SKIP the write-failure case cannot chmod as root\n')
+    return
+  }
+  const dataRoot = await tempDir('wca-dl-phantom-')
+  const dirs = await queue()
+  await chmod(dirs.pending, 0o555)
+  let failed
+  try {
+    await assert.rejects(
+      () => submitTask(dirs, {
+        project: 'tools/demo',
+        task: 'write must fail',
+        thread: 'main',
+        ledger: { dataRoot, env: { WHEELCHAIR_AGENT_HOME: dataRoot } },
+      }),
+      error => {
+        failed = error
+        return error?.code === 'EACCES' && typeof error.dispatchId === 'string'
+      },
+    )
+  } finally {
+    await chmod(dirs.pending, 0o755)
+  }
+  const readBack = await get(failed.dispatchId, { dataRoot, env: { WHEELCHAIR_AGENT_HOME: dataRoot } })
+  assert.equal(readBack.ok, true)
+  assert.equal(readBack.dispatch.state, 'failed', 'the phantom row is explainable, not left dispatched')
+  const found = await searchEntries(dataRoot, { query: QUEUE_ANOMALY_TITLE, status: 'all' })
+  assert.equal((found.entries ?? []).length, 1, 'the failed queue write leaves one explainable anomaly')
+  ok('a pending write failure marks the recorded row failed and writes one anomaly')
 }
 
 async function testRealBinaryE2E() {
@@ -395,11 +518,15 @@ async function main() {
   await testCliActorIsOperator()
   await testDuplicateSameIsIdempotent()
   await testDuplicateDifferentFieldsRefuses()
+  await testDuplicateGetFailureDegrades()
   await testBadInputRefuses()
   await testStorageRetrySucceeds()
+  await testPendingWriteFailureMarksTheRowFailed()
   await testStorageFailureDegrades()
   await testBinaryMissingRecordsOneAnomaly()
   await testTimeoutDegrades()
+  await testTimeoutKillsTheProcessGroup()
+  await testInstalledBinDirIsFound()
   await testSubmitMessageNeverUsesTheLedger()
   await testRealBinaryE2E()
   } finally {
