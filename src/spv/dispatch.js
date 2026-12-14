@@ -17,8 +17,9 @@
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { access, link, mkdir, open, readFile, rm, stat, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 
+import { recordDispatch } from '../shared/dispatch-ledger.js'
 import { writeHookSpoolEvent } from '../shared/hooks.js'
 import { dirsOf } from '../shared/queue.js'
 import { PROJECT_PATTERN } from '../shared/deployments.js'
@@ -122,7 +123,10 @@ export function checkTask(value) {
  * 原子写入一个任务文件并返回 Source 将读到的记录。
  * 临时文件名以点开头，Source 扫描 `pending/` 时会跳过，因此半写的文件不可能被取走。
  */
-export async function submitTask(dirs, { project, task, thread, preset, source = 'spv_tools' }) {
+export async function submitTask(
+  dirs,
+  { project, task, thread, preset, source = 'spv_tools', target, ledgerActor, ledger = {} },
+) {
   const id = randomUUID().replaceAll('-', '')
   const record = {
     id,
@@ -135,6 +139,23 @@ export async function submitTask(dirs, { project, task, thread, preset, source =
   }
   // 省略时不要留下 `preset: undefined`：下游按 `trigger.meta.preset` 取值，缺省即用 superagent 的默认 preset。
   if (preset !== undefined) record.preset = preset
+  // The ledger row is the durable "this dispatch exists" record; write it BEFORE the pending file so
+  // a refused ledger row cannot leave a task the Source would accept behind our back. A degraded
+  // ledger (binary missing, storage error) deliberately falls through to the queue write.
+  await recordDispatch(
+    {
+      id,
+      parent_id: null,
+      actor:
+        ledgerActor ??
+        (source === 'cli' ? 'operator' : source === 'subspv_tools' ? `subspv:${project}` : 'spv'),
+      target: target ?? (basename(dirs.root) === 'subspv' ? 'subspv' : 'worker'),
+      project,
+      thread,
+      ask: task,
+    },
+    ledger ?? {},
+  )
   await writeTaskRecord(dirs, record)
   // 任务已经原子落盘（core path 完成），spool 只是额外副作用：写不进去也不影响派活，writer 永不抛。
   writeHookSpoolEvent(
