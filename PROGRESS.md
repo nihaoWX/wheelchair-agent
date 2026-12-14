@@ -1,22 +1,17 @@
 # Current State
 
-main 在 `3d3e72c`（2026-12-14）。`#167` 落了账本本体（`crates/wca-tools`，`register|transition|get`，50 个测试），
-`#168` 落了**双写**：`submitTask`（`src/spv/dispatch.js:128`）与 subspv 派单（`src/shared/subspv/tasks.js:154` 起）
-都在写 `pending/<id>.json` **之前**先记账，三条派单路径（spv→worker、spv→subspv、subspv→worker）都覆盖；库是
-**一个**——`<数据根>/dispatch.db`（由进程环境 `$WHEELCHAIR_AGENT_HOME`/`$HOME` 决定，不同环境会静默分叉，客户端
-头部注释里有写）。失败语义：语义拒绝（`duplicate_id` 字段不同 / `parent_missing` / `bad_input`）不投递；账本故障
-（缺失 / 超时 / `storage_error` / `invalid_path`）重试一次后**照旧投递**并记一条去重 anomaly；`pending/` 写失败则
-`transition(failed)`。`wca-tools` 由 `install.sh` 装进 `BIN_DIR`，doctor 新增一条账本可用性检查（装后生效）。
-**读侧仍走旧文件**——这一步只写不读。
+main 在 `3d3e72c`（2026-12-14）。派活账两步都落了：`#167` 是账本本体（`crates/wca-tools`，
+`register|transition|get`，50 个测试），`#168` 是**双写**——`submitTask`（`src/spv/dispatch.js:128`）与 subspv 派单
+（`src/shared/subspv/tasks.js:154` 起）都先记账再写 `pending/<id>.json`，三条派单路径全覆盖；库只有**一个**
+（`<数据根>/dispatch.db`，由进程环境决定，换 `HOME` 会静默分叉）。语义拒绝不投递，账本故障重试一次后照旧投递并记
+一条去重 anomaly，`pending/` 写失败则 `transition(failed)`。`wca-tools` 由 `install.sh` 装进 `BIN_DIR`，doctor 新增
+账本可用性检查。**读侧仍走旧文件**。
 
-**已冷装的是 `a651b27`**：`#163`/`#164`/`#165` 又改了 `src/`
-与 Rust 源，`install.sh --check` 现在报 6 处 `FAIL`（preset、webui、profiles/overlays 三处内容不一致；核心与面板
-二进制都比 checkout 旧，`installed.json` 的戳随之不符），对齐需要再冷装一次（**先 `build-core.sh`**）。本轮十七单
-落地：`#159`–`#165`（默认 thread 守卫、`dsh-superagent` 入库、box 写契约、`ticket-command` 缺票归档、工单克隆终态
-清理、清理读对顶层 `directory`、box 同工单异常合并）以及此前的 `#144`–`#158`。
+**已冷装的是 `a651b27`**，之后 `#159`–`#168` 都落在它之后，`install.sh --check` 报多处 `FAIL`（preset、webui、
+profiles/overlays 内容不一致；核心与面板二进制都比 checkout 旧）。对齐要再冷装一次（**先 `build-core.sh`**）。
 
-装后核过（`a651b27` 那次）：`install.sh --check` `All checks passed.`、`doctor` `47 checks: 0 failed, 0 warnings`、
-`preflight --json` `result: ok`、`subspv status` 报 stopped、`outbox` 未投递 0 条、`profiles check` 只剩提示。
+装后核过（`a651b27` 那次）：`install.sh --check` 全过、`doctor` `47/0`、`preflight --json` `ok`、`subspv` stopped、
+`outbox` 未投递 0 条。
 
 装后清理已完成（2026-12-13）：`~/opt/dsh-plugins/dsh-superagent` 与 `tools/dsh-superagent` 两份克隆已删
 （历史打包在 `/tmp/dsh-superagent-92540d0.bundle`，fork `nihaoWX/dsh-superagent@92540d0` 仍在），
