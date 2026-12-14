@@ -5,7 +5,9 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
+use rusqlite::Connection;
 use serde_json::{json, Value};
 
 fn binary() -> &'static str {
@@ -355,6 +357,23 @@ fn malformed_json_exits_2_with_one_bad_input_line() {
     assert!(result["message"]
         .as_str()
         .is_some_and(|value| !value.contains('\n')));
+
+    let trailing = run(
+        &["--db", &database, "register"],
+        &format!("{}\n{}", register_input("d-1"), register_input("d-2")),
+        &[],
+        &[],
+    );
+    assert_eq!(trailing.code, 2, "stderr: {}", trailing.stderr);
+    let trailing = one_line(&trailing);
+    assert_eq!(trailing["code"], "bad_input");
+    assert!(
+        trailing["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("trailing characters")),
+        "the message names the trailing input: {}",
+        trailing["message"]
+    );
 }
 
 #[test]
@@ -531,4 +550,183 @@ fn a_version_with_extra_arguments_is_a_usage_error() {
     let result = run(&["--version", "register"], "", &[], &[]);
     assert_eq!(result.code, 2);
     assert_eq!(one_line(&result)["code"], "usage");
+}
+
+#[test]
+fn a_typo_in_parent_id_is_refused_as_bad_input() {
+    let (_directory, database) = temp_db();
+    let database = database.to_string_lossy().to_string();
+
+    // `paren_id` is exactly the silent-breakage case: without deny_unknown_fields the typo would
+    // be ignored and the dispatch would be registered as a root.
+    let result = run(
+        &["--db", &database, "register"],
+        &json!({
+            "id": "d-1",
+            "paren_id": "p-1",
+            "actor": "operator",
+            "target": "worker",
+            "project": "p",
+            "thread": "t",
+            "ask": "a",
+        })
+        .to_string(),
+        &[],
+        &[],
+    );
+
+    assert_eq!(result.code, 2, "stderr: {}", result.stderr);
+    let response = one_line(&result);
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["code"], "bad_input");
+    assert!(
+        response["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("paren_id")),
+        "the message names the unknown field: {}",
+        response["message"]
+    );
+
+    let fetched = run(&["--db", &database, "get"], &get_input("d-1"), &[], &[]);
+    assert_eq!(
+        one_line(&fetched)["dispatch"],
+        Value::Null,
+        "the typo must not create a row"
+    );
+}
+
+#[test]
+fn an_extra_field_is_refused_at_exit_2() {
+    let (_directory, database) = temp_db();
+    let database = database.to_string_lossy().to_string();
+    registered(&register(Path::new(&database), "d-1"));
+
+    let extra_state = run(
+        &["--db", &database, "transition"],
+        &json!({"id": "d-1", "to": "accepted", "state": "done"}).to_string(),
+        &[],
+        &[],
+    );
+    assert_eq!(extra_state.code, 2, "stderr: {}", extra_state.stderr);
+    let response = one_line(&extra_state);
+    assert_eq!(response["code"], "bad_input");
+    assert!(
+        response["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("state")),
+        "the message names the extra field: {}",
+        response["message"]
+    );
+
+    let extra_on_get = run(
+        &["--db", &database, "get"],
+        &json!({"id": "d-1", "state": "done"}).to_string(),
+        &[],
+        &[],
+    );
+    assert_eq!(extra_on_get.code, 2);
+    assert_eq!(one_line(&extra_on_get)["code"], "bad_input");
+
+    let fetched = run(&["--db", &database, "get"], &get_input("d-1"), &[], &[]);
+    assert_eq!(
+        one_line(&fetched)["dispatch"]["state"],
+        "dispatched",
+        "the refused transition did not change the row"
+    );
+}
+
+#[test]
+fn a_cold_start_wal_conversion_retries_a_short_exclusive_lock() {
+    let directory = tempfile::tempdir().expect("create a temp directory");
+    let database = directory.path().join("dispatch.db");
+
+    // A fresh database is in delete-journal mode. Hold it exclusively so the CLI's first
+    // `journal_mode=WAL` attempt waits out the 5s busy timeout and fails; release just after, so only
+    // the bounded retry can make the command succeed. A shorter lock would already be absorbed by
+    // the busy handler and would not exercise the retry.
+    let holder = Connection::open(&database).expect("open the holder connection");
+    holder
+        .execute_batch("BEGIN EXCLUSIVE;")
+        .expect("hold the write lock");
+
+    let mut child = Command::new(binary())
+        .args(["--db", &database.to_string_lossy(), "register"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary starts");
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(register_input("d-1").as_bytes())
+        .expect("write the request");
+
+    std::thread::sleep(Duration::from_millis(5_500));
+    holder.execute_batch("ROLLBACK;").expect("release the lock");
+
+    let output = child.wait_with_output().expect("the binary exits");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: Value = serde_json::from_slice(&output.stdout).expect("one JSON line");
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["dispatch"]["id"], "d-1");
+
+    let connection = Connection::open(&database).expect("reopen the ledger");
+    let journal: String = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read the journal mode");
+    assert_eq!(journal.to_lowercase(), "wal");
+}
+
+#[test]
+fn a_failed_event_insert_rolls_back_the_transition_across_the_process_boundary() {
+    let (_directory, database) = temp_db();
+    let database = database.to_string_lossy().to_string();
+    let before = registered(&register(Path::new(&database), "d-1"));
+    let before_state = before["dispatch"]["state"].clone();
+    let before_updated_at = before["dispatch"]["updated_at"].clone();
+
+    let connection = Connection::open(&database).expect("open the ledger");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_boom BEFORE INSERT ON event \
+             WHEN NEW.note = 'boom' BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .expect("install the failing trigger");
+    drop(connection);
+
+    let result = run(
+        &["--db", &database, "transition"],
+        &json!({"id": "d-1", "to": "accepted", "note": "boom"}).to_string(),
+        &[],
+        &[],
+    );
+
+    assert_eq!(result.code, 1, "stderr: {}", result.stderr);
+    assert_eq!(one_line(&result)["code"], "storage_error");
+
+    let connection = Connection::open(&database).expect("reopen the ledger");
+    let (state, updated_at): (String, String) = connection
+        .query_row(
+            "SELECT state, updated_at FROM dispatch WHERE id = 'd-1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read the dispatch");
+    assert_eq!(Value::String(state), before_state, "state rolled back");
+    assert_eq!(
+        Value::String(updated_at),
+        before_updated_at,
+        "updated_at rolled back"
+    );
+    let events: i64 = connection
+        .query_row("SELECT COUNT(*) FROM event", [], |row| row.get(0))
+        .expect("count the events");
+    assert_eq!(events, 1, "only the creation event remains");
 }

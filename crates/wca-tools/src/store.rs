@@ -7,8 +7,9 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 
 use crate::error::Error;
 use crate::model::{
@@ -40,6 +41,7 @@ CREATE TABLE IF NOT EXISTS event(
     to_state TEXT NOT NULL,
     note TEXT NULL
 );
+CREATE INDEX IF NOT EXISTS event_dispatch ON event(dispatch_id);
 ";
 
 const DISPATCH_COLUMNS: &str = "id, parent_id, actor, target, project, thread, ask, state, \
@@ -122,13 +124,55 @@ pub fn open_in_memory() -> Result<Connection, Error> {
     Ok(connection)
 }
 
+/// How many times the cold-start WAL conversion may try while another process holds the write lock.
+/// The retry delay is kept short so a brief startup race does not turn into a failed command.
+const WAL_ATTEMPTS: usize = 3;
+const WAL_RETRY_DELAY: Duration = Duration::from_millis(200);
+
 fn initialize(connection: &Connection) -> Result<(), Error> {
     connection
-        .execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;")
+        .execute_batch("PRAGMA busy_timeout=5000;")
         .map_err(|error| Error::storage(format!("cannot configure the database: {error}")))?;
+    enable_wal(connection)?;
     connection
         .execute_batch(SCHEMA)
         .map_err(|error| Error::storage(format!("cannot create the ledger tables: {error}")))
+}
+
+/// `PRAGMA journal_mode=WAL` needs an exclusive lock on a cold database. A short-lived lock from a
+/// sibling process is a race, not a permanent failure, so retry `SQLITE_BUSY`/`SQLITE_LOCKED` a
+/// bounded number of times before reporting `storage_error`. The final error is safe to retry by the
+/// caller, like every other `storage_error`.
+fn enable_wal(connection: &Connection) -> Result<(), Error> {
+    for attempt in 1..=WAL_ATTEMPTS {
+        match connection.execute_batch("PRAGMA journal_mode=WAL;") {
+            Ok(()) => return Ok(()),
+            Err(error) if is_busy_or_locked(&error) && attempt < WAL_ATTEMPTS => {
+                std::thread::sleep(WAL_RETRY_DELAY);
+            }
+            Err(error) => {
+                return Err(Error::storage(format!(
+                    "cannot configure the database: {error}"
+                )));
+            }
+        }
+    }
+    // WAL_ATTEMPTS is a positive constant, so every path above returns.
+    Err(Error::storage(
+        "cannot configure the database: WAL conversion failed",
+    ))
+}
+
+fn is_busy_or_locked(error: &rusqlite::Error) -> bool {
+    match error {
+        rusqlite::Error::SqliteFailure(inner, _) => {
+            matches!(
+                inner.code,
+                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+            )
+        }
+        _ => false,
+    }
 }
 
 /// Register one dispatch. The new row always starts in `dispatched`; the creation event carries

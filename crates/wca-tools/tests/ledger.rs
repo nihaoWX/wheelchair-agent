@@ -376,6 +376,14 @@ fn a_file_ledger_creates_missing_parents_and_uses_wal_with_a_busy_timeout() {
         .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
         .expect("read the busy timeout");
     assert_eq!(timeout, 5000);
+    let index: String = connection
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'event_dispatch'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the event dispatch index exists");
+    assert_eq!(index, "event_dispatch");
 }
 
 #[test]

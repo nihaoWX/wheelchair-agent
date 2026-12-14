@@ -34,7 +34,11 @@ pub struct Dispatch {
 }
 
 /// `wca-tools register` input. The caller owns the id; the ledger refuses a duplicate.
+///
+/// `deny_unknown_fields` is deliberate: the parent chain is joined by `parent_id`, so a typo such
+/// as `paren_id` must fail loudly instead of silently creating a root dispatch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RegisterInput {
     pub id: String,
     #[serde(default)]
@@ -51,6 +55,7 @@ pub struct RegisterInput {
 /// `wca-tools transition` input. `to` must be a state name; legality is checked against the stored
 /// current state, never supplied by the caller.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TransitionInput {
     pub id: String,
     pub to: String,
@@ -60,6 +65,7 @@ pub struct TransitionInput {
 
 /// `wca-tools get` input.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GetInput {
     pub id: String,
 }

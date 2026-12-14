@@ -15,12 +15,22 @@ wca-tools [--db <path>] get        < in.json   > out.json
 wca-tools --version
 ```
 
-- Input is one JSON document on **stdin** (not argv).
+- Input is one JSON document on **stdin** (not argv). The process reads stdin to **EOF** and has no
+  timeout; the caller must close the pipe (for example, `end()` the child's stdin), or the process
+  waits forever. Two JSON documents are trailing characters: exit `2`, `bad_input` (fail-closed).
 - Output is exactly one JSON line on **stdout**. Diagnostics, if any, go to stderr.
 - Exit status: `0` success, `1` business refusal, `2` usage/parse error.
+- Unknown fields are **rejected**, not ignored. Every input struct denies unknown fields, so a typo
+  such as `paren_id` is exit `2`, `bad_input`, with the field named in the message instead of
+  silently registering a root dispatch. An extra `state` on `transition` is refused the same way.
+- `id`, `project`, `thread`, and `ask` may be empty strings and still register; validation of their
+  meaning is the caller's job. `actor` and `target` are validated (`bad_input`).
+- `--db` may appear more than once; the **last** occurrence wins.
 - A JSON document that cannot be parsed, or whose field shape is wrong, is `bad_input` with exit
   `2`; a parsed value that violates a contract rule is `bad_input` with exit `1`. A JSON parse error
   and a contract refusal therefore share a code but not an exit status.
+- Exit `1` is **not only** a business refusal: `storage_error` and `invalid_path` also exit `1`.
+  A shim must branch on `code`, not assume every exit `1` means the ledger understood the request.
 - Refusal envelope: `{"ok":false,"code":"<stable machine code>","message":"<one sentence>"}`.
   Codes: `duplicate_id`, `parent_missing`, `illegal_transition`, `unknown_dispatch`, `bad_input`,
   `invalid_path` (a relative environment path), plus `usage` for a bad invocation and
@@ -42,7 +52,12 @@ already rejects a relative `WHEELCHAIR_AGENT_HOME` as `HOME_INVALID`; a relative
 different ledger for every spawn directory.
 
 Missing parent directories are created. The connection opens with `PRAGMA busy_timeout=5000` and
-`PRAGMA journal_mode=WAL`; every write is a short `BEGIN IMMEDIATE` transaction.
+`PRAGMA journal_mode=WAL`; every write is a short `BEGIN IMMEDIATE` transaction. If another process
+holds the exclusive lock needed for the cold-start WAL conversion, the conversion retries up to three
+attempts with a 200 ms pause; if it still cannot convert, the command returns `storage_error`, which
+is safe to retry. Read commands also open (and create) the ledger: `get` against a missing path
+creates the file and its parent directories. A read-only path therefore fails with `storage_error`
+(exit `1`), not `get`-specific `bad_input`.
 
 ## Tables
 
@@ -70,6 +85,7 @@ CREATE TABLE event(
   to_state    TEXT NOT NULL,
   note        TEXT NULL
 );
+CREATE INDEX IF NOT EXISTS event_dispatch ON event(dispatch_id);
 ```
 
 Timestamps are UTC ISO-8601 with millisecond precision (`2026-12-14T11:09:42.100Z`).
@@ -144,5 +160,6 @@ $ printf '%s\n' '{"id":"d-1"}' | wca-tools --db /tmp/wca/dispatch.db get
 ## Verification
 
 `cargo test -p wca-tools` covers the state machine, duplicate/parent/unknown-id refusals, rolling
-back on a refusal, the event log growing with the row, database path precedence, and the process
-boundary (spawning the real binary and asserting exit codes plus one-line stdout).
+back on a refusal, the event log growing with the row, database path precedence, unknown-field
+rejection, the cold-start WAL retry, a process-level rollback after a failed event insert, and the
+process boundary (spawning the real binary and asserting exit codes plus one-line stdout).
