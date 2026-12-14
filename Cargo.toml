@@ -1,3 +1,3 @@
 [workspace]
-members = ["crates/wca-core", "crates/wca-panel"]
+members = ["crates/wca-core", "crates/wca-panel", "crates/wca-tools"]
 resolver = "2"
