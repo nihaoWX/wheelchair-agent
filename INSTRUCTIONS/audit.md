@@ -4,6 +4,10 @@
 
 # 待办
 
+## stop_ticket在dispatch_worker后马上调用会报错
+
+问题根源应该就是worker本身需要等orchestrator真的派出去，所以说要是马上stop_ticket就会找不到这个工单。在2026-12-15的这个版本`e4ea210d`，stop_ticket因为检测不到工单所以报错，我认为这个不应该是报错（不然模型以为出了什么问题又耗几次req一顿分析）而是应该告知模型前面的dispatch_worker成功了但是stop_ticket距离刚派出的时间太短了，此时orchestrator工单没真的派出去，所以说本停止消息直接送达orchestrator。
+
 ## `<stateDir>/work`残留clone太多了
 
 `83c346c`这个版本我仍看到`<stateDir>/worker`残留了很多clone，按照设计原则，这些clone应该在ticket ended后自动删除才对。

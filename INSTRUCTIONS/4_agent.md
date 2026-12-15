@@ -29,7 +29,7 @@
 
 - `dispatch_worker`: spv直接派遣worker，派遣信息发送给orchestrator，orchestrator真正派遣worker。可以选择preset，preset指的是dsh的preset，内置有普通模式，创造模式等。
 - `message_worker`: spv发消息给worker，同理还是先中转orchestrator。
-- `stop_ticket`: 给orchestrator发消息说停掉某个工单。
+- `stop_ticket`: 给orchestrator发消息说停掉某个工单。如果在刚派出去就想马上终止的话此时orchestrator还没真的派出去，所以理论上这个单还没真的在运行，此时工具应该返回类似的意思告知spv/subspv，但是不要报错，不然spv/subspv会以为出问题了。
 - `message_subspv`: spv发消息给subspv。
 - `dispatch_subspv`: spv派遣subspv。
 - `queue_wca_status`: 获取worker，subspv状态。worker状态例如哪些工单在跑，状态是什么，是`ended`还是`wating`。
