@@ -31,6 +31,9 @@ use crate::store;
 pub struct AdvanceInput {
     #[serde(default)]
     pub state_dirs: Vec<String>,
+    /// Optional superagent runtime event jsonl; its cursor lives in the ledger's `kv` table.
+    #[serde(default)]
+    pub event_log: Option<String>,
 }
 
 /// One row the pass changed: its state, its newly linked ticket id, or both.
@@ -584,6 +587,16 @@ pub fn advance(connection: &mut Connection, input: &AdvanceInput) -> Result<Adva
 
     let mut state_dirs = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut result = AdvanceResult::default();
+    if let Some(raw) = input.event_log.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        if let Err(error) = crate::event_log::consume(connection, Path::new(raw)) {
+            result.errors.push(AdvanceError {
+                state_dir: raw.to_string(),
+                message: error.message,
+            });
+        }
+    }
+
     for raw in &input.state_dirs {
         let path = PathBuf::from(raw.trim());
         if !path.is_absolute() {
@@ -597,7 +610,6 @@ pub fn advance(connection: &mut Connection, input: &AdvanceInput) -> Result<Adva
         }
     }
 
-    let mut result = AdvanceResult::default();
     let worker = collect_worker_evidence(&needed_worker, &state_dirs, &mut result.errors);
     let subspv = collect_subspv_evidence(&needed_subspv, &state_dirs, &mut result.errors);
 
@@ -682,6 +694,7 @@ mod tests {
                 .iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect(),
+            event_log: None,
         };
         advance(connection, &input).expect("advance")
     }
@@ -1145,6 +1158,7 @@ mod tests {
                 &mut ledger,
                 &AdvanceInput {
                     state_dirs: vec![bad.to_string()],
+                    event_log: None,
                 },
             )
             .unwrap_err();

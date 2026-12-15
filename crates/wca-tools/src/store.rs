@@ -19,7 +19,7 @@ use crate::model::{
 };
 use crate::time;
 
-/// The two tables the ledger owns. Column names are part of the contract; do not rename them.
+/// The tables the ledger owns. Column names are part of the contract; do not rename them.
 const SCHEMA: &str = "\
 CREATE TABLE IF NOT EXISTS dispatch(
     id TEXT PRIMARY KEY,
@@ -43,6 +43,10 @@ CREATE TABLE IF NOT EXISTS event(
     note TEXT NULL
 );
 CREATE INDEX IF NOT EXISTS event_dispatch ON event(dispatch_id);
+CREATE TABLE IF NOT EXISTS kv(
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 ";
 
 const DISPATCH_COLUMNS: &str = "id, parent_id, actor, target, project, thread, ask, state, \

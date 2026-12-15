@@ -14,6 +14,7 @@
 
 pub mod advance;
 pub mod error;
+pub mod event_log;
 pub mod model;
 pub mod store;
 pub mod time;

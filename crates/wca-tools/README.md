@@ -77,6 +77,14 @@ state-machine step each `dispatch` row's evidence proves. One row's evidence is 
   completed worker that was still `dispatched` ends at `done` with all intermediate events.
 - `advanced` lists `{id, from, to, ticket_id}` for every changed row (`from == to` when only the
   ticket link was filled).
+- The input may also carry `"event_log": "/abs/path/events.jsonl"` (optional). `advance` first
+  consumes complete newline-terminated lines from that optional superagent runtime event log and
+  persists the cursor in `kv` under `event_log.cursor` as `{path, inode, offset}`. A trailing partial
+  line is left unconsumed; a changed inode or a shorter file resets the offset to zero; unknown
+  fields, unknown kinds and malformed lines are ignored while the cursor still advances past complete
+  lines. A missing file is not an error. Event lines only trigger perception: row transitions still
+  come from the evidence above. A read failure is reported in `errors` with the event-log path in
+  `state_dir`, and the sqlite/file evidence pass still runs.
 
 ## Where the database lives
 
@@ -124,6 +132,10 @@ CREATE TABLE event(
   note        TEXT NULL
 );
 CREATE INDEX IF NOT EXISTS event_dispatch ON event(dispatch_id);
+CREATE TABLE kv(
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 ```
 
 Timestamps are UTC ISO-8601 with millisecond precision (`2026-12-14T11:09:42.100Z`).
