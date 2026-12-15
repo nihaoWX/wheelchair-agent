@@ -19,8 +19,10 @@ pub mod model;
 pub mod store;
 pub mod time;
 
-pub use advance::{AdvanceError, AdvanceInput, AdvanceResult, AdvancedRow};
+
+pub use advance::{AdvanceError, AdvanceInput, AdvanceResult, AdvancedRow, EventLogReport};
 pub use error::Error;
+pub use event_log::CursorSummary;
 pub use model::{Dispatch, GetInput, RegisterInput, TransitionInput};
 
 /// The contract version printed by `wca-tools --version`.

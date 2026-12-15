@@ -38,8 +38,8 @@ wca-tools --version
   `invalid_path` (a relative environment path or `state_dirs` entry), plus `usage` for a bad invocation and
   `storage_error` for a database/filesystem failure.
 - Success envelope: `{"ok":true,"dispatch":{...}}`; `get` returns `{"ok":true,"dispatch":null}` for
-  an unknown id. `advance` returns `{"ok":true,"advanced":[...],"errors":[...]}`. `ok` is always the
-  first key, independent of which workspace crates are built.
+  an unknown id. `advance` returns `{"ok":true,"advanced":[...],"errors":[...],"event_log":...}`. `ok`
+  is always the first key, independent of which workspace crates are built.
 
 `--version` prints `{"v":1,"name":"wca-tools","build":"<short git sha or dev>"}`.
 
@@ -77,14 +77,40 @@ state-machine step each `dispatch` row's evidence proves. One row's evidence is 
   completed worker that was still `dispatched` ends at `done` with all intermediate events.
 - `advanced` lists `{id, from, to, ticket_id}` for every changed row (`from == to` when only the
   ticket link was filled).
-- The input may also carry `"event_log": "/abs/path/events.jsonl"` (optional). `advance` first
-  consumes complete newline-terminated lines from that optional superagent runtime event log and
-  persists the cursor in `kv` under `event_log.cursor` as `{path, inode, offset}`. A trailing partial
-  line is left unconsumed; a changed inode or a shorter file resets the offset to zero; unknown
-  fields, unknown kinds and malformed lines are ignored while the cursor still advances past complete
-  lines. A missing file is not an error. Event lines only trigger perception: row transitions still
-  come from the evidence above. A read failure is reported in `errors` with the event-log path in
-  `state_dir`, and the sqlite/file evidence pass still runs.
+- The input may also carry `"event_log": "/abs/path/events.jsonl"` (optional; the request shape and
+  `deny_unknown_fields` behavior are unchanged). `advance` first consumes complete newline-terminated
+  lines from that optional superagent runtime event log and persists the cursor in `kv` under
+  `event_log.cursor` as `{path, inode, offset, prefix, recent}`:
+  - `path`, `inode` and `offset` are the original fields. `prefix` is the lowercase hex SHA-256 of
+    the file's `[0, min(offset, 4096))` bytes; `recent` is an oldest-first ring of at most 256
+    lowercase hex SHA-256 hashes of the most recently consumed complete lines. A line hash covers
+    the exact bytes between newlines: the trailing `\n` is excluded, a `\r` is included, and empty
+    lines are not recorded. The hash is a self-contained pure-Rust SHA-256 (no new dependency).
+  - Legacy cursors that only have `{path, inode, offset}` still load. The next consume stores the
+    fingerprint at the current offset and seeds `recent` from the lines already consumed, so a later
+    reset can still skip them.
+  - A changed path or inode, an offset past the file length, or a prefix fingerprint mismatch (an
+    in-place truncate-and-regrow past the old offset, or a same-length rewrite) resets to offset
+    zero. On such a reset, complete lines whose hash is already in `recent` are skipped while the
+    cursor still advances past them; new lines are delivered. A normal forward read never skips a
+    line. Every consumed complete line's hash is added to the ring.
+  - A trailing partial line without a newline is left unconsumed until later bytes arrive. For a
+    complete line that is not valid JSON, the parser takes the last `{` suffix that parses as a
+    complete valid event object, which recovers an event glued onto a half-written partial line, and
+    drops the line when no such suffix exists. A well-formed JSON object that is not a valid event
+    (unknown kind or missing fields) is still ignored as a whole. A missing file is not an error.
+  - Event lines only trigger perception: row transitions still come from the evidence above;
+    consuming the jsonl never changes a dispatch row or appends a dispatch event. A read failure is
+    reported in `errors` with the event-log path in `state_dir`, and the sqlite/file evidence pass
+    still runs.
+- The `advance` output always has an `event_log` field: `{consumed, cursor}` when the input carried a
+  non-empty `event_log` path, and `null` otherwise. `consumed` is the number of new known event facts
+  consumed in this run — complete, valid event lines delivered (known kind and all required string
+  fields), including events delivered while reading after a reset. Lines skipped by the dedupe ring,
+  unknown kinds, ignored objects and malformed lines do not count. `cursor` is
+  `{path, inode, offset}` from `event_log.cursor` after the pass, or `null` when no cursor is stored
+  (including when the event log is missing). A read failure reports `consumed: 0` and the cursor
+  currently stored, alongside the error in `errors`.
 
 ## Where the database lives
 
