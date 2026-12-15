@@ -11,8 +11,8 @@ main 在 `9d32510`（2026-12-15）。派活账的写侧与读侧都落了：`#16
 `$WCA_EVENT_LOG` 追加 `{v,at,kind,ticketId,state}`，`advance` 按 `(inode,offset)` 游标消费（`kv` 里存 256 条
 已消费行 sha256 环 + 4KiB 前缀指纹：截断/轮转不重放、同批新行照常交付、坏行救回最后一个可解析对象），输出带 `event_log:{consumed,cursor}`；只感知不做真相；路径由 manager/watcher/ledger 转绝对路径注入。**注入、面板、巡检仍读旧文件**。
 
-**已冷装的是 `a651b27`**（更早）；`#169`/`#170` 又动了 JS 与 Rust（`wca-tools`），对齐要再冷装
-（**先 `build-core.sh`**；`install.sh --check` 当前 5 FAIL），subspv 旧宿主需 stop 再 start 才加载新代码。
+**已冷装到 `9e65d41`**（2026-12-15，`install --check` 全绿，`doctor` 48/0/0，服务与 panel 已起）；
+`WCA_EVENT_LOG=/home/nihao/.wheelchair-agent/events.jsonl` 已注入 orchestrator。
 
 装后清理已完成（2026-12-13）：`~/opt/dsh-plugins/dsh-superagent` 与 `tools/dsh-superagent` 两份克隆已删
 （历史打包在 `/tmp/dsh-superagent-92540d0.bundle`，fork `nihaoWX/dsh-superagent@92540d0` 仍在），
