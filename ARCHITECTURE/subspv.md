@@ -20,7 +20,7 @@ superagent 的 orchestrator 只做一次判断（trigger → assess → ticket �
 | profile | `wca-subspv`（第四份自建 profile，模板 `preset/profiles/wca-subspv.{package.json,patch.yml}`） |
 | surface | `dsh-base` + **`dsh-web-app`** —— `ctx.sessionController`（`@deepseek-ai/dsh-api-session-controller`）只由 `dsh-web-app` 挂载（`dsh-web-app/cordis.patch.yml:121-122`），`dsh-headless` 是一次性 runner、起不了长会话 |
 | 不含 | `dsh-superagent`（不要 orchestrator）、`wheelchair-webui`（不要面板）、`wheelchair-spv`（那是接单方，见 §6） |
-| 模型 | `agent-default-model` = commandcode / `deepseek/deepseek-v4.1-flash` / high；`llm-commandcode` 钉 `activeAccount: COMMANDCODE_API_KEY_3` |
+| 模型 | `agent-default-model` = commandcode / `deepseek/deepseek-v4.1-flash` / high；`llm-commandcode` 不钉账号，默认槽优先、`accounts` 槽兜底 |
 | 权限 | `danger-full-access` |
 | 进程 | tmux 会话 `wca-subspv-<slug>`；overlay `<data root>/deployments/subspv-<slug>.yml`；端口在 **3100–3199** 里按 slug 的 sha256 取首个空闲 |
 | 启动 | `wheelchair-agent subspv start|stop|status [--project <p>]`（`src/cli/subspv.js` + `src/spv/subspv-host.js`） |

@@ -49,8 +49,6 @@
 - id: llm-commandcode
   config:
     apiKeyEnv: COMMANDCODE_API_KEY
-    # Pin the working account; credentials are referenced by env-var name, never written literally.
-    activeAccount: COMMANDCODE_API_KEY_3
     transportMaxRetries: 50
     accounts:
       - label: zqliangjintaofc31
