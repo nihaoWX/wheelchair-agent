@@ -152,6 +152,7 @@ struct AdvanceSuccess {
     ok: bool,
     advanced: Vec<wca_tools::AdvancedRow>,
     errors: Vec<wca_tools::AdvanceError>,
+    event_log: Option<wca_tools::EventLogReport>,
 }
 
 fn emit_advance(result: &AdvanceResult) -> Result<(), Error> {
@@ -159,6 +160,7 @@ fn emit_advance(result: &AdvanceResult) -> Result<(), Error> {
         ok: true,
         advanced: result.advanced.clone(),
         errors: result.errors.clone(),
+        event_log: result.event_log.clone(),
     })
 }
 

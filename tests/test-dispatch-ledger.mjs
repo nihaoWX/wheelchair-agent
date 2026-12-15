@@ -9,15 +9,16 @@
  * anomaly for a broken ledger, and no ledger call at all for a message to a live worker.
  */
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { access, chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { advance, get, recordDispatch, ANOMALY_TITLE, PARENT_ANOMALY_TITLE, QUEUE_ANOMALY_TITLE } from '../src/shared/dispatch-ledger.js'
 import { submitMessage, submitTask } from '../src/spv/dispatch.js'
-import { startInboxWatcher } from '../src/spv/inbox/watcher.js'
+import { advanceDispatches, startInboxWatcher } from '../src/spv/inbox/watcher.js'
 import { dirsOf } from '../src/shared/queue.js'
 import { searchEntries } from '../src/shared/box.js'
 
@@ -707,11 +708,21 @@ async function testWatcherTickAdvancesDispatches() {
   const inboxRoot = join(dataRoot, 'inbox')
   const projectsRoot = join(dataRoot, 'projects')
   const binDir = await tempDir('wca-dl-watch-bin-')
+  const orderLog = join(binDir, 'order.log')
   await mkdir(queueDir, { recursive: true })
   await mkdir(inboxRoot, { recursive: true })
   await mkdir(projectsRoot, { recursive: true })
-  await writeFile(join(binDir, 'gh'), '#!/bin/sh\nprintf []\n', { mode: 0o755 })
+  // Give the poll loop one owned repo so its gh call writes "poll" after the advance wrapper's "advance".
+  const repoDir = join(projectsRoot, 'tools', 'demo')
+  await mkdir(repoDir, { recursive: true })
+  assert.equal(spawnSync('git', ['init', '-q', repoDir], { encoding: 'utf8' }).status, 0, 'git init for the watcher fixture')
+  assert.equal(spawnSync('git', ['-C', repoDir, 'remote', 'add', 'origin', 'https://github.com/nihaoWX/wheelchair-agent.git'], { encoding: 'utf8' }).status, 0,
+    'git remote for the watcher fixture')
+  await writeFile(join(binDir, 'gh'), `#!/bin/sh\nprintf 'poll\\n' >> ${JSON.stringify(orderLog)}\nprintf []\n`, { mode: 0o755 })
   await chmod(join(binDir, 'gh'), 0o755)
+  const wrappedTools = join(binDir, 'wca-tools')
+  await writeFile(wrappedTools, `#!/bin/sh\nprintf 'advance\\n' >> ${JSON.stringify(orderLog)}\nexec ${JSON.stringify(real)} "$@"\n`, { mode: 0o755 })
+  await chmod(wrappedTools, 0o755)
   await writeFile(join(dataRoot, 'deployments.json'), JSON.stringify({
     version: 1,
     deployments: [{
@@ -741,16 +752,29 @@ async function testWatcherTickAdvancesDispatches() {
   )
   database.close()
 
+  // The runtime event log lives under the deployment data root; the watcher consumes complete lines.
+  const eventLine = `${JSON.stringify({
+    v: 1,
+    at: '2026-12-15T00:00:00.000Z',
+    kind: 'ticket.created',
+    ticketId: 'ticket-watch',
+    state: 'open',
+  })}\n`
+  const eventLog = join(dataRoot, 'events.jsonl')
+  await writeFile(eventLog, `${eventLine}{"v":1,"partial":`)
+
   const saved = {
     home: process.env.WHEELCHAIR_AGENT_HOME,
     bin: process.env.WCA_TOOLS_BIN,
     queue: process.env.SPV_QUEUE_DIR,
     db: process.env.WCA_DISPATCH_DB,
+    event: process.env.WCA_EVENT_LOG,
   }
   const logs = []
   process.env.WHEELCHAIR_AGENT_HOME = dataRoot
-  process.env.WCA_TOOLS_BIN = real
+  process.env.WCA_TOOLS_BIN = wrappedTools
   process.env.SPV_QUEUE_DIR = queueDir
+  process.env.WCA_EVENT_LOG = relative(process.cwd(), eventLog)
   delete process.env.WCA_DISPATCH_DB
   try {
     const watcher = startInboxWatcher({
@@ -767,6 +791,17 @@ async function testWatcherTickAdvancesDispatches() {
     assert.equal(row.ok, true)
     assert.equal(row.dispatch.state, 'accepted', `the watcher tick must advance the ledger from ticket evidence; logs: ${logs.join(' | ')}`)
     assert.ok(!logs.some(line => /dispatch advance failed/.test(line)), `advance failed: ${logs.filter(line => /dispatch advance/.test(line)).join('; ')}`)
+    const ledgerDatabase = new DatabaseSync(join(dataRoot, 'dispatch.db'))
+    const cursorRow = ledgerDatabase.prepare("SELECT value FROM kv WHERE key = 'event_log.cursor'").get()
+    ledgerDatabase.close()
+    assert.ok(cursorRow, 'the watcher tick must persist the event-log cursor in dispatch.db')
+    const savedCursor = JSON.parse(cursorRow.value)
+    assert.equal(savedCursor.path, eventLog)
+    assert.equal(savedCursor.offset, Buffer.byteLength(eventLine), 'the trailing partial line must stay unconsumed')
+    const order = (await readFile(orderLog, 'utf8')).trim().split('\n')
+    assert.ok(order.includes('advance'), `the watcher must call advance; order: ${order.join(', ')}`)
+    assert.ok(order.includes('poll'), `the watcher must poll gated on its tick; order: ${order.join(', ')}`)
+    assert.ok(order.indexOf('advance') < order.indexOf('poll'), `advance must run before poll; order: ${order.join(', ')}`)
   } finally {
     if (saved.home === undefined) delete process.env.WHEELCHAIR_AGENT_HOME
     else process.env.WHEELCHAIR_AGENT_HOME = saved.home
@@ -776,8 +811,73 @@ async function testWatcherTickAdvancesDispatches() {
     else process.env.SPV_QUEUE_DIR = saved.queue
     if (saved.db === undefined) delete process.env.WCA_DISPATCH_DB
     else process.env.WCA_DISPATCH_DB = saved.db
+    if (saved.event === undefined) delete process.env.WCA_EVENT_LOG
+    else process.env.WCA_EVENT_LOG = saved.event
   }
-  ok('the inbox tick runs advance against registered state dirs and advances the ledger')
+  ok('the inbox tick runs advance before poll against registered state dirs and advances the ledger')
+}
+
+async function testAdvanceErrorsWarnOncePerFailingPath() {
+  const dataRoot = await tempDir('wca-dl-warn-data-')
+  const stateDir = await tempDir('wca-dl-warn-state-')
+  const binDir = await tempDir('wca-dl-warn-bin-')
+  await mkdir(join(stateDir, 'spv'), { recursive: true })
+  await writeFile(join(dataRoot, 'deployments.json'), JSON.stringify({
+    version: 1,
+    deployments: [{
+      project: 'tools/demo',
+      profile: 'superagent',
+      stateDir,
+      queueDir: join(stateDir, 'spv'),
+      port: 1,
+      installedSha: null,
+    }],
+  }))
+  const fake = join(binDir, 'wca-tools')
+  await writeFile(fake, '#!/bin/sh\ncat >/dev/null\nprintf \'%s\\n\' \'{"ok":true,"advanced":[],"errors":[{"state_dir":"/broken/state","message":"boom"}],"event_log":null}\'\n', { mode: 0o755 })
+  await chmod(fake, 0o755)
+  const saved = process.env.WCA_TOOLS_BIN
+  const savedEvent = process.env.WCA_EVENT_LOG
+  process.env.WCA_TOOLS_BIN = fake
+  process.env.WCA_EVENT_LOG = ''
+  const logs = []
+  const warned = new Set()
+  try {
+    await advanceDispatches({ dataRoot, log: message => logs.push(message), warned })
+    await advanceDispatches({ dataRoot, log: message => logs.push(message), warned })
+    assert.equal(logs.filter(line => /warning: dispatch advance/.test(line)).length, 1,
+      `a persistent advance error must warn once per path; logs: ${logs.join(' | ')}`)
+  } finally {
+    if (saved === undefined) delete process.env.WCA_TOOLS_BIN
+    else process.env.WCA_TOOLS_BIN = saved
+    if (savedEvent === undefined) delete process.env.WCA_EVENT_LOG
+    else process.env.WCA_EVENT_LOG = savedEvent
+  }
+  ok('a repeated advance error from one evidence path warns once')
+}
+
+async function testAdvanceReportsEventLogConsumption() {
+  const dataRoot = await tempDir('wca-dl-observe-')
+  const binDir = await tempDir('wca-dl-observe-bin-')
+  const fake = join(binDir, 'wca-tools')
+  await writeFile(fake, '#!/bin/sh\ncat >/dev/null\nprintf \'%s\\n\' \'{"ok":true,"advanced":[],"errors":[],"event_log":{"consumed":2,"cursor":{"path":"/events.jsonl","inode":7,"offset":42}}}\'\n', { mode: 0o755 })
+  await chmod(fake, 0o755)
+  const inputFile = join(binDir, 'advance-input.json')
+  await writeFile(fake, `#!/bin/sh\ncat > ${JSON.stringify(inputFile)}\nprintf '%s\\n' '{"ok":true,"advanced":[],"errors":[],"event_log":{"consumed":2,"cursor":{"path":"/events.jsonl","inode":7,"offset":42}}}'\n`, { mode: 0o755 })
+  await chmod(fake, 0o755)
+  const result = await advance([dataRoot], {
+    dataRoot,
+    env: { ...process.env, WHEELCHAIR_AGENT_HOME: dataRoot, WCA_TOOLS_BIN: fake },
+    eventLog: 'relative/events.jsonl',
+  })
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.event_log, {
+    consumed: 2,
+    cursor: { path: '/events.jsonl', inode: 7, offset: 42 },
+  }, 'the advance envelope must expose the event-log consumed count and cursor')
+  const sent = JSON.parse(await readFile(inputFile, 'utf8'))
+  assert.equal(sent.event_log, resolve('relative/events.jsonl'), 'the ledger resolves an injected event-log path before spawning')
+  ok('advance exposes the event-log consumed count and cursor and resolves its input path')
 }
 
 async function testRealBinaryE2E() {
@@ -850,6 +950,8 @@ async function main() {
   await testRealBinaryE2E()
   await testRealBinaryAdvanceMapping()
   await testWatcherTickAdvancesDispatches()
+  await testAdvanceErrorsWarnOncePerFailingPath()
+  await testAdvanceReportsEventLogConsumption()
   } finally {
     if (savedHome === undefined) delete process.env.WHEELCHAIR_AGENT_HOME
     else process.env.WHEELCHAIR_AGENT_HOME = savedHome

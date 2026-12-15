@@ -13,14 +13,30 @@ export class MemoryRepositories implements Repositories {
   private readonly threadRows = new Map<string, Thread>()
   private readonly ticketRows = new Map<string, Ticket>()
   private readonly decisionRows = new Map<string, Decision>()
+  private depth = 0
+  /** Callbacks queued to run once the outermost unit commits, indexed by savepoint level; rolling back a level discards its callbacks. */
+  private readonly committed: (() => void)[][] = []
   atomic<T>(work: () => T): T {
     const maps: Map<string, unknown>[] = [this.triggerRows, this.dispositions, this.threadRows, this.ticketRows, this.decisionRows]
     const snapshot = maps.map(map => new Map(map))
-    try { return work() }
+    const level = this.depth++
+    this.committed[level] = []
+    let value: T
+    try { value = work() }
     catch (error) {
       maps.forEach((map, index) => { map.clear(); for (const [id, value] of snapshot[index]!) map.set(id, value) })
+      this.committed.splice(level)
       throw error
-    }
+    } finally { this.depth-- }
+    const actions = this.committed.splice(level)[0]!
+    if (level) this.committed[level - 1]!.push(...actions)
+    else for (const action of actions) { try { action() } catch { /* Matches the Store's default report sink. */ } }
+    return value
+  }
+  /** Runs `action` after the outermost unit commits, or immediately outside one; a rolled back unit discards it. */
+  afterCommit(action: () => void): void {
+    if (this.depth) this.committed[this.depth - 1]!.push(action)
+    else action()
   }
   readonly triggers = {
     get: (id: string) => clone(this.triggerRows.get(id)),

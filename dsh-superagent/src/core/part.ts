@@ -61,6 +61,10 @@ export abstract class EnginePart {
     this.repo.threads.save(primary)
     return true
   }
+  /**
+   * Emits a domain event synchronously, keeping the pre-existing listener contract: a listener throwing rolls back
+   * the enclosing transaction. The Runtime's event-log listener schedules only its own file append with `afterCommit`.
+   */
   protected emit<K extends keyof DomainEvents>(type: K, data: DomainEvents[K]): void {
     this.options.emit?.({ type, at: this.now(), data } as DomainEvent)
   }

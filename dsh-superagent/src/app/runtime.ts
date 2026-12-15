@@ -10,10 +10,10 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-subprocess'
-import { mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { closeSync, constants, mkdirSync, openSync, writeSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, key, reasonText, type DomainEvent, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -51,6 +51,98 @@ import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
 const now = (): string => new Date().toISOString()
+
+/** One fact line; consumers ignore unknown fields and kinds. */
+export interface EventLine {
+  v: 1
+  at: string
+  kind: string
+  ticketId: string
+  state: string
+}
+
+/**
+ * Turns a domain event into a log line, or undefined for events the log does not carry.
+ * Ticket lifecycle and report states use the state that changed, assignment lifecycle uses AssignmentState.
+ */
+export function eventLine(event: DomainEvent): EventLine | undefined {
+  const base = { v: 1 as const, at: event.at }
+  switch (event.type) {
+    case 'ticket.created': return { ...base, kind: 'ticket.created', ticketId: event.data.ticketId, state: 'open' }
+    case 'ticket.resumed': return { ...base, kind: 'ticket.resumed', ticketId: event.data.ticketId, state: 'open' }
+    case 'ticket.reported': return { ...base, kind: 'ticket.reported', ticketId: event.data.ticketId, state: event.data.state }
+    case 'ticket.ended': return { ...base, kind: 'ticket.ended', ticketId: event.data.ticketId, state: event.data.outcome }
+    case 'assignment.created': return { ...base, kind: 'assignment.created', ticketId: event.data.ticketId, state: 'pending' }
+    case 'assignment.started': return { ...base, kind: 'assignment.started', ticketId: event.data.ticketId, state: 'running' }
+    case 'assignment.ended': return { ...base, kind: 'assignment.ended', ticketId: event.data.ticketId, state: 'ended' }
+    default: return undefined
+  }
+}
+
+/** The filesystem operations the event log uses; production reads and writes the configured file, tests inject spies. */
+export interface EventLogIO {
+  open?: (path: string, flags: number, mode: number) => number
+  write?: (fd: number, data: Buffer, offset: number, length: number) => number
+  close?: (fd: number) => void
+}
+
+/**
+ * The configured JSONL path with surrounding whitespace trimmed, or undefined when `WCA_EVENT_LOG` is unset or
+ * whitespace-only, so nothing is opened. A relative value is returned verbatim here; `EventLog` warns once and
+ * skips it, and injectors (manager/watcher/ledger) resolve paths to absolute before handing them to the producer.
+ */
+export function eventLogPath(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const trimmed = env.WCA_EVENT_LOG?.trim()
+  return trimmed ? trimmed : undefined
+}
+
+/**
+ * Optional event log writer: appends one complete jsonl line per fact with O_APPEND, writes nothing when
+ * `WCA_EVENT_LOG` is unset, skips (with one warning) a relative path because injectors must resolve it to an
+ * absolute path, retries a short write to the remainder, and reports the first write failure separately without
+ * disturbing the orchestrator. Short-write and failure warning slots reset after a successful append.
+ */
+export class EventLog {
+  /** Warning kinds are independent so a short write cannot suppress the failure that follows it. */
+  private readonly warned = new Set<'short' | 'failure' | 'path'>()
+  constructor(private readonly env: NodeJS.ProcessEnv = process.env,
+    private readonly warn: (message: string) => void = () => {},
+    private readonly io: EventLogIO = {}) {}
+
+  append(event: DomainEvent): void {
+    const path = eventLogPath(this.env)
+    if (!path) return
+    if (!isAbsolute(path)) {
+      this.warnOnce('path', `ignoring relative WCA_EVENT_LOG ${path}: the path must be absolute`)
+      return
+    }
+    const line = eventLine(event)
+    if (!line) return
+    try {
+      const data = Buffer.from(`${JSON.stringify(line)}\n`, 'utf8')
+      const fd = (this.io.open ?? openSync)(path, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND, 0o600)
+      try {
+        let offset = 0
+        while (offset < data.length) {
+          const written = (this.io.write ?? writeSync)(fd, data, offset, data.length - offset)
+          if (written <= 0) throw new Error(`write returned ${written} bytes`)
+          offset += written
+          if (offset < data.length) {
+            this.warnOnce('short', `short write to WCA_EVENT_LOG ${path}: wrote ${offset} of ${data.length} bytes; retrying the remainder`)
+          }
+        }
+      } finally { (this.io.close ?? closeSync)(fd) }
+      this.warned.clear()
+    } catch (error) {
+      this.warnOnce('failure', `could not append to WCA_EVENT_LOG ${path}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  private warnOnce(kind: 'short' | 'failure' | 'path', message: string): void {
+    if (this.warned.has(kind)) return
+    this.warned.add(kind)
+    this.warn(message)
+  }
+}
 
 /**
  * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `DshExecutor`, and `MasterAssessor`.
@@ -97,6 +189,7 @@ export class Runtime extends Service implements SourceHost {
     let opened: Store | undefined
     try {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
+      const eventLog = new EventLog(process.env, message => ctx.logger.warn('dsh-superagent: %s', message))
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
@@ -138,6 +231,9 @@ export class Runtime extends Service implements SourceHost {
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
+          // Only the event-log file append waits for the commit: every other listener below stays
+          // synchronous, so its throw still rolls the transaction back and its relative order is unchanged.
+          store.afterCommit(() => eventLog.append(event))
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
           if (notice) sessions.notify(...notice)

@@ -1,5 +1,5 @@
 /** Ports the core depends on. Sources, policies, assessors, executors, and channels are project-specific. */
-import type { Assignment, ChannelRef, Decision, DecisionKind, Mandate, MandateBasis, Strength, Thread, Ticket, TicketEndBy, TicketOutcome, Trigger }
+import type { Assignment, ChannelRef, Decision, DecisionKind, Mandate, MandateBasis, ReportState, Strength, Thread, Ticket, TicketEndBy, TicketOutcome, Trigger }
   from './model.ts'
 import type { Reason } from './reasons.ts'
 
@@ -89,7 +89,9 @@ export interface DomainEvents {
   'decision.recorded': { decisionId: string; kind: DecisionKind; threadKey: string }
   'ticket.created': { ticketId: string; decisionId: string; strength: Strength }
   'ticket.resumed': { ticketId: string; triggerId: string }
+  'ticket.reported': { ticketId: string; state: ReportState }
   'ticket.ended': { ticketId: string; by: TicketEndBy; outcome: TicketOutcome; reason?: string }
+  'assignment.created': { ticketId: string; assignmentId: string }
   'assignment.started': { ticketId: string; assignmentId: string }
   'assignment.ended': { ticketId: string; assignmentId: string; reason: string }
   'thread.subscribed': { threadKey: string; ticketId: string }
@@ -105,6 +107,11 @@ export type DomainEvent = { [K in keyof DomainEvents]: { type: K; at: string; da
 /** Durable state. Every method is synchronous so `atomic` can wrap a unit of work. */
 export interface Repositories {
   atomic<T>(work: () => T): T
+  /**
+   * Runs `action` once the outermost `atomic` unit commits, or immediately outside one; a rolled back unit discards it.
+   * Optional for repositories that do not track transaction nesting, whose callers then act immediately.
+   */
+  afterCommit?(action: () => void): void
   triggers: {
     get(id: string): Trigger | undefined
     save(trigger: Trigger): void

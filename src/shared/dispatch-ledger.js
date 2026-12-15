@@ -142,6 +142,7 @@ function invoke(subcommand, input, options) {
             ok: true,
             advanced: Array.isArray(envelope.advanced) ? envelope.advanced : [],
             errors: Array.isArray(envelope.errors) ? envelope.errors : [],
+            ...(Object.hasOwn(envelope, 'event_log') ? { event_log: envelope.event_log } : {}),
           }
         }
         return { ok: true, dispatch: envelope.dispatch }
@@ -188,7 +189,10 @@ function invoke(subcommand, input, options) {
  * only the ledger is written. One pass returns the rows it changed plus per-source/per-row errors.
  */
 export function advance(stateDirs, options = {}) {
-  return invoke('advance', { state_dirs: Array.isArray(stateDirs) ? stateDirs : [] }, options)
+  const input = { state_dirs: Array.isArray(stateDirs) ? stateDirs : [] }
+  const eventLog = typeof options.eventLog === 'string' ? options.eventLog.trim() : ''
+  if (eventLog !== '') input.event_log = resolve(eventLog)
+  return invoke('advance', input, options)
 }
 
 /** Register one dispatch. Returns the envelope; it never throws for a ledger refusal. */

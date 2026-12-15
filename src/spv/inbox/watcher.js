@@ -4,7 +4,7 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
 import { mkdir, readFile, readdir, rename } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
 import { ownDeployment, ownSpvProject, projectForRepo } from '../ownership.js'
@@ -251,9 +251,10 @@ async function drainReviewNotices({ root, inboxRoot = resolveInboxRoot(), log = 
  * global database; the evidence lives in each deployment's state dir (`orchestrator.sqlite`, or
  * `subspv/state.json` + task/outbox files), so the pass hands every registered state dir to the
  * Rust `wca-tools advance`. A missing binary or a broken registry is an optional feature being
- * unavailable, not a poll failure: log once per tick and keep polling PRs.
+ * unavailable, not a poll failure: a broken registry warns once per tick, a missing binary is
+ * silent, and polling PRs continues.
  */
-async function advanceDispatches({ dataRoot, log = () => {} } = {}) {
+async function advanceDispatches({ dataRoot, log = () => {}, warned = new Set() } = {}) {
   const env = dataRoot === undefined ? process.env : { ...process.env, WHEELCHAIR_AGENT_HOME: dataRoot }
   let deployments
   try {
@@ -268,14 +269,28 @@ async function advanceDispatches({ dataRoot, log = () => {} } = {}) {
       .filter(value => value !== ''),
   )]
   if (stateDirs.length === 0) return
-  const result = await advanceDispatchLedger(stateDirs, { dataRoot, env })
+  const explicitEventLog = String(env.WCA_EVENT_LOG ?? '').trim()
+  const eventRoot = String(dataRoot ?? env.WHEELCHAIR_AGENT_HOME ?? '').trim()
+  // The producer rejects relative paths, so resolve every injected path to an absolute one here.
+  const eventLog = explicitEventLog ? resolve(explicitEventLog) : (eventRoot === '' ? '' : resolve(eventRoot, 'events.jsonl'))
+  const result = await advanceDispatchLedger(stateDirs, { dataRoot, env, eventLog })
   if (!result.ok && result.binaryMissing !== true) {
     log(`warning: dispatch advance failed: ${result.message ?? result.code}`)
     return
   }
   if (result.ok) {
+    // A broken evidence source stays broken every tick; warn once per failing path until it recovers,
+    // instead of repeating the same line for the rest of the watcher's life.
+    const active = new Set()
     for (const entry of result.errors ?? []) {
-      log(`warning: dispatch advance: ${entry?.state_dir ?? '?'}: ${entry?.message ?? 'unknown error'}`)
+      const key = String(entry?.state_dir ?? '?')
+      active.add(key)
+      if (warned.has(key)) continue
+      warned.add(key)
+      log(`warning: dispatch advance: ${key}: ${entry?.message ?? 'unknown error'}`)
+    }
+    for (const key of warned) {
+      if (!active.has(key)) warned.delete(key)
     }
   }
 }
@@ -339,6 +354,7 @@ function startInboxWatcher({
   let stopped = false
   let timer
   let drainTimer
+  const warnedAdvanceErrors = new Set()
   let wake
   // 进行中的 poll/drain 数：`stop()` 不能只 wake 掉调度器，否则 `done` 会在最后一轮扫描还在写盘时
   // 就 resolve，测试删掉沙箱目录后又被这轮写回来（test-hygiene 会看到遗留临时目录）。
@@ -381,12 +397,14 @@ function startInboxWatcher({
     // 暂停的轮询器一个 gh 都不跑；`once` 是 CLI 的显式单轮请求，仍然照跑。
     if (!paused || once) {
       await run(async () => {
-        await poll()
+        // Consume superagent's event log and advance the ledger before the slower PR scan, so a
+        // state change reaches dispatch.db at the start of the next tick rather than after it.
         try {
-          await advanceDispatches({ dataRoot: deliveryRoot(), log: warn })
+          await advanceDispatches({ dataRoot: deliveryRoot(), log: warn, warned: warnedAdvanceErrors })
         } catch (error) {
           warn(`warning: dispatch advance failed: ${messageOf(error)}`)
         }
+        await poll()
       })
     }
     if (stopped || once) {
@@ -689,6 +707,7 @@ async function watch({ root, rootOf, projectsRoot = defaultProjectsRoot(), inter
 
 export {
   INBOX_INTERVAL_DEFAULT,
+  advanceDispatches,
   discoverRepos,
   drainReviewNotices,
   resolveInboxIntervalSeconds,
