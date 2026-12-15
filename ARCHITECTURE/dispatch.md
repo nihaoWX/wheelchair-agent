@@ -46,9 +46,13 @@ superagent 的票、subspv 的队列/回信。写入口是独立的 `wca-tools` 
 
 ### 谁触发
 
-`src/spv/inbox/watcher.js` 的 60 秒 `tick` 在 PR 轮询后调用一次 `advanceDispatches()`：从部署注册表
-`deployments.json` 收集所有 `stateDir`，以 `{state_dirs:[...]}` spawn `wca-tools advance`。`state_dirs`
-每项必须是绝对路径，相对路径按 `invalid_path` 拒绝。暂停的轮询器不跑。不新增守护进程、不新增后台扫描器；
+`src/spv/inbox/watcher.js` 的 60 秒 `tick` 在 PR 轮询之前先调用一次 `advanceDispatches()`（下一次 tick
+优先跑）：从部署注册表 `deployments.json` 收集所有 `stateDir`，定义事件日志路径
+`$WCA_EVENT_LOG`（非空时）或 `<数据根>/events.jsonl`，以 `{state_dirs:[...],"event_log":"..."}` spawn
+`wca-tools advance`。`state_dirs` 每项必须是绝对路径，相对路径按 `invalid_path` 拒绝。`advance` 先按游标
+消费事件 jsonl（`crates/wca-tools/src/event_log.rs`，游标在 `dispatch.db` 的 `kv` 表
+`event_log.cursor`），但行状态仍只由下面的 sqlite/文件证据决定；事件日志只用于新鲜度触发，详见
+`ARCHITECTURE/runtime-events.md`。暂停的轮询器不跑。不新增守护进程、不新增后台扫描器；
 `inbox.intervalSeconds` 是唯一节拍。
 
 ### `parent_id`

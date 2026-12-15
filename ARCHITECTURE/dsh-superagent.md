@@ -29,12 +29,13 @@
 | 6 | `125f2d9` | `ticket-command` Source：把 `<stateDir>/spv/ticket-command/<id>.json` 的 stop 变成 “人” 的 stop 请求 |
 | 7 | `92540d0` | ticket-command 的 Trigger 以 `actor.source='spv'`（`id` 取 spv queue 实例的 actor，缺省 operator）冒充 operator，使 stop 通过 explicit 准入 |
 | 8 | `4fd49be`（本仓 `#162`） | ticket-command 消费前先查一次 Ticket：票已不存在就归档到 `read/` 并写 `missing-ticket` 标记，而不是每轮跳过；查询本身失败则保持排队、同一失败只 warn 一次 |
+| 9 | `58c6530`（本仓 `#170`） | 票/派工状态变化时向 `$WCA_EVENT_LOG` 追加一行 JSON（不设 env 不写，写失败只 warn 一次）；只输出事件、不改行为、不加运行时依赖，kind 与触发点见 `ARCHITECTURE/runtime-events.md` |
 
 补丁 1–7 是 vendoring 之前在 `~/opt` 克隆上做的提交，编号仍可追溯；**vendoring 之后（`#160` 起）补丁直接落在本仓**，
 不再有独立 fork 提交，第 8 条就是这样记的——所以这张表要随每次改动 vendored 源码的 PR 一起更新，
 `install.sh --check` 只能发现"源码变了没重建"，发现不了"表格没跟"。
 
-补丁 6/7/8 与本仓 `src/spv` 的队列布局耦合，升级时要一起核对。
+补丁 6/7/8/9 与本仓 `src/spv` 的队列布局/事件消费耦合，升级时要一起核对。
 
 ## 3. installer 接管构建
 

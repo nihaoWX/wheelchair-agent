@@ -113,6 +113,23 @@ def environ_of(pid):
     return env
 
 
+def event_log_path():
+    """Where the dsh-superagent process appends its runtime event jsonl.
+
+    An explicit `$WCA_EVENT_LOG` wins; otherwise the deployment's data root names
+    `<root>/events.jsonl` (`$WHEELCHAIR_AGENT_HOME` or `~/.wheelchair-agent`). Empty means no path.
+    """
+    explicit = os.environ.get('WCA_EVENT_LOG', '').strip()
+    if explicit:
+        return explicit
+    data_root = os.environ.get('WHEELCHAIR_AGENT_HOME', '').strip()
+    if not data_root:
+        home = os.environ.get('HOME', '').strip()
+        if home:
+            data_root = os.path.join(home, '.wheelchair-agent')
+    return os.path.join(data_root, 'events.jsonl') if data_root else ''
+
+
 def install_home_of(pid):
     """Return the (data root, DSH_HOME) of the install `pid` belongs to, or None when unknowable.
 
@@ -664,6 +681,11 @@ def cmd_start(args):
         identity += f'SPV_QUEUE_DIR={shlex.quote(str(args.queue_dir))} '
     if args.state_dir:
         identity += f'DSH_SUPERAGENT_STATE_DIR={shlex.quote(str(args.state_dir))} '
+    # The orchestrator writes runtime events when WCA_EVENT_LOG names a file; the same path is
+    # consumed by the watcher's advance pass, so both sides derive it from the deployment data root.
+    event_log = event_log_path()
+    if event_log:
+        identity += f'WCA_EVENT_LOG={shlex.quote(event_log)} '
     command = f'umask 077; {identity}exec {dsh} --profile {args.profile}{patch} --no-open >> {log} 2>&1'
     # A detached instance gets its own tmux server (`-L`): a pane forked by an already running server
     # inherits that server's cgroup, which would put it right back into the session this launch left.

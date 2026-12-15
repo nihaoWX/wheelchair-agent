@@ -358,6 +358,8 @@ function fakeSystemPrompt() {
       // This test intentionally runs the real manager so it can inspect the tmux command; the fake
       // tmux/dsh above keep that safe.
       WCA_TEST_ALLOW_REAL_SERVICE: '1',
+      WHEELCHAIR_AGENT_HOME: join(home, 'data'),
+      WCA_EVENT_LOG: '',
       WHEELCHAIR_SPV_SYS_PROMPT: '/preset/sys-prompts/spv-sys-prompts.md',
       WHEELCHAIR_SUBSPV_SYS_PROMPT: '/preset/sys-prompts/proj-dev-subspv-sys-prompts.md',
     },
@@ -367,6 +369,7 @@ function fakeSystemPrompt() {
   const command = readFileSync(capture, 'utf8')
   assert.ok(command.includes('WHEELCHAIR_SPV_SYS_PROMPT=/preset/sys-prompts/spv-sys-prompts.md'), 'the manager dropped the spv prompt env')
   assert.ok(command.includes('WHEELCHAIR_SUBSPV_SYS_PROMPT=/preset/sys-prompts/proj-dev-subspv-sys-prompts.md'), 'the manager dropped the subspv prompt env')
+  assert.ok(command.includes(`WCA_EVENT_LOG=${join(home, 'data', 'events.jsonl')}`), 'the manager must inject the deployment event log path')
   rmSync(home, { recursive: true, force: true })
 }
 

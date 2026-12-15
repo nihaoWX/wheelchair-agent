@@ -741,6 +741,17 @@ async function testWatcherTickAdvancesDispatches() {
   )
   database.close()
 
+  // The runtime event log lives under the deployment data root; the watcher consumes complete lines.
+  const eventLine = `${JSON.stringify({
+    v: 1,
+    at: '2026-12-15T00:00:00.000Z',
+    kind: 'ticket.created',
+    ticketId: 'ticket-watch',
+    state: 'open',
+  })}\n`
+  const eventLog = join(dataRoot, 'events.jsonl')
+  await writeFile(eventLog, `${eventLine}{"v":1,"partial":`)
+
   const saved = {
     home: process.env.WHEELCHAIR_AGENT_HOME,
     bin: process.env.WCA_TOOLS_BIN,
@@ -767,6 +778,13 @@ async function testWatcherTickAdvancesDispatches() {
     assert.equal(row.ok, true)
     assert.equal(row.dispatch.state, 'accepted', `the watcher tick must advance the ledger from ticket evidence; logs: ${logs.join(' | ')}`)
     assert.ok(!logs.some(line => /dispatch advance failed/.test(line)), `advance failed: ${logs.filter(line => /dispatch advance/.test(line)).join('; ')}`)
+    const ledgerDatabase = new DatabaseSync(join(dataRoot, 'dispatch.db'))
+    const cursorRow = ledgerDatabase.prepare("SELECT value FROM kv WHERE key = 'event_log.cursor'").get()
+    ledgerDatabase.close()
+    assert.ok(cursorRow, 'the watcher tick must persist the event-log cursor in dispatch.db')
+    const savedCursor = JSON.parse(cursorRow.value)
+    assert.equal(savedCursor.path, eventLog)
+    assert.equal(savedCursor.offset, Buffer.byteLength(eventLine), 'the trailing partial line must stay unconsumed')
   } finally {
     if (saved.home === undefined) delete process.env.WHEELCHAIR_AGENT_HOME
     else process.env.WHEELCHAIR_AGENT_HOME = saved.home

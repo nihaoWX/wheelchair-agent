@@ -188,7 +188,10 @@ function invoke(subcommand, input, options) {
  * only the ledger is written. One pass returns the rows it changed plus per-source/per-row errors.
  */
 export function advance(stateDirs, options = {}) {
-  return invoke('advance', { state_dirs: Array.isArray(stateDirs) ? stateDirs : [] }, options)
+  const input = { state_dirs: Array.isArray(stateDirs) ? stateDirs : [] }
+  const eventLog = typeof options.eventLog === 'string' ? options.eventLog.trim() : ''
+  if (eventLog !== '') input.event_log = eventLog
+  return invoke('advance', input, options)
 }
 
 /** Register one dispatch. Returns the envelope; it never throws for a ledger refusal. */

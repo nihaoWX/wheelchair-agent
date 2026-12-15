@@ -268,7 +268,10 @@ async function advanceDispatches({ dataRoot, log = () => {} } = {}) {
       .filter(value => value !== ''),
   )]
   if (stateDirs.length === 0) return
-  const result = await advanceDispatchLedger(stateDirs, { dataRoot, env })
+  const explicitEventLog = String(env.WCA_EVENT_LOG ?? '').trim()
+  const eventRoot = String(dataRoot ?? env.WHEELCHAIR_AGENT_HOME ?? '').trim()
+  const eventLog = explicitEventLog || (eventRoot === '' ? '' : join(eventRoot, 'events.jsonl'))
+  const result = await advanceDispatchLedger(stateDirs, { dataRoot, env, eventLog })
   if (!result.ok && result.binaryMissing !== true) {
     log(`warning: dispatch advance failed: ${result.message ?? result.code}`)
     return
@@ -381,12 +384,14 @@ function startInboxWatcher({
     // 暂停的轮询器一个 gh 都不跑；`once` 是 CLI 的显式单轮请求，仍然照跑。
     if (!paused || once) {
       await run(async () => {
-        await poll()
+        // Consume superagent's event log and advance the ledger before the slower PR scan, so a
+        // state change reaches dispatch.db at the start of the next tick rather than after it.
         try {
           await advanceDispatches({ dataRoot: deliveryRoot(), log: warn })
         } catch (error) {
           warn(`warning: dispatch advance failed: ${messageOf(error)}`)
         }
+        await poll()
       })
     }
     if (stopped || once) {
