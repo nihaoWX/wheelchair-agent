@@ -224,8 +224,28 @@ export function startResultInjector({
     }
   }
 
+  // Warnings from the core are per-tick by nature (a parked state, an unreadable queue). Log
+  // each distinct warning once per session instead of repeating it every interval; a changed
+  // warning (different path/cause) still gets its own line.
+  const seenWarnings = new Set()
+  function reportWarnings(lines) {
+    for (const line of lines ?? []) {
+      if (line === undefined || line === null || line === '') continue
+      const text = String(line)
+      if (seenWarnings.has(text)) continue
+      seenWarnings.add(text)
+      logger?.warn?.(text)
+    }
+  }
+
+  // Baselines last returned by mount/take. If the state file is missing (for example because the
+  // data root was briefly read-only when mount tried to write it), take rebuilds the state from
+  // this memory baseline instead of rebaselining and archiving messages that arrived meanwhile.
+  let memoryBaselines
+
   // Take the mount baseline (and seed the reply record once) before the first tick. A baseline
-  // read failure is retried by the first take; the mount call itself stays cheap and synchronous.
+  // read failure is retried by the first take; a state write failure still returns the baseline
+  // so this shell can hand it back on every later take until the state becomes writable.
   try {
     const response = injectOp({
       op: 'mount',
@@ -234,7 +254,10 @@ export function startResultInjector({
       dataRoot: recordRootOf() ?? null,
       stateFile: stateFileOf() ?? null,
     })
-    for (const line of response?.warnings ?? []) logger?.warn?.(line)
+    if (response?.baselines !== null && typeof response?.baselines === 'object') {
+      memoryBaselines = response.baselines
+    }
+    reportWarnings(response?.warnings ?? [])
   } catch (error) {
     logger?.warn?.(`[spv] the result injector could not take its baseline: ${error?.message ?? error}`)
   }
@@ -252,21 +275,26 @@ export function startResultInjector({
       const agent = getAgent()
       let response
       try {
-        response = injectOp({
+        const request = {
           op: 'take',
           sessionId,
           queues: serializeQueues(queues),
           agent: agent !== undefined && agent !== null,
           settings: injectionSettings(settings),
           stateFile: stateFileOf() ?? null,
-        })
+        }
+        if (memoryBaselines !== undefined) request.baselines = memoryBaselines
+        response = injectOp(request)
       } catch (error) {
-        logger?.warn?.(
+        reportWarnings([
           `[spv] the result injector could not read the outbox: ${error?.message ?? error}`,
-        )
+        ])
         return
       }
-      for (const line of response?.warnings ?? []) logger?.warn?.(line)
+      if (response?.baselines !== null && typeof response?.baselines === 'object') {
+        memoryBaselines = response.baselines
+      }
+      reportWarnings(response?.warnings ?? [])
       if (agent === undefined || agent === null) return
 
       // Every delivery was already claimed by the core. A stop() from inside a callback ends the
@@ -287,9 +315,9 @@ export function startResultInjector({
             requeued = false
           }
           if (!requeued) {
-            logger?.warn?.(
+            reportWarnings([
               `[spv] the result injector could not requeue ${name} after stop; kept the consumed copy`,
-            )
+            ])
           }
           continue
         }
@@ -307,10 +335,10 @@ export function startResultInjector({
           } catch {
             requeued = false
           }
-          logger?.warn?.(
+          reportWarnings([
             `[spv] the result injector could not hand over ${name}: ${error?.message ?? error}` +
               (requeued ? '; requeued for the next tick' : '; kept the consumed copy'),
-          )
+          ])
           continue
         }
         const root = recordRootOf()
@@ -321,15 +349,17 @@ export function startResultInjector({
             dataRoot: root,
             message: delivery.message,
           })
-          for (const line of result?.warnings ?? []) logger?.warn?.(line)
+          reportWarnings(result?.warnings ?? [])
         } catch (error) {
-          logger?.warn?.(
+          reportWarnings([
             `[spv] warning: reply record: could not record ${delivery.message?.ticketId}: ${error?.message ?? error}`,
-          )
+          ])
         }
       }
     } catch (error) {
-      logger?.warn?.(`[spv] the result injector could not read the outbox: ${error?.message ?? error}`)
+      reportWarnings([
+        `[spv] the result injector could not read the outbox: ${error?.message ?? error}`,
+      ])
     } finally {
       busy = false
     }

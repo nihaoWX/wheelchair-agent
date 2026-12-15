@@ -1378,7 +1378,7 @@ fn auto_ticket(
         None => None,
         Some(text) => Some(parse_iso_ms(text).ok_or_else(|| {
             BoxError::invalid(format!(
-                "before must be an ISO timestamp ending in Z, got {}",
+                "before must be an ISO timestamp, got {}",
                 quote(text)
             ))
         })?),

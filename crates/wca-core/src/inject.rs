@@ -214,6 +214,11 @@ pub struct TakeRequest {
     pub settings: Option<Value>,
     #[serde(default)]
     pub state_file: Option<String>,
+    /// Baselines last returned by `mount` (or `take`), kept in the JS shell's memory. Used only
+    /// when the state file has gone missing, so a state write that initially failed can recover
+    /// without rebaselining and archiving messages that arrived in the meantime.
+    #[serde(default)]
+    pub baselines: Option<HashMap<String, Vec<String>>>,
     #[serde(default)]
     pub now: Option<String>,
 }
@@ -280,12 +285,21 @@ pub struct TakeResponse {
     pub deliveries: Vec<Delivery>,
     pub warnings: Vec<String>,
     pub interval_ms: f64,
+    /// Present when this tick had a complete session state; the JS shell keeps it as the
+    /// in-memory fallback if the state file later disappears.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baselines: Option<HashMap<String, Vec<String>>>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MountResponse {
     pub warnings: Vec<String>,
+    /// Identities that were already in each queue at mount time. The JS shell keeps this map so a
+    /// failed state write (for example a read-only data root) can recover later without treating
+    /// messages that arrived after mount as baseline.
+    pub baselines: HashMap<String, Vec<String>>,
+    pub persisted: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -447,8 +461,20 @@ fn mount(request: &MountRequest) -> Result<MountResponse, InjectError> {
         }
     }
     let path = state_path(&request.session_id, request.state_file.as_deref());
-    save_state(&path, &state).map_err(InjectError::failed)?;
-    Ok(MountResponse { warnings })
+    let persisted = match save_state(&path, &state) {
+        Ok(()) => true,
+        // A baseline that could not be written is still returned to the shell: a later take can
+        // use it to retry the write without rebaselining messages that arrived after mount.
+        Err(error) => {
+            warnings.push(state_write_warning(&path, &error));
+            false
+        }
+    };
+    Ok(MountResponse {
+        warnings,
+        baselines: state.baselines.clone(),
+        persisted,
+    })
 }
 
 fn take(request: &TakeRequest) -> Result<TakeResponse, InjectError> {
@@ -469,6 +495,7 @@ fn take(request: &TakeRequest) -> Result<TakeResponse, InjectError> {
                     path
                 )],
                 interval_ms: settings.interval_ms,
+                baselines: None,
             });
         }
         Ok(_) => {
@@ -479,7 +506,16 @@ fn take(request: &TakeRequest) -> Result<TakeResponse, InjectError> {
                     path
                 )],
                 interval_ms: settings.interval_ms,
+                baselines: None,
             });
+        }
+        // Only a missing state can be rebuilt from the in-memory baseline the shell kept from
+        // mount. A corrupt state or another session's state stays parked until a real mount.
+        Err(StateLoadError::Missing) if request.baselines.is_some() => {
+            let mut state = SessionState::fresh(&request.session_id);
+            state.mounted = true;
+            state.baselines = request.baselines.clone().unwrap_or_default();
+            state
         }
         Err(error) => {
             return Ok(TakeResponse {
@@ -489,6 +525,7 @@ fn take(request: &TakeRequest) -> Result<TakeResponse, InjectError> {
                     path, error
                 )],
                 interval_ms: settings.interval_ms,
+                baselines: None,
             });
         }
     };
@@ -498,11 +535,9 @@ fn take(request: &TakeRequest) -> Result<TakeResponse, InjectError> {
     if let Err(error) = save_state(&path, &state) {
         return Ok(TakeResponse {
             deliveries: Vec::new(),
-            warnings: vec![format!(
-                "[spv] the result injector could not write its state at {}: {}; results stay in the outbox until this session remounts",
-                path, error
-            )],
+            warnings: vec![state_write_warning(&path, &error)],
             interval_ms: settings.interval_ms,
+            baselines: None,
         });
     }
     let mut warnings = Vec::new();
@@ -619,15 +654,13 @@ fn take(request: &TakeRequest) -> Result<TakeResponse, InjectError> {
         // Persist newly captured baselines/deferred state; a write failure only means the next
         // tick may re-read its baseline, so keep the warning rather than failing the tick.
         if let Err(error) = save_state(&path, &state) {
-            warnings.push(format!(
-                "[spv] the result injector could not save its state: {}",
-                error
-            ));
+            warnings.push(state_write_warning(&path, &error));
         }
         return Ok(TakeResponse {
             deliveries: Vec::new(),
             warnings,
             interval_ms: settings.interval_ms,
+            baselines: Some(state.baselines),
         });
     }
 
@@ -753,15 +786,13 @@ fn take(request: &TakeRequest) -> Result<TakeResponse, InjectError> {
     }
 
     if let Err(error) = save_state(&path, &state) {
-        warnings.push(format!(
-            "[spv] the result injector could not save its state: {}",
-            error
-        ));
+        warnings.push(state_write_warning(&path, &error));
     }
     Ok(TakeResponse {
         deliveries,
         warnings,
         interval_ms: settings.interval_ms,
+        baselines: Some(state.baselines),
     })
 }
 
@@ -1128,6 +1159,13 @@ fn load_state(path: &str) -> Result<SessionState, StateLoadError> {
     })
 }
 
+fn state_write_warning(path: &str, error: &str) -> String {
+    format!(
+        "[spv] the result injector could not write its state at {}: {}; results stay in the outbox until the state can be written",
+        path, error
+    )
+}
+
 fn save_state(path: &str, state: &SessionState) -> Result<(), String> {
     let parent = Path::new(path).parent();
     if let Some(parent) = parent {
@@ -1142,8 +1180,8 @@ fn save_state(path: &str, state: &SessionState) -> Result<(), String> {
         random_bits()
     );
     let text = serde_json::to_string(state).map_err(|error| error.to_string())?;
-    fs::write(&temporary, text).map_err(|error| describe_io(&error, "open", &temporary))?;
-    fs::rename(&temporary, path).map_err(|error| describe_io(&error, "rename", &temporary))
+    fs::write(&temporary, text).map_err(|error| describe_io(&error, "open", path))?;
+    fs::rename(&temporary, path).map_err(|error| describe_io(&error, "rename", path))
 }
 
 fn describe_io(error: &std::io::Error, syscall: &str, path: &str) -> String {
@@ -1630,6 +1668,18 @@ fn seed_replies(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreDirMode {
+        path: std::path::PathBuf,
+        mode: u32,
+    }
+
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+        }
+    }
 
     static SANDBOX_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2493,6 +2543,213 @@ mod tests {
         );
         assert!(parse_iso_ms("not a time").is_none());
         assert!(parse_iso_ms("2026-13-05T06:00:00Z").is_none());
+    }
+
+    #[test]
+    fn a_state_without_the_mounted_marker_is_refused() {
+        let sb = Sandbox::new();
+        sb.mount();
+        sb.write("new1.json", reply("new1", "tk-new", "after mount marker vanished"));
+        let mut stored: Value =
+            serde_json::from_str(&fs::read_to_string(&sb.state_file).unwrap()).unwrap();
+        stored.as_object_mut().unwrap().remove("mounted");
+        fs::write(&sb.state_file, serde_json::to_string(&stored).unwrap()).unwrap();
+        let response = sb.take(true);
+        assert!(deliveries(&response).is_empty());
+        assert!(
+            warnings(&response)
+                .iter()
+                .any(|line| line.contains("was not written by mount")),
+            "warns: {:?}",
+            warnings(&response)
+        );
+        assert!(Path::new(&util::join(&sb.dirs.outbox, "new1.json")).exists());
+        assert!(!Path::new(&util::join(&sb.dirs.read, "new1.json")).exists());
+    }
+
+    #[test]
+    fn a_state_from_another_session_is_refused() {
+        let sb = Sandbox::new();
+        sb.mount();
+        sb.write("new1.json", reply("new1", "tk-new", "other session's result"));
+        let mut stored: Value =
+            serde_json::from_str(&fs::read_to_string(&sb.state_file).unwrap()).unwrap();
+        stored["session_id"] = json!("another-session");
+        fs::write(&sb.state_file, serde_json::to_string(&stored).unwrap()).unwrap();
+        let response = sb.take(true);
+        assert!(deliveries(&response).is_empty());
+        assert!(
+            warnings(&response)
+                .iter()
+                .any(|line| line.contains("belongs to another session")),
+            "warns: {:?}",
+            warnings(&response)
+        );
+        assert!(Path::new(&util::join(&sb.dirs.outbox, "new1.json")).exists());
+        assert!(!Path::new(&util::join(&sb.dirs.read, "new1.json")).exists());
+    }
+
+    #[test]
+    fn take_before_mount_is_refused_and_keeps_the_outbox() {
+        let sb = Sandbox::new();
+        sb.write("new1.json", reply("new1", "tk-new", "never mounted"));
+        let response = sb.take(true);
+        assert!(deliveries(&response).is_empty());
+        let lines = warnings(&response);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("state is missing or unreadable")),
+            "warns: {:?}",
+            lines
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("no such file")),
+            "warns: {:?}",
+            lines
+        );
+        assert!(Path::new(&util::join(&sb.dirs.outbox, "new1.json")).exists());
+        assert!(!Path::new(&util::join(&sb.dirs.read, "new1.json")).exists());
+    }
+
+    #[test]
+    fn a_missing_state_recovers_from_the_mount_baseline_without_archiving_fresh_results() {
+        let sb = Sandbox::new();
+        sb.write("old.json", reply("old", "tk-old", "present at mount"));
+        let mount = sb.mount();
+        let baselines = mount["baselines"].clone();
+        assert!(baselines.is_object());
+        fs::remove_file(&sb.state_file).unwrap();
+        sb.write("new1.json", reply("new1", "tk-new", "arrived after state vanished"));
+        let response = call(json!({
+            "op": "take",
+            "sessionId": "session-test",
+            "queues": [sb.queue(None)],
+            "agent": true,
+            "stateFile": sb.state_file,
+            "baselines": baselines,
+            "now": "2026-12-02T00:00:00.000Z",
+        }));
+        let items = deliveries(&response);
+        assert_eq!(items.len(), 1, "{:?}", warnings(&response));
+        assert_eq!(items[0]["messageId"], "new1");
+        assert!(Path::new(&util::join(&sb.dirs.read, "superseded/old.json")).exists());
+        assert!(Path::new(&sb.state_file).exists());
+    }
+
+    #[test]
+    fn mount_keeps_its_baseline_when_the_state_cannot_be_written_and_recovers_later() {
+        let sb = Sandbox::new();
+        sb.write("old.json", reply("old", "tk-old", "present at mount"));
+        let readonly_dir = Path::new(&sb.state_file)
+            .parent()
+            .unwrap()
+            .join("readonly-state");
+        fs::create_dir_all(&readonly_dir).unwrap();
+        let _restore = RestoreDirMode {
+            path: readonly_dir.clone(),
+            mode: 0o755,
+        };
+        fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let blocked_state = readonly_dir.join("state.json").to_string_lossy().into_owned();
+        let mount = call(json!({
+            "op": "mount",
+            "sessionId": "session-test",
+            "queues": [sb.queue(None)],
+            "dataRoot": sb.data_root,
+            "stateFile": blocked_state,
+            "now": "2026-12-01T00:00:00.000Z",
+        }));
+        assert_eq!(mount["persisted"], false);
+        assert!(
+            warnings(&mount)
+                .iter()
+                .any(|line| line.contains("could not write its state")),
+            "warns: {:?}",
+            warnings(&mount)
+        );
+        let baselines = mount["baselines"].clone();
+        assert!(baselines.is_object());
+        assert!(!Path::new(&blocked_state).exists());
+        sb.write("after.json", reply("after", "tk-after", "arrived while state was unwritable"));
+        let parked = call(json!({
+            "op": "take",
+            "sessionId": "session-test",
+            "queues": [sb.queue(None)],
+            "agent": true,
+            "stateFile": blocked_state,
+            "baselines": baselines,
+            "now": "2026-12-02T00:00:00.000Z",
+        }));
+        assert!(deliveries(&parked).is_empty());
+        assert!(
+            warnings(&parked)
+                .iter()
+                .any(|line| line.contains("could not write its state")),
+            "warns: {:?}",
+            warnings(&parked)
+        );
+        for name in ["old.json", "after.json"] {
+            assert!(Path::new(&util::join(&sb.dirs.outbox, name)).exists());
+            assert!(!Path::new(&util::join(&sb.dirs.read, name)).exists());
+        }
+
+        fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let recovered = call(json!({
+            "op": "take",
+            "sessionId": "session-test",
+            "queues": [sb.queue(None)],
+            "agent": true,
+            "stateFile": blocked_state,
+            "baselines": baselines,
+            "now": "2026-12-02T00:00:01.000Z",
+        }));
+        let items = deliveries(&recovered);
+        assert_eq!(items.len(), 1, "{:?}", warnings(&recovered));
+        assert_eq!(items[0]["messageId"], "after");
+        assert!(Path::new(&blocked_state).exists());
+        assert!(Path::new(&util::join(&sb.dirs.read, "superseded/old.json")).exists());
+    }
+
+    #[test]
+    fn summary_truncates_at_utf16_surrogate_boundaries() {
+        let target = Target {
+            project: None,
+            root: "/queue".to_string(),
+            dirs: InjectDirs {
+                root: "/queue".to_string(),
+                outbox: "/queue/outbox".to_string(),
+                read: "/queue/read".to_string(),
+            },
+            stream: "worker".to_string(),
+        };
+        let prefix = "worker-result: report on thread \"";
+        let prefix_units = prefix.encode_utf16().count();
+
+        // Exactly 120 UTF-16 units is kept verbatim (the closing quote adds one unit besides the thread).
+        let exact_thread = "a".repeat(SUMMARY_MAX_CHARS - prefix_units - 1);
+        let exact = summary_for("worker-result", "report", &exact_thread, None, &target);
+        assert_eq!(exact.encode_utf16().count(), SUMMARY_MAX_CHARS);
+        assert!(!exact.ends_with('…'));
+
+        // A surrogate pair that fits before the ellipsis is kept whole.
+        let fits_thread = format!(
+            "{}😀bbbb",
+            "a".repeat(117 - prefix_units)
+        );
+        let fits = summary_for("worker-result", "report", &fits_thread, None, &target);
+        assert_eq!(fits.encode_utf16().count(), SUMMARY_MAX_CHARS);
+        assert!(fits.ends_with("😀…"), "{:?}", fits);
+
+        // A surrogate pair that would cross the boundary is replaced by the ellipsis, never split.
+        let straddle_thread = format!(
+            "{}😀bbbb",
+            "a".repeat(118 - prefix_units)
+        );
+        let straddle = summary_for("worker-result", "report", &straddle_thread, None, &target);
+        assert!(!straddle.contains('😀'), "{:?}", straddle);
+        assert!(straddle.ends_with("a…"), "{:?}", straddle);
+        assert!(straddle.encode_utf16().count() <= SUMMARY_MAX_CHARS);
     }
 
     #[test]

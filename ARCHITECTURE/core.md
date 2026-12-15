@@ -76,33 +76,40 @@ webui 的事），只把**数据模型**交给二进制：键表与默认值、`
 **留在 JS 的**是 dsh 动作与生命周期：`settings` 快照、`timer` 调度、`agent.followup(...)`、`ctx.effect` 的 stop，
 以及把每条交付包成统一 source：`{kind: 'wca', form: 'notice', channel, summary, thread?, ticketId?, project?}`
 （`role: 'user'`）。格式与模板读的是 same settings snapshot，状态文件在
-`<dataRoot>/state/injector/<sessionId>.json`（数据根取不到时退到 `home`，再退到 core 按 uid 隔离的临时目录，
-由 JS 壳显式传 `stateFile`）。mount 现在是同步的，进程启动时就知道基线，不再有 JS 侧的 `unread`/`consume`/`archive` 缝。
-`take` 只接受 mount 写出的状态（带 `mounted` 标记且 session 匹配）；状态缺失、损坏、属于别的会话或写不出探测失败时，
-它只返回 warning，不归档也不消费任何 outbox 文件。`replies.js` 只剩读侧（`readReplies`/`replyReached`/`repliesFileExists`）。
+`<dataRoot>/state/injector/<sessionId>.json`（数据根取不到时退到 `home/.wheelchair-agent/state/injector`，
+再退到 core 按 uid 隔离的临时目录，由 JS 壳显式传 `stateFile`）。mount 现在是同步的，进程启动时就知道基线，
+不再有 JS 侧的 `unread`/`consume`/`archive` 缝。`mount` 即使写不出状态文件也返回它算出的 `baselines` 和一个
+warning；JS 壳把 `mount`/`take` 返回的 `baselines` 留在内存，`take` 在状态文件缺失时用请求里的 `baselines`
+重建状态并重试写盘。因此数据根暂时只读（mount 失败）或 state 被删后，权限恢复/下一次 take 会按原始基线恢复：
+旧基线结果归档，期间新到的消息投递一次而不是被当作基线归档；状态仍写不出时只 warning，不归档也不消费任何
+outbox 文件。损坏的状态、session 不符或没有 `mounted` 标记的状态仍只 warning、不归档不消费（需要重新 mount）；
+损坏/不符分支不会用内存基线覆盖。JS 壳对同一条 warning 只打印一次/会话，避免每 tick 刷屏（新增的 warning
+类别或不同路径仍会打印）。`replies.js` 只剩读侧（`readReplies`/`replyReached`/`repliesFileExists`）。
 
 `inject` 的 JSON 形状（一个请求一行 stdin，响应是 `{ok, data}` / `{ok:false, code, message}` 信封；`op` 区分动作）：
 
 ```jsonc
-// mount: 取基线 + 播种 spv-replies.json；响应 {warnings}
+// mount: 取基线 + 播种 spv-replies.json；响应 {warnings,baselines,persisted}（写不出状态时仍 ok，persisted:false）
 {"op":"mount","sessionId":"<uuid>","queues":[{"project":"tools/x","root":"<queueRoot>","dirs":{"outbox":"…","read":"…"},"stream":"worker|subspv"}],"dataRoot":"<dataRoot>|null","stateFile":"<path>|null"}
-// take: 归档/判定/抢占/格式化；响应 {deliveries:[{messageId,channel,text,thread,ticketId,kind,project,file,readFile,summary,message}],warnings,intervalMs}
-{"op":"take","sessionId":"<uuid>","queues":[…],"agent":true,"settings":{"templates":{"injection":{"text":"…"}},"effective":{"injection.maxBodyChars":12000,"injection.intervalMs":1000}},"stateFile":"<path>|null"}
+// take: 归档/判定/抢占/格式化；响应 {deliveries:[{messageId,channel,text,thread,ticketId,kind,project,file,readFile,summary,message}],warnings,intervalMs,baselines?}
+{"op":"take","sessionId":"<uuid>","queues":[…],"agent":true,"settings":{"templates":{"injection":{"text":"…"}},"effective":{"injection.maxBodyChars":12000,"injection.intervalMs":1000}},"stateFile":"<path>|null","baselines":{"<root>":["<identity>…"]}}
 // requeue: 注入抛错后把 read/ 里的消息搬回 outbox/（不覆盖已重发的同名文件）；响应 {requeued}
 {"op":"requeue","file":"<outbox path>","readFile":"<read path>"}
 // delivered: 记录 ticketId -> at 到 <dataRoot>/records/spv-replies.json；响应 {recorded,warnings}
 {"op":"delivered","dataRoot":"<dataRoot>","message":{…}}
 // format: 单条渲染（JS 的 formatResult 助手）；响应 {text}
 {"op":"format","message":{…},"read":"<read path>|null","settings":{…}}
-// stop: 删除本会话状态文件（默认目录空了也删掉）；响应 null
+// stop: 删除本会话状态文件；仅当省略 stateFile（core 自己选默认目录）时，空了才删那个目录；响应 null
 {"op":"stop","sessionId":"<uuid>","stateFile":"<path>|null"}
 ```
 
 `queues[].dirs` 省略时按 `root` 用队列布局推导；`stream` 省略时 root basename 为 `subspv` 则走 subspv
 channel，否则 `worker-result`。默认状态文件由 JS 壳放在 `<dataRoot>/state/injector/<sessionId>.json`（数据根见
-`src/shared/home.js`；无 dataRoot 时放 `$home/.wheelchair-agent/state/injector`），core 直接调用时用按 uid 隔离的
-临时目录。`stateFile` 是显式覆盖，JS 壳与测试都会传。`src/spv/outbox.js` 仍保留 JS 版 archive/unread/consume
-供 queue-status/outbox-prune 使用，与注入器数据面的读/归档逻辑重复，归属以后统一。
+`src/shared/home.js`；无 dataRoot 时放 `$home/.wheelchair-agent/state/injector`）。core 直接调用且省略
+`stateFile` 时：`$WHEELCHAIR_AGENT_HOME` 为绝对路径则用 `$WHEELCHAIR_AGENT_HOME/state/injector/<session>.json`，
+未设/非绝对路径才退到按 uid 隔离的临时目录。`stateFile` 是显式覆盖，JS 壳与测试都会传；`stop` 只在省略
+`stateFile` 时尝试删除默认目录，显式传入的 `<dataRoot>/state/injector` 空目录会留下。`src/spv/outbox.js` 仍保留
+JS 版 archive/unread/consume 供 queue-status/outbox-prune 使用，与注入器数据面的读/归档逻辑重复，归属以后统一。
 
 搬过去之后要记得的三件事（都在 PR #33 里写明了）：
 

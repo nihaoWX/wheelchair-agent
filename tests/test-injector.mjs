@@ -17,7 +17,7 @@
  */
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -350,7 +350,7 @@ async function testQueuesAddedAtRuntimeArePickedUp() {
   }
 }
 
-async function testMissingStateDoesNotArchiveNewResults() {
+async function testMissingStateRecoversFromTheMemoryBaseline() {
   const box = await sandbox()
   const agent = fakeAgent()
   const warnings = []
@@ -369,19 +369,78 @@ async function testMissingStateDoesNotArchiveNewResults() {
       async () => (await readdir(stateDir).catch(() => [])).length > 0,
       { timeoutMs: TIMEOUT_MS, intervalMs: 5, label: 'injector state written' },
     )
-    // Simulate a lost state file (tmp cleanup, disk issue): take must park, not baseline and
-    // archive results that arrived after mount.
+    // Simulate a lost state file (tmp cleanup, disk issue): the shell still holds the mount
+    // baseline in memory, so take rebuilds the state and delivers the fresh result, not archive it.
     await rm(stateDir, { recursive: true, force: true })
     await write(box.dirs, 'new1.json', msg('new1', 'reply', 'must survive'))
-    await waitFor(
-      () => warnings.some(line => line.includes('state is missing or unreadable')),
-      { timeoutMs: TIMEOUT_MS, intervalMs: 5, label: 'state-missing warning' },
+    await waitFor(() => agent.followups.length === 1, {
+      timeoutMs: TIMEOUT_MS,
+      intervalMs: 5,
+      label: 'fresh result delivered after state loss',
+    })
+    assert.ok(agent.followups[0].content[0].text.includes('must survive'))
+    assert.ok(existsSync(join(stateDir)), 'state is rewritten from the memory baseline')
+    assert.ok(!existsSync(join(box.dirs.outbox, 'new1.json')), 'result was consumed')
+    assert.equal(
+      warnings.filter(line => line.includes('state is missing or unreadable')).length,
+      0,
+      'a recoverable missing state does not spam a warning',
     )
-    await new Promise(resolve => setTimeout(resolve, INTERVAL_MS * 3))
-    assert.equal(agent.followups.length, 0)
-    assert.ok(existsSync(join(box.dirs.outbox, 'new1.json')), 'result stays in outbox')
-    assert.ok(!existsSync(join(box.dirs.read, 'new1.json')), 'result was not consumed')
   } finally {
+    stop()
+  }
+}
+
+async function testMountFailureRecoversWithoutLosingQueuedResults() {
+  const box = await sandbox()
+  const agent = fakeAgent()
+  const warnings = []
+  await write(box.dirs, 'old.json', msg('old', 'reply', 'present at mount'))
+  await chmod(box.data, 0o555)
+  const stop = startResultInjector({
+    queues: [{ root: box.root, project: 'tools/demo' }],
+    getAgent: () => agent,
+    logger: { warn: (...args) => warnings.push(args.join(' ')) },
+    intervalMs: INTERVAL_MS,
+    home: join(box.base, 'home'),
+    stateDir: HERMETIC_STATE,
+    dataRoot: box.data,
+  })
+  try {
+    const stateWarning = line => line.includes('could not write its state')
+    await waitFor(() => warnings.some(stateWarning), {
+      timeoutMs: TIMEOUT_MS,
+      intervalMs: 5,
+      label: 'unwritable-state warning',
+    })
+    // Let several ticks run while the data root is read-only: the same warning is logged once.
+    await new Promise(resolve => setTimeout(resolve, INTERVAL_MS * 5))
+    assert.equal(warnings.filter(stateWarning).length, 1, 'warning is deduplicated across ticks')
+    assert.equal(agent.followups.length, 0, 'nothing is consumed while the state is unwritable')
+    assert.ok(existsSync(join(box.dirs.outbox, 'old.json')))
+
+    // Permission restored, fresh result queued: the shell retries the state write with the
+    // mount baseline it kept in memory. The old result is baseline-archived and the fresh one
+    // is delivered exactly once.
+    await chmod(box.data, 0o755)
+    await write(box.dirs, 'after.json', msg('after', 'reply', 'arrived during mount failure'))
+    await waitFor(() => agent.followups.length === 1, {
+      timeoutMs: TIMEOUT_MS,
+      intervalMs: 5,
+      label: 'fresh result delivered after recovery',
+    })
+    assert.ok(agent.followups[0].content[0].text.includes('arrived during mount failure'))
+    assert.ok(existsSync(join(box.dirs.read, 'superseded', 'old.json')))
+    assert.ok(!existsSync(join(box.dirs.outbox, 'old.json')))
+    assert.ok(!existsSync(join(box.dirs.outbox, 'after.json')))
+    const stateDir = join(box.data, 'state', 'injector')
+    await waitFor(
+      async () => (await readdir(stateDir).catch(() => [])).length > 0,
+      { timeoutMs: TIMEOUT_MS, intervalMs: 5, label: 'state written after recovery' },
+    )
+    assert.equal(warnings.filter(stateWarning).length, 1, 'warning never repeats after recovery')
+  } finally {
+    await chmod(box.data, 0o755).catch(() => {})
     stop()
   }
 }
@@ -406,7 +465,8 @@ try {
   await testStopStopsTicksAndDoesNotConsume()
   await testStopInsideCallbackRequeuesTheRestOfTheBatch()
   await testQueuesAddedAtRuntimeArePickedUp()
-  await testMissingStateDoesNotArchiveNewResults()
+  await testMissingStateRecoversFromTheMemoryBaseline()
+  await testMountFailureRecoversWithoutLosingQueuedResults()
   await testFormatResultHelperUsesRust()
   process.stdout.write('ok\n')
 } catch (error) {
