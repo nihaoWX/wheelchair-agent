@@ -15,8 +15,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { advance, get, recordDispatch, ANOMALY_TITLE, QUEUE_ANOMALY_TITLE } from '../src/shared/dispatch-ledger.js'
+import { advance, get, recordDispatch, ANOMALY_TITLE, PARENT_ANOMALY_TITLE, QUEUE_ANOMALY_TITLE } from '../src/shared/dispatch-ledger.js'
 import { submitMessage, submitTask } from '../src/spv/dispatch.js'
+import { startInboxWatcher } from '../src/spv/inbox/watcher.js'
 import { dirsOf } from '../src/shared/queue.js'
 import { searchEntries } from '../src/shared/box.js'
 
@@ -564,7 +565,7 @@ async function testRealBinaryAdvanceMapping() {
   await mkdir(subspvQueue.done, { recursive: true })
   await mkdir(join(subspvRoot, 'outbox', 'read'), { recursive: true })
   const subspv = {}
-  for (const name of ['queued', 'processing', 'report', 'synthetic', 'failed', 'unknown']) {
+  for (const name of ['queued', 'processing', 'report', 'synthetic', 'failed', 'unknown', 'released', 'done-no-report']) {
     subspv[name] = await submitTask(subspvQueue, {
       project: 'tools/demo',
       task: `subspv ${name}`,
@@ -583,6 +584,8 @@ async function testRealBinaryAdvanceMapping() {
       [subspv.synthetic.id]: { state: 'done', endedAt: '2026-12-15T00:00:03.000Z', synthetic: true },
       [subspv.failed.id]: { state: 'processing' },
       [subspv.unknown.id]: { state: 'future-state' },
+      [subspv.released.id]: { state: 'done' },
+      [subspv['done-no-report'].id]: { state: 'done' },
     },
   }))
   await writeFile(join(subspvRoot, 'done', `${subspv.processing.id}.json`), JSON.stringify({
@@ -590,6 +593,18 @@ async function testRealBinaryAdvanceMapping() {
   }))
   await writeFile(join(subspvRoot, 'done', `${subspv.failed.id}.json`), JSON.stringify({
     state: 'done', failedAt: '2026-12-15T00:00:04.000Z',
+  }))
+  // subspv stop / release: ledger state done, consumed task file carries releasedAt/releasedBy and
+  // no reportAt. The dispatch must fail, not stay running forever.
+  await writeFile(join(subspvRoot, 'done', `${subspv.released.id}.json`), JSON.stringify({
+    state: 'done',
+    claimedAt: '2026-12-15T00:00:01.000Z',
+    releasedAt: '2026-12-15T00:00:04.000Z',
+    releasedBy: 'subspv stop',
+  }))
+  // The synthetic-report write failed: the consumer closed the task with state done/doneAt only.
+  await writeFile(join(subspvRoot, 'done', `${subspv['done-no-report'].id}.json`), JSON.stringify({
+    state: 'done', doneAt: '2026-12-15T00:00:03.000Z',
   }))
   await writeFile(join(subspvRoot, 'outbox', 'read', '1.json'), JSON.stringify({
     kind: 'report', taskId: subspv.report.id, synthetic: false,
@@ -607,6 +622,8 @@ async function testRealBinaryAdvanceMapping() {
   assert.equal((await get(subspv.synthetic.id, options)).dispatch.state, 'failed')
   assert.equal((await get(subspv.failed.id, options)).dispatch.state, 'failed')
   assert.equal((await get(subspv.unknown.id, options)).dispatch.state, 'dispatched')
+  assert.equal((await get(subspv.released.id, options)).dispatch.state, 'failed', 'a subspv stop release is a terminal failure')
+  assert.equal((await get(subspv['done-no-report'].id, options)).dispatch.state, 'failed', 'done without a report is a terminal failure')
   // The subspv rows carry the parent link recorded by dispatch_subspv/submitTask.
   assert.equal((await get(subspv.queued.id, options)).dispatch.parent_id, worker.id)
 
@@ -638,6 +655,131 @@ async function testRealBinaryAdvanceMapping() {
   ok('the real binary advances worker and subspv rows from their evidence, idempotently, with broken sources isolated')
 }
 
+async function testParentMissingDegradesAndDelivers() {
+  const dir = await tempDir('wca-dl-parent-')
+  const dataRoot = await tempDir('wca-dl-parent-data-')
+  const dirs = await queue()
+  const binary = await fakeBinary(dir, {
+    register: [
+      { ok: false, code: 'parent_missing', message: 'parent lost-parent-1 does not exist' },
+      'success',
+      { ok: false, code: 'parent_missing', message: 'parent lost-parent-2 does not exist' },
+      'success',
+    ],
+  })
+  const ledger = ledgerOptions(dataRoot, binary)
+  const first = await submitTask(dirs, {
+    project: 'tools/demo',
+    task: 'child one',
+    thread: 'main',
+    parentId: 'lost-parent-1',
+    ledger,
+  })
+  const second = await submitTask(dirs, {
+    project: 'tools/demo',
+    task: 'child two',
+    thread: 'main',
+    parentId: 'lost-parent-2',
+    ledger,
+  })
+  assert.ok((await readdir(dirs.pending)).includes(`${first.id}.json`), 'the first child is delivered')
+  assert.ok((await readdir(dirs.pending)).includes(`${second.id}.json`), 'the second child is delivered')
+  const calls = await jsonLines(join(dir, 'calls.jsonl'))
+  assert.deepEqual(calls.map(call => call.input.parent_id), ['lost-parent-1', null, 'lost-parent-2', null])
+  const found = await searchEntries(dataRoot, { query: PARENT_ANOMALY_TITLE, status: 'all' })
+  assert.equal((found.entries ?? []).length, 1, 'repeated lost parents share one deduplicated anomaly')
+  assert.match(found.entries[0].detail, /lost-parent-1/, 'the anomaly names the lost parent id')
+  ok('parent_missing degrades to parent_id null, delivers, and records one deduplicated anomaly naming the lost parent')
+}
+
+async function testWatcherTickAdvancesDispatches() {
+  const real = join(REPO_ROOT, 'target/release/wca-tools')
+  try {
+    await access(real, constants.X_OK)
+  } catch {
+    process.stdout.write('SKIP real wca-tools binary is not built\n')
+    return
+  }
+  const { DatabaseSync } = await import('node:sqlite')
+  const dataRoot = await tempDir('wca-dl-watch-data-')
+  const stateDir = await tempDir('wca-dl-watch-state-')
+  const queueDir = join(stateDir, 'spv')
+  const inboxRoot = join(dataRoot, 'inbox')
+  const projectsRoot = join(dataRoot, 'projects')
+  const binDir = await tempDir('wca-dl-watch-bin-')
+  await mkdir(queueDir, { recursive: true })
+  await mkdir(inboxRoot, { recursive: true })
+  await mkdir(projectsRoot, { recursive: true })
+  await writeFile(join(binDir, 'gh'), '#!/bin/sh\nprintf []\n', { mode: 0o755 })
+  await chmod(join(binDir, 'gh'), 0o755)
+  await writeFile(join(dataRoot, 'deployments.json'), JSON.stringify({
+    version: 1,
+    deployments: [{
+      project: 'tools/demo',
+      profile: 'superagent',
+      stateDir,
+      queueDir,
+      port: 1,
+      installedSha: null,
+    }],
+  }))
+  const env = { WHEELCHAIR_AGENT_HOME: dataRoot, WCA_TOOLS_BIN: real, SPV_QUEUE_DIR: queueDir }
+  const queueDirs = dirsOf(queueDir)
+  await mkdir(queueDirs.pending, { recursive: true })
+  await mkdir(queueDirs.done, { recursive: true })
+  const record = await submitTask(queueDirs, {
+    project: 'tools/demo',
+    task: 'watcher tick',
+    thread: 'main',
+    ledger: { dataRoot, env },
+  })
+  const database = new DatabaseSync(join(stateDir, 'orchestrator.sqlite'))
+  database.exec('CREATE TABLE ticket(id TEXT PRIMARY KEY, value TEXT NOT NULL)')
+  database.prepare('INSERT INTO ticket(id, value) VALUES (?, ?)').run(
+    'ticket-watch',
+    JSON.stringify({ mandate: { basis: { scope: { queueId: record.id } } }, assignments: [] }),
+  )
+  database.close()
+
+  const saved = {
+    home: process.env.WHEELCHAIR_AGENT_HOME,
+    bin: process.env.WCA_TOOLS_BIN,
+    queue: process.env.SPV_QUEUE_DIR,
+    db: process.env.WCA_DISPATCH_DB,
+  }
+  const logs = []
+  process.env.WHEELCHAIR_AGENT_HOME = dataRoot
+  process.env.WCA_TOOLS_BIN = real
+  process.env.SPV_QUEUE_DIR = queueDir
+  delete process.env.WCA_DISPATCH_DB
+  try {
+    const watcher = startInboxWatcher({
+      root: inboxRoot,
+      projectsRoot,
+      gh: join(binDir, 'gh'),
+      log: message => logs.push(message),
+      once: true,
+      dataRoot,
+    })
+    await watcher.done
+    watcher.stop()
+    const row = await get(record.id, { dataRoot, env })
+    assert.equal(row.ok, true)
+    assert.equal(row.dispatch.state, 'accepted', `the watcher tick must advance the ledger from ticket evidence; logs: ${logs.join(' | ')}`)
+    assert.ok(!logs.some(line => /dispatch advance failed/.test(line)), `advance failed: ${logs.filter(line => /dispatch advance/.test(line)).join('; ')}`)
+  } finally {
+    if (saved.home === undefined) delete process.env.WHEELCHAIR_AGENT_HOME
+    else process.env.WHEELCHAIR_AGENT_HOME = saved.home
+    if (saved.bin === undefined) delete process.env.WCA_TOOLS_BIN
+    else process.env.WCA_TOOLS_BIN = saved.bin
+    if (saved.queue === undefined) delete process.env.SPV_QUEUE_DIR
+    else process.env.SPV_QUEUE_DIR = saved.queue
+    if (saved.db === undefined) delete process.env.WCA_DISPATCH_DB
+    else process.env.WCA_DISPATCH_DB = saved.db
+  }
+  ok('the inbox tick runs advance against registered state dirs and advances the ledger')
+}
+
 async function testRealBinaryE2E() {
   const real = join(REPO_ROOT, 'target/release/wca-tools')
   try {
@@ -661,7 +803,21 @@ async function testRealBinaryE2E() {
   assert.equal(readBack.dispatch.actor, 'spv')
   assert.equal(readBack.dispatch.target, 'worker')
   assert.equal(readBack.dispatch.ask, 'real ledger e2e')
-  ok('the real binary records the dispatch and get reads it back')
+  const orphan = await submitTask(dirs, {
+    project: 'tools/demo',
+    task: 'orphan child',
+    thread: 'main',
+    parentId: 'missing-parent',
+    ledger: { dataRoot, env: { WHEELCHAIR_AGENT_HOME: dataRoot } },
+  })
+  assert.ok((await readdir(dirs.pending)).includes(`${orphan.id}.json`), 'a lost parent never blocks delivery')
+  const orphanBack = await get(orphan.id, { dataRoot, env: { WHEELCHAIR_AGENT_HOME: dataRoot } })
+  assert.equal(orphanBack.ok, true)
+  assert.equal(orphanBack.dispatch.parent_id, null, 'the row is written with parent_id null')
+  const parentAnomalies = await searchEntries(dataRoot, { query: PARENT_ANOMALY_TITLE, status: 'all' })
+  assert.equal((parentAnomalies.entries ?? []).length, 1)
+  assert.match(parentAnomalies.entries[0].detail, /missing-parent/)
+  ok('the real binary records the dispatch, degrades a lost parent, and get reads the rows back')
 }
 
 async function main() {
@@ -690,8 +846,10 @@ async function main() {
   await testTimeoutKillsTheProcessGroup()
   await testInstalledBinDirIsFound()
   await testSubmitMessageNeverUsesTheLedger()
+  await testParentMissingDegradesAndDelivers()
   await testRealBinaryE2E()
   await testRealBinaryAdvanceMapping()
+  await testWatcherTickAdvancesDispatches()
   } finally {
     if (savedHome === undefined) delete process.env.WHEELCHAIR_AGENT_HOME
     else process.env.WHEELCHAIR_AGENT_HOME = savedHome

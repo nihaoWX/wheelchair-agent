@@ -3,7 +3,8 @@
 `dispatch.db`（`<数据根>/dispatch.db`，SQLite）是 wca 自己的派单索引：全局看得到每一次派活，并沿它指向
 superagent 的票、subspv 的队列/回信。写入口是独立的 `wca-tools` 二进制（`crates/wca-tools`），JS
 （`src/shared/dispatch-ledger.js`）只做薄壳、一次 spawn、JSON on stdin/stdout；账本写不进去不能挡住派活
-（降级为一条异常），只有账本确证拒绝才抛给调用方。
+（降级为一条异常）；父 id 丢失（`parent_missing`）也降级为 `parent_id: null` + 一条去重异常，照常投递。
+只有确证的输入/冲突拒绝（如 `bad_input`、`duplicate_id`）才抛给调用方。
 
 ## 状态机
 
@@ -28,21 +29,27 @@ superagent 的票、subspv 的队列/回信。写入口是独立的 `wca-tools` 
 | `worker` | `failed` | 该票 `ended.outcome` ∈ `stopped` / `dropped` / `closed` |
 | `subspv` | `accepted` | `<stateDir>/subspv/state.json` 的 `tasks[id].state` 是 `queued-to-subspv` / `waiting-slot` / `processing` / `done`，或 `subspv/{done,pending}/<id>.json` 中任一个携带上述已知 state；或 outbox 里有 `kind=report` 且 `taskId == dispatch.id` |
 | `subspv` | `running` | `state == processing`，或任务文件/state 条目的 `claimedAt` 非空 |
-| `subspv` | `done` | `subspv/outbox/*.json` 或 `subspv/outbox/read/*.json` 中有**非 synthetic** 的 `kind=report`，或 `reportAt` 非空 |
-| `subspv` | `failed` | `failedAt` 非空（优先），或 synthetic report / 条目 `synthetic: true`，或 `state == done` 且 `endedAt` 非空 |
+| `subspv` | `done` | `subspv/outbox/*.json` 或 `subspv/outbox/read/*.json` 中有**非 synthetic** 的 `kind=report`，或 `reportAt` 非空（且无明确失败证据） |
+| `subspv` | `failed` | `failedAt` / `releasedAt` / `releasedBy` 非空（优先），或 synthetic report / 条目 `synthetic: true`，或 `endedAt` 非空且无 report，或 `state == done` 且没有 `reportAt`/真实 report |
 
 - worker 的票缺失、同名 dispatch 匹配到多张票、`ended.outcome` 未知（或票还没结束）都只保留已证明的
   accepted/running，不猜终态。
 - subspv 的 state 值未知时该值不作为证据；但同一任务有已知 report/任务文件证据时仍可用。
 - worker 的完成与否以票的 `ended.outcome` 为准；`<stateDir>/spv/outbox` 的 `reply`（带 `ticketId`）和
   `notice`（只有 `thread`）是回信投递记录，不承载 outcome（无法区分答复/注意），不作为终态证据。
-- subspv 的 `synthetic` close（宿主的无回信兜底）记 `failed`，不得记成 `done`；`failedAt` 比 report 优先。
+- subspv 的 `synthetic` close（宿主的无回信兜底）记 `failed`，不得记成 `done`；优先级是：显式失败证据
+  （`failedAt`/`releasedAt`/`releasedBy`）> 真实 report/`reportAt` > synthetic 或 `state == done` 无 report。
+  因此 `subspv stop` 的 release（`state=done` + `releasedAt`，无 `reportAt`）和 synthetic report 写失败后
+  consumer 写下的 `state=done`/`doneAt` 都是终态 `failed`，不会停在 `running`；release 后迟到的真实 report
+  仍按明确失败记 `failed`。
+- 同一个 worker ticket id 在两个 `stateDir` 同时命中时按歧义处理，该行不动。
 
 ### 谁触发
 
 `src/spv/inbox/watcher.js` 的 60 秒 `tick` 在 PR 轮询后调用一次 `advanceDispatches()`：从部署注册表
-`deployments.json` 收集所有 `stateDir`，以 `{state_dirs:[...]}` spawn `wca-tools advance`。暂停的轮询器不跑。
-不新增守护进程、不新增后台扫描器；`inbox.intervalSeconds` 是唯一节拍。
+`deployments.json` 收集所有 `stateDir`，以 `{state_dirs:[...]}` spawn `wca-tools advance`。`state_dirs`
+每项必须是绝对路径，相对路径按 `invalid_path` 拒绝。暂停的轮询器不跑。不新增守护进程、不新增后台扫描器；
+`inbox.intervalSeconds` 是唯一节拍。
 
 ### `parent_id`
 
@@ -50,3 +57,5 @@ SPV 的 `dispatch_worker`/`dispatch_subspv` 顶层派单 `parent_id` 仍为空�
 subspv 任务 id 就是父 dispatch id：`subspv-watch` 的 `ask(text, {taskId})` 在轮次进行期间持有
 `currentTaskId`，`subspv-consumer` 喂任务时传入 `claimed.id`，`subspv-tools` 的 `dispatch_worker` 把它交给
 `submitTask(..., {parentId})`，落成账本的 `parent_id`。模型不需要、也无法伪造这个参数。
+如果父 id 已不在账本（`parent_missing`），`recordDispatch` 用 `parent_id: null` 重试并照常投递，同时记一条
+去重的 `PARENT_ANOMALY_TITLE` 异常（detail 注明丢失的父 id）；派活不会因父行丢失而失败。

@@ -115,8 +115,9 @@ fn collect_worker_evidence(
     if needed.is_empty() {
         return HashMap::new();
     }
-    // dispatch id -> ticket id -> (state dir, ticket value)
-    let mut matches: HashMap<String, HashMap<String, (String, Value)>> = HashMap::new();
+    // dispatch id -> (state dir, ticket id) -> ticket value. The state dir is part of the key so
+    // the same ticket id in two deployments is ambiguous instead of silently overwriting one another.
+    let mut matches: HashMap<String, HashMap<(String, String), Value>> = HashMap::new();
 
     for state_dir in state_dirs {
         let database = state_dir.join("orchestrator.sqlite");
@@ -192,8 +193,11 @@ fn collect_worker_evidence(
                 continue;
             }
             matches.entry(dispatch_id.to_string()).or_default().insert(
-                ticket_id.to_string(),
-                (state_dir.to_string_lossy().into_owned(), value.clone()),
+                (
+                    state_dir.to_string_lossy().into_owned(),
+                    ticket_id.to_string(),
+                ),
+                value.clone(),
             );
         }
     }
@@ -204,7 +208,9 @@ fn collect_worker_evidence(
         if candidates.len() != 1 {
             continue;
         }
-        let (ticket_id, (state_dir, value)) = candidates.into_iter().next().expect("one candidate");
+        let Some(((state_dir, ticket_id), value)) = candidates.into_iter().next() else {
+            continue;
+        };
         evidence.insert(
             dispatch_id,
             (state_dir, worker_evidence(&ticket_id, &value)),
@@ -288,6 +294,8 @@ struct SubspvEvidence {
     report_at: bool,
     failed_at: bool,
     ended_at: bool,
+    released_at: bool,
+    released_by: bool,
     synthetic: bool,
     real_report: bool,
     synthetic_report: bool,
@@ -299,6 +307,8 @@ impl SubspvEvidence {
         self.report_at |= non_empty_text(value, "reportAt");
         self.failed_at |= non_empty_text(value, "failedAt");
         self.ended_at |= non_empty_text(value, "endedAt");
+        self.released_at |= non_empty_text(value, "releasedAt");
+        self.released_by |= non_empty_text(value, "releasedBy");
         self.synthetic |= is_true(value, "synthetic");
     }
 
@@ -335,13 +345,21 @@ impl SubspvEvidence {
         }
         let accepted = state.is_some() || self.real_report || self.synthetic_report;
         let running = state == Some("processing") || self.claimed_at;
-        let terminal = if self.failed_at {
+        let reported = self.real_report || self.report_at;
+        // Explicit failure evidence beats a report: failedAt, a release (subspv stop), and a
+        // host-synthetic close all mean the task did not deliver a real report. A done state with
+        // neither reportAt nor a real report is the consumer's closed-without-report path, so it
+        // cannot be left running forever.
+        let explicit_failure = self.failed_at || self.released_at || self.released_by;
+        let ended_without_report = self.ended_at && !reported;
+        let terminal = if explicit_failure {
             Some(FAILED)
-        } else if self.real_report || self.report_at {
+        } else if reported {
             Some(DONE)
         } else if self.synthetic
             || self.synthetic_report
-            || (state == Some("done") && self.ended_at)
+            || state == Some("done")
+            || ended_without_report
         {
             Some(FAILED)
         } else {
@@ -363,7 +381,10 @@ impl SubspvEvidence {
         if self.failed_at {
             note.push_str(", failedAt recorded");
         }
-        if self.synthetic || self.synthetic_report {
+        if self.released_at || self.released_by {
+            note.push_str(", released without a report");
+        }
+        if self.synthetic || self.synthetic_report || (state == Some("done") && !reported) {
             note.push_str(", ended without a report");
         }
         Some(Evidence {
@@ -564,11 +585,13 @@ pub fn advance(connection: &mut Connection, input: &AdvanceInput) -> Result<Adva
     let mut state_dirs = Vec::new();
     let mut seen = BTreeSet::new();
     for raw in &input.state_dirs {
-        let value = raw.trim();
-        if value.is_empty() {
-            continue;
+        let path = PathBuf::from(raw.trim());
+        if !path.is_absolute() {
+            return Err(Error::invalid_path(format!(
+                "state_dirs entries must be absolute paths, got {:?}",
+                path.display()
+            )));
         }
-        let path = PathBuf::from(value);
         if seen.insert(path.clone()) {
             state_dirs.push(path);
         }
@@ -984,5 +1007,148 @@ mod tests {
             (ACCEPTED.to_string(), Some("old-ticket".to_string()))
         );
         assert_eq!(result.advanced[0].ticket_id.as_deref(), Some("old-ticket"));
+    }
+
+    #[test]
+    fn subspv_release_and_done_without_a_report_are_terminal_failures() {
+        let mut ledger = store::open_in_memory().unwrap();
+        for id in ["s-stop", "s-done", "s-stop-report"] {
+            register(&mut ledger, id, "subspv");
+        }
+        let state = temp_state();
+        let subspv = state.path().join("subspv");
+        fs::create_dir_all(subspv.join("done")).unwrap();
+        fs::create_dir_all(subspv.join("outbox")).unwrap();
+        fs::write(
+            subspv.join("state.json"),
+            json!({
+                "tasks": {
+                    "s-stop": {"state": "done"},
+                    "s-done": {"state": "done"},
+                    "s-stop-report": {"state": "done", "reportAt": "2026-12-15T00:00:02.000Z"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Path A: subspv stop frees the slot, marking the ledger done and the consumed task file
+        // with releasedAt/releasedBy. It deliberately writes no reportAt.
+        fs::write(
+            subspv.join("done").join("s-stop.json"),
+            json!({
+                "state": "done",
+                "claimedAt": "2026-12-15T00:00:01.000Z",
+                "releasedAt": "2026-12-15T00:00:04.000Z",
+                "releasedBy": "subspv stop"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Path B: the synthetic-report write failed, so the consumer closed the task with state done
+        // and doneAt only (no reportAt/endedAt/synthetic).
+        fs::write(
+            subspv.join("done").join("s-done.json"),
+            json!({"state": "done", "doneAt": "2026-12-15T00:00:03.000Z"}).to_string(),
+        )
+        .unwrap();
+        // Explicit release evidence wins over a late real report.
+        fs::write(
+            subspv.join("done").join("s-stop-report.json"),
+            json!({
+                "state": "done",
+                "claimedAt": "2026-12-15T00:00:01.000Z",
+                "releasedAt": "2026-12-15T00:00:04.000Z",
+                "releasedBy": "subspv stop"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            subspv.join("outbox").join("1.json"),
+            json!({"kind": "report", "taskId": "s-stop-report"}).to_string(),
+        )
+        .unwrap();
+
+        let result = run(&mut ledger, &[state.path()]);
+        for id in ["s-stop", "s-done", "s-stop-report"] {
+            assert_eq!(state_of(&ledger, id).0, FAILED, "{id}");
+        }
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.advanced.len(), 3);
+    }
+
+    #[test]
+    fn a_failing_row_does_not_block_other_rows() {
+        let mut ledger = store::open_in_memory().unwrap();
+        register(&mut ledger, "worker-blocked", "worker");
+        register(&mut ledger, "worker-good", "worker");
+        let state = temp_state();
+        write_ticket_db(
+            state.path(),
+            &[
+                (
+                    "ticket-blocked",
+                    json!({"mandate": {"basis": {"scope": {"queueId": "worker-blocked"}}}}),
+                ),
+                (
+                    "ticket-good",
+                    json!({"mandate": {"basis": {"scope": {"queueId": "worker-good"}}}}),
+                ),
+            ],
+        );
+        // Force only the blocked row's event insert to fail; apply_evidence must roll that row back
+        // while the next row still advances.
+        ledger
+            .execute_batch(
+                "CREATE TRIGGER block_worker_blocked BEFORE INSERT ON event \
+                 WHEN NEW.dispatch_id = 'worker-blocked' \
+                 BEGIN SELECT RAISE(ABORT, 'blocked event'); END;",
+            )
+            .unwrap();
+
+        let result = run(&mut ledger, &[state.path()]);
+        assert_eq!(state_of(&ledger, "worker-blocked").0, DISPATCHED);
+        assert_eq!(state_of(&ledger, "worker-good").0, ACCEPTED);
+        assert_eq!(result.advanced.len(), 1);
+        assert_eq!(result.advanced[0].id, "worker-good");
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|error| error.message.contains("worker-blocked")
+                    && error.message.contains("blocked event")),
+            "{:?}",
+            result.errors
+        );
+    }
+
+    #[test]
+    fn the_same_ticket_id_in_two_state_dirs_is_ambiguous() {
+        let mut ledger = store::open_in_memory().unwrap();
+        register(&mut ledger, "worker-cross", "worker");
+        let first = temp_state();
+        let second = temp_state();
+        let value = json!({"mandate": {"basis": {"scope": {"queueId": "worker-cross"}}}});
+        write_ticket_db(first.path(), &[("ticket-shared", value.clone())]);
+        write_ticket_db(second.path(), &[("ticket-shared", value)]);
+        let result = run(&mut ledger, &[first.path(), second.path()]);
+        assert!(result.advanced.is_empty());
+        assert_eq!(state_of(&ledger, "worker-cross").0, DISPATCHED);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+    }
+
+    #[test]
+    fn non_absolute_state_dirs_are_refused_as_invalid_path() {
+        let mut ledger = store::open_in_memory().unwrap();
+        for bad in ["relative/state", ""] {
+            let error = advance(
+                &mut ledger,
+                &AdvanceInput {
+                    state_dirs: vec![bad.to_string()],
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.code, "invalid_path", "{bad:?}");
+        }
     }
 }
