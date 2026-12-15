@@ -22,7 +22,15 @@ js注册薄代码，里面只写调用我们做好的二进制，也就是说真
 - 对于spv/subspv派worker：wca往superagent的source里投递派worker的信息，后面就是走原生的superagent流程trigger, eval...（这一套东西对应superagent仓库的`docs/001-domain.md`里提到的） 。
 - 对于spv派subspv：这个不需要接superagent，可以做我们自己的设计。但是这里会有一层嵌套`dispatch`，因为subspv自己也会派worker，那么这里我推荐靠数据库的`parent_id`串起来`dispatch`之间的联系。
 
-数据回传给wca，superagent的ts端微微修改，让它输出运行时信息为jsonl：
+### superagent运行时数据怎么传给wca
+superagent的ts端微微修改，让它输出运行时信息为jsonl：
 - 我们这里对源码的修改必须小心，仅仅是将中间信息输出而已，不对源码做多余修改。
 - 输出为jsonl然后wca这边读就能拿到`dispatch`的下游结果（也就是superagent那一套trigger, eval...）。
+
+### 谁需要dispatch的信息
+定了这个就知道代码哪里应该写读`dispatch`
+- `spv/subspv`: spv/subspv工具本身，工单结束信息注入
+- `user`即用户：webui
+- `wca system`：系统巡检例如超时这些东西，相当于兜底
+
 
