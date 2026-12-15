@@ -16,7 +16,8 @@
  * 用法：node tests/test-injector.mjs（任一断言失败则 exit 1）
  */
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -349,6 +350,42 @@ async function testQueuesAddedAtRuntimeArePickedUp() {
   }
 }
 
+async function testMissingStateDoesNotArchiveNewResults() {
+  const box = await sandbox()
+  const agent = fakeAgent()
+  const warnings = []
+  const stop = startResultInjector({
+    queues: [{ root: box.root, project: 'tools/demo' }],
+    getAgent: () => agent,
+    logger: { warn: (...args) => warnings.push(args.join(' ')) },
+    intervalMs: INTERVAL_MS,
+    home: join(box.base, 'home'),
+    stateDir: HERMETIC_STATE,
+    dataRoot: box.data,
+  })
+  try {
+    const stateDir = join(box.data, 'state', 'injector')
+    await waitFor(
+      async () => (await readdir(stateDir).catch(() => [])).length > 0,
+      { timeoutMs: TIMEOUT_MS, intervalMs: 5, label: 'injector state written' },
+    )
+    // Simulate a lost state file (tmp cleanup, disk issue): take must park, not baseline and
+    // archive results that arrived after mount.
+    await rm(stateDir, { recursive: true, force: true })
+    await write(box.dirs, 'new1.json', msg('new1', 'reply', 'must survive'))
+    await waitFor(
+      () => warnings.some(line => line.includes('state is missing or unreadable')),
+      { timeoutMs: TIMEOUT_MS, intervalMs: 5, label: 'state-missing warning' },
+    )
+    await new Promise(resolve => setTimeout(resolve, INTERVAL_MS * 3))
+    assert.equal(agent.followups.length, 0)
+    assert.ok(existsSync(join(box.dirs.outbox, 'new1.json')), 'result stays in outbox')
+    assert.ok(!existsSync(join(box.dirs.read, 'new1.json')), 'result was not consumed')
+  } finally {
+    stop()
+  }
+}
+
 async function testFormatResultHelperUsesRust() {
   const rendered = formatResult(
     { kind: 'reply', thread: 'main', ticketId: 'tk-1', text: 'x'.repeat(130) },
@@ -369,6 +406,7 @@ try {
   await testStopStopsTicksAndDoesNotConsume()
   await testStopInsideCallbackRequeuesTheRestOfTheBatch()
   await testQueuesAddedAtRuntimeArePickedUp()
+  await testMissingStateDoesNotArchiveNewResults()
   await testFormatResultHelperUsesRust()
   process.stdout.write('ok\n')
 } catch (error) {

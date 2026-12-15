@@ -23,7 +23,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -386,6 +386,10 @@ fn reply_version() -> u32 {
 struct SessionState {
     #[serde(default)]
     session_id: String,
+    /// Set by `mount`. A state file without it is not a complete session state and must never
+    /// trigger the "new deployment" baseline path.
+    #[serde(default)]
+    mounted: bool,
     #[serde(default)]
     baselines: HashMap<String, Vec<String>>,
     #[serde(default)]
@@ -420,6 +424,7 @@ impl SessionState {
 fn mount(request: &MountRequest) -> Result<MountResponse, InjectError> {
     let targets = targets_of(&request.queues)?;
     let mut state = SessionState::fresh(&request.session_id);
+    state.mounted = true;
     let mut warnings = Vec::new();
     for target in &targets {
         // A baseline read failure is retried and reported on the first tick, like the old shell:
@@ -449,15 +454,57 @@ fn mount(request: &MountRequest) -> Result<MountResponse, InjectError> {
 fn take(request: &TakeRequest) -> Result<TakeResponse, InjectError> {
     let targets = targets_of(&request.queues)?;
     let path = state_path(&request.session_id, request.state_file.as_deref());
-    let mut state = load_state(&path).unwrap_or_else(|| SessionState::fresh(&request.session_id));
-    if state.session_id != request.session_id {
-        state = SessionState::fresh(&request.session_id);
-    }
     let settings = InjectionSettings::from_value(request.settings.as_ref());
     let now = request
         .now
         .clone()
         .unwrap_or_else(|| time::iso(time::now_ms()));
+    let mut state = match load_state(&path) {
+        Ok(state) if state.session_id == request.session_id && state.mounted => state,
+        Ok(state) if state.session_id != request.session_id => {
+            return Ok(TakeResponse {
+                deliveries: Vec::new(),
+                warnings: vec![format!(
+                    "[spv] the result injector's state at {} belongs to another session; results stay in the outbox until this session remounts",
+                    path
+                )],
+                interval_ms: settings.interval_ms,
+            });
+        }
+        Ok(_) => {
+            return Ok(TakeResponse {
+                deliveries: Vec::new(),
+                warnings: vec![format!(
+                    "[spv] the result injector's state at {} was not written by mount; results stay in the outbox until this session remounts",
+                    path
+                )],
+                interval_ms: settings.interval_ms,
+            });
+        }
+        Err(error) => {
+            return Ok(TakeResponse {
+                deliveries: Vec::new(),
+                warnings: vec![format!(
+                    "[spv] the result injector's state is missing or unreadable at {}: {}; results stay in the outbox until this session remounts",
+                    path, error
+                )],
+                interval_ms: settings.interval_ms,
+            });
+        }
+    };
+    // Probe that the state can still be written before touching any queue: an unwritable state
+    // directory must park the tick, not let it archive or consume results whose baselines cannot
+    // be persisted.
+    if let Err(error) = save_state(&path, &state) {
+        return Ok(TakeResponse {
+            deliveries: Vec::new(),
+            warnings: vec![format!(
+                "[spv] the result injector could not write its state at {}: {}; results stay in the outbox until this session remounts",
+                path, error
+            )],
+            interval_ms: settings.interval_ms,
+        });
+    }
     let mut warnings = Vec::new();
 
     // 1. Move acknowledgements out of the way. This happens even without an agent.
@@ -871,15 +918,23 @@ fn summary_for(
         "{}: {} on thread \"{}\"{}{}",
         channel, kind, thread, ticket, project
     );
-    // dsh tightens summaries to 120 UTF-16 units too; truncation here keeps the JSON small.
-    let chars: Vec<char> = line.chars().collect();
-    if chars.len() <= SUMMARY_MAX_CHARS {
-        line
-    } else {
-        let mut shortened: String = chars.into_iter().take(SUMMARY_MAX_CHARS - 1).collect();
-        shortened.push('…');
-        shortened
+    // dsh bounds summaries to 120 UTF-16 code units. Truncate by the same unit and never split a
+    // surrogate pair (Rust strings cannot hold a lone surrogate).
+    if line.encode_utf16().count() <= SUMMARY_MAX_CHARS {
+        return line;
     }
+    let mut units = 0usize;
+    let mut shortened = String::new();
+    for ch in line.chars() {
+        let width = ch.len_utf16();
+        if units + width > SUMMARY_MAX_CHARS - 1 {
+            shortened.push('…');
+            return shortened;
+        }
+        units += width;
+        shortened.push(ch);
+    }
+    shortened
 }
 
 /// Render one message with the configured `injection` template.
@@ -1003,15 +1058,74 @@ fn state_path(session_id: &str, override_path: Option<&str>) -> String {
     } else {
         safe
     };
+    let dir = default_state_dir();
+    util::join(&dir, &format!("{}.json", safe))
+}
+
+/// Per-user state directory: the data root when `$WHEELCHAIR_AGENT_HOME` is usable, otherwise a
+/// temp directory suffixed with the current uid, never a shared `/tmp` directory where another
+/// user could own or remove the files.
+fn default_state_dir() -> String {
+    if let Some(root) = std::env::var_os("WHEELCHAIR_AGENT_HOME") {
+        let root = Path::new(&root);
+        if root.is_absolute() {
+            return root
+                .join("state")
+                .join("injector")
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    let uid = match fs::metadata("/proc/self") {
+        Ok(metadata) => metadata.uid().to_string(),
+        Err(_) => {
+            let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+            let user: String = user
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                        ch
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            if user.is_empty() {
+                "user".to_string()
+            } else {
+                user
+            }
+        }
+    };
     util::join(
         &std::env::temp_dir().to_string_lossy(),
-        &format!("wheelchair-agent-injector/{}.json", safe),
+        &format!("wheelchair-agent-injector-{}", uid),
     )
 }
 
-fn load_state(path: &str) -> Option<SessionState> {
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+enum StateLoadError {
+    Missing,
+    Unreadable(String),
+}
+
+impl std::fmt::Display for StateLoadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StateLoadError::Missing => write!(formatter, "no such file"),
+            StateLoadError::Unreadable(error) => write!(formatter, "{}", error),
+        }
+    }
+}
+
+fn load_state(path: &str) -> Result<SessionState, StateLoadError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if is_enoent(&error) => return Err(StateLoadError::Missing),
+        Err(error) => return Err(StateLoadError::Unreadable(describe_io(&error, "open", path))),
+    };
+    serde_json::from_str(&raw).map_err(|error| {
+        StateLoadError::Unreadable(format!("invalid JSON in '{}': {}", path, error))
+    })
 }
 
 fn save_state(path: &str, state: &SessionState) -> Result<(), String> {
@@ -2299,6 +2413,86 @@ mod tests {
             .deferred
             .iter()
             .any(|key| key == &format!("root\0task-{}", DEFERRED_REPORT_KEYS_MAX + 4)));
+    }
+
+    #[test]
+    fn missing_or_corrupt_state_never_baselines_or_archives_outbox_messages() {
+        let missing = Sandbox::new();
+        missing.mount();
+        fs::remove_file(&missing.state_file).unwrap();
+        missing.write("new1.json", reply("new1", "tk-new", "arrived after state vanished"));
+        let outbox_file = util::join(&missing.dirs.outbox, "new1.json");
+        let before = fs::read_to_string(&outbox_file).unwrap();
+        let response = missing.take(true);
+        assert!(deliveries(&response).is_empty());
+        assert!(
+            warnings(&response)
+                .iter()
+                .any(|line| line.contains("state is missing or unreadable")),
+            "warns: {:?}",
+            warnings(&response)
+        );
+        assert_eq!(fs::read_to_string(&outbox_file).unwrap(), before);
+        assert!(!Path::new(&util::join(&missing.dirs.read, "new1.json")).exists());
+        assert!(!Path::new(&util::join(&missing.dirs.read, "superseded/new1.json")).exists());
+        // The next tick is parked as well instead of inventing a baseline.
+        let again = missing.take(true);
+        assert!(deliveries(&again).is_empty());
+        assert!(Path::new(&outbox_file).exists());
+
+        let corrupt = Sandbox::new();
+        corrupt.mount();
+        fs::write(&corrupt.state_file, "{ not json").unwrap();
+        corrupt.write("new1.json", reply("new1", "tk-new", "after corruption"));
+        let outbox_file = util::join(&corrupt.dirs.outbox, "new1.json");
+        let response = corrupt.take(true);
+        assert!(deliveries(&response).is_empty());
+        assert!(
+            warnings(&response)
+                .iter()
+                .any(|line| line.contains("state is missing or unreadable")),
+            "warns: {:?}",
+            warnings(&response)
+        );
+        assert!(Path::new(&outbox_file).exists());
+        assert!(!Path::new(&util::join(&corrupt.dirs.read, "new1.json")).exists());
+    }
+
+    #[test]
+    fn a_new_queue_after_mount_still_gets_its_baseline_on_take() {
+        let sb = Sandbox::new();
+        sb.mount();
+        let second = Sandbox::named("subspv");
+        let second_queue = second.queue(Some("subspv"));
+        let queues = json!([sb.queue(None), second_queue]);
+        second.write("old.json", reply("old", "tk-old", "already there"));
+        let response = sb.take_with(queues.clone(), "session-test", true);
+        assert!(deliveries(&response).is_empty());
+        assert!(Path::new(&util::join(&second.dirs.read, "superseded/old.json")).exists());
+        second.write("fresh.json", reply("fresh", "tk-fresh", "after baseline"));
+        let response = sb.take_with(queues, "session-test", true);
+        assert_eq!(deliveries(&response).len(), 1);
+        assert_eq!(deliveries(&response)[0]["messageId"], "fresh");
+    }
+
+    #[test]
+    fn historic_timestamps_with_offsets_or_spaces_compare_as_instants() {
+        let utc = parse_iso_ms("2026-12-05T06:00:00Z");
+        assert!(utc.is_some());
+        assert_eq!(parse_iso_ms("2026-12-05T14:00:00+08:00"), utc);
+        assert_eq!(parse_iso_ms("2026-12-05T01:00:00-05:00"), utc);
+        assert_eq!(parse_iso_ms("2026-12-05 06:00:00"), utc);
+        assert_eq!(parse_iso_ms("2026-12-05T06:00:00"), utc);
+        assert_eq!(
+            parse_iso_ms("2026-12-05"),
+            parse_iso_ms("2026-12-05T00:00:00Z")
+        );
+        assert_eq!(
+            parse_iso_ms("2026-12-05T06:00:00.123456Z"),
+            parse_iso_ms("2026-12-05T06:00:00.123Z")
+        );
+        assert!(parse_iso_ms("not a time").is_none());
+        assert!(parse_iso_ms("2026-13-05T06:00:00Z").is_none());
     }
 
     #[test]

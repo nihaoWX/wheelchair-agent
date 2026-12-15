@@ -11,7 +11,7 @@
  *   - hold the self-scheduling timer that the plugin's `ctx.effect` stops.
  */
 import { randomUUID } from 'node:crypto'
-import { basename } from 'node:path'
+import { basename, join } from 'node:path'
 
 import { dirsOf, injectOp } from '../shared/queue.js'
 import { KEY_SPECS, defaultSettings, resolveSettings } from '../shared/settings.js'
@@ -185,6 +185,25 @@ export function startResultInjector({
     }
   }
 
+  // The state path must be stable for the whole session: mount, every take and stop all use the
+  // same file. Prefer the data root (per user), then an explicit home, else let the core pick its
+  // user-suffixed temp location. Losing this file never makes a tick archive results.
+  let stateFile
+  let stateFileResolved = false
+  function stateFileOf() {
+    if (stateFileResolved) return stateFile
+    stateFileResolved = true
+    const root = recordRootOf()
+    const base =
+      typeof root === 'string' && root !== ''
+        ? join(root, 'state', 'injector')
+        : typeof home === 'string' && home !== ''
+          ? join(home, '.wheelchair-agent', 'state', 'injector')
+          : undefined
+    stateFile = base === undefined ? undefined : join(base, `${sessionId}.json`)
+    return stateFile
+  }
+
   let lastWarning
   function currentSettings() {
     try {
@@ -213,6 +232,7 @@ export function startResultInjector({
       sessionId,
       queues: serializeQueues(refreshQueues()),
       dataRoot: recordRootOf() ?? null,
+      stateFile: stateFileOf() ?? null,
     })
     for (const line of response?.warnings ?? []) logger?.warn?.(line)
   } catch (error) {
@@ -238,6 +258,7 @@ export function startResultInjector({
           queues: serializeQueues(queues),
           agent: agent !== undefined && agent !== null,
           settings: injectionSettings(settings),
+          stateFile: stateFileOf() ?? null,
         })
       } catch (error) {
         logger?.warn?.(
@@ -335,7 +356,7 @@ export function startResultInjector({
     stopped = true
     if (timer !== undefined) timers.clearTimeout(timer)
     try {
-      injectOp({ op: 'stop', sessionId })
+      injectOp({ op: 'stop', sessionId, stateFile: stateFileOf() ?? null })
     } catch {
       // Removing the session's baseline memory is best-effort; never block teardown on it.
     }

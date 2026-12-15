@@ -659,13 +659,21 @@ fn statuses_for_kind(kind: &str) -> &'static [&'static str] {
     }
 }
 
-/// Milliseconds since the Unix epoch for an `YYYY-MM-DDTHH:MM:SS[.mmm]Z` stamp, or `None`.
+/// Milliseconds since the Unix epoch for an ISO-like stamp, or `None`.
 ///
-/// This is deliberately strict about the shape the repository writes: the expiry sweep and the
-/// `before` filter must compare real instants, not strings. Only UTC (`Z`) is accepted.
+/// This accepts the strict `YYYY-MM-DDTHH:MM:SS[.mmm]Z` shape the repository writes and the
+/// variants historic/external data uses (space separator, numeric UTC offset, date-only, minute
+/// precision). Callers that must enforce the repository's strict Z shape check the text themselves
+/// (the inbox add/close paths do). Comparisons here are real instants, never strings.
 pub(crate) fn parse_iso_ms(text: &str) -> Option<f64> {
-    let core = text.strip_suffix('Z')?;
-    let (date, rest) = core.split_once('T')?;
+    let text = text.trim();
+    let (date, rest) = match text.find(|ch| ch == 'T' || ch == 't' || ch == ' ') {
+        Some(index) => (
+            &text[..index],
+            Some(text[index + 1..].trim_start_matches(' ')),
+        ),
+        None => (text, None),
+    };
     let mut parts = date.split('-');
     let year: i64 = parts.next()?.parse().ok()?;
     let month: u32 = parts.next()?.parse().ok()?;
@@ -673,38 +681,95 @@ pub(crate) fn parse_iso_ms(text: &str) -> Option<f64> {
     if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    let (clock, fraction) = match rest.split_once('.') {
-        Some((clock, fraction)) => (clock, Some(fraction)),
-        None => (rest, None),
-    };
-    let mut clock_parts = clock.split(':');
-    let hour: i64 = clock_parts.next()?.parse().ok()?;
-    let minute: i64 = clock_parts.next()?.parse().ok()?;
-    let second: i64 = clock_parts.next()?.parse().ok()?;
-    if clock_parts.next().is_some() || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    let milliseconds = match fraction {
-        None => 0_i64,
-        Some(fraction) => {
-            if fraction.is_empty()
-                || fraction.len() > 9
-                || !fraction.bytes().all(|b| b.is_ascii_digit())
-            {
-                return None;
-            }
-            let mut padded = fraction.to_string();
-            while padded.len() < 3 {
-                padded.push('0');
-            }
-            padded[..3].parse().ok()?
+    let mut hour = 0_i64;
+    let mut minute = 0_i64;
+    let mut second = 0_i64;
+    let mut milliseconds = 0_i64;
+    let mut offset_ms = 0_i64;
+    if let Some(rest) = rest {
+        if rest.is_empty() {
+            return None;
         }
-    };
+        let (clock, offset) = match rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
+            Some(clock) => (clock, 0_i64),
+            None => match rest
+                .char_indices()
+                .rev()
+                .find(|(_, ch)| *ch == '+' || *ch == '-')
+            {
+                Some((index, _)) => {
+                    let (clock, suffix) = rest.split_at(index);
+                    (clock, parse_offset_ms(suffix)?)
+                }
+                None => (rest, 0_i64),
+            },
+        };
+        offset_ms = offset;
+        let (clock, fraction) = match clock.split_once('.') {
+            Some((clock, fraction)) => (clock, Some(fraction)),
+            None => (clock, None),
+        };
+        if clock.is_empty() {
+            return None;
+        }
+        let mut clock_parts = clock.split(':');
+        hour = clock_parts.next()?.parse().ok()?;
+        minute = clock_parts.next()?.parse().ok()?;
+        second = match clock_parts.next() {
+            Some(value) => value.parse().ok()?,
+            None => 0,
+        };
+        if clock_parts.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        milliseconds = match fraction {
+            None => 0_i64,
+            Some(fraction) => {
+                if fraction.is_empty()
+                    || fraction.len() > 9
+                    || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    return None;
+                }
+                let mut padded = fraction.to_string();
+                while padded.len() < 3 {
+                    padded.push('0');
+                }
+                padded[..3].parse().ok()?
+            }
+        };
+    }
     let days = days_from_civil(year, month, day);
     Some(
-        (days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000 + milliseconds)
-            as f64,
+        (days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000 + milliseconds
+            - offset_ms) as f64,
     )
+}
+
+/// Numeric ISO offset (`+08:00`, `-0500`, `+08`) to milliseconds east of UTC.
+fn parse_offset_ms(suffix: &str) -> Option<i64> {
+    let mut chars = suffix.chars();
+    let sign = match chars.next()? {
+        '+' => 1_i64,
+        '-' => -1_i64,
+        _ => return None,
+    };
+    let body = &suffix[1..];
+    if !body.is_ascii() {
+        return None;
+    }
+    let (hours, minutes) = match body.split_once(':') {
+        Some((hours, minutes)) => (hours, minutes),
+        None if body.len() == 4 => (&body[..2], &body[2..]),
+        None if body.len() == 2 => (body, "0"),
+        None => return None,
+    };
+    let hours: i64 = hours.parse().ok()?;
+    let minutes: i64 = minutes.parse().ok()?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3_600_000 + minutes * 60_000))
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's civil-to-days).
