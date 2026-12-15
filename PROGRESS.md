@@ -1,6 +1,6 @@
 # Current State
 
-main 在 `9d32510`（2026-12-15）。派活账的写侧与读侧都落了：`#167` 账本本体（`crates/wca-tools`，
+main 在 `56a1e7d`（2026-12-16）。`#171` 四份 profile 模板去掉 `activeAccount` 钉住（去钉后默认槽优先、accounts 槽兜底）；`#172` 注入数据面搬进 Rust `wca-core`（`inject` 子命令 mount/take/requeue/delivered/format/stop，JS 壳只留 `agent.followup` 与生命周期，所有 wca 注入统一 `source.kind = "wca"`；state 缺失/损坏/session 不符只 warning 不归档不消费，mount 失败每 tick 重试）。派活账的写侧与读侧都落了：`#167` 账本本体（`crates/wca-tools`，
 `register|transition|get`），`#168` **双写**（`submitTask` `src/spv/dispatch.js:128` 与 subspv 派单
 `src/shared/subspv/tasks.js:154` 都先记账再写 `pending/<id>.json`；库只一个 `<数据根>/dispatch.db`，换 `HOME` 会分叉；
 语义拒绝不投递，账本故障重试一次后照旧投递并记去重 anomaly），`#169` **读侧状态推进**：`wca-tools advance` 由
@@ -11,12 +11,9 @@ main 在 `9d32510`（2026-12-15）。派活账的写侧与读侧都落了：`#16
 `$WCA_EVENT_LOG` 追加 `{v,at,kind,ticketId,state}`，`advance` 按 `(inode,offset)` 游标消费（`kv` 里存 256 条
 已消费行 sha256 环 + 4KiB 前缀指纹：截断/轮转不重放、同批新行照常交付、坏行救回最后一个可解析对象），输出带 `event_log:{consumed,cursor}`；只感知不做真相；路径由 manager/watcher/ledger 转绝对路径注入。**注入、面板、巡检仍读旧文件**。
 
-**已冷装到 `9e65d41`**（2026-12-15，`install --check` 全绿，`doctor` 48/0/0，服务与 panel 已起）；
-`WCA_EVENT_LOG=/home/nihao/.wheelchair-agent/events.jsonl` 已注入 orchestrator。
+**未冷装**：已装副本停在 `9e65d41`（2026-12-15 那次 `install --check` 全绿）；checkout 现在多了 preset 4 份模板（#171 去钉）与 Rust core（#172，冷装前先 `bash build/build-core.sh`）。已装 preset 的模板仍是旧版（钉着账号），冷装前别跑 `profiles sync`。`WCA_EVENT_LOG=/home/nihao/.wheelchair-agent/events.jsonl` 已注入 orchestrator。
 
-装后清理已完成（2026-12-13）：`~/opt/dsh-plugins/dsh-superagent` 与 `tools/dsh-superagent` 两份克隆已删
-（历史打包在 `/tmp/dsh-superagent-92540d0.bundle`，fork `nihaoWX/dsh-superagent@92540d0` 仍在），
-`tools/dsh-superagent` 的部署注册已 `deployment remove`，它留下的旧服务（3088）已停。
+装后清理已完成（2026-12-13）：两份 dsh-superagent 克隆已删、部署注册已移除、旧服务 3088 已停。
 
 # Completed
 
@@ -26,14 +23,9 @@ main 在 `9d32510`（2026-12-15）。派活账的写侧与读侧都落了：`#16
   无 ticket、已 `resolved`/`auto`、窗口外、以及时间倒退的新一次都不合并。`lastAt` 参与过期判定
   `max(createdAt, reopenedAt, lastAt)`，`auto-ticket` 按条目最新时刻比较；`stats.occurrences` 是次数之和，
   `remind`/list/search/get 与 CLI 用 `×N` 标出。旧行零迁移。
-- `#158` subspv 宿主硬化（subspv 自做、spv 复审）：`<stateDir>/subspv/heartbeat.json` 由 consumer 插件**独立定时器**
-  写（不进 `pollOnce`，否则长任务期间心跳会假过期），`subspv status` 要"pid 活 + `/proc` start time 一致 + HTTP
-  应答 + 心跳新鲜（15s）"四条才算 `running`，否则 `stale` 并区分 `crippled`（端口被占 → 必须先 stop 再 start）；
-  `subspv stop` 立即释放 `running` 槽位并把在跑的文件收尾成 `done`（`releasedAt`/`releasedBy`）；`waiting.js` 给
-  pending 条目算等待时长，`queue_wca_status` / `runtime_status` 显示并对超阈值给出提示。
-- `#155` 测试并发隔离：`tests/lib/test-resources.mjs` 提供 run-scoped 名字与跨进程锁（锁文件记 pid/runId/起始时间，
-  超时后**报出持有者**而不是挂住，死者锁可回收）；`test-concurrency.mjs` 在干净 worktree 里连跑两次 15 passed；
-  `test-install.sh` 的面板启动窗口从 2s 抬到 ~15s 且失败时打印 `ui-start.out`。
+- `#158` subspv 宿主硬化：心跳（15s，独立定时器）+ pid/HTTP 四条才算 `running`，否则 `stale`/`crippled`；
+  `subspv stop` 立即释放槽位并收尾在跑文件；`waiting.js` 算等待时长并在状态工具里显示。
+- `#155` 测试并发隔离：run-scoped 名字 + 跨进程锁（超时报持有者、死者锁可回收）；`test-install.sh` 面板窗口 15s。
 - `#156` preflight 探测模型默认 `deepseek/deepseek-v4.1-flash`，`WCA_PREFLIGHT_MODEL` 覆盖（空白视为未设置），
   显式 `--model` 最高；结论与 `--json` 都写明实际模型。实测：env→pro 生效、显式→覆盖 env。
 - `#154` `undelivered` 只算真正能投递的结果：baseline 判定后移入 `outbox/read/superseded/`（保留原名 + `meta/` 记
@@ -48,8 +40,8 @@ main 在 `9d32510`（2026-12-15）。派活账的写侧与读侧都落了：`#16
 
 # Known Issues
 
-- **安装欠账（现在该装了）**：`main` 到 `e800349`（含 `#159`–`#165`），比已装副本 `a651b27` 新；本轮 Rust 与
-  installer 都变了，冷装必须 **先 `build-core.sh`**，且 `install.sh` 会跑 `pnpm install`（需要网络）。
+- **安装欠账（现在该装了）**：`main` 到 `56a1e7d`（含 `#166`–`#172`），比已装副本 `9e65d41` 新；本轮 Rust（#172）与
+  profile 模板（#171）都变了，冷装必须 **先 `build-core.sh`**。
 - **subspv 在跑的时候，SPV 不要拿主树做验证**：同一份检出被两边同时读，subspv 的中间态会让
   `run-suite`/`doctor`/`install.sh --check` 读到假红，冷装提示也会把它的分支提交当成"checkout 已前进"
   （判断安装依据是 **main 的 HEAD**，不是工作树 HEAD）。SPV 验证一律在独立 worktree/临时克隆做，或等 subspv
@@ -69,7 +61,7 @@ main 在 `9d32510`（2026-12-15）。派活账的写侧与读侧都落了：`#16
 # Next Steps
 
 1. ~~冷装~~（2026-12-13 完成）。**装后核清单**留作复用：
-   1. `cd /home/nihao/bioagentforge/tools/wheelchair-agent && bash build/build-core.sh`（本轮 Rust 变了：`#161` 的 mailbox）
+   1. `cd /home/nihao/bioagentforge/tools/wheelchair-agent && bash build/build-core.sh`（本轮 Rust 变了：`#172` 的 `inject`）
    2. `wheelchair-agent service stop`
    3. 在本会话按 Ctrl-D 退出
    4. `bash install.sh --project tools/wheelchair-agent`
@@ -80,9 +72,8 @@ main 在 `9d32510`（2026-12-15）。派活账的写侧与读侧都落了：`#16
    派一次单看 preflight 是否已被 flash 取代（`wheelchair-agent preflight --json` 的 `model` 字段）。
 2. ~~派活登记表第二步（双写）~~（2026-12-14 完成，`#168`）。留下来的是：装一次（新增 `src/shared/dispatch-ledger.js`、
    `src/shared/doctor/checks/ledger.js`、`install.sh`、`build/build-core.sh`，Rust 侧也是新的）。
-3. **派活读侧剩下的三步**（`#169`状态推进、`#170`运行时 jsonl 已完成）：③ 注入数据面搬 `wca-core`（JS 留
-   `followup`）+ `source.kind` 统一 `wca`；④ `wca-panel` 读 `dispatch.db`；⑤ `liveness` 读 `dispatch.db` 并搬
-   `wca-core`。`#170` 非阻塞遗留见 box todo。
+3. **派活读侧**（`#169`状态推进、`#170`运行时 jsonl、`#172` 注入数据面搬 `wca-core`+`source.kind` 统一 `wca` 已完成）：
+   ④ `wca-panel` 读 `dispatch.db`；⑤ `liveness` 读 `dispatch.db` 并搬 `wca-core`。非阻塞遗留见 box todo。
    之后跑几天对账（文件 vs 库）确认无差，再删 `tasks/<id>.json` 与 `state.json` 的汇总副本。
 4. **下一批**：① `message_worker` 四个小尾巴；② 派单/汇报链路上还没走到的分支（`waiting` 报告从外部不可见）；
    ③ 先冷装一次（见 Current State）。
