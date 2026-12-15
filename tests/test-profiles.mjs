@@ -234,7 +234,8 @@ function testMigration() {
     check('the patch renders the service port', /port: 3082/.test(patch), patch)
     check('no template placeholder survives', !/@STATE_DIR@|@SERVICE_PORT@/.test(patch), patch)
     check('the wca patch mounts dsh-superagent', /id:\s*dsh-superagent\s*$/m.test(patch), patch)
-    check('the account row is in the wca patch', /activeAccount:\s*COMMANDCODE_API_KEY_3/.test(patch), patch)
+    check('the wca patch pins no account', !/activeAccount:/.test(patch), patch)
+    check('the wca patch keeps the fallback accounts slot', /label:\s*zqliangjintaofc31/.test(patch) && /apiKeyEnv:\s*COMMANDCODE_API_KEY_3/.test(patch), patch)
     check('the model row is in the wca patch', /model:\s*deepseek\/deepseek-v4.1-flash/.test(patch), patch)
 
     const tui = join(box.dsh, 'profiles', 'wca-spv-tui')
