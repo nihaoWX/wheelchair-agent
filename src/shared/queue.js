@@ -84,14 +84,12 @@ export function runCore(args, input) {
 }
 
 /** Directory name of the queue inside the Source's root, which defaults to `<stateDir>/spv`. */
-export const QUEUE_NAME = 'spv'
-
 
 /**
  * The single place `src/**` crosses into the Rust core, for both subcommands that share it.
  *
  * The guard in `tests/test-guards.mjs` allows exactly one `runCore` call site per shared entry
- * point, so every new core subcommand (currently `queue-op` and `wca-box`) comes through here.
+ * point, so every new core subcommand (currently `queue-op`, `wca-box` and `inject`) comes here.
  */
 function coreOp(command, request) {
   return runCore([command], JSON.stringify(request))
@@ -163,4 +161,15 @@ export async function writeMessage(dirs, message) {
  */
 export function mailboxOp(request) {
   return coreOp('wca-box', request)
+}
+
+/**
+ * One raw `inject` request, for the result injector's data plane (`src/spv/injector.js`).
+ *
+ * Like `queue-op` and `wca-box`, the injector crosses the single `runCore` boundary above. The
+ * Rust side (`crates/wca-core/src/inject.rs`) owns baselines, claims, formatting, requeue and the
+ * reply record; the JS caller passes the kebab-case `op` documented there.
+ */
+export function injectOp(request) {
+  return coreOp('inject', request)
 }

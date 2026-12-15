@@ -106,3 +106,48 @@ jsonl 告诉我们该去哪读）。这条与"不自建 source"是同一个理�
 
 蓝图落点同样已定：代码放 Rust 库（`wca-core`），对外经独立二进制 `wca-tools` 的子命令暴露（2026-12-14
 操作者的说法：先独立成 `wca-tools`，后续再谈与现有 napi 面合并）；JS 工具只做注册与一次 spawn。
+
+## 注入消息的 source：`wca`（操作者 2026-12-15 定）
+
+结果/提醒进入 dsh 会话时，`source` 的 `kind` 全局只用 **`wca`** 一种；`source.form` 用 `notice`（见
+`src/spv/injector.js#wcaMessage` 与 `crates/wca-core/src/inject.rs` 的 `Delivery`）：
+
+```json
+{
+  "id": "spv-result-<message id>",
+  "role": "user",
+  "content": [{"type": "text", "text": "…"}],
+  "source": {
+    "kind": "wca",
+    "form": "notice",
+    "channel": "worker-result",
+    "summary": "≤120 个 UTF-16 code unit",
+    "thread": "main",
+    "ticketId": "…",
+    "project": "tools/…"
+  }
+}
+```
+
+**channel 的取值**（谁写的、从哪条线来的；不是 dsh 的 `MessageSource.kind`）：
+
+| channel | 谁注入 | 说明 |
+|---|---|---|
+| `worker-result` | SPV 会话的结果注入器（`src/spv/injector.js`） | worker 的 `reply` / `notice` / `review` / `question` / `report` 从 spv 队列进入会话 |
+| `subspv-report` | 同一个注入器，但队列是 subspv 流（`stream: 'subspv'` 或 root basename 为 `subspv`） | subspv 的 report |
+| `subspv-question` | 同上 | subspv 的 question（含 `deadlineAt`） |
+| `subspv-result` | 同上 | subspv 的 reply/notice/review |
+| `cron-brief` | `src/spv/cron-plugin.js` | `/spv-cron` 到点的提醒 |
+| `subspv-task` | 预留/未实现 | subspv 会话的 prompt 走 `SessionController.prompt(request)`，它**不接受 source**，内部固定盖 `{kind:'user', rpcId}`；没有可用的 RPC 字段可传，所以暂不伪造 |
+
+**dsh 侧的限制，如实记录**：
+
+- `MessageSource` 的 TS 类型是闭合的 user 联合，但运行时会把未知 `source.kind` 原样存进消息并用它决定渲染；
+  `wca` 会显示为一条 injected（非操作者）行，标题/标签取自 kind。
+- `form: 'notice'` 要求 `summary`（上限 120 个 UTF-16 code unit，超出由 `wcaMessage` 截断并加 `…`）；`form`
+  的已知值包含 `notice`。
+- 会话标题只从 `role: 'user'` 且没有注入 source 的消息推导；`wca` 注入不会改会话标题。
+- `subspv-watch` 的 `prompt()` 仍是 controller RPC 的 user prompt，不带 wca source；`subspv-task` 在
+  `promptRequest` 的注释与本节里都明确写成未实现，不塞假字段。
+- 注入动作只能走 JS 的 `agent.followup` / `steer` / `inject` / `send` 与 `ctx.effect`；Rust 只产出
+  `{deliveries, warnings}` 这样的数据，不碰 dsh 对象。

@@ -1398,42 +1398,37 @@ async function testInjectorUsesSettings() {
     values: { 'injection.maxBodyChars': 100 },
     templates: { injection: { active: 'custom', presets: { custom: { text: 'TICK {kind}/{thread}: {body}' } } } },
   })
-  const state = { messages: [], injected: [], warnings: [], agentChecks: 0 }
-  const dirs = { root: '/fake', pending: '/fake/pending', done: '/fake/done', outbox: '/fake/outbox', read: '/fake/outbox/read' }
-  const unread = async () => {
-    state.agentChecks += 1
-    return state.messages.map(message => ({ ...message }))
-  }
-  const consume = async (_dirs, message) => {
-    const index = state.messages.findIndex(item => item.file === message.file)
-    if (index === -1) return undefined
-    state.messages.splice(index, 1)
-    return message.id
-  }
-  const inject = (_agent, text, message) => state.injected.push({ text, message })
+  const state = { injected: [], warnings: [] }
+  const root = join(box.state, 'queue')
+  const outbox = join(root, 'outbox')
+  await mkdir(outbox, { recursive: true })
+  const inject = (_agent, text, message, delivery) => state.injected.push({ text, message, delivery })
   let stop
   try {
     stop = startResultInjector({
-      dirs,
+      queues: [{ root, project: 'tools/demo' }],
       getAgent: () => ({ id: 'agent' }),
       inject,
       logger: { warn: (...args) => state.warnings.push(args.join(' ')) },
       intervalMs: 20,
       home: box.root, stateDir: box.state,
-      unread,
-      consume,
     })
-    await waitFor(() => state.agentChecks >= 1, 'the injector to tick')
-    state.messages = [{ id: 'r1', file: join(dirs.outbox, 'r1.json'), kind: 'reply', thread: 't1', text: 'y'.repeat(140) }]
+    await writeFile(join(outbox, 'r1.json'), JSON.stringify({
+      id: 'r1', kind: 'reply', thread: 't1', text: 'y'.repeat(140),
+    }))
     await waitFor(() => state.injected.length === 1, 'the custom-template injection')
     assert.ok(state.injected[0].text.startsWith('TICK reply/t1: '), 'the active template is used')
     assert.ok(state.injected[0].text.includes('[truncated after 100 characters'))
+    assert.equal(state.injected[0].message.id, 'r1')
+    assert.equal(state.injected[0].delivery.channel, 'worker-result')
 
     // 改文件（不重启）：下一条消息必须用新模板。
     save(box, {
       templates: { injection: { active: 'custom', presets: { custom: { text: 'NEW {kind}/{thread}: {body}' } } } },
     })
-    state.messages = [{ id: 'r2', file: join(dirs.outbox, 'r2.json'), kind: 'notice', thread: 't2', text: 'second' }]
+    await writeFile(join(outbox, 'r2.json'), JSON.stringify({
+      id: 'r2', kind: 'notice', thread: 't2', text: 'second',
+    }))
     await waitFor(() => state.injected.length === 2, 'the second injection')
     assert.equal(state.injected[1].text, 'NEW notice/t2: second', 'a settings change applies without a restart')
     assert.deepEqual(state.warnings, [], 'a healthy settings file logs no warning')
@@ -1456,7 +1451,7 @@ function testInjectorIntervalReread() {
   }
   const state = { warnings: [] }
   const stop = startResultInjector({
-    dirs: { root: '/fake', outbox: '/fake/outbox', read: '/fake/outbox/read' },
+    queues: [{ root: '/fake/root' }],
     getAgent: () => undefined,
     inject: () => {},
     logger: { warn: (...args) => state.warnings.push(args.join(' ')) },
@@ -1466,8 +1461,6 @@ function testInjectorIntervalReread() {
       warning: undefined,
     }),
     timers,
-    unread: async () => [],
-    consume: async () => undefined,
   })
   assert.equal(calls.length, 1)
   assert.equal(calls[0].ms, 50, 'the first schedule uses the settings interval')
@@ -1489,32 +1482,23 @@ function testInjectorIntervalReread() {
 async function testInjectorSurvivesCorruptSettings() {
   const box = await sandbox()
   await writeFile(settingsPath(box), '{ broken', 'utf8')
-  const state = { messages: [], injected: [], warnings: [], reads: 0 }
-  const dirs = { root: '/fake', pending: '/fake/pending', done: '/fake/done', outbox: '/fake/outbox', read: '/fake/outbox/read' }
-  const unread = async () => {
-    state.reads += 1
-    return state.messages.map(message => ({ ...message }))
-  }
-  const consume = async (_dirs, message) => {
-    const index = state.messages.findIndex(item => item.file === message.file)
-    if (index === -1) return undefined
-    state.messages.splice(index, 1)
-    return message.id
-  }
+  const state = { injected: [], warnings: [] }
+  const root = join(box.state, 'queue')
+  const outbox = join(root, 'outbox')
+  await mkdir(outbox, { recursive: true })
   let stop
   try {
     stop = startResultInjector({
-      dirs,
+      queues: [{ root, project: 'tools/demo' }],
       getAgent: () => ({ id: 'agent' }),
       inject: (_agent, text) => state.injected.push(text),
       logger: { warn: (...args) => state.warnings.push(args.join(' ')) },
       intervalMs: 20,
       home: box.root, stateDir: box.state,
-      unread,
-      consume,
     })
-    await waitFor(() => state.reads >= 1, 'the injector to tick')
-    state.messages = [{ id: 'r1', file: join(dirs.outbox, 'r1.json'), kind: 'reply', thread: 't1', text: 'ok' }]
+    await writeFile(join(outbox, 'r1.json'), JSON.stringify({
+      id: 'r1', kind: 'reply', thread: 't1', text: 'ok',
+    }))
     await waitFor(() => state.injected.length === 1, 'a default-template injection')
     assert.equal(state.injected[0], '[spv] reply on thread "t1":\nok')
     assert.ok(state.warnings.some(line => line.includes('panel settings ignored')), 'the corrupt file is warned about')

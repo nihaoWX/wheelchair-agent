@@ -15,6 +15,7 @@
 pub mod mailbox;
 pub mod git;
 pub mod hooks;
+pub mod inject;
 pub mod plan;
 pub mod procscan;
 pub mod queue;
@@ -121,6 +122,10 @@ pub fn schema_bundle() -> Value {
         },
         "hooks": {
             "request": schemars::schema_for!(hooks::HooksRequest),
+            "response": schemars::schema_for!(Envelope<Value>),
+        },
+        "inject": {
+            "request": schemars::schema_for!(inject::InjectRequest),
             "response": schemars::schema_for!(Envelope<Value>),
         },
         "box": {

@@ -5,8 +5,9 @@
 
 ## 边界：独立进程，不是 Node addon
 
-跑在 dsh 进程**里面**的三样东西永远留 JS：插件注册与工具面、把消息推进活着的 SPV 会话的注入器、
-面板的 HTTP 路由与浏览器 bundle。其余逻辑都搬到二进制里，JS 只留调用壳。
+跑在 dsh 进程**里面**的三样东西永远留 JS：插件注册与工具面、把消息推进活着的 SPV 会话的注入动作与
+生命周期（`injector.js` 只是壳，基线/抢占/模板/去重/回信记录在 Rust `inject`）、面板的 HTTP 路由与浏览器 bundle。
+其余逻辑都搬到二进制里，JS 只留调用壳。
 
 选独立进程而不是 `.node`（napi-rs 也完全可行，loader 只约束入口是一次 ESM `import()`）的理由：
 
@@ -26,6 +27,7 @@ wheelchair-agent-core queue-op      # pending/done/outbox 的全部原语（列�
 wheelchair-agent-core schema-check  # 求值一个序列化后的校验器
 wheelchair-agent-core settings      # 设置的键表/默认值/合并/校验/保存（`filled` 只补一次）
 wheelchair-agent-core hooks         # 插口的数据面：负载/事件 id/超时/cwd/env/记录/游标/正文截断
+wheelchair-agent-core inject        # 结果注入器数据面：基线/抢占/模板/合成报告去重/回信记录
 wheelchair-agent-core schema        # 打印各子命令的请求与响应 JSON Schema
 ```
 
@@ -46,6 +48,7 @@ wheelchair-agent-core schema        # 打印各子命令的请求与响应 JSON 
 | `src/shared/schema.js` | `schema-check` | 同上（四个套件都靠 schema 的错误文案） |
 | `src/shared/settings.js` | `settings` | `tests/test-settings.mjs`（含错误文案与 `filled` 只补一次）+ 面板/注入器读设置的路径 |
 | `src/shared/hooks.js`（数据面） | `hooks` | `tests/test-hooks.mjs`、`test-inbox-refresh.mjs`、`test-settings.mjs`、`test-deployments.mjs` |
+| `src/spv/injector.js`（数据面） | `inject` | `tests/test-injector.mjs`、`test-settings.mjs`、`test-deployment-inject.mjs`、`test-subspv-queue.mjs`、`test-inbox-end-notices.mjs` |
 
 JS 侧只剩调用壳，签名不变：`dirsOf` 仍同步，异步队列helper 仍返回 `undefined`，
 `text`/`integer`/`records` 仍返回校验函数，`object()` 仍返回 `{parse,safeParse}`，`SchemaError` 仍是 JS class
@@ -66,6 +69,36 @@ webui 的事），只把**数据模型**交给二进制：键表与默认值、`
 仍在 `src/shared/hook-events.js`：二进制不认识事件名，JS 把 `knownEvents` 与 `sample` 一起传进去，
 所以加事件不用改 Rust。唯一有意的差异：坏游标文件时 V8 与 serde 的解析措辞不同，外层形状
 （`the hook cursor … is not valid JSON (…); replaying.`）一致，测试断言的是形状。
+
+`injector.js` 搬过去时（`#171` 这一单）只搬**数据面**：读队列与建立 mount 基线、按 root+文件名+thread 身份
+抢占（先 rename 再交出去）、`injection` 模板渲染与正文截断、合成 report 比真 report 晚一轮且同任务只投真 report、
+基线旧结果归档到 `read/superseded/`、注入失败后的 `requeue`、以及 `records/spv-replies.json` 的播种与投递记账。
+**留在 JS 的**是 dsh 动作与生命周期：`settings` 快照、`timer` 调度、`agent.followup(...)`、`ctx.effect` 的 stop，
+以及把每条交付包成统一 source：`{kind: 'wca', form: 'notice', channel, summary, thread?, ticketId?, project?}`
+（`role: 'user'`）。格式与模板读的是 same settings snapshot，状态文件在 `/tmp/wheelchair-agent-injector/`（或测试传入的
+`stateFile`）；mount 现在是同步的，进程启动时就知道基线，不再有 JS 侧的 `unread`/`consume`/`archive` 缝。`replies.js`
+只剩读侧（`readReplies`/`replyReached`/`repliesFileExists`）。
+
+`inject` 的 JSON 形状（一个请求一行 stdin，响应是 `{ok, data}` / `{ok:false, error}` 信封；`op` 区分动作）：
+
+```jsonc
+// mount: 取基线 + 播种 spv-replies.json；响应 {warnings}
+{"op":"mount","sessionId":"<uuid>","queues":[{"project":"tools/x","root":"<queueRoot>","dirs":{"outbox":"…","read":"…"},"stream":"worker|subspv"}],"dataRoot":"<dataRoot>|null"}
+// take: 归档/判定/抢占/格式化；响应 {deliveries:[{messageId,channel,text,thread,ticketId,kind,project,file,readFile,summary,message}],warnings,intervalMs}
+{"op":"take","sessionId":"<uuid>","queues":[…],"agent":true,"settings":{"templates":{"injection":{"text":"…"}},"effective":{"injection.maxBodyChars":12000,"injection.intervalMs":1000}}}
+// requeue: 注入抛错后把 read/ 里的消息搬回 outbox/（不覆盖已重发的同名文件）；响应 {requeued}
+{"op":"requeue","file":"<outbox path>","readFile":"<read path>"}
+// delivered: 记录 ticketId -> at 到 <dataRoot>/records/spv-replies.json；响应 {recorded,warnings}
+{"op":"delivered","dataRoot":"<dataRoot>","message":{…}}
+// format: 单条渲染（JS 的 formatResult 助手）；响应 {text}
+{"op":"format","message":{…},"read":"<read path>|null","settings":{…}}
+// stop: 删除本会话状态文件（默认目录空了也删掉）；响应 null
+{"op":"stop","sessionId":"<uuid>"}
+```
+
+`queues[].dirs` 省略时按 `root` 用队列布局推导；`stream` 省略时 root basename 为 `subspv` 则走 subspv
+channel，否则 `worker-result`。默认状态文件在系统临时目录的 `wheelchair-agent-injector/<sessionId>.json`；
+显式 `stateFile` 只有测试使用。
 
 搬过去之后要记得的三件事（都在 PR #33 里写明了）：
 

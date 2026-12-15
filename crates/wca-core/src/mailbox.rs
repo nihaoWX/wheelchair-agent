@@ -663,7 +663,7 @@ fn statuses_for_kind(kind: &str) -> &'static [&'static str] {
 ///
 /// This is deliberately strict about the shape the repository writes: the expiry sweep and the
 /// `before` filter must compare real instants, not strings. Only UTC (`Z`) is accepted.
-fn parse_iso_ms(text: &str) -> Option<f64> {
+pub(crate) fn parse_iso_ms(text: &str) -> Option<f64> {
     let core = text.strip_suffix('Z')?;
     let (date, rest) = core.split_once('T')?;
     let mut parts = date.split('-');
@@ -727,7 +727,7 @@ fn new_id(random: u64) -> String {
     format!("box-{}-{:016x}", milliseconds, random)
 }
 
-fn random_bits() -> u64 {
+pub(crate) fn random_bits() -> u64 {
     use std::io::Read;
     // `/dev/urandom` is the same source Node's `randomUUID` uses; the fallback keeps ids unique
     // enough to be useful if the device is unavailable (a sandbox with no /dev).

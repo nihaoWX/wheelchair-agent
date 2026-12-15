@@ -133,7 +133,7 @@ byte-for-byte; `prIssue` has the new SPV-notice wording:
 
 | Template id | Used by | Allowed placeholders | Required |
 |---|---|---|---|
-| `injection` | `formatResult()` in the injector: the header + body injected into the SPV session | `{kind}` `{thread}` `{ticket}` `{body}` | `{thread}` `{body}` |
+| `injection` | Rust `inject` 的 `format`（JS `formatResult()` 转调）：注入 SPV 会话的头部 + 正文 | `{kind}` `{thread}` `{ticket}` `{body}` | `{thread}` `{body}` |
 | `prIssue` | `prIssueText()` in `inbox.js`: the notice a PR "issue" comment becomes for SPV | `{repo}` `{pr}` `{title}` `{url}` `{comment}` | `{repo}` `{pr}` `{comment}` |
 | `spvObjection` | `noticeText()` in `inbox.js`: the notice an objection to an `spv_message` becomes | `{title}` `{id}` `{thread}` `{comment}` | `{thread}` `{comment}` |
 

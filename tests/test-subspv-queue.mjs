@@ -22,7 +22,6 @@ import { fileURLToPath } from 'node:url'
 
 import { formatResult, startResultInjector } from '../src/spv/injector.js'
 import { defineSpvTools } from '../src/spv/tools.js'
-import { unreadMessages } from '../src/spv/outbox.js'
 import { createSubspvMessage } from '../src/subspv/notify.js'
 import { dirsOf } from '../src/shared/queue.js'
 import { get } from '../src/shared/dispatch-ledger.js'
@@ -474,7 +473,6 @@ async function testFirstDispatchSubspvRecordsTheSessionAgent() {
       const tools = defineSpvTools(undefined, state, { stateDir: box.state, startSubspvHost: async () => ({ started: false }) })
       const dispatch = tools.find(tool => tool.name === 'dispatch_subspv')
       assert.ok(dispatch)
-      let baselineReads = 0
       stop = startResultInjector({
         queues: [{ root: box.root }],
         getAgent: () => state.agent,
@@ -482,14 +480,9 @@ async function testFirstDispatchSubspvRecordsTheSessionAgent() {
         logger: { warn() {} },
         intervalMs: 20,
         dataRoot: box.data,
-        unread: async (dirs, thread) => {
-          baselineReads += 1
-          return unreadMessages(dirs, thread)
-        },
       })
-      // Let the injector take its mount baseline before the report exists; otherwise this would be the
-      // documented "old result at mount" case, not the bug being fixed.
-      await waitUntil(() => baselineReads > 0, 'the injector to take its baseline')
+      // `startResultInjector` takes its mount baseline synchronously, before the report exists;
+      // otherwise this would be the documented "old result at mount" case, not the bug being fixed.
 
       const dispatched = await dispatch.execute({
         project: 'tools/alpha',

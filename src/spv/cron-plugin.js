@@ -15,6 +15,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { resolveData } from '../shared/home.js'
 import { runHooksFor } from '../shared/hooks.js'
+import { wcaMessage } from './injector.js'
 import { apply as applyCore, inject as coreInject, name as coreName } from './cron.js'
 
 export const name = coreName
@@ -47,16 +48,19 @@ function unitIsActive(unit) {
  * Hand a brief to the session.
  *
  * `followup` queues it for the next turn, so it never interrupts a turn the operator is in the
- * middle of; an idle session starts one immediately. The message needs the same three fields any
- * user message carries, and `source.kind: 'user'` is what the log records it as.
+ * middle of; an idle session starts one immediately. The message uses the shared wca injection
+ * shape with channel `cron-brief` (kind `wca`, form `notice`, role `user`); dsh renders it as an
+ * injected notice rather than a human prompt.
  */
 function injectBrief(agent, text) {
-  agent.followup({
-    id: `spv-cron-${Date.now()}`,
-    role: 'user',
-    content: [{ type: 'text', text }],
-    source: { kind: 'user' },
-  })
+  agent.followup(
+    wcaMessage({
+      id: `spv-cron-${Date.now()}`,
+      text,
+      channel: 'cron-brief',
+      summary: 'cron brief',
+    }),
+  )
 }
 
 /** Data root for the hook engine; an unavailable root just means this occurrence runs no hooks. */

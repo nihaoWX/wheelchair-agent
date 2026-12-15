@@ -43,7 +43,7 @@
 `src/spv/hook-runner.js` 的 `startHookRunner()` 挂在 **service 侧的 webui host**，紧挨着
 `startInboxWatcher()`（`webui/lib/index.js`），由 `ctx.effect` 停止。理由：
 
-- 注入器（`src/spv/tools.js` 里的 `startResultInjector`）只在**活着的 SPV 会话**里跑；在会话里再开一个
+- 注入器（`src/spv/tools.js` 启动的 `startResultInjector`，数据面是 Rust `inject`）只在**活着的 SPV 会话**里跑；在会话里再开一个
   队列读取器会**双触发**（两个读者各跑一遍 hook），而且会话关掉 hook 就停了；
 - 一个进程内的 `ctx.effect` 轮询器（和 inbox watcher 同一层）是唯一"服务活着就一直在"的位置；
 - **只有一个读者**：不要在 `src/spv/tools.js`、`inbox watch`、CLI 或 superagent 侧再起一个。

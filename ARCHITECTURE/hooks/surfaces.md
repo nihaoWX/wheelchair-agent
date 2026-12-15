@@ -50,7 +50,7 @@ shell 的路径；stage 3 的面板也只显示这段提示词。
   `install.sh` 复制进 preset / webui 包，必须能单独存在（`tests/test-layout.sh` 规则 3）。
 - 脚本以**操作者**的权限运行：它和操作者自己的 shell 一样强。所以入口只有设置文件，而设置文件只能通过
   CLI / 面板（revision 检查）写；stage 2 没有"面板直接执行 shell"的通道，stage 3 的面板也只显示提示词。
-- 队列读取器只读，不消费；注入器仍然是唯一的消费者，"rename 即已读"的原子性没有被破坏。
+- 队列读取器只读，不消费；注入器（Rust `inject` 的 take）仍然是唯一的消费者，"rename 即已读"的原子性没有被破坏。
 - 所有测试都在 `mkdtemp` 沙箱里，`WHEELCHAIR_AGENT_HOME` / `SPV_QUEUE_DIR` / `DSH_SUPERAGENT_STATE_DIR`
   全部指向沙箱；没有网络。
 

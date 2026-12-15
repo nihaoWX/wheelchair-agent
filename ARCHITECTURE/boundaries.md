@@ -29,7 +29,7 @@
 | 入口（`package.json` exports 键） | 注册什么 | 挂在哪个 profile |
 |---|---|---|
 | `wheelchair-agent/spv-watch` | `spv` Source kind（Trigger/Channel/Policy） | `superagent` |
-| `wheelchair-agent/spv-tools` | `dispatch_worker` / `queue_wca_status`（插件内的注入器把 reply/notice 推进会话） | `dsh-tui` 的 SPV preset |
+| `wheelchair-agent/spv-tools` | `dispatch_worker` / `queue_wca_status`（插件内的注入器壳调用 Rust `inject` 数据面，再由 `followup` 把 reply/notice 推进会话） | `dsh-tui` 的 SPV preset |
 | `wheelchair-agent/spv-cron-plugin` | `/spv-cron` 斜杠命令 | `dsh-tui` 的 SPV preset |
 
 **exports 的键是公开 API**：`~/.dsh/profiles/wca/cordis.patch.yml`（`#74` 前叫 `superagent`）用 bare specifier
