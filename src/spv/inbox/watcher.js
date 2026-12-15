@@ -253,7 +253,7 @@ async function drainReviewNotices({ root, inboxRoot = resolveInboxRoot(), log = 
  * Rust `wca-tools advance`. A missing binary or a broken registry is an optional feature being
  * unavailable, not a poll failure: log once per tick and keep polling PRs.
  */
-async function advanceDispatches({ dataRoot, log = () => {} } = {}) {
+async function advanceDispatches({ dataRoot, log = () => {}, warned = new Set() } = {}) {
   const env = dataRoot === undefined ? process.env : { ...process.env, WHEELCHAIR_AGENT_HOME: dataRoot }
   let deployments
   try {
@@ -277,8 +277,18 @@ async function advanceDispatches({ dataRoot, log = () => {} } = {}) {
     return
   }
   if (result.ok) {
+    // A broken evidence source stays broken every tick; warn once per failing path until it recovers,
+    // instead of repeating the same line for the rest of the watcher's life.
+    const active = new Set()
     for (const entry of result.errors ?? []) {
-      log(`warning: dispatch advance: ${entry?.state_dir ?? '?'}: ${entry?.message ?? 'unknown error'}`)
+      const key = String(entry?.state_dir ?? '?')
+      active.add(key)
+      if (warned.has(key)) continue
+      warned.add(key)
+      log(`warning: dispatch advance: ${key}: ${entry?.message ?? 'unknown error'}`)
+    }
+    for (const key of warned) {
+      if (!active.has(key)) warned.delete(key)
     }
   }
 }
@@ -342,6 +352,7 @@ function startInboxWatcher({
   let stopped = false
   let timer
   let drainTimer
+  const warnedAdvanceErrors = new Set()
   let wake
   // 进行中的 poll/drain 数：`stop()` 不能只 wake 掉调度器，否则 `done` 会在最后一轮扫描还在写盘时
   // 就 resolve，测试删掉沙箱目录后又被这轮写回来（test-hygiene 会看到遗留临时目录）。
@@ -387,7 +398,7 @@ function startInboxWatcher({
         // Consume superagent's event log and advance the ledger before the slower PR scan, so a
         // state change reaches dispatch.db at the start of the next tick rather than after it.
         try {
-          await advanceDispatches({ dataRoot: deliveryRoot(), log: warn })
+          await advanceDispatches({ dataRoot: deliveryRoot(), log: warn, warned: warnedAdvanceErrors })
         } catch (error) {
           warn(`warning: dispatch advance failed: ${messageOf(error)}`)
         }
@@ -694,6 +705,7 @@ async function watch({ root, rootOf, projectsRoot = defaultProjectsRoot(), inter
 
 export {
   INBOX_INTERVAL_DEFAULT,
+  advanceDispatches,
   discoverRepos,
   drainReviewNotices,
   resolveInboxIntervalSeconds,

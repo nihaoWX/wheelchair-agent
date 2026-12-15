@@ -116,8 +116,9 @@ def environ_of(pid):
 def event_log_path():
     """Where the dsh-superagent process appends its runtime event jsonl.
 
-    An explicit `$WCA_EVENT_LOG` wins; otherwise the deployment's data root names
-    `<root>/events.jsonl` (`$WHEELCHAIR_AGENT_HOME` or `~/.wheelchair-agent`). Empty means no path.
+    Only a non-empty `$WCA_EVENT_LOG` wins; an empty or whitespace value is treated as unset
+    (matching the watcher). Otherwise the deployment's data root names `<root>/events.jsonl`
+    (`$WHEELCHAIR_AGENT_HOME` or `~/.wheelchair-agent`).
     """
     explicit = os.environ.get('WCA_EVENT_LOG', '').strip()
     if explicit:

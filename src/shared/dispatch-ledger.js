@@ -142,6 +142,7 @@ function invoke(subcommand, input, options) {
             ok: true,
             advanced: Array.isArray(envelope.advanced) ? envelope.advanced : [],
             errors: Array.isArray(envelope.errors) ? envelope.errors : [],
+            ...(Object.hasOwn(envelope, 'event_log') ? { event_log: envelope.event_log } : {}),
           }
         }
         return { ok: true, dispatch: envelope.dispatch }

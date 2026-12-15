@@ -359,6 +359,7 @@ function fakeSystemPrompt() {
       // tmux/dsh above keep that safe.
       WCA_TEST_ALLOW_REAL_SERVICE: '1',
       WHEELCHAIR_AGENT_HOME: join(home, 'data'),
+      // An explicit empty value means "unset" and falls back to the deployment data root.
       WCA_EVENT_LOG: '',
       WHEELCHAIR_SPV_SYS_PROMPT: '/preset/sys-prompts/spv-sys-prompts.md',
       WHEELCHAIR_SUBSPV_SYS_PROMPT: '/preset/sys-prompts/proj-dev-subspv-sys-prompts.md',
@@ -370,6 +371,40 @@ function fakeSystemPrompt() {
   assert.ok(command.includes('WHEELCHAIR_SPV_SYS_PROMPT=/preset/sys-prompts/spv-sys-prompts.md'), 'the manager dropped the spv prompt env')
   assert.ok(command.includes('WHEELCHAIR_SUBSPV_SYS_PROMPT=/preset/sys-prompts/proj-dev-subspv-sys-prompts.md'), 'the manager dropped the subspv prompt env')
   assert.ok(command.includes(`WCA_EVENT_LOG=${join(home, 'data', 'events.jsonl')}`), 'the manager must inject the deployment event log path')
+  rmSync(home, { recursive: true, force: true })
+}
+
+/* ------------------- event_log_path: explicit empty means unset, matching the watcher */
+{
+  const home = mkdtempSync(join(tmpdir(), 'wheelchair-agent-event-log-'))
+  const python = process.env.PYTHON ?? 'python3'
+  const code = [
+    'import importlib.util, sys',
+    "spec = importlib.util.spec_from_file_location('wca_service', sys.argv[1])",
+    'mod = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(mod)',
+    'sys.stdout.write(mod.event_log_path())',
+  ].join('\n')
+  const resolve = (overrides, omit = []) => {
+    const env = {
+      ...process.env,
+      HOME: join(home, 'home'),
+      WHEELCHAIR_AGENT_HOME: join(home, 'data'),
+      ...overrides,
+    }
+    for (const key of omit) delete env[key]
+    const result = spawnSync(python, ['-c', code, join(root, 'commands/superagent-service.py')], { encoding: 'utf8', env })
+    assert.equal(result.status, 0, `event_log_path probe failed: ${result.stderr}`)
+    return result.stdout
+  }
+  const dataLog = join(home, 'data', 'events.jsonl')
+  assert.equal(resolve({ WCA_EVENT_LOG: '' }), dataLog, 'an explicit empty WCA_EVENT_LOG falls back to the data root')
+  assert.equal(resolve({ WCA_EVENT_LOG: '   ' }), dataLog, 'a whitespace WCA_EVENT_LOG is treated as unset')
+  assert.equal(resolve({}, ['WCA_EVENT_LOG']), dataLog, 'an unset WCA_EVENT_LOG falls back to the data root')
+  assert.equal(resolve({ WCA_EVENT_LOG: '/custom/events.jsonl' }), '/custom/events.jsonl',
+    'a non-empty explicit WCA_EVENT_LOG wins')
+  assert.equal(resolve({}, ['WCA_EVENT_LOG', 'WHEELCHAIR_AGENT_HOME']), join(home, 'home', '.wheelchair-agent', 'events.jsonl'),
+    'without a data root the fallback is under HOME')
   rmSync(home, { recursive: true, force: true })
 }
 
