@@ -107,6 +107,11 @@ export type DomainEvent = { [K in keyof DomainEvents]: { type: K; at: string; da
 /** Durable state. Every method is synchronous so `atomic` can wrap a unit of work. */
 export interface Repositories {
   atomic<T>(work: () => T): T
+  /**
+   * Runs `action` once the outermost `atomic` unit commits, or immediately outside one; a rolled back unit discards it.
+   * Optional for repositories that do not track transaction nesting, whose callers then act immediately.
+   */
+  afterCommit?(action: () => void): void
   triggers: {
     get(id: string): Trigger | undefined
     save(trigger: Trigger): void

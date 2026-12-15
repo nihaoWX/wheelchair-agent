@@ -61,8 +61,15 @@ export abstract class EnginePart {
     this.repo.threads.save(primary)
     return true
   }
+  /**
+   * Emits a domain event once the enclosing unit commits, so a rolled back write leaves no fact anywhere. Repositories
+   * without transaction nesting act immediately.
+   */
   protected emit<K extends keyof DomainEvents>(type: K, data: DomainEvents[K]): void {
-    this.options.emit?.({ type, at: this.now(), data } as DomainEvent)
+    const event = { type, at: this.now(), data } as DomainEvent
+    const emit = () => this.options.emit?.(event)
+    if (this.repo.afterCommit) this.repo.afterCommit(emit)
+    else emit()
   }
   protected require(ticketId: string): Ticket { const ticket = this.repo.tickets.get(ticketId); if (!ticket) throw new UserError('unknownTicket'); return ticket }
   /** Returns the stored Thread or an unsaved empty Thread aggregate. */

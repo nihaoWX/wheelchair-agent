@@ -79,29 +79,55 @@ export function eventLine(event: DomainEvent): EventLine | undefined {
   }
 }
 
+/** The filesystem operations the event log uses; production reads and writes the configured file, tests inject spies. */
+export interface EventLogIO {
+  open?: (path: string, flags: number, mode: number) => number
+  write?: (fd: number, data: Buffer, offset: number, length: number) => number
+  close?: (fd: number) => void
+}
+
+/** The configured JSONL path with surrounding whitespace trimmed, or undefined when `WCA_EVENT_LOG` is unset or whitespace-only, so nothing is opened. */
+export function eventLogPath(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const trimmed = env.WCA_EVENT_LOG?.trim()
+  return trimmed ? trimmed : undefined
+}
+
 /**
  * Optional event log writer: appends one complete jsonl line per fact with O_APPEND, writes nothing when
- * `WCA_EVENT_LOG` is unset, and reports the first write failure once without disturbing the orchestrator.
+ * `WCA_EVENT_LOG` is unset, retries a short write to the remainder while warning once, and reports the first write
+ * failure once without disturbing the orchestrator.
  */
 export class EventLog {
   private warned = false
   constructor(private readonly env: NodeJS.ProcessEnv = process.env,
-    private readonly warn: (message: string) => void = () => {}) {}
+    private readonly warn: (message: string) => void = () => {},
+    private readonly io: EventLogIO = {}) {}
 
   append(event: DomainEvent): void {
-    const path = this.env.WCA_EVENT_LOG
-    if (!path || !path.trim()) return
+    const path = eventLogPath(this.env)
+    if (!path) return
     const line = eventLine(event)
     if (!line) return
     try {
-      const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND, 0o600)
-      try { writeSync(fd, `${JSON.stringify(line)}\n`) } finally { closeSync(fd) }
+      const data = Buffer.from(`${JSON.stringify(line)}\n`, 'utf8')
+      const fd = (this.io.open ?? openSync)(path, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND, 0o600)
+      try {
+        let offset = 0
+        while (offset < data.length) {
+          const written = (this.io.write ?? writeSync)(fd, data, offset, data.length - offset)
+          if (written <= 0) throw new Error(`write returned ${written} bytes`)
+          offset += written
+          if (offset < data.length) this.warnOnce(`short write to WCA_EVENT_LOG ${path}: wrote ${offset} of ${data.length} bytes; retrying the remainder`)
+        }
+      } finally { (this.io.close ?? closeSync)(fd) }
     } catch (error) {
-      if (!this.warned) {
-        this.warned = true
-        this.warn(`could not append to WCA_EVENT_LOG ${path}: ${error instanceof Error ? error.message : String(error)}`)
-      }
+      this.warnOnce(`could not append to WCA_EVENT_LOG ${path}: ${error instanceof Error ? error.message : String(error)}`)
     }
+  }
+  private warnOnce(message: string): void {
+    if (this.warned) return
+    this.warned = true
+    this.warn(message)
   }
 }
 

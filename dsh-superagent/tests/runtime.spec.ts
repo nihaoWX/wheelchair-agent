@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { EventLog, eventLine, Runtime, type EventLine } from '../src/app/runtime.ts'
+import { EventLog, eventLine, eventLogPath, Runtime, type EventLine } from '../src/app/runtime.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions } from '../src/executor/dsh.ts'
@@ -18,11 +18,11 @@ import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
 import { TextCache } from '../src/app/cache.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/policy.ts'
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { openSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind, pollRound } from '../src/sources/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
-import { Engine, MemoryRepositories, UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Assessor, type Assignment, type Candidate, type DomainEvent, type Executor, type Outcome, type Policy, type Trigger } from '../src/core/index.ts'
+import { Engine, MemoryRepositories, UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Assessor, type Assignment, type Candidate, type DomainEvent, type Executor, type Outcome, type Policy, type Repositories, type Trigger } from '../src/core/index.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
@@ -1971,6 +1971,7 @@ describe('event log writer', () => {
 
   it('appends one line per fact with the agreed shape', () => {
     const path = join(tempDir(), 'events.jsonl')
+    expect(eventLogPath({ WCA_EVENT_LOG: `  ${path}  ` })).toBe(path)
     const warn = vi.fn()
     const log = new EventLog({ WCA_EVENT_LOG: path }, warn)
     for (const event of events) log.append(event)
@@ -1987,15 +1988,63 @@ describe('event log writer', () => {
     expect(warn).not.toHaveBeenCalled()
   })
 
-  it('writes nothing when WCA_EVENT_LOG is unset or blank', () => {
+  it('writes nothing when WCA_EVENT_LOG is unset or blank, resolving no path and opening no file', () => {
     const dir = tempDir()
     const warn = vi.fn()
-    for (const env of [{}, { WCA_EVENT_LOG: '' }, { WCA_EVENT_LOG: '   ' }]) {
-      const log = new EventLog(env, warn)
-      for (const event of events) log.append(event)
+    const open = vi.fn((path: string, flags: number, mode: number) => openSync(path, flags, mode))
+    const close = vi.fn((_fd: number) => {})
+    const saved = { TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP, HOME: process.env.HOME,
+      USERPROFILE: process.env.USERPROFILE, WCA_EVENT_LOG: process.env.WCA_EVENT_LOG }
+    try {
+      // Pin every fallback root a default path could resolve to inside the directory this test inspects.
+      process.env.TMPDIR = dir; process.env.TMP = dir; process.env.TEMP = dir
+      process.env.HOME = dir; process.env.USERPROFILE = dir
+      delete process.env.WCA_EVENT_LOG
+      for (const env of [{}, { WCA_EVENT_LOG: '' }, { WCA_EVENT_LOG: '   ' }, { WCA_EVENT_LOG: '\t\n' }]) {
+        expect(eventLogPath(env)).toBeUndefined()
+        const log = new EventLog(env, warn, { open, close })
+        for (const event of events) log.append(event)
+      }
+      // The ambient environment is covered too: unset there resolves no path and opens no fallback.
+      expect(eventLogPath()).toBeUndefined()
+      const ambient = new EventLog(undefined, warn, { open, close })
+      for (const event of events) ambient.append(event)
+      expect(open).not.toHaveBeenCalled()
+      expect(close).not.toHaveBeenCalled()
+      expect(warn).not.toHaveBeenCalled()
+      expect(readdirSync(dir, { recursive: true, encoding: 'utf8' })).toEqual([])
+    } finally {
+      for (const name of Object.keys(saved) as (keyof typeof saved)[]) {
+        const value = saved[name]
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
     }
-    expect(readdirSync(dir)).toEqual([])
-    expect(warn).not.toHaveBeenCalled()
+  })
+
+  it('retries a short write to the remainder and warns once', () => {
+    const line = `${JSON.stringify(eventLine(events[0]!))}\n`
+    const data = Buffer.from(line, 'utf8')
+    const firstSize = Math.floor(data.length / 2)
+    const chunks: Buffer[] = []
+    const warn = vi.fn()
+    const close = vi.fn((_fd: number) => {})
+    let first = true
+    const write = vi.fn((_fd: number, buffer: Buffer, offset: number, length: number) => {
+      const count = first ? firstSize : length
+      first = false
+      chunks.push(Buffer.from(buffer.subarray(offset, offset + count)))
+      return count
+    })
+    const log = new EventLog({ WCA_EVENT_LOG: '/nonexistent/events.jsonl' }, warn, { open: () => 42, write, close })
+    log.append(events[0]!)
+    expect(write).toHaveBeenCalledTimes(2)
+    expect(write.mock.calls[0]!.slice(2)).toEqual([0, data.length])
+    expect(write.mock.calls[1]!.slice(2)).toEqual([firstSize, data.length - firstSize])
+    expect(Buffer.concat(chunks).toString('utf8')).toBe(line)
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(warn.mock.calls[0]![0]).toMatch(/short write/)
+    expect(close).toHaveBeenCalledOnce()
   })
 
   it('ignores events that carry no ticket or assignment fact', () => {
@@ -2026,6 +2075,29 @@ describe('event log writer', () => {
 })
 
 describe('event log domain source', () => {
+  const makeTrigger = (): Trigger => ({ id: 'g1', source: 'chat', threads: [{ source: 'chat', id: 't1' }], actor: { source: 'chat', id: 'alice' },
+    human: true, at: '2026-12-15T00:00:00.000Z', text: 'fix it', channel: { source: 'chat', thread: 't1', address: { message: 'g1' } }, meta: {} })
+  const makePolicy = (): Policy => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, admitsInferred: () => true,
+    gate: () => ({ admissible: true, strength: 'explicit', basis: { via: 'listed' } }), revalidate: () => true })
+  /** An Engine over `repo` whose emitted facts go through `log`, as the Runtime composes them. */
+  const engineOn = (repo: Repositories, log: EventLog) => {
+    const trigger = makeTrigger()
+    const policy = makePolicy()
+    const requests: Candidate[] = []
+    const events: DomainEvent[] = []
+    const assessor: Assessor = { request: candidate => { requests.push(candidate) }, release: vi.fn() }
+    const executor: Executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
+    const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy: () => policy, assessor, executor,
+      outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() }, emit: event => { events.push(event); log.append(event) } })
+    /** Receive `trigger`, evaluate, accept into a ticket, and return its id. */
+    const accept = (): string => {
+      engine.receive(trigger)
+      engine.evaluateDue()
+      return engine.decide(trigger.id, { kind: 'accept', title: 'Fix', scope: 'small', reason: 'requested', acknowledgement: 'ok',
+        evalId: requests.at(-1)!.evalId } as Outcome).ticketId!
+    }
+    return { trigger, engine, events, executor, accept }
+  }
   it('logs ticket and assignment transitions emitted by the engine', () => {
     const trigger: Trigger = { id: 'g1', source: 'chat', threads: [{ source: 'chat', id: 't1' }], actor: { source: 'chat', id: 'alice' },
       human: true, at: '2026-12-15T00:00:00.000Z', text: 'fix it', channel: { source: 'chat', thread: 't1', address: { message: 'g1' } }, meta: {} }
@@ -2064,6 +2136,76 @@ describe('event log domain source', () => {
       expect(lines.every(line => line.v === 1 && typeof line.at === 'string' && line.ticketId === ticket.id)).toBe(true)
       expect(events.filter(event => event.type === 'assignment.created')).toHaveLength(1)
     } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('logs only an adopted worker report, so a superseded report leaves jsonl matching SQLite', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'orchestrator-event-log-'))
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    try {
+      const path = join(dir, 'events.jsonl')
+      const log = new EventLog({ WCA_EVENT_LOG: path }, vi.fn())
+      const h = engineOn(store, log)
+      const ticketId = h.accept()
+      const assignment = store.tickets.get(ticketId)!.assignments[0]!
+      h.engine.assignmentStarted(ticketId, assignment.id)
+      // Following its own open Thread keeps a ready report from ending the ticket, so a later report is superseded.
+      h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-9' }, true)
+      h.engine.report(ticketId, { state: 'progress', summary: 'working' })
+      h.engine.report(ticketId, { state: 'ready', summary: 'done' })
+      h.engine.report(ticketId, { state: 'progress', summary: 'late' })
+      const stored = store.tickets.get(ticketId)!
+      expect(stored.ended).toBeUndefined()
+      expect(stored.assignments.at(-1)!.report).toMatchObject({ state: 'ready', summary: 'done' })
+      expect(h.events.flatMap(event => event.type === 'ticket.reported' ? [event.data.state] : [])).toEqual(['progress', 'ready'])
+      const lines = readFileSync(path, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line) as EventLine)
+      expect(lines.filter(line => line.kind === 'ticket.reported').map(line => line.state)).toEqual(['progress', 'ready'])
+      expect(lines.at(-1)).toMatchObject({ kind: 'ticket.reported', state: 'ready' })
+    } finally {
+      store.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('writes no jsonl fact for a transition SQLite rolls back, and writes it after the retry commits', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'orchestrator-event-log-'))
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    try {
+      const path = join(dir, 'events.jsonl')
+      const log = new EventLog({ WCA_EVENT_LOG: path }, vi.fn())
+      const h = engineOn(store, log)
+      const ticketId = h.accept()
+      const assignment = store.tickets.get(ticketId)!.assignments[0]!
+      h.engine.assignmentStarted(ticketId, assignment.id)
+      const readLines = () => readFileSync(path, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line) as EventLine)
+      const before = readLines()
+      // A ready report saves the ticket once, then ending it saves again; fail the second save inside the same transaction.
+      const original = store.tickets.save
+      let saves = 0
+      store.tickets.save = ticket => {
+        if (ticket.id === ticketId && ++saves === 2) throw new Error('simulated SQLite write failure')
+        original(ticket)
+      }
+      try {
+        expect(() => h.engine.report(ticketId, { state: 'ready', summary: 'done' })).toThrow('simulated SQLite write failure')
+      } finally { store.tickets.save = original }
+      // SQLite rolled the report and the ending back; neither may appear as a jsonl fact.
+      const rolledBack = store.tickets.get(ticketId)!
+      expect(rolledBack.ended).toBeUndefined()
+      expect(rolledBack.assignments.at(-1)!.report).toBeUndefined()
+      expect(readLines()).toEqual(before)
+      expect(h.events.filter(event => event.type === 'ticket.reported')).toEqual([])
+      // The same report committed afterwards writes its facts in order.
+      h.engine.report(ticketId, { state: 'ready', summary: 'done' })
+      expect(store.tickets.get(ticketId)).toMatchObject({ ended: { outcome: 'completed' }, assignments: [expect.objectContaining({ report: expect.objectContaining({ state: 'ready' }) })] })
+      expect(readLines().slice(before.length).map(line => [line.kind, line.state])).toEqual([
+        ['ticket.reported', 'ready'],
+        ['ticket.ended', 'completed'],
+        ['assignment.ended', 'ended'],
+      ])
+    } finally {
+      store.close()
       rmSync(dir, { recursive: true, force: true })
     }
   })
