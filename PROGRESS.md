@@ -1,17 +1,17 @@
 # Current State
 
-main 在 `3d3e72c`（2026-12-14）。派活账两步都落了：`#167` 是账本本体（`crates/wca-tools`，
-`register|transition|get`，50 个测试），`#168` 是**双写**——`submitTask`（`src/spv/dispatch.js:128`）与 subspv 派单
-（`src/shared/subspv/tasks.js:154` 起）都先记账再写 `pending/<id>.json`，三条派单路径全覆盖；库只有**一个**
-（`<数据根>/dispatch.db`，由进程环境决定，换 `HOME` 会静默分叉）。语义拒绝不投递，账本故障重试一次后照旧投递并记
-一条去重 anomaly，`pending/` 写失败则 `transition(failed)`。`wca-tools` 由 `install.sh` 装进 `BIN_DIR`，doctor 新增
-账本可用性检查。**读侧仍走旧文件**。
+main 在 `64ab47a`（2026-12-15）。派活账的写侧与读侧都落了：`#167` 账本本体（`crates/wca-tools`，
+`register|transition|get`），`#168` **双写**（`submitTask` `src/spv/dispatch.js:128` 与 subspv 派单
+`src/shared/subspv/tasks.js:154` 都先记账再写 `pending/<id>.json`；库只一个 `<数据根>/dispatch.db`，换 `HOME` 会分叉；
+语义拒绝不投递，账本故障重试一次后照旧投递并记去重 anomaly），`#169` **读侧状态推进**：`wca-tools advance` 由
+60 秒 watcher tick（`src/spv/inbox/watcher.js:379-390`）调用——worker 派单按票（`orchestrator.sqlite`，票的
+`queueId`=dispatch id）与 assignment/`ended.outcome` 判 `accepted→running→done|failed`，subspv 派单按 `state.json`、
+任务文件与 `subspv/outbox/read`（`releasedAt`、`done` 无 report 都判终态 failed）；每行单事务、幂等、没证据不动、
+单行失败不挡其它；`ticket_id` 只在空时填；`parent_id` 串联已接（`parent_missing` 降级 null + anomaly）。**注入、
+面板、巡检仍读旧文件**。
 
-**已冷装的是 `a651b27`**，之后 `#159`–`#168` 都落在它之后，`install.sh --check` 报多处 `FAIL`（preset、webui、
-profiles/overlays 内容不一致；核心与面板二进制都比 checkout 旧）。对齐要再冷装一次（**先 `build-core.sh`**）。
-
-装后核过（`a651b27` 那次）：`install.sh --check` 全过、`doctor` `47/0`、`preflight --json` `ok`、`subspv` stopped、
-`outbox` 未投递 0 条。
+**已冷装的是 `a651b27`**（更早）；`#169` 又动了 JS 与 Rust（`wca-tools`），对齐要再冷装（**先 `build-core.sh`**），
+subspv 旧宿主需 `subspv stop` 再 `start` 才加载新代码。
 
 装后清理已完成（2026-12-13）：`~/opt/dsh-plugins/dsh-superagent` 与 `tools/dsh-superagent` 两份克隆已删
 （历史打包在 `/tmp/dsh-superagent-92540d0.bundle`，fork `nihaoWX/dsh-superagent@92540d0` 仍在），
@@ -49,15 +49,11 @@ profiles/overlays 内容不一致；核心与面板二进制都比 checkout 旧�
 
 - **安装欠账（现在该装了）**：`main` 到 `e800349`（含 `#159`–`#165`），比已装副本 `a651b27` 新；本轮 Rust 与
   installer 都变了，冷装必须 **先 `build-core.sh`**，且 `install.sh` 会跑 `pnpm install`（需要网络）。
-- **冷装提示会跟着工作树的临时状态走**：subspv 占着主树时，系统提示会把它的分支提交当成"checkout 已前进"来报。
-  判断安装依据应当是 **main 的 HEAD**，不是工作树 HEAD。
-- **subspv 在跑的时候，SPV 不要拿主树做验证**：这不是 subspv 的问题（它开工前 `prepare` 过的树是干净的，
-  在项目目录里干活是设计），而是**同一份检出被两边同时读**——subspv 的中间态会让 `run-suite`/`doctor`/
-  `install.sh --check` 读到假红，冷装提示还会把它的分支提交当成"checkout 已前进"（12-12 两次实测）。
-  规避方式：SPV 的验证一律在独立 worktree 或临时克隆里做；必须动主树时，等 subspv 收工。反过来，subspv 在
-  独立 worktree 里跑 `doctor` 会有 1 条必错 `profiles.dsh-superagent`（已装 profile 指向主树的 vendored 副本），
-  它建议的 `install.sh` 会把操作者的 profile 指到一次性 worktree，**不要照做**——以主树的 `doctor` 为准
-  （`#165` 试点实测：worktree 4 个脏文件时主树 0 脏、`doctor` 47/0；worktree 自己的 doctor 47/1）。
+- **subspv 在跑的时候，SPV 不要拿主树做验证**：同一份检出被两边同时读，subspv 的中间态会让
+  `run-suite`/`doctor`/`install.sh --check` 读到假红，冷装提示也会把它的分支提交当成"checkout 已前进"
+  （判断安装依据是 **main 的 HEAD**，不是工作树 HEAD）。SPV 验证一律在独立 worktree/临时克隆做，或等 subspv
+  收工；反过来 worktree 里的 `doctor` 有 1 条必错 `profiles.dsh-superagent`（profile 指向主树），不要照它的
+  `install.sh` 去改 profile，以主树 `doctor` 为准（`#165` 实测：主树 47/0、worktree 47/1）。
 - **`queue_wca_status` 的 `undelivered` 现在只统计可投递条目**；`read/superseded/` 里的归档不再计数。
 - **`<stateDir>/work` 里 29 份克隆按设计不会被自动删**（`#163` 三道闸保留"有未推送提交"的克隆）：
   它们大多带着从未 push 的本地提交（例：`subspv-queue-e53f7a0cf09f` 有 6 个），要回收需要人工判断。
@@ -83,15 +79,15 @@ profiles/overlays 内容不一致；核心与面板二进制都比 checkout 旧�
    派一次单看 preflight 是否已被 flash 取代（`wheelchair-agent preflight --json` 的 `model` 字段）。
 2. ~~派活登记表第二步（双写）~~（2026-12-14 完成，`#168`）。留下来的是：装一次（新增 `src/shared/dispatch-ledger.js`、
    `src/shared/doctor/checks/ledger.js`、`install.sh`、`build/build-core.sh`，Rust 侧也是新的）。
-3. **派活登记表第三步（读侧）**：注入器/队列/面板改读账本，`parent_id` 跨层串联（`submitTask` 已能透传，缺的是
-   调用点把"上一跳的 dispatch id"带下来）；跑几天对账（文件 vs 库行数、状态）确认无差再删 `tasks/<id>.json`
-   与 `state.json` 的汇总副本。
-4. **下一批**4. **下一批**：① 同工单多条异常合并；② `message_worker` 四个小尾巴；③ 派单/汇报链路上还没走到的分支
-   （`waiting` 报告从外部不可见，见 Known Issues）。
+3. **派活读侧剩下的四步**（`#169` 已完成状态推进）：② superagent TS 微改输出运行时 jsonl + 游标读（规则见
+   `ARCHITECTURE/local-source.md:94-105`，jsonl 只感知不做真相）；③ 注入数据面搬 `wca-core`（JS 只留 `followup`）
+   + `source.kind` 统一 `wca`；④ `wca-panel` 读 `dispatch.db`；⑤ `liveness` 读 `dispatch.db` 并搬 `wca-core`。
+   之后跑几天对账（文件 vs 库）确认无差，再删 `tasks/<id>.json` 与 `state.json` 的汇总副本。
+4. **下一批**：① `message_worker` 四个小尾巴；② 派单/汇报链路上还没走到的分支（`waiting` 报告从外部不可见）；
+   ③ 先冷装一次（见 Current State）。
 
 **已决定不做（2026-12-13）**：不给 subspv 也开 worktree。它与 worker 的差异是有意的——worker 拿一份
 独立克隆，subspv 直接在项目目录改（它是项目的负责人）。改成 worktree 会连带打碎两件事：subspv 的
 hindsight 记忆是按项目根路径映射的（`~/.hindsight/coding-agent.json` 的 `optInPaths` 只含项目 work 目录与
 spv 根），以及"它在项目目录里"是它身份判定的一部分。代价用流程规避：SPV 施工/验证期间不派 subspv；
 subspv 在跑时 SPV 只做只读，或去 worker 的克隆里验。
-3. **再派一单 subspv 试点**（这次观察它"占着主树"时的副作用，以及 `stop` → 立即重派是否顺畅）。
