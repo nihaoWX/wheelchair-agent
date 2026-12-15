@@ -11,10 +11,11 @@ use std::time::Duration;
 
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 
+use crate::advance::AdvancedRow;
 use crate::error::Error;
 use crate::model::{
-    is_legal, parse_state, validate_actor, validate_target, Dispatch, GetInput, RegisterInput,
-    TransitionInput, DISPATCHED,
+    advance_steps, is_legal, parse_state, validate_actor, validate_target, Dispatch, Evidence,
+    GetInput, RegisterInput, TransitionInput, DISPATCHED,
 };
 use crate::time;
 
@@ -294,6 +295,110 @@ pub fn transition(connection: &mut Connection, input: &TransitionInput) -> Resul
         Error::storage(format!("cannot commit the transition transaction: {error}"))
     })?;
     Ok(dispatch)
+}
+
+/// Apply one row's read-side evidence: walk every legal step the evidence proves, append one event
+/// per state change carrying the evidence note, and fill `ticket_id` when the row has none yet.
+///
+/// The current state is read inside the same `BEGIN IMMEDIATE` transaction that writes it, so two
+/// pollers running at once cannot double-advance a row: the second sees the state the first wrote and
+/// computes no further steps. Returning `None` means nothing changed. A missing row is an error only
+/// for this row, never for the caller's whole pass.
+pub fn apply_evidence(
+    connection: &mut Connection,
+    id: &str,
+    evidence: &Evidence,
+) -> Result<Option<AdvancedRow>, Error> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| {
+            Error::storage(format!("cannot start the advance transaction: {error}"))
+        })?;
+    let current: Option<(String, Option<String>)> = transaction
+        .query_row(
+            "SELECT state, ticket_id FROM dispatch WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| Error::storage(format!("cannot read dispatch {id:?}: {error}")))?;
+    let Some((from_state, old_ticket)) = current else {
+        return Err(Error::reject(
+            "unknown_dispatch",
+            format!("dispatch {id:?} does not exist"),
+        ));
+    };
+
+    let steps = advance_steps(&from_state, evidence);
+    let missing_ticket = old_ticket
+        .as_deref()
+        .map(|value| value.trim().is_empty())
+        .unwrap_or(true);
+    let new_ticket = if missing_ticket {
+        evidence
+            .ticket_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    } else {
+        None
+    };
+    if steps.is_empty() && new_ticket.is_none() {
+        return Ok(None);
+    }
+
+    let now = time::now_iso();
+    let note = {
+        let trimmed = evidence.note.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(format!("advance: {trimmed}"))
+        }
+    };
+    let mut state = from_state.clone();
+    for to in &steps {
+        if !is_legal(&state, to) {
+            return Err(Error::storage(format!(
+                "advance produced an illegal step for dispatch {id:?}: {state} -> {to}"
+            )));
+        }
+        transaction
+            .execute(
+                "UPDATE dispatch SET state = ?1, updated_at = ?2 WHERE id = ?3",
+                params![to, now, id],
+            )
+            .map_err(|error| Error::storage(format!("cannot update dispatch {id:?}: {error}")))?;
+        append_event(&transaction, id, &now, Some(&state), to, note.as_deref())?;
+        state = (*to).to_string();
+    }
+    if let Some(ticket_id) = new_ticket {
+        transaction
+            .execute(
+                "UPDATE dispatch SET ticket_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![ticket_id, now, id],
+            )
+            .map_err(|error| {
+                Error::storage(format!(
+                    "cannot link the ticket for dispatch {id:?}: {error}"
+                ))
+            })?;
+    }
+
+    let dispatch = read_dispatch(&transaction, id)?.ok_or_else(|| {
+        Error::storage(format!(
+            "dispatch {id:?} disappeared inside its advance transaction"
+        ))
+    })?;
+    transaction.commit().map_err(|error| {
+        Error::storage(format!("cannot commit the advance transaction: {error}"))
+    })?;
+    Ok(Some(AdvancedRow {
+        id: dispatch.id,
+        from: from_state,
+        to: dispatch.state,
+        ticket_id: dispatch.ticket_id,
+    }))
 }
 
 /// Read one dispatch by id. A missing id is a successful `null`, not an error.

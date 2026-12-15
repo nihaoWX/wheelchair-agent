@@ -13,6 +13,7 @@ worker and subspv dispatch; `install.sh` places it beside `wheelchair-agent-core
 wca-tools [--db <path>] register   < in.json   > out.json
 wca-tools [--db <path>] transition < in.json   > out.json
 wca-tools [--db <path>] get        < in.json   > out.json
+wca-tools [--db <path>] advance    < in.json   > out.json
 wca-tools --version
 ```
 
@@ -37,9 +38,42 @@ wca-tools --version
   `invalid_path` (a relative environment path), plus `usage` for a bad invocation and
   `storage_error` for a database/filesystem failure.
 - Success envelope: `{"ok":true,"dispatch":{...}}`; `get` returns `{"ok":true,"dispatch":null}` for
-  an unknown id. `ok` is always the first key, independent of which workspace crates are built.
+  an unknown id. `advance` returns `{"ok":true,"advanced":[...],"errors":[...]}`. `ok` is always the
+  first key, independent of which workspace crates are built.
 
 `--version` prints `{"v":1,"name":"wca-tools","build":"<short git sha or dev>"}`.
+
+## Read-side advance
+
+`advance` reads the evidence sources under the given state directories (read-only) and applies every
+state-machine step each `dispatch` row's evidence proves. One row's evidence is described in
+`ARCHITECTURE/dispatch.md` in the repository root.
+
+```json
+{"state_dirs":["/abs/state-superagent","/abs/state-other"]}
+```
+
+- `state_dirs` is a list of deployment state dirs; a missing/broken dir or source is reported in
+  `errors` (`{state_dir, message}`) and never blocks the other rows.
+- `worker` rows follow `<stateDir>/orchestrator.sqlite` `ticket(id, value)` matched by
+  `value.mandate.basis.scope.queueId == dispatch.id`. `accepted` = the unique ticket exists;
+  `running` = an assignment has a non-empty `startedAt` or `state == "running"`; `done` =
+  `ended.outcome` is `completed` or `merged`; `failed` = `stopped`, `dropped` or `closed`.
+  `ticket_id` is filled only when the row has none; an existing link is kept. Missing/ambiguous
+  tickets and unknown outcomes never guess.
+- `subspv` rows follow `<stateDir>/subspv/state.json` (`tasks[id].state` in
+  `queued-to-subspv`/`waiting-slot`/`processing`/`done`), `subspv/{done,pending}/<id>.json`
+  (`claimedAt`/`failedAt`/`synthetic`), and `subspv/outbox{/read}/*.json` (`kind: "report"` with
+  `taskId`). `accepted` = a known state or report; `running` = `processing` or `claimedAt`;
+  `done` = a real report or non-empty `reportAt`; `failed` = `failedAt` (winning), synthetic
+  report/`synthetic: true`, or `done` with `endedAt` and no report. Unknown state values do not
+  contribute.
+- Each changed row gets one event per state step (with an `advance: ...` note naming the evidence)
+  in the same `BEGIN IMMEDIATE` transaction as the state update. Re-running with unchanged evidence
+  changes nothing. A row whose evidence changed several steps at once walks them in order, so a
+  completed worker that was still `dispatched` ends at `done` with all intermediate events.
+- `advanced` lists `{id, from, to, ticket_id}` for every changed row (`from == to` when only the
+  ticket link was filled).
 
 ## Where the database lives
 

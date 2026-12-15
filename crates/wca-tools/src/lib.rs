@@ -12,11 +12,13 @@
 //! - refusal is `{"ok":false,"code":…,"message":…}` with exit `1`;
 //! - a malformed invocation or JSON is the same envelope with exit `2`.
 
+pub mod advance;
 pub mod error;
 pub mod model;
 pub mod store;
 pub mod time;
 
+pub use advance::{AdvanceError, AdvanceInput, AdvanceResult, AdvancedRow};
 pub use error::Error;
 pub use model::{Dispatch, GetInput, RegisterInput, TransitionInput};
 

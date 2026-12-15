@@ -110,6 +110,49 @@ pub fn parse_state(value: &str) -> Result<&'static str, Error> {
     }
 }
 
+/// Evidence for advancing one row on the read side. The evidence gatherer fills these fields from
+/// the source of truth (the superagent ticket or the subspv ledger/outbox); the state machine below
+/// turns them into the legal list of transitions without guessing about unknown values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Evidence {
+    /// The target accepted the dispatch (a ticket exists, or the subspv ledger recorded the task).
+    pub accepted: bool,
+    /// Work has started (an assignment has `startedAt`/`running`, or the subspv task is processing).
+    pub running: bool,
+    /// A terminal outcome proven by evidence: [`DONE`] or [`FAILED`].
+    pub terminal: Option<&'static str>,
+    /// The other side's ticket id, filled only when the row has none yet.
+    pub ticket_id: Option<String>,
+    /// One human-readable line naming the evidence, stored on each event this advance appends.
+    pub note: String,
+}
+
+/// The transitions that evidence proves from `from`. The order follows the state machine, so a
+/// single tick can walk `dispatched -> accepted -> running -> done` when the evidence already proves
+/// all three. Unknown states and unknown terminal values produce no steps, never an error.
+pub fn advance_steps(from: &str, evidence: &Evidence) -> Vec<&'static str> {
+    let mut steps = Vec::new();
+    let mut state = from;
+
+    // A proved failure may go straight from `dispatched` to `failed`; when acceptance/running is
+    // also proved, those steps are recorded first. A proved success must walk through running.
+    let needs_accepted = evidence.accepted || evidence.running || evidence.terminal == Some(DONE);
+    if state == DISPATCHED && needs_accepted {
+        steps.push(ACCEPTED);
+        state = ACCEPTED;
+    }
+    if state == ACCEPTED && (evidence.running || evidence.terminal == Some(DONE)) {
+        steps.push(RUNNING);
+        state = RUNNING;
+    }
+    match (state, evidence.terminal) {
+        (RUNNING, Some(DONE)) => steps.push(DONE),
+        (DISPATCHED | ACCEPTED | RUNNING, Some(FAILED)) => steps.push(FAILED),
+        _ => {}
+    }
+    steps
+}
+
 /// The whole state machine. `dispatched -> accepted -> running -> done`, and any non-terminal state
 /// may go to `failed`. Everything else is refused, including every move out of a terminal state.
 pub fn is_legal(from: &str, to: &str) -> bool {
@@ -170,6 +213,79 @@ mod tests {
                     legal.contains(&(from, to)),
                     "{from} -> {to}"
                 );
+            }
+        }
+    }
+    #[test]
+    fn advance_walks_all_legal_steps_that_evidence_proves() {
+        let mut evidence = Evidence::default();
+        assert!(advance_steps(DISPATCHED, &evidence).is_empty());
+
+        evidence.accepted = true;
+        assert_eq!(advance_steps(DISPATCHED, &evidence), vec![ACCEPTED]);
+        assert!(advance_steps(ACCEPTED, &evidence).is_empty());
+
+        evidence.running = true;
+        assert_eq!(
+            advance_steps(DISPATCHED, &evidence),
+            vec![ACCEPTED, RUNNING]
+        );
+        assert_eq!(advance_steps(ACCEPTED, &evidence), vec![RUNNING]);
+
+        evidence.terminal = Some(DONE);
+        assert_eq!(
+            advance_steps(DISPATCHED, &evidence),
+            vec![ACCEPTED, RUNNING, DONE]
+        );
+        assert_eq!(advance_steps(RUNNING, &evidence), vec![DONE]);
+        assert!(advance_steps(DONE, &evidence).is_empty());
+        assert!(advance_steps(FAILED, &evidence).is_empty());
+    }
+
+    #[test]
+    fn advance_can_fail_directly_or_through_proved_steps() {
+        let direct = Evidence {
+            terminal: Some(FAILED),
+            ..Evidence::default()
+        };
+        assert_eq!(advance_steps(DISPATCHED, &direct), vec![FAILED]);
+
+        let accepted = Evidence {
+            accepted: true,
+            terminal: Some(FAILED),
+            ..Evidence::default()
+        };
+        assert_eq!(advance_steps(DISPATCHED, &accepted), vec![ACCEPTED, FAILED]);
+
+        let running = Evidence {
+            accepted: true,
+            running: true,
+            terminal: Some(FAILED),
+            ..Evidence::default()
+        };
+        assert_eq!(advance_steps(ACCEPTED, &running), vec![RUNNING, FAILED]);
+        assert_eq!(advance_steps(FAILED, &running), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn terminal_states_never_move_and_unknown_states_are_ignored() {
+        let evidence = Evidence {
+            accepted: true,
+            running: true,
+            terminal: Some(DONE),
+            ..Evidence::default()
+        };
+        for state in [DONE, FAILED] {
+            assert!(advance_steps(state, &evidence).is_empty(), "{state}");
+        }
+        assert!(advance_steps("mystery", &evidence).is_empty());
+        // Every emitted step is legal.
+        for from in STATES {
+            let steps = advance_steps(from, &evidence);
+            let mut current = from;
+            for to in steps {
+                assert!(is_legal(current, to), "{current} -> {to}");
+                current = to;
             }
         }
     }

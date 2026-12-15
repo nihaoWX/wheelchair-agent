@@ -10,10 +10,11 @@ use std::process::ExitCode;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use wca_tools::advance::{self, AdvanceInput, AdvanceResult};
 use wca_tools::model::{GetInput, RegisterInput, TransitionInput};
 use wca_tools::{build_label, store, Error, NAME, VERSION};
 
-const USAGE: &str = "usage: wca-tools [--db <path>] <register|transition|get>  (one JSON request on stdin)\n       wca-tools --version";
+const USAGE: &str = "usage: wca-tools [--db <path>] <register|transition|get|advance>  (one JSON request on stdin)\n       wca-tools --version";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -55,6 +56,11 @@ fn run(args: &[String]) -> Result<(), Error> {
             let dispatch = store::get(&connection, &input)?;
             emit_success(&dispatch)
         }
+        Command::Advance => {
+            let input: AdvanceInput = read_input()?;
+            let result = advance::advance(&mut connection, &input)?;
+            emit_advance(&result)
+        }
     }
 }
 
@@ -63,6 +69,7 @@ enum Command {
     Register,
     Transition,
     Get,
+    Advance,
 }
 
 impl Command {
@@ -71,8 +78,9 @@ impl Command {
             "register" => Ok(Self::Register),
             "transition" => Ok(Self::Transition),
             "get" => Ok(Self::Get),
+            "advance" => Ok(Self::Advance),
             other => Err(Error::usage(format!(
-                "unknown subcommand {other:?}; expected \"register\", \"transition\" or \"get\""
+                "unknown subcommand {other:?}; expected \"register\", \"transition\", \"get\" or \"advance\""
             ))),
         }
     }
@@ -137,6 +145,21 @@ fn read_input<T: DeserializeOwned>() -> Result<T, Error> {
 struct Success<'a, T: Serialize> {
     ok: bool,
     dispatch: &'a T,
+}
+
+#[derive(Serialize)]
+struct AdvanceSuccess {
+    ok: bool,
+    advanced: Vec<wca_tools::AdvancedRow>,
+    errors: Vec<wca_tools::AdvanceError>,
+}
+
+fn emit_advance(result: &AdvanceResult) -> Result<(), Error> {
+    write_line(&AdvanceSuccess {
+        ok: true,
+        advanced: result.advanced.clone(),
+        errors: result.errors.clone(),
+    })
 }
 
 #[derive(Serialize)]
