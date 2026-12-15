@@ -164,6 +164,8 @@ export async function runTask({ task, root, watch, logger = console, now = new D
   try {
     outcome = await watch.ask(renderTaskPrompt(claimed, { reopen: refeed }), {
       timeoutMs: Number.isFinite(claimed.timeoutMs) && claimed.timeoutMs > 0 ? claimed.timeoutMs : DEFAULT_ASK_TIMEOUT_MS,
+      // So `dispatch_worker` called during this turn can record the worker's `parent_id` as this task.
+      taskId: claimed.id,
     })
   } catch (error) {
     failed = error

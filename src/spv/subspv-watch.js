@@ -125,6 +125,9 @@ function withSession(ledgerText, session) {
 function createBindings({ controller, project, stateFile, logger }) {
   let ready = null
   let sessionId = null
+  // The dispatch task this session is currently working on. Set while `ask()` runs a turn so the
+  // `dispatch_worker` tool can stamp the worker's `parent_id` without the model supplying it.
+  let activeTaskId = null
 
   const listItems = async () => {
     // `list`/`prompt` are Remote methods: their last argument is a required `AbortSignal`, not an
@@ -198,49 +201,58 @@ function createBindings({ controller, project, stateFile, logger }) {
   }
 
   /** Collect the assistant text of one turn: prompt, then read `follow` until the turn ends or times out. */
-  const ask = async (text, { timeoutMs = 120_000 } = {}) => {
-    // One controller for the whole turn: both the submission and the follow stream must be cancellable
-    // together, otherwise a timed-out ask still leaves a prompt queued in the session.
-    const abort = new AbortController()
-    const id = await prompt(text, abort.signal)
-    const timer = setTimeout(() => abort.abort(), timeoutMs)
-    timer.unref?.()
-    const frames = []
-    // `follow` starts with a snapshot that REPLAYS history, so a naive "break on any assistant message"
-    // ends on the previous turn and reports an empty answer. Only a turn that started after this prompt
-    // counts: the snapshot is skipped entirely, and the wait ends on `turn/end`.
-    let lastText = ''
-    let timedOut = false
-    try {
-      for await (const frame of controller.follow(
-        { address: { kind: 'session', sessionId: id }, assistantStream: true },
-        abort.signal,
-      )) {
-        if (frame?.type === 'snapshot') continue
-        if (frame?.type !== 'event') continue
-        frames.push(frame)
-        // Keep the newest assistant text even when the turn never reaches `turn/end` (timeout): the
-        // host uses it as the synthetic report's last words instead of reading the session log.
-        if (frame.event?.type === 'assistant/message') {
-          const text = assistantTextOf(frame)
-          if (text !== '') lastText = text
-        }
-        if (frame.event?.type === 'turn/end') break
-      }
-    } catch (error) {
-      if (!abort.signal.aborted) throw error
-      timedOut = true
-    } finally {
-      clearTimeout(timer)
-      abort.abort()
+  const ask = async (text, { timeoutMs = 120_000, taskId } = {}) => {
+    const previousTaskId = activeTaskId
+    if (taskId !== undefined && taskId !== null && String(taskId).trim() !== '') {
+      activeTaskId = String(taskId).trim()
     }
-    return { sessionId: id, texts: assistantTexts(frames), frames, ok: !timedOut, timedOut, lastText }
+    try {
+      // One controller for the whole turn: both the submission and the follow stream must be cancellable
+      // together, otherwise a timed-out ask still leaves a prompt queued in the session.
+      const abort = new AbortController()
+      const id = await prompt(text, abort.signal)
+      const timer = setTimeout(() => abort.abort(), timeoutMs)
+      timer.unref?.()
+      const frames = []
+      // `follow` starts with a snapshot that REPLAYS history, so a naive "break on any assistant message"
+      // ends on the previous turn and reports an empty answer. Only a turn that started after this prompt
+      // counts: the snapshot is skipped entirely, and the wait ends on `turn/end`.
+      let lastText = ''
+      let timedOut = false
+      try {
+        for await (const frame of controller.follow(
+          { address: { kind: 'session', sessionId: id }, assistantStream: true },
+          abort.signal,
+        )) {
+          if (frame?.type === 'snapshot') continue
+          if (frame?.type !== 'event') continue
+          frames.push(frame)
+          // Keep the newest assistant text even when the turn never reaches `turn/end` (timeout): the
+          // host uses it as the synthetic report's last words instead of reading the session log.
+          if (frame.event?.type === 'assistant/message') {
+            const text = assistantTextOf(frame)
+            if (text !== '') lastText = text
+          }
+          if (frame.event?.type === 'turn/end') break
+        }
+      } catch (error) {
+        if (!abort.signal.aborted) throw error
+        timedOut = true
+      } finally {
+        clearTimeout(timer)
+        abort.abort()
+      }
+      return { sessionId: id, texts: assistantTexts(frames), frames, ok: !timedOut, timedOut, lastText }
+    } finally {
+      activeTaskId = previousTaskId
+    }
   }
 
   return {
     resolve,
     prompt,
     ask,
+    currentTaskId: () => activeTaskId ?? '',
     get sessionId() {
       return sessionId
     },
@@ -314,6 +326,7 @@ export function apply(ctx, config = {}) {
     checkout,
     prompt: text => bindings.prompt(String(text)),
     ask: (text, options) => bindings.ask(String(text), options),
+    currentTaskId: () => bindings.currentTaskId(),
     sessionId: () => bindings.sessionId,
   })
   return bindings

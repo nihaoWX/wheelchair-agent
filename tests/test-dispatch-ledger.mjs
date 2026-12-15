@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { get, recordDispatch, ANOMALY_TITLE, QUEUE_ANOMALY_TITLE } from '../src/shared/dispatch-ledger.js'
+import { advance, get, recordDispatch, ANOMALY_TITLE, QUEUE_ANOMALY_TITLE } from '../src/shared/dispatch-ledger.js'
 import { submitMessage, submitTask } from '../src/spv/dispatch.js'
 import { dirsOf } from '../src/shared/queue.js'
 import { searchEntries } from '../src/shared/box.js'
@@ -476,6 +476,168 @@ async function testPendingWriteFailureMarksTheRowFailed() {
   ok('a pending write failure marks the recorded row failed and writes one anomaly')
 }
 
+async function testRealBinaryAdvanceMapping() {
+  const real = join(REPO_ROOT, 'target/release/wca-tools')
+  try {
+    await access(real, constants.X_OK)
+  } catch {
+    process.stdout.write('SKIP real wca-tools binary is not built\n')
+    return
+  }
+  const { DatabaseSync } = await import('node:sqlite')
+  const dataRoot = await tempDir('wca-dl-advance-')
+  const stateDir = await tempDir('wca-dl-advance-state-')
+  const env = { WHEELCHAIR_AGENT_HOME: dataRoot, WCA_TOOLS_BIN: real }
+  const options = { dataRoot, env }
+
+  // --- worker rows: accepted -> running -> done, plus failed and unknown outcomes.
+  const workerQueue = await queue()
+  const worker = await submitTask(workerQueue, {
+    project: 'tools/demo',
+    task: 'worker mapping',
+    thread: 'worker-map',
+    ledger: { dataRoot, env },
+  })
+  const stopped = await submitTask(workerQueue, {
+    project: 'tools/demo',
+    task: 'worker stopped',
+    thread: 'worker-stopped',
+    ledger: { dataRoot, env },
+  })
+  const unknown = await submitTask(workerQueue, {
+    project: 'tools/demo',
+    task: 'worker unknown',
+    thread: 'worker-unknown',
+    ledger: { dataRoot, env },
+  })
+  const database = new DatabaseSync(join(stateDir, 'orchestrator.sqlite'))
+  database.exec('CREATE TABLE ticket(id TEXT PRIMARY KEY, value TEXT NOT NULL)')
+  const ticketOf = (id, value) => database.prepare('INSERT INTO ticket(id, value) VALUES (?, ?)').run(id, JSON.stringify(value))
+  const ticketValue = (queueId, extra = {}) => ({
+    mandate: { basis: { scope: { queueId } } },
+    assignments: [],
+    ...extra,
+  })
+  ticketOf('ticket-worker', ticketValue(worker.id))
+  ticketOf('ticket-stopped', ticketValue(stopped.id, {
+    assignments: [{ id: 'a1', state: 'ended', startedAt: '2026-12-15T00:00:01.000Z', endedAt: '2026-12-15T00:00:02.000Z' }],
+    ended: { at: '2026-12-15T00:00:02.000Z', by: 'human', outcome: 'stopped' },
+  }))
+  ticketOf('ticket-unknown', ticketValue(unknown.id, {
+    assignments: [{ id: 'a1', state: 'ended', startedAt: '2026-12-15T00:00:01.000Z' }],
+    ended: { at: '2026-12-15T00:00:02.000Z', by: 'executor', outcome: 'future-outcome' },
+  }))
+  database.close()
+
+  let result = await advance([stateDir], options)
+  assert.equal(result.ok, true)
+  assert.equal(result.errors.length, 0, JSON.stringify(result.errors))
+  assert.equal((await get(worker.id, options)).dispatch.state, 'accepted')
+  assert.equal((await get(worker.id, options)).dispatch.ticket_id, 'ticket-worker')
+  assert.equal((await get(stopped.id, options)).dispatch.state, 'failed')
+  assert.equal((await get(unknown.id, options)).dispatch.state, 'running', 'a known running signal still moves, the unknown terminal never guesses')
+
+  // Change the fixture: the next tick walks accepted -> running.
+  let update = new DatabaseSync(join(stateDir, 'orchestrator.sqlite'))
+  update.prepare('UPDATE ticket SET value = ? WHERE id = ?').run(JSON.stringify(ticketValue(worker.id, {
+    assignments: [{ id: 'a1', state: 'running', startedAt: '2026-12-15T00:00:01.000Z' }],
+  })), 'ticket-worker')
+  update.close()
+  result = await advance([stateDir], options)
+  assert.equal((await get(worker.id, options)).dispatch.state, 'running')
+  assert.equal(result.advanced[0].from, 'accepted')
+  assert.equal(result.advanced[0].to, 'running')
+
+  update = new DatabaseSync(join(stateDir, 'orchestrator.sqlite'))
+  update.prepare('UPDATE ticket SET value = ? WHERE id = ?').run(JSON.stringify(ticketValue(worker.id, {
+    assignments: [{ id: 'a1', state: 'ended', startedAt: '2026-12-15T00:00:01.000Z', endedAt: '2026-12-15T00:00:02.000Z' }],
+    ended: { at: '2026-12-15T00:00:02.000Z', by: 'executor', outcome: 'merged' },
+  })), 'ticket-worker')
+  update.close()
+  result = await advance([stateDir], options)
+  assert.equal((await get(worker.id, options)).dispatch.state, 'done')
+
+  // --- subspv rows: ledger state, task-file timestamps and reports.
+  const subspvRoot = join(stateDir, 'subspv')
+  const subspvQueue = dirsOf(subspvRoot)
+  await mkdir(subspvQueue.pending, { recursive: true })
+  await mkdir(subspvQueue.done, { recursive: true })
+  await mkdir(join(subspvRoot, 'outbox', 'read'), { recursive: true })
+  const subspv = {}
+  for (const name of ['queued', 'processing', 'report', 'synthetic', 'failed', 'unknown']) {
+    subspv[name] = await submitTask(subspvQueue, {
+      project: 'tools/demo',
+      task: `subspv ${name}`,
+      thread: `subspv-${name}`,
+      target: 'subspv',
+      source: 'subspv_tools',
+      parentId: worker.id,
+      ledger: { dataRoot, env },
+    })
+  }
+  await writeFile(join(subspvRoot, 'state.json'), JSON.stringify({
+    tasks: {
+      [subspv.queued.id]: { state: 'queued-to-subspv' },
+      [subspv.processing.id]: { state: 'processing' },
+      [subspv.report.id]: { state: 'done', reportAt: '2026-12-15T00:00:02.000Z' },
+      [subspv.synthetic.id]: { state: 'done', endedAt: '2026-12-15T00:00:03.000Z', synthetic: true },
+      [subspv.failed.id]: { state: 'processing' },
+      [subspv.unknown.id]: { state: 'future-state' },
+    },
+  }))
+  await writeFile(join(subspvRoot, 'done', `${subspv.processing.id}.json`), JSON.stringify({
+    state: 'processing', claimedAt: '2026-12-15T00:00:01.000Z',
+  }))
+  await writeFile(join(subspvRoot, 'done', `${subspv.failed.id}.json`), JSON.stringify({
+    state: 'done', failedAt: '2026-12-15T00:00:04.000Z',
+  }))
+  await writeFile(join(subspvRoot, 'outbox', 'read', '1.json'), JSON.stringify({
+    kind: 'report', taskId: subspv.report.id, synthetic: false,
+  }))
+  await writeFile(join(subspvRoot, 'outbox', '2.json'), JSON.stringify({
+    kind: 'report', taskId: subspv.synthetic.id, synthetic: true,
+  }))
+
+  result = await advance([stateDir], options)
+  assert.equal(result.ok, true)
+  assert.equal(result.errors.length, 0, JSON.stringify(result.errors))
+  assert.equal((await get(subspv.queued.id, options)).dispatch.state, 'accepted')
+  assert.equal((await get(subspv.processing.id, options)).dispatch.state, 'running')
+  assert.equal((await get(subspv.report.id, options)).dispatch.state, 'done')
+  assert.equal((await get(subspv.synthetic.id, options)).dispatch.state, 'failed')
+  assert.equal((await get(subspv.failed.id, options)).dispatch.state, 'failed')
+  assert.equal((await get(subspv.unknown.id, options)).dispatch.state, 'dispatched')
+  // The subspv rows carry the parent link recorded by dispatch_subspv/submitTask.
+  assert.equal((await get(subspv.queued.id, options)).dispatch.parent_id, worker.id)
+
+  // Idempotent: a second pass with unchanged evidence changes nothing.
+  result = await advance([stateDir], options)
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.advanced, [])
+  assert.deepEqual(result.errors, [])
+
+  // A broken source is reported, and an unrelated row still advances.
+  const broken = await tempDir('wca-dl-advance-broken-')
+  await writeFile(join(broken, 'orchestrator.sqlite'), 'not a database')
+  await writeFile(join(broken, 'subspv-state.json'), 'ignored')
+  const other = await submitTask(workerQueue, {
+    project: 'tools/demo',
+    task: 'worker after broken source',
+    thread: 'worker-after-broken',
+    ledger: { dataRoot, env },
+  })
+  const goodState = await tempDir('wca-dl-advance-good-')
+  const goodDb = new DatabaseSync(join(goodState, 'orchestrator.sqlite'))
+  goodDb.exec('CREATE TABLE ticket(id TEXT PRIMARY KEY, value TEXT NOT NULL)')
+  goodDb.prepare('INSERT INTO ticket(id, value) VALUES (?, ?)').run('ticket-other', JSON.stringify(ticketValue(other.id)))
+  goodDb.close()
+  result = await advance([broken, goodState], options)
+  assert.equal(result.ok, true)
+  assert.ok(result.errors.length >= 1, 'the broken source is named in errors')
+  assert.equal((await get(other.id, options)).dispatch.state, 'accepted')
+  ok('the real binary advances worker and subspv rows from their evidence, idempotently, with broken sources isolated')
+}
+
 async function testRealBinaryE2E() {
   const real = join(REPO_ROOT, 'target/release/wca-tools')
   try {
@@ -529,6 +691,7 @@ async function main() {
   await testInstalledBinDirIsFound()
   await testSubmitMessageNeverUsesTheLedger()
   await testRealBinaryE2E()
+  await testRealBinaryAdvanceMapping()
   } finally {
     if (savedHome === undefined) delete process.env.WHEELCHAIR_AGENT_HOME
     else process.env.WHEELCHAIR_AGENT_HOME = savedHome

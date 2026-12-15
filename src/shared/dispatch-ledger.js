@@ -134,7 +134,16 @@ function invoke(subcommand, input, options) {
       if (envelope === null || typeof envelope !== 'object' || typeof envelope.ok !== 'boolean') {
         return storageError(`wca-tools ${subcommand} returned an invalid envelope`, { stderr })
       }
-      if (envelope.ok === true) return { ok: true, dispatch: envelope.dispatch }
+      if (envelope.ok === true) {
+        if (subcommand === 'advance') {
+          return {
+            ok: true,
+            advanced: Array.isArray(envelope.advanced) ? envelope.advanced : [],
+            errors: Array.isArray(envelope.errors) ? envelope.errors : [],
+          }
+        }
+        return { ok: true, dispatch: envelope.dispatch }
+      }
       return {
         ok: false,
         code: typeof envelope.code === 'string' ? envelope.code : 'storage_error',
@@ -170,6 +179,14 @@ function invoke(subcommand, input, options) {
     child.stdin.on('error', () => {})
     child.stdin.end(JSON.stringify(input))
   })
+}
+
+/**
+ * Advance every ledger row the evidence in `stateDirs` proves. Read-only on the evidence sources;
+ * only the ledger is written. One pass returns the rows it changed plus per-source/per-row errors.
+ */
+export function advance(stateDirs, options = {}) {
+  return invoke('advance', { state_dirs: Array.isArray(stateDirs) ? stateDirs : [] }, options)
 }
 
 /** Register one dispatch. Returns the envelope; it never throws for a ledger refusal. */

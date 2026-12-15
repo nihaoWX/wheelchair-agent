@@ -38,6 +38,7 @@
 | `/restart-wheelchair-agent` 重启链与冷安装顺序 | `ARCHITECTURE/restart.md`（+ `restart/{order,narrator,lease,operations}.md`） |
 | spv Source（本机队列接入 superagent）与数据根边界 | `ARCHITECTURE/spv-source.md` |
 | 本地派活层的模型：五块、两样数据、四条边界、分步替换（不与 superagent 混库） | `ARCHITECTURE/local-source.md` |
+| dispatch 账本（`wca-tools`）：状态推进的证据映射、轮询调用点、`parent_id` 链 | `ARCHITECTURE/dispatch.md` |
 | 票目录回收（`work gc`）与挂载时的自动回收 | `ARCHITECTURE/work-gc.md` |
 | SPV preset 怎么装/起/用、标准工具从哪来、模块解析、superagent profile 配置现状 | `ARCHITECTURE/preset.md` |
 | 交付目标：仓库随项目走、受管 `AGENTS.md` 的六条约束 | `ARCHITECTURE/preset.md` |

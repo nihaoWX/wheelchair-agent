@@ -372,7 +372,14 @@ async function testWatchAsk() {
     const { controller, calls } = fakeController({ items: [], created: 'session-ask' })
     const { ctx, provided } = fakeCtx(controller)
     writch.apply(ctx, { project: box.project, stateDir })
-    const answer = await provided.subspvWatch.ask('say ok')
+    check('no task is current before a turn starts', provided.subspvWatch.currentTaskId() === '')
+    const follow = controller.follow
+    controller.follow = async function* (request, signal) {
+      check('the running task id is visible while its turn runs', provided.subspvWatch.currentTaskId() === 'task-parent')
+      yield* follow.call(controller, request, signal)
+    }
+    const answer = await provided.subspvWatch.ask('say ok', { taskId: 'task-parent' })
+    check('the running task id is cleared after its turn ends', provided.subspvWatch.currentTaskId() === '')
     check('ask returns the assistant text', answer.texts.join() === 'ok' && answer.sessionId === 'session-ask', JSON.stringify(answer.texts))
     check('ask carries the last assistant text for the synthetic report', answer.lastText === 'ok', JSON.stringify(answer))
     check('a completed ask is ok and not timed out', answer.ok === true && answer.timedOut === false, JSON.stringify(answer))

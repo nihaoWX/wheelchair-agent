@@ -60,9 +60,17 @@ function projectOf(config) {
  * Write one task into the deployment queue the same way the SPV host does. Everything that can fail
  * happens before the write, so a returned id always means a worker will eventually see the task.
  */
+function parentIdOf(config) {
+  const id = typeof config?.currentTaskId === 'function' ? config.currentTaskId() : config?.parentId
+  return text(id) || undefined
+}
+
 async function dispatchWorker(config, { project, task, thread, preset }) {
+  // A worker dispatched by a subspv carries the subspv task id as its parent dispatch. The host
+  // supplies it from the turn it is currently running (`subspv-watch`), not from model input.
+  const parentId = parentIdOf(config)
   if (typeof config?.dispatchTask === 'function') {
-    return config.dispatchTask({ project, task, thread, preset })
+    return config.dispatchTask({ project, task, thread, preset, ...(parentId === undefined ? {} : { parentId }) })
   }
   const targetRoot = resolveRoot(config, { project })
   const target = await ensureDeploymentStarted(targetRoot)
@@ -76,7 +84,15 @@ async function dispatchWorker(config, { project, task, thread, preset }) {
   const merged = await checkThreadMerge({ target, project, thread, openTickets: config?.openTickets })
   const admitted = await ensureDispatchAllowed(target)
   try {
-    const record = await submitTask(dirsOf(targetRoot), { project, task, thread, preset, target: 'worker', source: 'subspv_tools' })
+    const record = await submitTask(dirsOf(targetRoot), {
+      project,
+      task,
+      thread,
+      preset,
+      target: 'worker',
+      source: 'subspv_tools',
+      ...(parentId === undefined ? {} : { parentId }),
+    })
     const note = [merged, admitted.note].filter(item => item !== undefined).join('; ')
     return {
       id: record.id,
