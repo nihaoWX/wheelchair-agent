@@ -85,9 +85,11 @@ wheelchair-agent inbox add --title "决定" --body "正文 / @文件" [--thread 
 worker preset）。`triggerOf()` 把除 `text` / `thread` / `actor` 之外的字段整体 spread 进 `meta`，所以
 `preset` 自动成为 `trigger.meta.preset`。
 
-**结果不由 CLI 读**：`outbox/` 里的 `reply` / `notice` 由 SPV 会话里的注入器（`src/spv/injector.js`）在后台
-消费，并作为一条新的 user 消息推进对话。所以 CLI 只有 `dispatch` / `status`（外加 `check`），没有、也不需要
-`result` 子命令。
+**结果不由 CLI 读**：`outbox/` 里的 `reply` / `notice` 由 SPV 会话里的注入器在后台消费，并作为一条
+`source: {kind: 'wca', form: 'notice', channel: 'worker-result', …}` 的新 user 消息推进对话。数据面（基线、
+身份去重、模板、合成 report 延迟、失败 requeue、回信记录）在 Rust `crates/wca-core/src/inject.rs` 的 `inject`
+子命令；`src/spv/injector.js` 只负责设置快照、定时器、`agent.followup(...)` 与 stop。所以 CLI 只有
+`dispatch` / `status`（外加 `check`），没有、也不需要 `result` 子命令。
 
 ### 5.0 数据根与 superagent state 的边界
 
@@ -155,9 +157,10 @@ worker preset）。`triggerOf()` 把除 `text` / `thread` / `actor` 之外的字
   上重复提交完全相同的评论会复用最后一条 review 的 index 与 id，只覆盖那一个 outbox 文件，不再堆第二条
   notice。两条路径都不再经过 `checkProject()` 的预检；PR 只校验 `repo`/`pr` 的形状，另加 thread、评论非空与模板非空。
 
-这条 `notice` 由 `src/spv/injector.js` 在 SPV 会话里消费，作为一条新消息出现；它和 worker 停下来的
-`notice` 走同一个 outbox 通道，因此队列格式没有第二种。与 worker 的答复一样，注入器只投递**会话挂载之后**
-到达的消息：SPV 会话关闭期间写下的质疑会留在 `outbox/`，`queue_wca_status` 能看到，但不会在下次启动时补投。
+这条 `notice` 由注入器（Rust `inject` 数据面 + `src/spv/injector.js` 的 followup 壳）在 SPV 会话里消费，
+作为一条 `channel: 'worker-result'` 的 wca 消息出现；它和 worker 停下来的 `notice` 走同一个 outbox 通道，
+因此队列格式没有第二种。与 worker 的答复一样，注入器只投递**会话挂载之后**到达的消息：SPV 会话关闭期间
+写下的质疑会留在 `outbox/`，`queue_wca_status` 能看到，但不会在下次启动时补投。
 
 ## 7. 合并 PR 与冷安装通知
 

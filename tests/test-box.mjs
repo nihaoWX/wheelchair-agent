@@ -472,6 +472,13 @@ async function testStateModel() {
   const auto = await getEntry(root, older.id)
   check('auto records its time and reason', auto.status === 'auto' && auto.autoReason === 'ticket-succeeded' && auto.autoAt === '2026-01-04T00:00:00.000Z')
   check('auto-created by the system can be corrected', (await resolveEntry(root, { id: older.id, status: 'read' })).entry.status === 'read')
+  await assert.rejects(
+    () => autoResolveTicket(root, { ticket: 't-1', before: 'not-a-date', now: '2026-01-04T00:00:00.000Z' }),
+    error => /before must be an ISO timestamp, got/.test(error.message) && !/ending in Z/.test(error.message),
+    'before validation describes the accepted ISO timestamps',
+  )
+  const dateOnlyBefore = await autoResolveTicket(root, { ticket: 't-1', before: '2026-01-03', now: '2026-01-04T00:00:00.000Z' })
+  check('a date-only before is accepted as an instant', dateOnlyBefore.updated === 0, JSON.stringify(dateOnlyBefore))
 
   // Legacy lines (open/resolved only, no eventAt/read fields) still read and transition.
   const legacyDir = join(root, 'wca-box')

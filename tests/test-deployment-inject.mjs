@@ -15,7 +15,7 @@
  * 不碰真实 `~/.wheelchair-agent`，也不碰正在运行的服务。
  */
 import assert from 'node:assert/strict'
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { startResultInjector } from '../src/spv/injector.js'
@@ -89,7 +89,12 @@ function entry(project, queueDir) {
 
 async function writeRegistry(entries) {
   await mkdir(box.data, { recursive: true })
-  await writeFile(join(box.data, 'deployments.json'), JSON.stringify({ version: 1, deployments: entries }, null, 2))
+  // The injector re-reads the registry every tick; write it atomically like the real deployment
+  // ledger so a tick cannot catch a half-written JSON document.
+  const file = join(box.data, 'deployments.json')
+  const temporary = `${file}.tmp-${process.pid}`
+  await writeFile(temporary, JSON.stringify({ version: 1, deployments: entries }, null, 2))
+  await rename(temporary, file)
 }
 
 /** 建一条队列的固定目录；outbox/read 由读者自己建，这里不碰。 */

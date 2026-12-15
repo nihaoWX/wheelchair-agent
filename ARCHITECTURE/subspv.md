@@ -40,7 +40,10 @@ superagent 的 orchestrator 只做一次判断（trigger → assess → ticket �
 ## 4. 插件 `subspv-watch`（`src/spv/subspv-watch.js`）
 
 `inject: ['sessionController']`，职责只有三件：认领/创建会话、把一段文本作为 user prompt 交出去
-（`{requestId, sessionId, mode:'queue', content:[{type:'text',text}]}`）、以及给批次 3b 用的 `ask(text,{timeoutMs})`
+（`{requestId, sessionId, mode:'queue', content:[{type:'text',text}]}`）、以及给批次 3b 用的 `ask(text,{timeoutMs})`。
+注意 controller 的 `prompt(request)` **不接受 source**，dsh 内部固定记为 `{kind:'user', rpcId}`，所以 subspv
+自己的 prompt 仍是一条 user 消息；`source.kind: 'wca'` 只用于 subspv 结果从 `<stateDir>/subspv/outbox/`
+被注入 SPV 会话时（`channel: 'subspv-report' | 'subspv-question' | 'subspv-result'`），`subspv-task` 暂无实现
 （`follow({address:{kind:'session',sessionId}, assistantStream:true})` 收集本次 turn 的 `assistant/message`）。
 **消息格式（`question`/`report`）不在这里**——那是批次 2 的纯函数，宿主只负责把文本送进去。
 `project` 与 `stateDir` 从进程环境读（`WHEELCHAIR_SUBSPV_PROJECT` / `WHEELCHAIR_SUBSPV_STATE_DIR`），

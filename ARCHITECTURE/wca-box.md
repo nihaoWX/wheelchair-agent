@@ -112,7 +112,9 @@
 - **幂等**：`records/end-notices.json` 游标 + 定 id `end-<ticket>-<assignment>`（`write_message` 按 id 命名文件），
   写成功才推进；写失败下轮重试，同一个 id 不会变成两封。
 - **首轮只播种**：游标里没有 `seededAt` 时只把当前可见的结束记下、不投递，升级不会把历史工单全补发一遍。
-- **`records/spv-replies.json`**（`src/spv/replies.js`）只记**真正注入成功**的回信；注入失败不记，所以下一轮仍会通知。
+- **`records/spv-replies.json`** 只记**真正注入成功**的回信；注入失败不记，所以下一轮仍会通知。写侧已搬到
+  Rust `inject`（`mount` 首次播种、`delivered` 在 JS `followup` 成功后记账）；`src/spv/replies.js` 只剩
+  `readReplies`/`replyReached`/`repliesFileExists` 的读侧。
 
 ## running 空 waiting → anomaly → 回信派单方（`src/spv/inbox/silent.js`）
 

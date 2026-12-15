@@ -31,7 +31,7 @@ wheelchair-agent/
 │       ├── paths.js              # 队列根解析（config > env > stateDir）
 │       ├── dispatch.js           # 写 pending/，ACTOR 写死 operator
 │       ├── outbox.js             # 读/消费 outbox/ 的原语；`acknowledgement` 归到 acknowledged/
-│       ├── injector.js           # 后台注入器：每轮先归档不投递的 kind，再把新 reply/notice 注入会话
+│       ├── injector.js           # 结果注入器 JS 壳：followup + 定时器/生命周期；数据面在 Rust `inject`
 │       ├── health.js             # 探健康端点，服务没跑就拒绝派活
 │       ├── inbox.js              # 收件箱：item 存储、gh 轮询、approve/issue→队列、面板 JSON 路由
 │       ├── cron.js               # `/spv-cron` 逻辑（纯逻辑，注入依赖）
@@ -225,7 +225,8 @@ notice）、`--check` 只读地比"装进去的 == checkout"（过期 `exit 2`�
 | 插口事件 payload、记录、游标、spool、执行、面板视图、"新增"提示词 | `src/shared/hooks/{payload,records,cursor,spool,exec,panel,prompt}.js` |
 | 收件箱轮询、条目渲染、合并闸门（纯函数）、合并动作、通知文案 | `src/spv/inbox/{watcher,items,gates,merge,notices}.js`；空回复/结束/挂起通知在 `src/spv/inbox/{silent,ends,idle}.js` |
 | profile 模板渲染、迁移、只读检查、软链簿记 | `src/spv/profiles/{render,migrate,check,links}.js` |
-| 面板 / spv web 宿主的进程管理 | `src/spv/{panel-instance,spv-host}.js` | 
+| 面板 / spv web 宿主的进程管理 | `src/spv/{panel-instance,spv-host}.js` |
+| 结果注入器数据面（基线、抢占、模板、合成报告去重、requeue、回信记录） | `crates/wca-core/src/inject.rs`；JS 只留 `src/spv/injector.js` 的 dsh 动作与生命周期 |
 | 面板前端（浏览器侧）：一个屏幕一件事 | `webui/src/<模块>.js`；**`webui/lib/client.js` 是生成物，不许手改**，改完跑 `node build/build-webui.mjs` |
 | 重启编排的纯计划、spawn、租约、执行、`--all`、叙述、命令入口 | `src/spv/restart/{plan,spawn,lease,execute,all,narrate,command}.js`（`plan.js` **必须**是纯函数：不 spawn、不写文件、不发信号） |
 

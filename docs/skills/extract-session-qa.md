@@ -39,7 +39,7 @@ cp "$SID" /tmp/x.zstd && zstd -dc /tmp/x.zstd > /tmp/x.jsonl && wc -l /tmp/x.jso
 
 关键事实（都会踩到）：
 - **谁说的**：`data.source.kind` 取值 `user` / `agent-message` / `subagent-settled` / `plugin:hindsight` / `agent-instructions` / `runtime-context` / `skill-catalog`。
-- `[spv] reply on thread …` / `[spv] notice …` 这类编排器通知被记成 `source.kind=="user"`，**只能靠文本前缀 `[spv]` 区分**，不是人说的。
+- 2026-12-15 之前，`[spv] reply on thread …` / `[spv] notice …` 这类编排器通知被记成 `source.kind=="user"`，只能靠文本前缀 `[spv]` 区分；现在 wca 注入统一记成 `source.kind=="wca"`、`form=="notice"`，并带 `channel`（`worker-result` / `subspv-*` / `cron-brief`），见 `ARCHITECTURE/local-source.md`。
 - 一个 turn 有多条 `assistant/message`（每个 step 一条），中间夹着工具调用：按 `data.turn` 归组后，把 `text` 块按出现顺序拼接，丢掉 `reasoning` 与 `tool-call`。
 - `turn/start` 可能在你选的锚点行**之前**：从锚点行往前多看 3–5 行再开始扫，否则第一轮会整轮丢掉。
 - 顺序按**行号/`seq`**，不要按 `time`：本例时钟从 19:16 跳回 18:01，跨了两天。

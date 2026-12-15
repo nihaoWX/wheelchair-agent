@@ -68,7 +68,14 @@ export function resolveSession(items, { project, recordedId }) {
   return recordedSession(items, recordedId, project) ?? newestSessionOf(items, project)
 }
 
-/** The `prompt` request shape the session controller documents; one text part, queue mode. */
+/**
+ * The `prompt` request shape the session controller documents; one text part, queue mode.
+ *
+ * dsh's `SessionController.prompt(request, signal)` accepts no `source`: it stamps the queued
+ * prompt with `{kind: 'user', rpcId: request.requestId}` itself. The internal `commands.prompt`
+ * overload takes a source but is not part of the controller API, so a subspv prompt stays a user
+ * prompt and cannot carry the wca `kind`/`form`/`channel`; see `ARCHITECTURE/local-source.md`.
+ */
 export function promptRequest({ sessionId, text, requestId = `subspv-${randomUUID()}` }) {
   return {
     requestId,
