@@ -97,8 +97,8 @@ const OUTPUTS = {
 
 /** Plugin name used by the profile's plugin row. */
 export const name = 'subspv-tools'
-/** The tool registry is the only service this plugin needs. */
-export const inject = ['tools']
+/** The tool registry plus the watch service that exposes the currently running task id. */
+export const inject = ['tools', 'subspvWatch']
 
 /**
  * Where this host's subspv queue lives: `<stateDir>/subspv`, the batch-2 layout that
@@ -118,7 +118,14 @@ export function apply(ctx, config = {}) {
   }
   const root = queueRootOf({ stateDir })
   const project = String(config.project ?? process.env.WHEELCHAIR_SUBSPV_PROJECT ?? '').trim()
-  const tools = defineSubspvTools({ root, project, config }).map(withOutput)
+  // `dispatch_worker` stamps the worker's parent_id with the subspv task currently being run. That id
+  // lives in the host session (`subspv-watch`), not in model input, so read it from the service.
+  const currentTaskId = () => {
+    const watch = ctx?.subspvWatch
+    return typeof watch?.currentTaskId === 'function' ? watch.currentTaskId() : ''
+  }
+  const toolConfig = { ...config, currentTaskId }
+  const tools = defineSubspvTools({ root, project, config: toolConfig }).map(withOutput)
   for (const tool of tools) ctx.tools.register(tool)
   return { root, tools: tools.map(tool => tool.name) }
 }

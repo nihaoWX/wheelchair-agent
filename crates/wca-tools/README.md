@@ -13,6 +13,7 @@ worker and subspv dispatch; `install.sh` places it beside `wheelchair-agent-core
 wca-tools [--db <path>] register   < in.json   > out.json
 wca-tools [--db <path>] transition < in.json   > out.json
 wca-tools [--db <path>] get        < in.json   > out.json
+wca-tools [--db <path>] advance    < in.json   > out.json
 wca-tools --version
 ```
 
@@ -34,12 +35,48 @@ wca-tools --version
   A shim must branch on `code`, not assume every exit `1` means the ledger understood the request.
 - Refusal envelope: `{"ok":false,"code":"<stable machine code>","message":"<one sentence>"}`.
   Codes: `duplicate_id`, `parent_missing`, `illegal_transition`, `unknown_dispatch`, `bad_input`,
-  `invalid_path` (a relative environment path), plus `usage` for a bad invocation and
+  `invalid_path` (a relative environment path or `state_dirs` entry), plus `usage` for a bad invocation and
   `storage_error` for a database/filesystem failure.
 - Success envelope: `{"ok":true,"dispatch":{...}}`; `get` returns `{"ok":true,"dispatch":null}` for
-  an unknown id. `ok` is always the first key, independent of which workspace crates are built.
+  an unknown id. `advance` returns `{"ok":true,"advanced":[...],"errors":[...]}`. `ok` is always the
+  first key, independent of which workspace crates are built.
 
 `--version` prints `{"v":1,"name":"wca-tools","build":"<short git sha or dev>"}`.
+
+## Read-side advance
+
+`advance` reads the evidence sources under the given state directories (read-only) and applies every
+state-machine step each `dispatch` row's evidence proves. One row's evidence is described in
+`ARCHITECTURE/dispatch.md` in the repository root.
+
+```json
+{"state_dirs":["/abs/state-superagent","/abs/state-other"]}
+```
+
+- `state_dirs` is a list of deployment state dirs; each entry must be absolute (a relative entry is
+  refused with `invalid_path`). Missing dirs/sources are skipped. A source that exists but cannot be
+  read or parsed is reported in `errors` (`{state_dir, message}`) and never blocks the other rows.
+- `worker` rows follow `<stateDir>/orchestrator.sqlite` `ticket(id, value)` matched by
+  `value.mandate.basis.scope.queueId == dispatch.id`. `accepted` = the unique ticket exists;
+  `running` = an assignment has a non-empty `startedAt` or `state == "running"`; `done` =
+  `ended.outcome` is `completed` or `merged`; `failed` = `stopped`, `dropped` or `closed`.
+  `ticket_id` is filled only when the row has none; an existing link is kept. Missing/ambiguous
+  tickets (including the same ticket id found in two state dirs) and unknown outcomes never guess.
+- `subspv` rows follow `<stateDir>/subspv/state.json` (`tasks[id].state` in
+  `queued-to-subspv`/`waiting-slot`/`processing`/`done`), `subspv/{done,pending}/<id>.json`
+  (`claimedAt`/`failedAt`/`endedAt`/`releasedAt`/`releasedBy`/`synthetic`), and
+  `subspv/outbox{/read}/*.json` (`kind: "report"` with `taskId`). `accepted` = a known state or
+  report; `running` = `processing` or `claimedAt`; `done` = a real report or non-empty `reportAt`;
+  `failed` = `failedAt`/`releasedAt`/`releasedBy` (winning over a report), synthetic
+  report/`synthetic: true`, `state == "done"` with no `reportAt`/real report (the `subspv stop`
+  release path and the closed-without-report path), or `endedAt` without a report. Unknown state
+  values do not contribute.
+- Each changed row gets one event per state step (with an `advance: ...` note naming the evidence)
+  in the same `BEGIN IMMEDIATE` transaction as the state update. Re-running with unchanged evidence
+  changes nothing. A row whose evidence changed several steps at once walks them in order, so a
+  completed worker that was still `dispatched` ends at `done` with all intermediate events.
+- `advanced` lists `{id, from, to, ticket_id}` for every changed row (`from == to` when only the
+  ticket link was filled).
 
 ## Where the database lives
 
@@ -136,7 +173,9 @@ the caller never supplies the `from` state.
 
 1. The caller owns the id. Registering it twice is `duplicate_id`; the first row is untouched.
 2. A non-null `parent_id` must already exist in the same database (`parent_missing`). The chain is
-   query-time only; nothing is denormalised.
+   query-time only; nothing is denormalised. The CLI keeps refusing a missing parent, but the JS
+   dispatch layer treats it as degradation: `recordDispatch()` retries the row with `parent_id:
+   null`, delivers the task, and records one deduplicated anomaly naming the lost parent.
 3. Every successful transition appends exactly one `event` in the **same transaction**. A refused
    transition appends nothing.
 4. Every write is all-or-nothing: a rejection leaves no partial row and no partial event.

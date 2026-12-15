@@ -1431,10 +1431,17 @@ async function testSubspvToolsMountsEightTools() {
     // Every new tool must also run, not just appear in the table. `dispatch_worker` uses the same
     // task/file path as the SPV side, so the seam returns the record without spawning anything.
     const { defineSubspvTools } = await import('../src/subspv/tools.js')
+    const seenParents = []
     const tools = defineSubspvTools({
       root,
       project: 'tools/demo',
-      config: { dispatchTask: async args => ({ id: 'worker-1', thread: args.thread ?? 'main', project: args.project, task: args.task }) },
+      config: {
+        currentTaskId: () => 'task-parent',
+        dispatchTask: async args => {
+          seenParents.push(args.parentId)
+          return { id: 'worker-1', thread: args.thread ?? 'main', project: args.project, task: args.task }
+        },
+      },
     })
     const byName = name => tools.find(tool => tool.name === name)
     const question = await byName('message_spv').execute({ kind: 'question', body: 'Which branch?', questionTimeoutMs: 60000 })
@@ -1446,6 +1453,7 @@ async function testSubspvToolsMountsEightTools() {
     assert.equal(dispatched.project, 'tools/demo')
     assert.equal(dispatched.thread, 'main')
     assert.equal(dispatched.task, 'change the title')
+    assert.equal(seenParents[0], 'task-parent', 'dispatch_worker records the subspv task it ran under as parent_id')
   } finally {
     await rm(box.base, { recursive: true, force: true })
   }

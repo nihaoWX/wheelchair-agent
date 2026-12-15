@@ -3,10 +3,10 @@
  * JSON-on-stdout contract, so no caller needs to know about SQLite.
  *
  * The ledger is an extra bookkeeping path, not a delivery gate. A ledger that cannot be reached must
- * never stop a dispatch: `recordDispatch()` degrades to "deliver and record one anomaly". Only a
- * definite refusal (bad input, a real id conflict, a missing parent, an illegal transition) is thrown
- * back to the caller, because in those cases the ledger has proven the row is not what the caller
- * thinks it is.
+ * never stop a dispatch: `recordDispatch()` degrades to "deliver and record one anomaly". A missing
+ * parent is also a degradation, not a refusal: the row is retried with `parent_id: null`, the
+ * dispatch is delivered, and one deduplicated anomaly names the lost parent. Only a definite refusal
+ * (bad input, a real id conflict, an illegal transition) is thrown back to the caller.
  *
  * This module is intentionally dependency-free apart from the local box/home helpers; `install.sh`
  * copies it next to `dispatch.js` in both the preset and the webui package.
@@ -29,6 +29,8 @@ import { resolveData } from './home.js'
 export const ANOMALY_TITLE = '派活已投递但未记账'
 /** A row that was written but whose pending file could not be written: the ledger says `failed`. */
 export const QUEUE_ANOMALY_TITLE = '派活已记账但投递失败'
+/** The parent row disappeared; the child is delivered with `parent_id: null` and this one anomaly. */
+export const PARENT_ANOMALY_TITLE = '派活父任务已丢失'
 /** The ledger contract this client understands; doctor compares a binary's `--version` with it. */
 export const EXPECTED_VERSION = 1
 const TIMEOUT_MS = 10_000
@@ -134,7 +136,16 @@ function invoke(subcommand, input, options) {
       if (envelope === null || typeof envelope !== 'object' || typeof envelope.ok !== 'boolean') {
         return storageError(`wca-tools ${subcommand} returned an invalid envelope`, { stderr })
       }
-      if (envelope.ok === true) return { ok: true, dispatch: envelope.dispatch }
+      if (envelope.ok === true) {
+        if (subcommand === 'advance') {
+          return {
+            ok: true,
+            advanced: Array.isArray(envelope.advanced) ? envelope.advanced : [],
+            errors: Array.isArray(envelope.errors) ? envelope.errors : [],
+          }
+        }
+        return { ok: true, dispatch: envelope.dispatch }
+      }
       return {
         ok: false,
         code: typeof envelope.code === 'string' ? envelope.code : 'storage_error',
@@ -170,6 +181,14 @@ function invoke(subcommand, input, options) {
     child.stdin.on('error', () => {})
     child.stdin.end(JSON.stringify(input))
   })
+}
+
+/**
+ * Advance every ledger row the evidence in `stateDirs` proves. Read-only on the evidence sources;
+ * only the ledger is written. One pass returns the rows it changed plus per-source/per-row errors.
+ */
+export function advance(stateDirs, options = {}) {
+  return invoke('advance', { state_dirs: Array.isArray(stateDirs) ? stateDirs : [] }, options)
 }
 
 /** Register one dispatch. Returns the envelope; it never throws for a ledger refusal. */
@@ -213,37 +232,58 @@ function sameDispatch(row, input) {
   return differingFields(row, input).length === 0
 }
 
+async function registerWithRetry(input, options) {
+  let result = await register(input, options)
+  if (retryable(result)) result = await register(input, options)
+  return result
+}
+
 /**
  * Record one dispatch with the ledger's failure policy. `ok:true` means the row was written (or an
  * identical row already existed); a degraded result means the caller should deliver anyway; a refusal
- * throws an error carrying `.code`.
+ * throws an error carrying `.code`. A `parent_missing` refusal is degraded: the row is registered
+ * again with `parent_id: null` and one anomaly names the lost parent.
  */
 export async function recordDispatch(input, options = {}) {
-  let result = await register(input, options)
-  if (retryable(result)) result = await register(input, options)
+  let effective = input
+  let result = await registerWithRetry(input, options)
+  if (result.code === 'parent_missing' && input.parent_id) {
+    const lostParent = input.parent_id
+    effective = { ...input, parent_id: null }
+    result = await registerWithRetry(effective, options)
+    if (result.ok) {
+      await recordAnomaly(
+        input,
+        { code: 'parent_missing', message: `parent ${lostParent} is not in the ledger; delivered with parent_id null` },
+        options,
+        PARENT_ANOMALY_TITLE,
+      )
+      return { ...result, degraded: true, code: 'parent_missing', lost_parent_id: lostParent }
+    }
+  }
   if (result.ok) return result
   if (result.code === 'duplicate_id') {
-    const existing = await get(input.id, options)
+    const existing = await get(effective.id, options)
     if (!existing.ok) {
       // The row exists, but we cannot read it to prove the fields are identical. A read that is down
       // must not block delivery; degrade exactly like a failed register and let the box explain.
-      await recordAnomaly(input, existing, options)
+      await recordAnomaly(effective, existing, options)
       return { ok: false, degraded: true, code: existing.code ?? 'storage_error', message: existing.message, binaryMissing: existing.binaryMissing }
     }
-    const differing = differingFields(existing.dispatch, input)
+    const differing = differingFields(existing.dispatch, effective)
     if (differing.length === 0) return { ok: true, duplicate: true, dispatch: existing.dispatch }
     throw refusal(
       'duplicate_id',
-      `dispatch ${input.id} already exists with different fields: ${differing.join(', ')}; nothing was queued`,
+      `dispatch ${effective.id} already exists with different fields: ${differing.join(', ')}; nothing was queued`,
     )
   }
   if (retryable(result)) {
-    await recordAnomaly(input, result, options)
+    await recordAnomaly(effective, result, options)
     return { ok: false, degraded: true, code: result.code, message: result.message, binaryMissing: result.binaryMissing }
   }
   throw refusal(
     result.code ?? 'ledger_refused',
-    `dispatch ${input.id} was refused by the ledger (${result.code ?? 'unknown'}): ${result.message ?? 'no detail'}`,
+    `dispatch ${effective.id} was refused by the ledger (${result.code ?? 'unknown'}): ${result.message ?? 'no detail'}`,
   )
 }
 
@@ -279,7 +319,9 @@ async function recordAnomaly(input, result, options, title = ANOMALY_TITLE) {
       title,
       detail: title === QUEUE_ANOMALY_TITLE
         ? `dispatch ${input.id} was recorded but its pending file could not be written (${result.code}): ${result.message ?? 'no detail'}`
-        : `dispatch ${input.id} was delivered but not recorded (${result.code}): ${result.message ?? 'no detail'}`,
+        : title === PARENT_ANOMALY_TITLE
+          ? `dispatch ${input.id} lost its parent ${input.parent_id} (${result.code}): ${result.message ?? 'no detail'}`
+          : `dispatch ${input.id} was delivered but not recorded (${result.code}): ${result.message ?? 'no detail'}`,
       project: input.project,
       thread: input.thread,
       source: 'dispatch',

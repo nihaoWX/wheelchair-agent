@@ -8,6 +8,8 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 
 import { ownDeployment, ownSpvProject, projectForRepo } from '../ownership.js'
+import { listDeployments } from '../../shared/deployments.js'
+import { advance as advanceDispatchLedger } from '../../shared/dispatch-ledger.js'
 import { resolveData } from '../../shared/home.js'
 import { KEY_SPECS, resolveSettings } from '../../shared/settings.js'
 import { mergeDecision } from './gates.js'
@@ -244,6 +246,40 @@ async function drainReviewNotices({ root, inboxRoot = resolveInboxRoot(), log = 
   return { delivered, failed, skipped }
 }
 
+/**
+ * Advance the dispatch ledger from the evidence of every registered deployment. The ledger is one
+ * global database; the evidence lives in each deployment's state dir (`orchestrator.sqlite`, or
+ * `subspv/state.json` + task/outbox files), so the pass hands every registered state dir to the
+ * Rust `wca-tools advance`. A missing binary or a broken registry is an optional feature being
+ * unavailable, not a poll failure: log once per tick and keep polling PRs.
+ */
+async function advanceDispatches({ dataRoot, log = () => {} } = {}) {
+  const env = dataRoot === undefined ? process.env : { ...process.env, WHEELCHAIR_AGENT_HOME: dataRoot }
+  let deployments
+  try {
+    deployments = listDeployments({ env }).deployments
+  } catch (error) {
+    log(`warning: cannot read the deployment registry for dispatch advance: ${messageOf(error)}`)
+    return
+  }
+  const stateDirs = [...new Set(
+    deployments
+      .map(entry => String(entry?.stateDir ?? '').trim())
+      .filter(value => value !== ''),
+  )]
+  if (stateDirs.length === 0) return
+  const result = await advanceDispatchLedger(stateDirs, { dataRoot, env })
+  if (!result.ok && result.binaryMissing !== true) {
+    log(`warning: dispatch advance failed: ${result.message ?? result.code}`)
+    return
+  }
+  if (result.ok) {
+    for (const entry of result.errors ?? []) {
+      log(`warning: dispatch advance: ${entry?.state_dir ?? '?'}: ${entry?.message ?? 'unknown error'}`)
+    }
+  }
+}
+
 function startInboxWatcher({
   root,
   rootOf,
@@ -343,7 +379,16 @@ function startInboxWatcher({
     }
     const { delay, paused } = plan()
     // 暂停的轮询器一个 gh 都不跑；`once` 是 CLI 的显式单轮请求，仍然照跑。
-    if (!paused || once) await run(poll)
+    if (!paused || once) {
+      await run(async () => {
+        await poll()
+        try {
+          await advanceDispatches({ dataRoot: deliveryRoot(), log: warn })
+        } catch (error) {
+          warn(`warning: dispatch advance failed: ${messageOf(error)}`)
+        }
+      })
+    }
     if (stopped || once) {
       wake()
       return
