@@ -1,17 +1,18 @@
 # Current State
 
-main 在 `64ab47a`（2026-12-15）。派活账的写侧与读侧都落了：`#167` 账本本体（`crates/wca-tools`，
+main 在 `9d32510`（2026-12-15）。派活账的写侧与读侧都落了：`#167` 账本本体（`crates/wca-tools`，
 `register|transition|get`），`#168` **双写**（`submitTask` `src/spv/dispatch.js:128` 与 subspv 派单
 `src/shared/subspv/tasks.js:154` 都先记账再写 `pending/<id>.json`；库只一个 `<数据根>/dispatch.db`，换 `HOME` 会分叉；
 语义拒绝不投递，账本故障重试一次后照旧投递并记去重 anomaly），`#169` **读侧状态推进**：`wca-tools advance` 由
 60 秒 watcher tick（`src/spv/inbox/watcher.js:379-390`）调用——worker 派单按票（`orchestrator.sqlite`，票的
 `queueId`=dispatch id）与 assignment/`ended.outcome` 判 `accepted→running→done|failed`，subspv 派单按 `state.json`、
 任务文件与 `subspv/outbox/read`（`releasedAt`、`done` 无 report 都判终态 failed）；每行单事务、幂等、没证据不动、
-单行失败不挡其它；`ticket_id` 只在空时填；`parent_id` 串联已接（`parent_missing` 降级 null + anomaly）。**注入、
-面板、巡检仍读旧文件**。
+单行失败不挡其它；`ticket_id` 只在空时填；`parent_id` 串联已接（`parent_missing` 降级 null + anomaly）。`#170` **运行时事件 jsonl**：TS 端在票/派工状态变化（提交后）往
+`$WCA_EVENT_LOG` 追加 `{v,at,kind,ticketId,state}`，`advance` 按 `(inode,offset)` 游标消费（`kv` 里存 256 条
+已消费行 sha256 环 + 4KiB 前缀指纹：截断/轮转不重放、同批新行照常交付、坏行救回最后一个可解析对象），输出带 `event_log:{consumed,cursor}`；只感知不做真相；路径由 manager/watcher/ledger 转绝对路径注入。**注入、面板、巡检仍读旧文件**。
 
-**已冷装的是 `a651b27`**（更早）；`#169` 又动了 JS 与 Rust（`wca-tools`），对齐要再冷装（**先 `build-core.sh`**），
-subspv 旧宿主需 `subspv stop` 再 `start` 才加载新代码。
+**已冷装的是 `a651b27`**（更早）；`#169`/`#170` 又动了 JS 与 Rust（`wca-tools`），对齐要再冷装
+（**先 `build-core.sh`**；`install.sh --check` 当前 5 FAIL），subspv 旧宿主需 stop 再 start 才加载新代码。
 
 装后清理已完成（2026-12-13）：`~/opt/dsh-plugins/dsh-superagent` 与 `tools/dsh-superagent` 两份克隆已删
 （历史打包在 `/tmp/dsh-superagent-92540d0.bundle`，fork `nihaoWX/dsh-superagent@92540d0` 仍在），
@@ -79,9 +80,9 @@ subspv 旧宿主需 `subspv stop` 再 `start` 才加载新代码。
    派一次单看 preflight 是否已被 flash 取代（`wheelchair-agent preflight --json` 的 `model` 字段）。
 2. ~~派活登记表第二步（双写）~~（2026-12-14 完成，`#168`）。留下来的是：装一次（新增 `src/shared/dispatch-ledger.js`、
    `src/shared/doctor/checks/ledger.js`、`install.sh`、`build/build-core.sh`，Rust 侧也是新的）。
-3. **派活读侧剩下的四步**（`#169` 已完成状态推进）：② superagent TS 微改输出运行时 jsonl + 游标读（规则见
-   `ARCHITECTURE/local-source.md:94-105`，jsonl 只感知不做真相）；③ 注入数据面搬 `wca-core`（JS 只留 `followup`）
-   + `source.kind` 统一 `wca`；④ `wca-panel` 读 `dispatch.db`；⑤ `liveness` 读 `dispatch.db` 并搬 `wca-core`。
+3. **派活读侧剩下的三步**（`#169`状态推进、`#170`运行时 jsonl 已完成）：③ 注入数据面搬 `wca-core`（JS 留
+   `followup`）+ `source.kind` 统一 `wca`；④ `wca-panel` 读 `dispatch.db`；⑤ `liveness` 读 `dispatch.db` 并搬
+   `wca-core`。`#170` 非阻塞遗留见 box todo。
    之后跑几天对账（文件 vs 库）确认无差，再删 `tasks/<id>.json` 与 `state.json` 的汇总副本。
 4. **下一批**：① `message_worker` 四个小尾巴；② 派单/汇报链路上还没走到的分支（`waiting` 报告从外部不可见）；
    ③ 先冷装一次（见 Current State）。
