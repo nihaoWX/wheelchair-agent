@@ -77,14 +77,21 @@ webui 的事），只把**数据模型**交给二进制：键表与默认值、`
 以及把每条交付包成统一 source：`{kind: 'wca', form: 'notice', channel, summary, thread?, ticketId?, project?}`
 （`role: 'user'`）。格式与模板读的是 same settings snapshot，状态文件在
 `<dataRoot>/state/injector/<sessionId>.json`（数据根取不到时退到 `home/.wheelchair-agent/state/injector`，
-再退到 core 按 uid 隔离的临时目录，由 JS 壳显式传 `stateFile`）。mount 现在是同步的，进程启动时就知道基线，
-不再有 JS 侧的 `unread`/`consume`/`archive` 缝。`mount` 即使写不出状态文件也返回它算出的 `baselines` 和一个
-warning；JS 壳把 `mount`/`take` 返回的 `baselines` 留在内存，`take` 在状态文件缺失时用请求里的 `baselines`
-重建状态并重试写盘。因此数据根暂时只读（mount 失败）或 state 被删后，权限恢复/下一次 take 会按原始基线恢复：
-旧基线结果归档，期间新到的消息投递一次而不是被当作基线归档；状态仍写不出时只 warning，不归档也不消费任何
-outbox 文件。损坏的状态、session 不符或没有 `mounted` 标记的状态仍只 warning、不归档不消费（需要重新 mount）；
-损坏/不符分支不会用内存基线覆盖。JS 壳对同一条 warning 只打印一次/会话，避免每 tick 刷屏（新增的 warning
-类别或不同路径仍会打印）。`replies.js` 只剩读侧（`readReplies`/`replyReached`/`repliesFileExists`）。
+再退到 core 按 uid 隔离的临时目录，由 JS 壳显式传 `stateFile`）。`mount` 在进程启动时同步尝试，成功后就知道
+基线，不再有 JS 侧的 `unread`/`consume`/`archive` 缝。任意新会话（含进程重启）的 `mount` 都把当时 outbox 里已有
+的消息当基线（`baselines`）：启动前已在 outbox 的结果不重放，而是归档到 `read/superseded/`，这是基线语义。
+`mount` 即使写不出状态文件也仍成功，返回它算出的 `baselines`、`persisted:false` 和一条 warning（数据根只读不是
+mount 失败）；JS 壳把 `mount`/`take` 返回的 `baselines` 留在内存，`take` 在状态文件缺失时用请求里的 `baselines`
+重建状态并重试写盘。因此数据根暂时只读或 state 被删后，权限恢复/下一次 take 会按原始基线恢复：旧基线结果归档，
+期间新到的消息投递一次而不是被当作基线归档；状态仍写不出时只 warning，不归档也不消费任何 outbox 文件。
+若 `mount` 本身失败（core 子进程跑不起来、超时或返回非法信封），JS 壳会在后续每个 tick 重试 `mount` 直到成功；
+失败 warning 仍按同一条错误只去重打印一次，重试成功前不发 `take`。重试成功的那次 `mount` 把当时 outbox 当基线，
+所以失败窗口内到达的消息会成为基线被归档（同新会话启动的基线语义），但不会永远停摆。损坏的状态、session 不符
+或没有 `mounted` 标记的状态仍只 warning、不归档不消费；壳只在初次 `mount` 失败时重试 `mount`，这些状态需要新
+会话（重启）重新 `mount`，且损坏/不符分支不会用内存基线覆盖。若写盘失败（`persisted:false`）的会话在权限恢复
+前退出，重启后的新会话也一样把当时 outbox 的全部消息当基线归档，不重放。JS 壳对同一条 warning 只打印一次/会话，
+避免每 tick 刷屏（新增的 warning 类别或不同路径仍会打印）。`replies.js` 只剩读侧
+（`readReplies`/`replyReached`/`repliesFileExists`）。
 
 `inject` 的 JSON 形状（一个请求一行 stdin，响应是 `{ok, data}` / `{ok:false, code, message}` 信封；`op` 区分动作）：
 

@@ -243,24 +243,36 @@ export function startResultInjector({
   // this memory baseline instead of rebaselining and archiving messages that arrived meanwhile.
   let memoryBaselines
 
-  // Take the mount baseline (and seed the reply record once) before the first tick. A baseline
-  // read failure is retried by the first take; a state write failure still returns the baseline
-  // so this shell can hand it back on every later take until the state becomes writable.
-  try {
-    const response = injectOp({
-      op: 'mount',
-      sessionId,
-      queues: serializeQueues(refreshQueues()),
-      dataRoot: recordRootOf() ?? null,
-      stateFile: stateFileOf() ?? null,
-    })
-    if (response?.baselines !== null && typeof response?.baselines === 'object') {
-      memoryBaselines = response.baselines
+  // Take the mount baseline (and seed the reply record once) before the first tick. A state write
+  // failure still returns the baseline (persisted:false), so this shell can hand it back on every
+  // later take until the state becomes writable. A real mount failure (the core subprocess cannot
+  // run or returns an invalid envelope) leaves `mounted` false and is retried at the top of every
+  // tick until it succeeds; messages that arrive in that window become the baseline of the first
+  // successful mount, which is the same new-session baseline rule as a process restart.
+  let mounted = false
+  function mount() {
+    try {
+      const response = injectOp({
+        op: 'mount',
+        sessionId,
+        queues: serializeQueues(refreshQueues()),
+        dataRoot: recordRootOf() ?? null,
+        stateFile: stateFileOf() ?? null,
+      })
+      if (response?.baselines !== null && typeof response?.baselines === 'object') {
+        memoryBaselines = response.baselines
+      }
+      reportWarnings(response?.warnings ?? [])
+      mounted = true
+      return true
+    } catch (error) {
+      reportWarnings([
+        `[spv] the result injector could not take its baseline: ${error?.message ?? error}`,
+      ])
+      return false
     }
-    reportWarnings(response?.warnings ?? [])
-  } catch (error) {
-    logger?.warn?.(`[spv] the result injector could not take its baseline: ${error?.message ?? error}`)
   }
+  mount()
 
   let busy = false
   let stopped = false
@@ -270,6 +282,10 @@ export function startResultInjector({
     if (busy) return
     busy = true
     try {
+      // A real mount failure is retried here (once per tick) until it succeeds; while it is
+      // failing we do not call take, so the core's state-missing warning never replaces the one
+      // mount-failure warning and no queue is touched without a baseline.
+      if (!mounted && !mount()) return
       const queues = refreshQueues()
       const settings = currentSettings()
       const agent = getAgent()

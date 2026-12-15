@@ -17,9 +17,10 @@
  */
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { dirsOf, ensureDirs } from '../src/shared/queue.js'
 import { wcaMessage, formatResult, startResultInjector } from '../src/spv/injector.js'
@@ -169,7 +170,8 @@ async function testBaselineIsNotReplayed() {
   const agent = fakeAgent()
   const run = start(box, { agent })
   try {
-    // The mount baseline is synchronous; let one tick pass to prove nothing is delivered.
+    // A new session's synchronous mount baselines everything already in the outbox (the same
+    // rule as a process restart); let one tick pass to prove nothing is delivered.
     await waitFor(() => run.checks.count >= 1, { timeoutMs: TIMEOUT_MS, intervalMs: 5, label: 'first tick' })
     assert.equal(agent.followups.length, 0)
     await waitFor(
@@ -391,7 +393,7 @@ async function testMissingStateRecoversFromTheMemoryBaseline() {
   }
 }
 
-async function testMountFailureRecoversWithoutLosingQueuedResults() {
+async function testUnwritableStateRecoversWithoutLosingQueuedResults() {
   const box = await sandbox()
   const agent = fakeAgent()
   const warnings = []
@@ -445,6 +447,86 @@ async function testMountFailureRecoversWithoutLosingQueuedResults() {
   }
 }
 
+async function testRealMountFailureRetriesAndDeliversAfterRecovery() {
+  const box = await sandbox()
+  const agent = fakeAgent()
+  const warnings = []
+  await write(box.dirs, 'old.json', msg('old', 'reply', 'present before mount'))
+  // Force a real mount failure (the core subprocess cannot be spawned), not a state write
+  // failure: hide the built artifact and remove the installed command from PATH while the
+  // shell starts and its first ticks retry.
+  const core = fileURLToPath(new URL('../build/artifacts/wheelchair-agent-core-linux-x64', import.meta.url))
+  const backup = `${core}.injector-test-${process.pid}`
+  const savedPath = process.env.PATH
+  await rename(core, backup)
+  process.env.PATH = '/nonexistent-path-for-injector-test'
+  let stop
+  try {
+    stop = startResultInjector({
+      // Pass the resolved layout so startup reaches the real mount call instead of failing
+      // earlier while resolving a queue root through the missing core.
+      queues: [{ root: box.root, project: 'tools/demo', dirs: box.dirs }],
+      getAgent: () => agent,
+      logger: { warn: (...args) => warnings.push(args.join(' ')) },
+      intervalMs: INTERVAL_MS,
+      home: join(box.base, 'home'),
+      stateDir: HERMETIC_STATE,
+      dataRoot: box.data,
+    })
+    const mountWarning = line => line.includes('could not take its baseline')
+    await waitFor(() => warnings.some(mountWarning), {
+      timeoutMs: TIMEOUT_MS,
+      intervalMs: 5,
+      label: 'mount failure warning',
+    })
+    // Several failed ticks retry mount, but the same failure warning is logged only once.
+    await new Promise(resolve => setTimeout(resolve, INTERVAL_MS * 5))
+    assert.equal(warnings.filter(mountWarning).length, 1, 'mount failure warning is deduplicated')
+    assert.equal(
+      warnings.filter(line => line.includes('state is missing or unreadable')).length,
+      0,
+      'no take runs while mount is failing',
+    )
+    assert.equal(agent.followups.length, 0)
+    assert.ok(existsSync(join(box.dirs.outbox, 'old.json')))
+    // A message that arrives while mount is failing becomes part of the baseline of the first
+    // successful mount (same new-session baseline semantics as a restart).
+    await write(box.dirs, 'during.json', msg('during', 'reply', 'arrived while mount could not run'))
+    await rename(backup, core)
+    await waitFor(
+      async () => {
+        try {
+          await readFile(join(box.dirs.read, 'superseded', 'during.json'), 'utf8')
+          return true
+        } catch {
+          return false
+        }
+      },
+      { timeoutMs: TIMEOUT_MS, intervalMs: 5, label: 'baseline archived after mount retry' },
+    )
+    assert.ok(existsSync(join(box.dirs.read, 'superseded', 'old.json')))
+    assert.equal(agent.followups.length, 0, 'failure-window message is baselined, not delivered')
+    await write(box.dirs, 'after.json', msg('after', 'reply', 'after mount recovered'))
+    await waitFor(() => agent.followups.length === 1, {
+      timeoutMs: TIMEOUT_MS,
+      intervalMs: 5,
+      label: 'fresh result delivered after mount recovery',
+    })
+    assert.ok(agent.followups[0].content[0].text.includes('after mount recovered'))
+    assert.ok(!existsSync(join(box.dirs.outbox, 'after.json')))
+    const stateDir = join(box.data, 'state', 'injector')
+    await waitFor(
+      async () => (await readdir(stateDir).catch(() => [])).length > 0,
+      { timeoutMs: TIMEOUT_MS, intervalMs: 5, label: 'state written after mount retry' },
+    )
+    assert.equal(warnings.filter(mountWarning).length, 1, 'failure warning never repeats')
+  } finally {
+    if (existsSync(backup)) await rename(backup, core).catch(() => {})
+    process.env.PATH = savedPath
+    stop?.()
+  }
+}
+
 async function testFormatResultHelperUsesRust() {
   const rendered = formatResult(
     { kind: 'reply', thread: 'main', ticketId: 'tk-1', text: 'x'.repeat(130) },
@@ -466,7 +548,8 @@ try {
   await testStopInsideCallbackRequeuesTheRestOfTheBatch()
   await testQueuesAddedAtRuntimeArePickedUp()
   await testMissingStateRecoversFromTheMemoryBaseline()
-  await testMountFailureRecoversWithoutLosingQueuedResults()
+  await testUnwritableStateRecoversWithoutLosingQueuedResults()
+  await testRealMountFailureRetriesAndDeliversAfterRecovery()
   await testFormatResultHelperUsesRust()
   process.stdout.write('ok\n')
 } catch (error) {
