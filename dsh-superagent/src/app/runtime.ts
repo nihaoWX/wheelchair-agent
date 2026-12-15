@@ -10,10 +10,10 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-subprocess'
-import { mkdirSync } from 'node:fs'
+import { closeSync, constants, mkdirSync, openSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, key, reasonText, type DomainEvent, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -51,6 +51,59 @@ import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
 const now = (): string => new Date().toISOString()
+
+/** One fact line; consumers ignore unknown fields and kinds. */
+export interface EventLine {
+  v: 1
+  at: string
+  kind: string
+  ticketId: string
+  state: string
+}
+
+/**
+ * Turns a domain event into a log line, or undefined for events the log does not carry.
+ * Ticket lifecycle and report states use the state that changed, assignment lifecycle uses AssignmentState.
+ */
+export function eventLine(event: DomainEvent): EventLine | undefined {
+  const base = { v: 1 as const, at: event.at }
+  switch (event.type) {
+    case 'ticket.created': return { ...base, kind: 'ticket.created', ticketId: event.data.ticketId, state: 'open' }
+    case 'ticket.resumed': return { ...base, kind: 'ticket.resumed', ticketId: event.data.ticketId, state: 'open' }
+    case 'ticket.reported': return { ...base, kind: 'ticket.reported', ticketId: event.data.ticketId, state: event.data.state }
+    case 'ticket.ended': return { ...base, kind: 'ticket.ended', ticketId: event.data.ticketId, state: event.data.outcome }
+    case 'assignment.created': return { ...base, kind: 'assignment.created', ticketId: event.data.ticketId, state: 'pending' }
+    case 'assignment.started': return { ...base, kind: 'assignment.started', ticketId: event.data.ticketId, state: 'running' }
+    case 'assignment.ended': return { ...base, kind: 'assignment.ended', ticketId: event.data.ticketId, state: 'ended' }
+    default: return undefined
+  }
+}
+
+/**
+ * Optional event log writer: appends one complete jsonl line per fact with O_APPEND, writes nothing when
+ * `WCA_EVENT_LOG` is unset, and reports the first write failure once without disturbing the orchestrator.
+ */
+export class EventLog {
+  private warned = false
+  constructor(private readonly env: NodeJS.ProcessEnv = process.env,
+    private readonly warn: (message: string) => void = () => {}) {}
+
+  append(event: DomainEvent): void {
+    const path = this.env.WCA_EVENT_LOG
+    if (!path || !path.trim()) return
+    const line = eventLine(event)
+    if (!line) return
+    try {
+      const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND, 0o600)
+      try { writeSync(fd, `${JSON.stringify(line)}\n`) } finally { closeSync(fd) }
+    } catch (error) {
+      if (!this.warned) {
+        this.warned = true
+        this.warn(`could not append to WCA_EVENT_LOG ${path}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
+}
 
 /**
  * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `DshExecutor`, and `MasterAssessor`.
@@ -97,6 +150,7 @@ export class Runtime extends Service implements SourceHost {
     let opened: Store | undefined
     try {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
+      const eventLog = new EventLog(process.env, message => ctx.logger.warn('dsh-superagent: %s', message))
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
@@ -138,6 +192,7 @@ export class Runtime extends Service implements SourceHost {
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
+          eventLog.append(event)
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
           if (notice) sessions.notify(...notice)

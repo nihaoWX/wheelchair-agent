@@ -359,7 +359,10 @@ export class Tickets extends EnginePart {
     this.repo.tickets.save(ticket)
     this.letGo(ticketId, waiting, left)
     this.emit('ticket.ended', { ticketId, by, outcome, ...why })
-    for (const assignment of stopping) this.options.executor.stop(ticket, assignment, reason ?? outcome)
+    for (const assignment of stopping) {
+      this.emit('assignment.ended', { ticketId, assignmentId: assignment.id, reason: reason ?? outcome })
+      this.options.executor.stop(ticket, assignment, reason ?? outcome)
+    }
   }
   /**
    * Whether a ticket's work has not finished at a close at `at`: its worker took up a person's message the ticket decides and
@@ -382,6 +385,7 @@ export class Tickets extends EnginePart {
     const assignment: Assignment = { id: key('assignment', ticket.id, String(ticket.assignments.length)), state: 'pending', createdAt: this.now() }
     ticket.assignments.push(assignment)
     delete ticket.delivery
+    this.emit('assignment.created', { ticketId: ticket.id, assignmentId: assignment.id })
     return assignment
   }
   private endAssignment(ticket: Ticket, assignment: Assignment, reason: string): void {

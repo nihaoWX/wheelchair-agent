@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { Runtime } from '../src/app/runtime.ts'
+import { EventLog, eventLine, Runtime, type EventLine } from '../src/app/runtime.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions } from '../src/executor/dsh.ts'
@@ -22,7 +22,7 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind, pollRound } from '../src/sources/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
-import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
+import { Engine, MemoryRepositories, UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Assessor, type Assignment, type Candidate, type DomainEvent, type Executor, type Outcome, type Policy, type Trigger } from '../src/core/index.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
@@ -1952,4 +1952,119 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   await runtime.settings.save('policy', { ...saved.policy, rules: rules.map(rule => ({ ...rule, enabled: false })) }, runtime.store.blockRevision('policy'), 'panel')
   expect(policy()).toContain('No rule is enabled: a proactive candidate can only be ignored.')
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
+})
+
+
+describe('event log writer', () => {
+  const events: DomainEvent[] = [
+    { type: 'ticket.created', at: '2026-12-15T00:00:00.000Z', data: { ticketId: 't1', decisionId: 'd1', strength: 'explicit' } },
+    { type: 'ticket.resumed', at: '2026-12-15T00:00:01.000Z', data: { ticketId: 't1', triggerId: 'g1' } },
+    { type: 'ticket.reported', at: '2026-12-15T00:00:02.000Z', data: { ticketId: 't1', state: 'waiting' } },
+    { type: 'ticket.ended', at: '2026-12-15T00:00:03.000Z', data: { ticketId: 't1', by: 'executor', outcome: 'completed' } },
+    { type: 'assignment.created', at: '2026-12-15T00:00:04.000Z', data: { ticketId: 't1', assignmentId: 'a1' } },
+    { type: 'assignment.started', at: '2026-12-15T00:00:05.000Z', data: { ticketId: 't1', assignmentId: 'a1' } },
+    { type: 'assignment.ended', at: '2026-12-15T00:00:06.000Z', data: { ticketId: 't1', assignmentId: 'a1', reason: 'completed' } },
+  ]
+  let dirs: string[] = []
+  afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+  const tempDir = (): string => { const dir = mkdtempSync(join(tmpdir(), 'orchestrator-event-log-')); dirs.push(dir); return dir }
+
+  it('appends one line per fact with the agreed shape', () => {
+    const path = join(tempDir(), 'events.jsonl')
+    const warn = vi.fn()
+    const log = new EventLog({ WCA_EVENT_LOG: path }, warn)
+    for (const event of events) log.append(event)
+    const lines = readFileSync(path, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line) as EventLine)
+    expect(lines).toEqual([
+      { v: 1, at: '2026-12-15T00:00:00.000Z', kind: 'ticket.created', ticketId: 't1', state: 'open' },
+      { v: 1, at: '2026-12-15T00:00:01.000Z', kind: 'ticket.resumed', ticketId: 't1', state: 'open' },
+      { v: 1, at: '2026-12-15T00:00:02.000Z', kind: 'ticket.reported', ticketId: 't1', state: 'waiting' },
+      { v: 1, at: '2026-12-15T00:00:03.000Z', kind: 'ticket.ended', ticketId: 't1', state: 'completed' },
+      { v: 1, at: '2026-12-15T00:00:04.000Z', kind: 'assignment.created', ticketId: 't1', state: 'pending' },
+      { v: 1, at: '2026-12-15T00:00:05.000Z', kind: 'assignment.started', ticketId: 't1', state: 'running' },
+      { v: 1, at: '2026-12-15T00:00:06.000Z', kind: 'assignment.ended', ticketId: 't1', state: 'ended' },
+    ])
+    expect(warn).not.toHaveBeenCalled()
+  })
+
+  it('writes nothing when WCA_EVENT_LOG is unset or blank', () => {
+    const dir = tempDir()
+    const warn = vi.fn()
+    for (const env of [{}, { WCA_EVENT_LOG: '' }, { WCA_EVENT_LOG: '   ' }]) {
+      const log = new EventLog(env, warn)
+      for (const event of events) log.append(event)
+    }
+    expect(readdirSync(dir)).toEqual([])
+    expect(warn).not.toHaveBeenCalled()
+  })
+
+  it('ignores events that carry no ticket or assignment fact', () => {
+    const path = join(tempDir(), 'events.jsonl')
+    writeFileSync(path, '')
+    const log = new EventLog({ WCA_EVENT_LOG: path }, vi.fn())
+    log.append({ type: 'trigger.received', at: '2026-12-15T00:00:00.000Z', data: { triggerId: 'g1', threads: ['chat:1'] } })
+    log.append({ type: 'eval.started', at: '2026-12-15T00:00:00.000Z', data: { evalId: 'e1', threadKey: 'chat:1', triggerIds: ['g1'], strength: 'explicit' } })
+    expect(readFileSync(path, 'utf8')).toBe('')
+    expect(eventLine({ type: 'policy.changed', at: '2026-12-15T00:00:00.000Z', data: { from: '1', to: '2' } })).toBeUndefined()
+  })
+
+  it('swallows a write failure, warns once, and leaves the main flow unaffected', () => {
+    const dir = tempDir()
+    const missing = join(dir, 'missing', 'events.jsonl')
+    const warn = vi.fn()
+    const env: NodeJS.ProcessEnv = { WCA_EVENT_LOG: missing }
+    const log = new EventLog(env, warn)
+    expect(() => { for (const event of events) log.append(event) }).not.toThrow()
+    expect(warn).toHaveBeenCalledTimes(1)
+    // A later success writes normally and does not warn again.
+    const path = join(dir, 'events.jsonl')
+    env.WCA_EVENT_LOG = path
+    log.append(events[0]!)
+    expect(readFileSync(path, 'utf8').trim()).toBe(JSON.stringify(eventLine(events[0]!)))
+    expect(warn).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('event log domain source', () => {
+  it('logs ticket and assignment transitions emitted by the engine', () => {
+    const trigger: Trigger = { id: 'g1', source: 'chat', threads: [{ source: 'chat', id: 't1' }], actor: { source: 'chat', id: 'alice' },
+      human: true, at: '2026-12-15T00:00:00.000Z', text: 'fix it', channel: { source: 'chat', thread: 't1', address: { message: 'g1' } }, meta: {} }
+    const policy: Policy = { version: 'v1', paused: false, evalTimeoutMs: 60_000, admitsInferred: () => true,
+      gate: () => ({ admissible: true, strength: 'explicit', basis: { via: 'listed' } }), revalidate: () => true }
+    const repo = new MemoryRepositories()
+    const requests: Candidate[] = []
+    const assessor: Assessor = { request: candidate => { requests.push(candidate) }, release: vi.fn() }
+    const launches: Assignment[] = []
+    const executor: Executor = { start: (_ticket, assignment) => { launches.push(assignment) }, deliver: vi.fn(), stop: vi.fn() }
+    const events: DomainEvent[] = []
+    const dir = mkdtempSync(join(tmpdir(), 'orchestrator-event-log-'))
+    try {
+      const path = join(dir, 'events.jsonl')
+      const log = new EventLog({ WCA_EVENT_LOG: path }, vi.fn())
+      const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy: () => policy, assessor, executor,
+        outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() }, emit: event => { events.push(event); log.append(event) } })
+      engine.receive(trigger)
+      engine.evaluateDue()
+      engine.decide(trigger.id, { kind: 'accept', title: 'Fix', scope: 'small', reason: 'requested', acknowledgement: 'ok', evalId: requests[0]!.evalId } as Outcome)
+      const ticket = repo.tickets.list()[0]!
+      const assignment = runningAssignment(ticket) ?? ticket.assignments[0]!
+      engine.assignmentStarted(ticket.id, assignment.id)
+      engine.report(ticket.id, { state: 'progress', summary: 'working' })
+      engine.report(ticket.id, { state: 'ready', summary: 'done' })
+      const lines = readFileSync(path, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line) as EventLine)
+      expect(lines.map(line => [line.kind, line.state])).toEqual([
+        ['assignment.created', 'pending'],
+        ['ticket.created', 'open'],
+        ['assignment.started', 'running'],
+        ['ticket.reported', 'progress'],
+        ['ticket.reported', 'ready'],
+        ['ticket.ended', 'completed'],
+        ['assignment.ended', 'ended'],
+      ])
+      expect(lines.every(line => line.v === 1 && typeof line.at === 'string' && line.ticketId === ticket.id)).toBe(true)
+      expect(events.filter(event => event.type === 'assignment.created')).toHaveLength(1)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
