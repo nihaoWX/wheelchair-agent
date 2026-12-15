@@ -53,8 +53,9 @@ state-machine step each `dispatch` row's evidence proves. One row's evidence is 
 {"state_dirs":["/abs/state-superagent","/abs/state-other"]}
 ```
 
-- `state_dirs` is a list of deployment state dirs; a missing/broken dir or source is reported in
-  `errors` (`{state_dir, message}`) and never blocks the other rows.
+- `state_dirs` is a list of deployment state dirs; missing dirs/sources are skipped. A source that
+  exists but cannot be read or parsed is reported in `errors` (`{state_dir, message}`) and never
+  blocks the other rows.
 - `worker` rows follow `<stateDir>/orchestrator.sqlite` `ticket(id, value)` matched by
   `value.mandate.basis.scope.queueId == dispatch.id`. `accepted` = the unique ticket exists;
   `running` = an assignment has a non-empty `startedAt` or `state == "running"`; `done` =
