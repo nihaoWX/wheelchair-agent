@@ -393,7 +393,7 @@ function fakeSystemPrompt() {
       ...overrides,
     }
     for (const key of omit) delete env[key]
-    const result = spawnSync(python, ['-c', code, join(root, 'commands/superagent-service.py')], { encoding: 'utf8', env })
+    const result = spawnSync(python, ['-c', code, join(root, 'commands/superagent-service.py')], { encoding: 'utf8', env, cwd: home })
     assert.equal(result.status, 0, `event_log_path probe failed: ${result.stderr}`)
     return result.stdout
   }
@@ -403,6 +403,8 @@ function fakeSystemPrompt() {
   assert.equal(resolve({}, ['WCA_EVENT_LOG']), dataLog, 'an unset WCA_EVENT_LOG falls back to the data root')
   assert.equal(resolve({ WCA_EVENT_LOG: '/custom/events.jsonl' }), '/custom/events.jsonl',
     'a non-empty explicit WCA_EVENT_LOG wins')
+  assert.equal(resolve({ WCA_EVENT_LOG: 'logs/events.jsonl' }), join(home, 'logs/events.jsonl'),
+    'a relative WCA_EVENT_LOG is resolved to an absolute path for the producer')
   assert.equal(resolve({}, ['WCA_EVENT_LOG', 'WHEELCHAIR_AGENT_HOME']), join(home, 'home', '.wheelchair-agent', 'events.jsonl'),
     'without a data root the fallback is under HOME')
   rmSync(home, { recursive: true, force: true })

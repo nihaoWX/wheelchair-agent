@@ -118,17 +118,19 @@ def event_log_path():
 
     Only a non-empty `$WCA_EVENT_LOG` wins; an empty or whitespace value is treated as unset
     (matching the watcher). Otherwise the deployment's data root names `<root>/events.jsonl`
-    (`$WHEELCHAIR_AGENT_HOME` or `~/.wheelchair-agent`).
+    (`$WHEELCHAIR_AGENT_HOME` or `~/.wheelchair-agent`). The returned path is always absolute:
+    relative values are resolved against the process cwd, so the producer never receives a relative
+    path and silently skips it.
     """
     explicit = os.environ.get('WCA_EVENT_LOG', '').strip()
     if explicit:
-        return explicit
+        return os.path.abspath(explicit)
     data_root = os.environ.get('WHEELCHAIR_AGENT_HOME', '').strip()
     if not data_root:
         home = os.environ.get('HOME', '').strip()
         if home:
             data_root = os.path.join(home, '.wheelchair-agent')
-    return os.path.join(data_root, 'events.jsonl') if data_root else ''
+    return os.path.abspath(os.path.join(data_root, 'events.jsonl')) if data_root else ''
 
 
 def install_home_of(pid):

@@ -26,14 +26,16 @@
   不加运行时依赖。
 - 行形状（一行一个事实、只增不改）：
   `{"v":1,"at":<ISO>,"kind":<kind>,"ticketId":<ticket id>,"state":<状态>}`。
-  用 `O_WRONLY|O_CREAT|O_APPEND`、mode `0600` 打开，一次 `writeSync` 写完整行并关闭；短写循环
-  重试剩余字节并只 warn 一次。`$WCA_EVENT_LOG` 未设或仅空白时完全不解析路径、不打开文件；
-  打开/写入失败吞掉，每个 Runtime 只 `warn` 一次，不影响 orchestrator 主流程。不创建父目录。
-  写盘仍在事件循环里同步做：每次事实要等 `open`/`writeSync`/`close` 完成，慢文件会阻塞该事件循环
-  （已知代价，不强制改异步）。
-- 事务时序：`emit` 通过 `Repositories.afterCommit`（`Store`/`MemoryRepositories` 都提供）排到
-  最外层 `atomic` 提交之后；回滚的单元丢弃排队的行。因此 SQLite 提交失败不会留下 jsonl 事实，
-  提交成功后才同步写行（写失败只警告，不会回滚已提交的 SQLite）。
+  用 `O_WRONLY|O_CREAT|O_APPEND`、mode `0600` 打开，循环 `writeSync` 写完整行并关闭；短写重试剩余
+  字节。`$WCA_EVENT_LOG` 未设/仅空白时完全不解析路径、不打开文件；收到**相对路径**时 warn 一次并
+  跳过（不创建文件、不写）。短写告警与写入失败告警分别标记（短写后紧接失败不会吞掉失败告警），
+  一次成功 append 后重置告警状态；打开/写入失败吞掉并只在该失败告警，不影响 orchestrator 主流程。
+  不创建父目录。写盘仍在事件循环里同步做：每次事实要等 `open`/`writeSync`/`close` 完成，慢文件会
+  阻塞该事件循环（已知代价，不强制改异步）。
+- 事务时序：`EnginePart.emit` 仍**同步**调用监听器，其它监听器的相对顺序与“抛错回滚原事务”行为
+  保持不变；只有 Runtime 的事件日志监听器把自己的文件写入用 `store.afterCommit` 排到最外层
+  `atomic` 提交之后。`Store`/`MemoryRepositories` 回滚时都丢弃排队的写行回调；因此 SQLite/内存事务
+  提交失败不会留下 jsonl 事实，提交成功后才同步写行（写失败只警告，不会回滚已提交的 SQLite）。
 
 ### kind 与触发点
 
@@ -56,9 +58,10 @@
 `commands/superagent-service.py` 的 `cmd_start` 在启动 dsh/tmux 时给进程带上 `WCA_EVENT_LOG`
 （`event_log_path()`：非空且非空白的 `$WCA_EVENT_LOG` 优先，否则 `<数据根>/events.jsonl`，数据根取
 `$WHEELCHAIR_AGENT_HOME` 或 `$HOME/.wheelchair-agent`）；instance（panel/spv）与独立 service 都注入。
-空白 `$WCA_EVENT_LOG` 与未设同义，回退到数据根（与 watcher 一致）。superagent 源码自己不猜路径；
-不经过该 manager 手工启动且不设 `WCA_EVENT_LOG` 时生产者什么都不写。watcher 消费侧用同一规则
-得到路径（见下）。
+空白 `$WCA_EVENT_LOG` 与未设同义，回退到数据根（与 watcher 一致）。注入方统一解析成绝对路径
+（manager 用 `os.path.abspath`，watcher/`dispatch-ledger.js` 用 `path.resolve`，相对值按各自进程 cwd
+解析）；superagent 源码自己不猜路径，收到相对路径会 warn 一次并跳过。不经过该 manager 手工启动且
+不设 `WCA_EVENT_LOG` 时生产者什么都不写。watcher 消费侧用同一规则得到绝对路径（见下）。
 
 ## 消费者：`crates/wca-tools`
 
@@ -83,9 +86,16 @@
   - 触发从 offset 0 重读并去重：`path` 不同、inode 变（轮转）、`offset > 文件长度`（截断），
     或同 path/inode 且 `offset <= length` 但当前前缀指纹与 `prefix` 不同（截断后重新长回旧
     offset 以上、或同长度改写）。
-  - 重置读取时，行字节 hash 已在 `recent` 里的完整行被跳过，游标照常越过；正常 forward 读取
-    从不按环跳过，每条消费的完整行都进环。重置读取若没有读到任何完整行，offset 仍为 0 且
-    `recent` 非空时继续按重置读取去重，直到有完整行把 offset 推过 0。
+  - 重置读取在进入本批之前先对 `recent` 做**快照**判重：hash 已在快照里的完整行被跳过，游标
+    照常越过；本批新加入环的 hash 不参与本批判重，所以重置后的新行 `B,B` 会交付两条 B，`B,D,D`
+    也会交付全部三条。若新行的字节与重置前窗口内某条已消费行完全相同，它仍会被跳过（见下方
+    “窗口内相同行”边界）。正常 forward 读取从不按环跳过，每条消费的完整行都进环。重置读取若没有
+    读到任何完整行，offset 仍为 0 且 `recent` 非空时继续按重置读取去重，直到有完整行把 offset 推
+    过 0（此时下一批仍以快照判重，直到 offset 前进）。
+  - 损坏的 `event_log.cursor`（非法 JSON）不是“没有游标”：`consume` 返回错误，`advance` 把它记入
+    `errors`（`state_dir` 为日志路径），不重放文件、不改写坏游标、不推进；修复游标后下一次 tick 才
+    继续。游标摘要 `cursor_summary` 在消费事务提交后另起读取，所以并发 `advance` 时报告的可能已是
+    更新后的游标；`advance` 的错误仍按本轮记录。
 - 读取规则：
   - 只看以 `\n` 结尾的行；尾行没有换行就保留在游标之后，下次字节到达后再读。
   - 一行若不是单个完整合法事件 JSON：若它是合法 JSON 但不是已知事件（未知 kind/缺字段）则整行
@@ -95,33 +105,39 @@
 - **代价/已知限制**：
   - 去重窗口只有最近 256 条完整行：更早的旧行在轮转/截断后重读时可能再次被消费（advance 仍以
     sqlite 证据为准，不因重复事件改错状态）。
-  - 窗口内逐字节相同的行会被当成已消费而跳过：生产者在重置后若合法地写出与窗口内某行完全相同
-    的完整行（同一字节，包括 at/kind/ticketId/state），该行不会再被消费。
+  - 窗口内逐字节相同的行会被当成已消费而跳过：生产者在重置后若合法地写出与窗口内某行（重置前
+    已消费并仍在 `recent` 里的行）完全相同的完整行（同一字节，包括 at/kind/ticketId/state），该行
+    不会再被消费；同一重置批次里新行之间的相同字节不受影响（见快照判重）。`recent` 是集合，重复
+    hash 只保留一条，这种歧义是 256 条去重窗口的已知代价。
   - 前缀指纹只覆盖前 4KiB（约定上限）：同 inode 改写若前 4KiB 完全不变、只改 4KiB 之后且
     `offset <= length`，检测不到而没有重置（此时可能从旧 offset 续读并漏掉新行）；每个同 inode
     tick 最多多读 4KiB 算 SHA-256。
   - 不校验 `v`；未知 kind 不告警。新增 kind 需要发版消费者同步识别，否则旧消费者会静默跳过。
 - 接线：`src/spv/inbox/watcher.js` 的 `tick` 先 `await advanceDispatches()`，再 `poll()`；暂停的
   轮询器不跑。`advanceDispatches` 从部署注册表收集 `state_dirs`，按
-  `$WCA_EVENT_LOG`（非空且非空白）或 `<数据根>/events.jsonl` 算路径，经
-  `src/shared/dispatch-ledger.js` `advance(stateDirs, { eventLog })` 传给 `wca-tools advance`；
-  JS 解析器把成功 JSON 里的 `event_log` 原样带回。持续来自同一路径的 `errors` 每个 path 只
-  warn 一次，恢复后再次失败会重新 warn；顶层 advance 失败仍每次 tick 记一条。
+  `$WCA_EVENT_LOG`（非空且非空白）或 `<数据根>/events.jsonl` 算路径，并把显式值或数据根拼出的
+  路径解析成绝对路径后经 `src/shared/dispatch-ledger.js` `advance(stateDirs, { eventLog })`（该函数
+  也会 `resolve`）传给 `wca-tools advance`；JS 解析器把成功 JSON 里的 `event_log` 原样带回。
+  持续来自同一路径的 `errors` 每个 path 只 warn 一次，恢复后再次失败会重新 warn；顶层 advance
+  失败（`binaryMissing` 除外）每次 tick 记一条，`binaryMissing` 静默且继续 poll。
 - `advance` 成功输出（`event_log` 排在 `errors` 之后，始终存在）：
   `{"ok":true,"advanced":[...],"errors":[...],"event_log":{"consumed":N,"cursor":{"path":...,"inode":...,"offset":...}}}`；
   输入没有非空 `event_log` 时为 `"event_log":null`。`consumed` 是本轮新消费的已知合法完整事件行数
   （含重置后新行；跳过、未知 kind、忽略对象、畸形行、尾部半行不计）。`cursor` 是消费后的持久
-  `{path,inode,offset}`，无游标/文件缺失时为 `null`。读取失败时报告 `consumed:0` 与已存游标并
-  同时给出 error。
+  `{path,inode,offset}`，无游标/文件缺失时为 `null`。读取失败时报告 `consumed:0`、能读到的
+  已存游标并同时给出 error；损坏游标会被 `consume` 与 `cursor_summary` 报错，`cursor` 为 `null`，
+  不重放文件。
 
 ## 测试
 
 - TS：`dsh-superagent/tests/runtime.spec.ts` 的 `event log writer` / `event log domain source`
   用例：临时目录逐 kind 一行、未设/空白 env 不解析路径不开文件（用 resolver/spy 锁住默认路径）、
-  短写重试且只 warn 一次、写失败只 warn 一次且不抛、非票/派工事件不写、真实引擎转换发出对应行、
-  内存/SQLite 事务回滚不出行并在提交后写行、被 supersede 的 report 不写行而 adopted 的写行。
+  相对路径不写并 warn 一次、短写与写失败分别 warn 且成功后重置、非票/派工事件不写、真实引擎转换
+  发出对应行、SQLite 与 `MemoryRepositories` 事务回滚不出行并在提交后写行、同步监听器抛错回滚
+  SQLite 且丢弃延迟的 jsonl、被 supersede 的 report 不写行而 adopted 的写行。
 - Rust：`crates/wca-tools/tests/event_log.rs`：缺失文件、尾部半行与补换行、半行后粘着的完整事件
   后缀恢复、垃圾行最后合法后缀、轮转/截断/截断重长越过旧 offset/同长度改写前缀、
+  重置后同批 `B,B` 与 `B,D,D` 新行全部交付、快照判重窗口边界、损坏游标报错不重放、
   recent 环有界、旧游标升级、重置后半行再补齐仍去重、未知字段/kind/坏行忽略、幂等、
   `advance` 输出 `consumed`/游标、以及真实二进制消费 jsonl 后不改 dispatch 行状态。
 - JS：`tests/test-dispatch-ledger.mjs` 验证 watcher 先 advance 后 poll、真实二进制消费

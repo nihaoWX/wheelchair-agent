@@ -62,14 +62,11 @@ export abstract class EnginePart {
     return true
   }
   /**
-   * Emits a domain event once the enclosing unit commits, so a rolled back write leaves no fact anywhere. Repositories
-   * without transaction nesting act immediately.
+   * Emits a domain event synchronously, keeping the pre-existing listener contract: a listener throwing rolls back
+   * the enclosing transaction. The Runtime's event-log listener schedules only its own file append with `afterCommit`.
    */
   protected emit<K extends keyof DomainEvents>(type: K, data: DomainEvents[K]): void {
-    const event = { type, at: this.now(), data } as DomainEvent
-    const emit = () => this.options.emit?.(event)
-    if (this.repo.afterCommit) this.repo.afterCommit(emit)
-    else emit()
+    this.options.emit?.({ type, at: this.now(), data } as DomainEvent)
   }
   protected require(ticketId: string): Ticket { const ticket = this.repo.tickets.get(ticketId); if (!ticket) throw new UserError('unknownTicket'); return ticket }
   /** Returns the stored Thread or an unsaved empty Thread aggregate. */

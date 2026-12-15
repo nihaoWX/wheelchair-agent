@@ -4,7 +4,7 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
 import { mkdir, readFile, readdir, rename } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
 import { ownDeployment, ownSpvProject, projectForRepo } from '../ownership.js'
@@ -251,7 +251,8 @@ async function drainReviewNotices({ root, inboxRoot = resolveInboxRoot(), log = 
  * global database; the evidence lives in each deployment's state dir (`orchestrator.sqlite`, or
  * `subspv/state.json` + task/outbox files), so the pass hands every registered state dir to the
  * Rust `wca-tools advance`. A missing binary or a broken registry is an optional feature being
- * unavailable, not a poll failure: log once per tick and keep polling PRs.
+ * unavailable, not a poll failure: a broken registry warns once per tick, a missing binary is
+ * silent, and polling PRs continues.
  */
 async function advanceDispatches({ dataRoot, log = () => {}, warned = new Set() } = {}) {
   const env = dataRoot === undefined ? process.env : { ...process.env, WHEELCHAIR_AGENT_HOME: dataRoot }
@@ -270,7 +271,8 @@ async function advanceDispatches({ dataRoot, log = () => {}, warned = new Set() 
   if (stateDirs.length === 0) return
   const explicitEventLog = String(env.WCA_EVENT_LOG ?? '').trim()
   const eventRoot = String(dataRoot ?? env.WHEELCHAIR_AGENT_HOME ?? '').trim()
-  const eventLog = explicitEventLog || (eventRoot === '' ? '' : join(eventRoot, 'events.jsonl'))
+  // The producer rejects relative paths, so resolve every injected path to an absolute one here.
+  const eventLog = explicitEventLog ? resolve(explicitEventLog) : (eventRoot === '' ? '' : resolve(eventRoot, 'events.jsonl'))
   const result = await advanceDispatchLedger(stateDirs, { dataRoot, env, eventLog })
   if (!result.ok && result.binaryMissing !== true) {
     log(`warning: dispatch advance failed: ${result.message ?? result.code}`)

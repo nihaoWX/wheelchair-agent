@@ -39,7 +39,7 @@ fn cursor(connection: &rusqlite::Connection) -> Option<Value> {
     text.map(|value| serde_json::from_str(&value).expect("cursor json"))
 }
 
-use rusqlite::OptionalExtension;
+use rusqlite::{params, OptionalExtension};
 
 fn write(path: &Path, contents: &str) {
     fs::write(path, contents).expect("write log");
@@ -289,6 +289,88 @@ fn truncation_skips_already_consumed_lines_and_delivers_new_ones() {
     assert_eq!(cursor(&connection).expect("cursor")["offset"], fresh.len() as u64);
     // A re-read is idempotent.
     assert!(consume(&mut connection, &path).expect("idempotent").is_empty());
+}
+
+#[test]
+fn a_reset_read_delivers_same_batch_duplicates_that_were_not_consumed_before() {
+    let (_directory, path) = temp_log();
+    let old = line("ticket.created", "old", "open");
+    write(&path, &old);
+    let mut connection = store::open_in_memory().expect("ledger");
+    assert_eq!(consume(&mut connection, &path).expect("old").len(), 1);
+
+    // Rotation resets at offset 0. Neither B line was ever consumed, so both must be delivered
+    // even though their bytes are identical and the first B is pushed into the ring during this read.
+    let b = line("ticket.resumed", "b", "open");
+    let fresh = format!("{b}{b}");
+    fs::rename(&path, PathBuf::from(format!("{}.1", path.display()))).expect("rotate old aside");
+    write(&path, &fresh);
+    let events = consume(&mut connection, &path).expect("reset read");
+    assert_eq!(
+        events.iter().map(|event| event.ticket_id.as_str()).collect::<Vec<_>>(),
+        vec!["b", "b"]
+    );
+    assert_eq!(cursor(&connection).expect("cursor")["offset"], fresh.len() as u64);
+}
+
+#[test]
+fn a_reset_read_delivers_b_d_d_when_none_of_those_lines_was_consumed_before() {
+    let (_directory, path) = temp_log();
+    let old = line("ticket.created", "old", "open");
+    write(&path, &old);
+    let mut connection = store::open_in_memory().expect("ledger");
+    assert_eq!(consume(&mut connection, &path).expect("old").len(), 1);
+
+    // Truncation with the same inode resets by length; the two identical D lines are new facts.
+    let fresh = format!(
+        "{}{}{}",
+        line("ticket.resumed", "b", "open"),
+        line("ticket.reported", "d", "progress"),
+        line("ticket.reported", "d", "progress"),
+    );
+    truncate_and_write(&path, &fresh);
+    let events = consume(&mut connection, &path).expect("reset read");
+    assert_eq!(
+        events.iter().map(|event| (event.kind.as_str(), event.ticket_id.as_str())).collect::<Vec<_>>(),
+        vec![
+            ("ticket.resumed", "b"),
+            ("ticket.reported", "d"),
+            ("ticket.reported", "d"),
+        ]
+    );
+    assert_eq!(cursor(&connection).expect("cursor")["offset"], fresh.len() as u64);
+}
+
+#[test]
+fn a_corrupt_cursor_is_an_error_in_advance_instead_of_a_silent_full_replay() {
+    let (_directory, path) = temp_log();
+    write(&path, &line("ticket.created", "t1", "open"));
+    let mut connection = store::open_in_memory().expect("ledger");
+    connection
+        .execute(
+            "INSERT INTO kv(key, value) VALUES (?1, ?2)",
+            params![CURSOR_KEY, "{broken"],
+        )
+        .expect("seed corrupt cursor");
+
+    let result = advance(
+        &mut connection,
+        &AdvanceInput {
+            state_dirs: vec![],
+            event_log: Some(path.to_string_lossy().into_owned()),
+        },
+    )
+    .expect("advance reports the corrupt cursor in errors");
+    assert!(result.event_log.as_ref().expect("report").consumed == 0, "a corrupt cursor must not replay the file");
+    assert!(
+        result.errors.iter().any(|error| error.message.contains("cannot parse the event-log cursor")),
+        "errors: {:?}",
+        result.errors
+    );
+    let raw: String = connection
+        .query_row("SELECT value FROM kv WHERE key = ?1", [CURSOR_KEY], |row| row.get(0))
+        .expect("raw cursor");
+    assert_eq!(raw, "{broken", "a failed read must not rewrite the corrupt cursor");
 }
 
 #[test]

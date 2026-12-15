@@ -191,7 +191,7 @@ function invoke(subcommand, input, options) {
 export function advance(stateDirs, options = {}) {
   const input = { state_dirs: Array.isArray(stateDirs) ? stateDirs : [] }
   const eventLog = typeof options.eventLog === 'string' ? options.eventLog.trim() : ''
-  if (eventLog !== '') input.event_log = eventLog
+  if (eventLog !== '') input.event_log = resolve(eventLog)
   return invoke('advance', input, options)
 }
 

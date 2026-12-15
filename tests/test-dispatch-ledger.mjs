@@ -13,7 +13,7 @@ import { spawnSync } from 'node:child_process'
 import { access, chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { advance, get, recordDispatch, ANOMALY_TITLE, PARENT_ANOMALY_TITLE, QUEUE_ANOMALY_TITLE } from '../src/shared/dispatch-ledger.js'
@@ -774,7 +774,7 @@ async function testWatcherTickAdvancesDispatches() {
   process.env.WHEELCHAIR_AGENT_HOME = dataRoot
   process.env.WCA_TOOLS_BIN = wrappedTools
   process.env.SPV_QUEUE_DIR = queueDir
-  process.env.WCA_EVENT_LOG = ''
+  process.env.WCA_EVENT_LOG = relative(process.cwd(), eventLog)
   delete process.env.WCA_DISPATCH_DB
   try {
     const watcher = startInboxWatcher({
@@ -862,17 +862,22 @@ async function testAdvanceReportsEventLogConsumption() {
   const fake = join(binDir, 'wca-tools')
   await writeFile(fake, '#!/bin/sh\ncat >/dev/null\nprintf \'%s\\n\' \'{"ok":true,"advanced":[],"errors":[],"event_log":{"consumed":2,"cursor":{"path":"/events.jsonl","inode":7,"offset":42}}}\'\n', { mode: 0o755 })
   await chmod(fake, 0o755)
+  const inputFile = join(binDir, 'advance-input.json')
+  await writeFile(fake, `#!/bin/sh\ncat > ${JSON.stringify(inputFile)}\nprintf '%s\\n' '{"ok":true,"advanced":[],"errors":[],"event_log":{"consumed":2,"cursor":{"path":"/events.jsonl","inode":7,"offset":42}}}'\n`, { mode: 0o755 })
+  await chmod(fake, 0o755)
   const result = await advance([dataRoot], {
     dataRoot,
     env: { ...process.env, WHEELCHAIR_AGENT_HOME: dataRoot, WCA_TOOLS_BIN: fake },
-    eventLog: '/events.jsonl',
+    eventLog: 'relative/events.jsonl',
   })
   assert.equal(result.ok, true)
   assert.deepEqual(result.event_log, {
     consumed: 2,
     cursor: { path: '/events.jsonl', inode: 7, offset: 42 },
   }, 'the advance envelope must expose the event-log consumed count and cursor')
-  ok('advance exposes the event-log consumed count and cursor')
+  const sent = JSON.parse(await readFile(inputFile, 'utf8'))
+  assert.equal(sent.event_log, resolve('relative/events.jsonl'), 'the ledger resolves an injected event-log path before spawning')
+  ok('advance exposes the event-log consumed count and cursor and resolves its input path')
 }
 
 async function testRealBinaryE2E() {

@@ -614,6 +614,8 @@ pub fn advance(connection: &mut Connection, input: &AdvanceInput) -> Result<Adva
             }
         };
         // Report the current stored cursor even when the log was missing or the read failed.
+        // `consume` committed its cursor transaction before this read, so a concurrent `advance` may
+        // make this summary newer than the pass above; the count and errors still describe this pass.
         let cursor = match crate::event_log::cursor_summary(connection) {
             Ok(cursor) => cursor,
             Err(error) => {

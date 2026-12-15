@@ -87,8 +87,9 @@ pub struct CursorSummary {
 /// table, and return the known facts read. A missing file is not an error; a trailing partial line
 /// stays unconsumed until its newline arrives.
 ///
-/// On a reset read (rotation/truncation/rewrite), lines whose hash is already in the ring are skipped
-/// and not returned, but the cursor still advances past them. A normal forward read never skips a
+/// On a reset read (rotation/truncation/rewrite), lines whose hash was already in the ring before
+/// this read are skipped and not returned, but the cursor still advances past them. Lines added to
+/// the ring during the same reset batch are still delivered; a normal forward read never skips a
 /// line, even if its hash is in the ring.
 pub fn consume(connection: &mut Connection, path: &Path) -> Result<Vec<Event>, Error> {
     let transaction = connection
@@ -171,13 +172,17 @@ pub fn consume(connection: &mut Connection, path: &Path) -> Result<Vec<Event>, E
         .map(|index| index + 1)
         .unwrap_or(0);
     let new_offset = offset.saturating_add(complete as u64);
+    // A reset only skips lines that were consumed *before* this read. Snapshot the ring: hashes
+    // added during this batch stay in `recent` for later resets but must not suppress duplicates in
+    // the same batch (B,B after a reset delivers both newly appended B lines).
+    let seen_before_reset = if skip_duplicates { recent.clone() } else { Vec::new() };
     let mut events = Vec::new();
     for raw_line in bytes[..complete].split(|byte| *byte == b'\n') {
         if raw_line.is_empty() {
             continue;
         }
         let hash = sha256_hex(raw_line);
-        let duplicate = skip_duplicates && recent.iter().any(|item| item == &hash);
+        let duplicate = skip_duplicates && seen_before_reset.iter().any(|item| item == &hash);
         push_recent(&mut recent, hash);
         if duplicate {
             continue;
@@ -336,7 +341,12 @@ fn read_cursor(connection: &Connection) -> Result<Option<Cursor>, Error> {
         )
         .optional()
         .map_err(|error| Error::storage(format!("cannot read the event-log cursor: {error}")))?;
-    Ok(value.and_then(|text| serde_json::from_str(&text).ok()))
+    let Some(text) = value else {
+        return Ok(None);
+    };
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|error| Error::storage(format!("cannot parse the event-log cursor: {error}")))
 }
 
 fn write_cursor(connection: &Connection, cursor: &Cursor) -> Result<(), Error> {

@@ -11,7 +11,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import { closeSync, constants, mkdirSync, openSync, writeSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import { Engine, key, reasonText, type DomainEvent, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
@@ -86,7 +86,11 @@ export interface EventLogIO {
   close?: (fd: number) => void
 }
 
-/** The configured JSONL path with surrounding whitespace trimmed, or undefined when `WCA_EVENT_LOG` is unset or whitespace-only, so nothing is opened. */
+/**
+ * The configured JSONL path with surrounding whitespace trimmed, or undefined when `WCA_EVENT_LOG` is unset or
+ * whitespace-only, so nothing is opened. A relative value is returned verbatim here; `EventLog` warns once and
+ * skips it, and injectors (manager/watcher/ledger) resolve paths to absolute before handing them to the producer.
+ */
 export function eventLogPath(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const trimmed = env.WCA_EVENT_LOG?.trim()
   return trimmed ? trimmed : undefined
@@ -94,11 +98,13 @@ export function eventLogPath(env: NodeJS.ProcessEnv = process.env): string | und
 
 /**
  * Optional event log writer: appends one complete jsonl line per fact with O_APPEND, writes nothing when
- * `WCA_EVENT_LOG` is unset, retries a short write to the remainder while warning once, and reports the first write
- * failure once without disturbing the orchestrator.
+ * `WCA_EVENT_LOG` is unset, skips (with one warning) a relative path because injectors must resolve it to an
+ * absolute path, retries a short write to the remainder, and reports the first write failure separately without
+ * disturbing the orchestrator. Short-write and failure warning slots reset after a successful append.
  */
 export class EventLog {
-  private warned = false
+  /** Warning kinds are independent so a short write cannot suppress the failure that follows it. */
+  private readonly warned = new Set<'short' | 'failure' | 'path'>()
   constructor(private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly warn: (message: string) => void = () => {},
     private readonly io: EventLogIO = {}) {}
@@ -106,6 +112,10 @@ export class EventLog {
   append(event: DomainEvent): void {
     const path = eventLogPath(this.env)
     if (!path) return
+    if (!isAbsolute(path)) {
+      this.warnOnce('path', `ignoring relative WCA_EVENT_LOG ${path}: the path must be absolute`)
+      return
+    }
     const line = eventLine(event)
     if (!line) return
     try {
@@ -117,16 +127,19 @@ export class EventLog {
           const written = (this.io.write ?? writeSync)(fd, data, offset, data.length - offset)
           if (written <= 0) throw new Error(`write returned ${written} bytes`)
           offset += written
-          if (offset < data.length) this.warnOnce(`short write to WCA_EVENT_LOG ${path}: wrote ${offset} of ${data.length} bytes; retrying the remainder`)
+          if (offset < data.length) {
+            this.warnOnce('short', `short write to WCA_EVENT_LOG ${path}: wrote ${offset} of ${data.length} bytes; retrying the remainder`)
+          }
         }
       } finally { (this.io.close ?? closeSync)(fd) }
+      this.warned.clear()
     } catch (error) {
-      this.warnOnce(`could not append to WCA_EVENT_LOG ${path}: ${error instanceof Error ? error.message : String(error)}`)
+      this.warnOnce('failure', `could not append to WCA_EVENT_LOG ${path}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
-  private warnOnce(message: string): void {
-    if (this.warned) return
-    this.warned = true
+  private warnOnce(kind: 'short' | 'failure' | 'path', message: string): void {
+    if (this.warned.has(kind)) return
+    this.warned.add(kind)
     this.warn(message)
   }
 }
@@ -218,7 +231,9 @@ export class Runtime extends Service implements SourceHost {
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
-          eventLog.append(event)
+          // Only the event-log file append waits for the commit: every other listener below stays
+          // synchronous, so its throw still rolls the transaction back and its relative order is unchanged.
+          store.afterCommit(() => eventLog.append(event))
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
           if (notice) sessions.notify(...notice)

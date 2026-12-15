@@ -91,9 +91,16 @@ state-machine step each `dispatch` row's evidence proves. One row's evidence is 
     reset can still skip them.
   - A changed path or inode, an offset past the file length, or a prefix fingerprint mismatch (an
     in-place truncate-and-regrow past the old offset, or a same-length rewrite) resets to offset
-    zero. On such a reset, complete lines whose hash is already in `recent` are skipped while the
-    cursor still advances past them; new lines are delivered. A normal forward read never skips a
-    line. Every consumed complete line's hash is added to the ring.
+    zero. On such a reset, the reader snapshots `recent` before the batch and skips complete lines
+    whose hash was already in that snapshot while the cursor still advances past them; every line
+    not in the snapshot is delivered, including two byte-identical new lines in the same batch
+    (e.g. `B,B` after a reset delivers both B lines). A line whose bytes match a pre-reset consumed
+    line is skipped even if it appears again in this batch, so byte-identical facts inside the ring
+    window (including same-batch duplicates of already-consumed bytes) are inherently ambiguous and
+    not replayed. A normal forward read never skips a line. Every consumed complete line's hash is
+    added to the ring for future resets.
+  - A corrupt stored cursor is an error reported through `advance`'s `errors` (and no cursor/file
+    progress is written); it is not silently treated as missing and never triggers a full replay.
   - A trailing partial line without a newline is left unconsumed until later bytes arrive. For a
     complete line that is not valid JSON, the parser takes the last `{` suffix that parses as a
     complete valid event object, which recovers an event glued onto a half-written partial line, and

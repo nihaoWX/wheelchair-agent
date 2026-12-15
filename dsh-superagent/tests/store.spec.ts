@@ -161,6 +161,22 @@ it('runs what waits for a commit once the outermost transaction commits, and nev
   store.close()
 })
 
+it('discards callbacks queued at a rolled-back savepoint level without touching the outer level', () => {
+  const store = new Store(join(directory, 'orchestrator.sqlite'))
+  const ran: string[] = []
+  const internal = store as unknown as { committed: unknown[] }
+  store.atomic(() => {
+    store.afterCommit(() => { ran.push('outer') })
+    expect(() => store.atomic(() => {
+      store.afterCommit(() => { ran.push('rolled back') })
+      throw new Error('boom')
+    })).toThrow('boom')
+    expect(internal.committed.flat()).toHaveLength(1)
+  })
+  expect(ran).toEqual(['outer'])
+  store.close()
+})
+
 it('reports an action that fails after a commit, runs the others, and keeps what committed', () => {
   const reported: unknown[] = []
   const store = new Store(join(directory, 'orchestrator.sqlite'), error => { reported.push(error) })

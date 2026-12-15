@@ -2047,6 +2047,47 @@ describe('event log writer', () => {
     expect(close).toHaveBeenCalledOnce()
   })
 
+  it('warns once and writes nothing for a relative WCA_EVENT_LOG', () => {
+    const warn = vi.fn()
+    const open = vi.fn((_path: string, _flags: number, _mode: number) => 42)
+    const close = vi.fn((_fd: number) => {})
+    const log = new EventLog({ WCA_EVENT_LOG: 'relative/events.jsonl' }, warn, { open, close })
+    log.append(events[0]!)
+    log.append(events[0]!)
+    expect(open).not.toHaveBeenCalled()
+    expect(close).not.toHaveBeenCalled()
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(warn.mock.calls[0]![0]).toMatch(/absolute/)
+  })
+
+  it('separately warns for a short write and its subsequent failure, and resets after a successful append', () => {
+    const warn = vi.fn()
+    const close = vi.fn((_fd: number) => {})
+    let mode: 'short-then-fail' | 'ok' | 'fail' = 'short-then-fail'
+    let firstCall = true
+    const write = vi.fn((_fd: number, _buffer: Buffer, offset: number, length: number) => {
+      if (mode === 'ok') return length
+      if (mode === 'short-then-fail') {
+        if (firstCall) { firstCall = false; return Math.floor(length / 2) }
+        throw new Error('disk full')
+      }
+      throw new Error('disk full')
+    })
+    const log = new EventLog({ WCA_EVENT_LOG: '/nonexistent/events.jsonl' }, warn, { open: () => 42, write, close })
+    log.append(events[0]!)
+    expect(warn.mock.calls.map(call => String(call[0]))).toEqual([
+      expect.stringMatching(/short write/),
+      expect.stringMatching(/could not append/),
+    ])
+    mode = 'ok'
+    log.append(events[0]!)
+    expect(warn).toHaveBeenCalledTimes(2)
+    mode = 'fail'
+    log.append(events[0]!)
+    expect(warn).toHaveBeenCalledTimes(3)
+    expect(String(warn.mock.calls[2]![0])).toMatch(/could not append/)
+  })
+
   it('ignores events that carry no ticket or assignment fact', () => {
     const path = join(tempDir(), 'events.jsonl')
     writeFileSync(path, '')
@@ -2088,7 +2129,10 @@ describe('event log domain source', () => {
     const assessor: Assessor = { request: candidate => { requests.push(candidate) }, release: vi.fn() }
     const executor: Executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
     const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy: () => policy, assessor, executor,
-      outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() }, emit: event => { events.push(event); log.append(event) } })
+      outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() }, emit: event => {
+        repo.afterCommit?.(() => log.append(event))
+        events.push(event)
+      } })
     /** Receive `trigger`, evaluate, accept into a ticket, and return its id. */
     const accept = (): string => {
       engine.receive(trigger)
@@ -2114,7 +2158,10 @@ describe('event log domain source', () => {
       const path = join(dir, 'events.jsonl')
       const log = new EventLog({ WCA_EVENT_LOG: path }, vi.fn())
       const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy: () => policy, assessor, executor,
-        outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() }, emit: event => { events.push(event); log.append(event) } })
+        outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() }, emit: event => {
+          repo.afterCommit?.(() => log.append(event))
+          events.push(event)
+        } })
       engine.receive(trigger)
       engine.evaluateDue()
       engine.decide(trigger.id, { kind: 'accept', title: 'Fix', scope: 'small', reason: 'requested', acknowledgement: 'ok', evalId: requests[0]!.evalId } as Outcome)
@@ -2195,7 +2242,9 @@ describe('event log domain source', () => {
       expect(rolledBack.ended).toBeUndefined()
       expect(rolledBack.assignments.at(-1)!.report).toBeUndefined()
       expect(readLines()).toEqual(before)
-      expect(h.events.filter(event => event.type === 'ticket.reported')).toEqual([])
+      // Non-log listeners remain synchronous, so the test listener saw the event before the write failed;
+      // only the jsonl append is deferred and discarded with the rollback.
+      expect(h.events.filter(event => event.type === 'ticket.reported')).toHaveLength(1)
       // The same report committed afterwards writes its facts in order.
       h.engine.report(ticketId, { state: 'ready', summary: 'done' })
       expect(store.tickets.get(ticketId)).toMatchObject({ ended: { outcome: 'completed' }, assignments: [expect.objectContaining({ report: expect.objectContaining({ state: 'ready' }) })] })
@@ -2206,6 +2255,80 @@ describe('event log domain source', () => {
       ])
     } finally {
       store.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps non-log listeners synchronous, so a throwing listener rolls back SQLite and its deferred jsonl', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'orchestrator-event-log-'))
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    try {
+      const path = join(dir, 'events.jsonl')
+      const log = new EventLog({ WCA_EVENT_LOG: path }, vi.fn())
+      let failReported = false
+      const trigger = makeTrigger()
+      const policy = makePolicy()
+      const requests: Candidate[] = []
+      const assessor: Assessor = { request: candidate => { requests.push(candidate) }, release: vi.fn() }
+      const executor: Executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
+      const engine = new Engine({ repo: store, scope: { scope: () => ({ listened: true, observed: false }) }, policy: () => policy, assessor, executor,
+        outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() }, emit: event => {
+          store.afterCommit(() => log.append(event))
+          if (failReported && event.type === 'ticket.reported') throw new Error('listener failed')
+        } })
+      engine.receive(trigger)
+      engine.evaluateDue()
+      const ticketId = engine.decide(trigger.id, { kind: 'accept', title: 'Fix', scope: 'small', reason: 'requested', acknowledgement: 'ok',
+        evalId: requests.at(-1)!.evalId } as Outcome).ticketId!
+      const assignment = store.tickets.get(ticketId)!.assignments[0]!
+      engine.assignmentStarted(ticketId, assignment.id)
+      const before = readFileSync(path, 'utf8')
+      failReported = true
+      expect(() => engine.report(ticketId, { state: 'progress', summary: 'working' })).toThrow('listener failed')
+      expect(store.tickets.get(ticketId)!.assignments.at(-1)!.report).toBeUndefined()
+      expect(readFileSync(path, 'utf8')).toBe(before)
+      failReported = false
+      engine.report(ticketId, { state: 'progress', summary: 'working' })
+      expect(store.tickets.get(ticketId)!.assignments.at(-1)!.report).toMatchObject({ state: 'progress', summary: 'working' })
+      expect(readFileSync(path, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line) as EventLine).at(-1))
+        .toMatchObject({ kind: 'ticket.reported', state: 'progress' })
+    } finally {
+      store.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('does not write jsonl from a MemoryRepositories rollback and writes after its retry commits', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'orchestrator-event-log-'))
+    try {
+      const path = join(dir, 'events.jsonl')
+      const log = new EventLog({ WCA_EVENT_LOG: path }, vi.fn())
+      const repo = new MemoryRepositories()
+      const h = engineOn(repo, log)
+      const ticketId = h.accept()
+      const assignment = repo.tickets.get(ticketId)!.assignments[0]!
+      h.engine.assignmentStarted(ticketId, assignment.id)
+      const original = repo.tickets.save
+      let saves = 0
+      repo.tickets.save = ticket => {
+        if (ticket.id === ticketId && ++saves === 2) throw new Error('simulated memory save failure')
+        original(ticket)
+      }
+      try {
+        expect(() => h.engine.report(ticketId, { state: 'ready', summary: 'done' })).toThrow('simulated memory save failure')
+      } finally { repo.tickets.save = original }
+      expect(repo.tickets.get(ticketId)!.ended).toBeUndefined()
+      expect(repo.tickets.get(ticketId)!.assignments.at(-1)!.report).toBeUndefined()
+      const readLines = () => readFileSync(path, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line) as EventLine)
+      const before = readLines()
+      h.engine.report(ticketId, { state: 'ready', summary: 'done' })
+      expect(repo.tickets.get(ticketId)).toMatchObject({ ended: { outcome: 'completed' }, assignments: [expect.objectContaining({ report: expect.objectContaining({ state: 'ready' }) })] })
+      expect(readLines().slice(before.length).map(line => [line.kind, line.state])).toEqual([
+        ['ticket.reported', 'ready'],
+        ['ticket.ended', 'completed'],
+        ['assignment.ended', 'ended'],
+      ])
+    } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })
