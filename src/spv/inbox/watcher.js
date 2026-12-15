@@ -271,6 +271,12 @@ async function advanceDispatches({ dataRoot, log = () => {} } = {}) {
   const result = await advanceDispatchLedger(stateDirs, { dataRoot, env })
   if (!result.ok && result.binaryMissing !== true) {
     log(`warning: dispatch advance failed: ${result.message ?? result.code}`)
+    return
+  }
+  if (result.ok) {
+    for (const entry of result.errors ?? []) {
+      log(`warning: dispatch advance: ${entry?.state_dir ?? '?'}: ${entry?.message ?? 'unknown error'}`)
+    }
   }
 }
 
