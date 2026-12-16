@@ -11,7 +11,7 @@ main 在 `56a1e7d`（2026-12-16）。`#171` 四份 profile 模板去掉 `activeA
 `$WCA_EVENT_LOG` 追加 `{v,at,kind,ticketId,state}`，`advance` 按 `(inode,offset)` 游标消费（`kv` 里存 256 条
 已消费行 sha256 环 + 4KiB 前缀指纹：截断/轮转不重放、同批新行照常交付、坏行救回最后一个可解析对象），输出带 `event_log:{consumed,cursor}`；只感知不做真相；路径由 manager/watcher/ledger 转绝对路径注入。**注入、面板、巡检仍读旧文件**。
 
-**未冷装**：已装副本停在 `9e65d41`（2026-12-15 那次 `install --check` 全绿）；checkout 现在多了 preset 4 份模板（#171 去钉）与 Rust core（#172，冷装前先 `bash build/build-core.sh`）。已装 preset 的模板仍是旧版（钉着账号），冷装前别跑 `profiles sync`。`WCA_EVENT_LOG=/home/nihao/.wheelchair-agent/events.jsonl` 已注入 orchestrator。
+**已冷装到 `452d386`**（2026-12-16，`install --check` 全绿，`doctor` 48/0/3——3 条警告是 3083/3084/3085 三个部署没起；`profiles check` ok，已装 preset 模板与各 profile 均已去钉）。`WCA_EVENT_LOG=/home/nihao/.wheelchair-agent/events.jsonl` 已注入 orchestrator。
 
 装后清理已完成（2026-12-13）：两份 dsh-superagent 克隆已删、部署注册已移除、旧服务 3088 已停。
 
@@ -40,8 +40,8 @@ main 在 `56a1e7d`（2026-12-16）。`#171` 四份 profile 模板去掉 `activeA
 
 # Known Issues
 
-- **安装欠账（现在该装了）**：`main` 到 `56a1e7d`（含 `#166`–`#172`），比已装副本 `9e65d41` 新；本轮 Rust（#172）与
-  profile 模板（#171）都变了，冷装必须 **先 `build-core.sh`**。
+- **`subspv status` 留着旧宿主的陈旧记录**（pid 1442664 已不在、port 3147 unreachable）：需要时 `subspv stop`
+  清掉再 `start`，跨过冷装后给它 `subspv start --project tools/wheelchair-agent` 重新拉起。
 - **subspv 在跑的时候，SPV 不要拿主树做验证**：同一份检出被两边同时读，subspv 的中间态会让
   `run-suite`/`doctor`/`install.sh --check` 读到假红，冷装提示也会把它的分支提交当成"checkout 已前进"
   （判断安装依据是 **main 的 HEAD**，不是工作树 HEAD）。SPV 验证一律在独立 worktree/临时克隆做，或等 subspv
@@ -60,7 +60,7 @@ main 在 `56a1e7d`（2026-12-16）。`#171` 四份 profile 模板去掉 `activeA
 
 # Next Steps
 
-1. ~~冷装~~（2026-12-13 完成）。**装后核清单**留作复用：
+1. ~~冷装~~（2026-12-16 完成，到 `452d386`）。**装后核清单**留作复用：
    1. `cd /home/nihao/bioagentforge/tools/wheelchair-agent && bash build/build-core.sh`（本轮 Rust 变了：`#172` 的 `inject`）
    2. `wheelchair-agent service stop`
    3. 在本会话按 Ctrl-D 退出
@@ -75,8 +75,7 @@ main 在 `56a1e7d`（2026-12-16）。`#171` 四份 profile 模板去掉 `activeA
 3. **派活读侧**（`#169`状态推进、`#170`运行时 jsonl、`#172` 注入数据面搬 `wca-core`+`source.kind` 统一 `wca` 已完成）：
    ④ `wca-panel` 读 `dispatch.db`；⑤ `liveness` 读 `dispatch.db` 并搬 `wca-core`。非阻塞遗留见 box todo。
    之后跑几天对账（文件 vs 库）确认无差，再删 `tasks/<id>.json` 与 `state.json` 的汇总副本。
-4. **下一批**：① `message_worker` 四个小尾巴；② 派单/汇报链路上还没走到的分支（`waiting` 报告从外部不可见）；
-   ③ 先冷装一次（见 Current State）。
+4. **下一批**：① `message_worker` 四个小尾巴；② 派单/汇报链路上还没走到的分支（`waiting` 报告从外部不可见）。
 
 **已决定不做（2026-12-13）**：不给 subspv 也开 worktree。它与 worker 的差异是有意的——worker 拿一份
 独立克隆，subspv 直接在项目目录改（它是项目的负责人）。改成 worktree 会连带打碎两件事：subspv 的
