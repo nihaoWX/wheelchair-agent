@@ -19,7 +19,7 @@
   前都调用同一个 `loadPromptFile()`，`preset/spv-launcher.sh` 的受监督分支也检查文件存在且首行是
   `# `；任何一处不通过都以非零状态退出并打印路径和修法。
 
-依据：`@deepseek-ai/dsh-system-prompt`（dsh 0.2.1-rc.3）的 `lib/index.js` 与 `lib/types/index.d.ts`。
+依据：`@deepseek-ai/dsh-system-prompt`（dsh 0.2.2-rc.5）的 `lib/index.js` 与 `lib/types/index.d.ts`。
 `section()` 用 `layers.effect` 登记 NamedEntries，`assemble()` 合并 global + scope 链、按
 `order - order || compareNames(name)` 排序后 join；`SECTION_ORDERS` 里 `HARNESS_IDENTITY=-1000`、
 `TOOL_*=1000..3000`、`HARNESS_SOURCE=10000`、`WEB_SURFACE=10100`、`DEPLOYMENT_PERSONA_SUFFIX=10200`。

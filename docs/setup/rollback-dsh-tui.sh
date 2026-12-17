@@ -9,6 +9,10 @@
 #     bash docs/setup/rollback-dsh-tui.sh             # 默认回退到 tui 0.19.0 + dsh 0.2.1-rc.3
 #     TUI_VERSION=0.20.1 DSH_VERSION=0.2.1-rc.3 bash docs/setup/rollback-dsh-tui.sh
 #
+# 注：默认目标是升级到 dsh 0.2.2-rc.5 + dsh-tui 0.20.2 之前的旧回滚点（当前基线见
+# docs/setup/dsh-commandcode.md 第 2 节）。provider 0.21.1 要求 dsh >=0.2.2-rc.1，回滚到
+# 0.2.1-rc.3 时还要把各 profile 的 @mars-sea/dsh-commandcode-provider 降回 0.17.x。
+#
 # 为什么不能在正在运行的会话里跑：改掉磁盘上的 dsh 引擎后，正在运行的会话（旧 host）
 # 每次起子进程都会到新版本目录里找 runner，host/runner 版本错位会立刻报
 #     subprocess runner received an invalid Linux launch request

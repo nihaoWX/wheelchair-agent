@@ -12,9 +12,9 @@
 | 组件 | 版本 | 位置 |
 |---|---|---|
 | Node.js | v24.22.2 | `~/opt/node24` → `~/.local/bin/{node,npm,npx}`（优先于 `/usr/bin/node`） |
-| `@deepseek-ai/dsh` | **0.2.1-rc.3** | `~/.npm-global/lib/node_modules/@deepseek-ai/dsh` |
-| `@deepseek-harness-tui/dsh-tui` | 0.19.0 | 同全局 node_modules |
-| `@mars-sea/dsh-commandcode-provider` | 0.17.7 | 装进 profile，作为 bundle（模型 + web_search + 账号池） |
+| `@deepseek-ai/dsh` | **0.2.2-rc.5** | `~/.npm-global/lib/node_modules/@deepseek-ai/dsh` |
+| `@deepseek-harness-tui/dsh-tui` | 0.20.2 | 同全局 node_modules |
+| `@mars-sea/dsh-commandcode-provider` | 0.21.1 | 装进 profile，作为 bundle（模型 + web_search + 账号池） |
 | `dsh-web-fetch-commandcode` | **1.1.0**（自写，带账号池） | `~/opt/dsh-plugins/dsh-web-fetch-commandcode/` |
 | **`dsh-superagent`** | **0.1.0（本地构建）** | **`~/opt/dsh-plugins/dsh-superagent/` → profile `superagent`** |
 | dsh profile | `dsh-tui` / **`superagent`** | `~/.dsh/profiles/<name>` |
@@ -29,17 +29,18 @@
 
 ## 2. 版本约束（重要）
 
-**dsh 必须锁 `0.2.1-rc.3`，不能是 `0.2.2-rc.1`。**
+**基线：dsh `0.2.2-rc.5` + `dsh-tui@0.20.2` + Command Code provider `0.21.1`。**
 
-`dsh-superagent` 的 `engines.dsh` 是 `^0.2.1-alpha.2`，而 semver 的 `^0.2.x` 对 `0.x` 系列**不允许更高的预发布版**：
-
-```
-0.2.1-alpha.2  SATISFIES
-0.2.1-rc.3     SATISFIES   ← 用这个
-0.2.2-rc.1     NOT satisfied
-```
-
-好消息：`dsh-tui@0.19.0` 的 peer 依赖列表**明确包含 `0.2.1-rc.3`**，所以两个 profile 可以共用同一个全局 dsh。
+- `dsh-superagent` 的 `engines.dsh = ^0.2.1-alpha.2` 并不阻挡 `0.2.2-rc.5`：`dsh-app-boot/lib/index.js:1099-1100`
+  用 `semver.satisfies(runtimeVersion, range, { includePrerelease: true })`，实测
+  `satisfies('0.2.2-rc.5', '^0.2.1-alpha.2', { includePrerelease: true }) === true`；`:1102-1120` 在有
+  `engines.dsh` 时不再看 `peerDependencies`。所以不需要改 vendored superagent 的 engines。
+- `dsh-tui` 没有 `engines.dsh`，按 `peerDependencies` 判：`0.19.0` 的列表止于 `0.2.2-rc.1`，在
+  `dsh@0.2.2-rc.5` 下整个 TUI bundle 被 skip；`0.20.2` 的 peers 含 `0.2.2-rc.5`，实测
+  `--profile dsh-tui --dump-config` exit 0、boot 到向导（仍打印 `tool-ralph` / `tool-subagent-list-agents`
+  两条无害的 missing-entry 告警，来自 dsh-tui 自带 patch）。**升级 dsh 时 `dsh-tui` 必须一起升到 `0.20.2`。**
+- Provider `0.21.1` 的 `engines.dsh` 是 `>=0.2.2-rc.1 <0.2.3-0 || >=0.3.0-alpha.1 <0.3.1-0`，所以
+  provider 也不能留在 `0.2.1-rc.3` 上。
 
 ## 3. 安装
 
@@ -52,14 +53,14 @@ ln -sfn ~/opt/node-v24.22.2-linux-x64 ~/opt/node24
 for b in node npm npx corepack; do ln -sf ~/opt/node24/bin/$b ~/.local/bin/$b; done
 
 # 必须锁版本 + 放行原生模块脚本（npm 11 默认拦截 install scripts）
-npm install -g @deepseek-ai/dsh@0.2.1-rc.3 @deepseek-harness-tui/dsh-tui@0.19.0 \
+npm install -g @deepseek-ai/dsh@0.2.2-rc.5 @deepseek-harness-tui/dsh-tui@0.20.2 \
   --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,@google/genai,protobufjs
 
-# 初始化 profile（只需一次）
-dsh plugin --profile dsh-tui add @deepseek-harness-tui/dsh-tui
+# 初始化 profile（只需一次；升级时也用它把 dsh-tui 对齐到 0.20.2）
+dsh plugin --profile dsh-tui add @deepseek-harness-tui/dsh-tui@0.20.2
 
 # Command Code 插件（作 bundle）
-dsh plugin --profile dsh-tui add @mars-sea/dsh-commandcode-provider@0.17.7
+dsh plugin --profile dsh-tui add @mars-sea/dsh-commandcode-provider@0.21.1
 
 # web_fetch provider（本地插件，非 bundle）
 dsh plugin --profile dsh-tui add ~/opt/dsh-plugins/dsh-web-fetch-commandcode
@@ -71,6 +72,7 @@ dsh plugin --profile dsh-tui add ~/opt/dsh-plugins/dsh-web-fetch-commandcode
 - 不放行 install scripts 时 `node-pty`/`koffi` 不编译，TUI 起不来。（降级/重装后要**再跑一次**带 `--allow-scripts` 的命令，否则原生模块会被 reinstall 掉。）
 - nodejs.org 走代理极慢会截断，用 TUNA/npmmirror。
 - `@mars-sea/...@latest` 会被 pnpm `minimumReleaseAge` 静默解析成旧版，写具体版本。
+- Provider `0.21.1` 要求 `dsh >=0.2.2-rc.1`；在旧 dsh 上执行 `dsh plugin add` 会直接被 engines 拒绝。
 - npm 走本机代理（`~/.npmrc` 已有 `proxy/http-proxy = http://172.29.240.1:7892`）。
 
 ## 4. 凭据（两个账号）
@@ -339,12 +341,25 @@ cmd status          # CLI 当前登录的账号（只报身份，不报额度）
 
 ## 11. 已知事项
 
-- **启动告警** `patch: entry "tool-ralph" / "tool-subagent-list-agents" not found`（dsh-tui 0.19.0 +
-  dsh 0.2.2-rc.1 时出现）。dsh 0.2.1-rc.3 下如有类似告警，属可选插件缺失，无害。
-- **升级后**若 profile 被模板重置：重写第 5 节的 patch，重跑第 3 节后两条 `dsh plugin add`，
-  并恢复 `~/.dsh-tui/model.json`。
-- **`dsh-tui update` 会把 dsh 升回 0.2.2-rc.1**，届时 superagent 会因 engines 不兼容而加载失败。
-  升级后须手动降回 `0.2.1-rc.3`（第 3 节，记得带 `--allow-scripts`），或等 superagent 放宽 engines。
+- **启动告警** `patch: entry "tool-ralph" / "tool-subagent-list-agents" not found`（dsh-tui 0.20.2 +
+  dsh 0.2.2-rc.5 下仍会出现）：这是 dsh-tui 自带 patch 指向不存在的可选行；`--dump-config` 仍 exit 0，
+  也不阻止 boot，无害。旧 dsh-tui 0.19.0 则会因 peer 列表不覆盖 `0.2.2-rc.5` 被整包 skip。
+- **升级后**若 profile 被模板重置：重写第 5 节的 patch，重跑第 3 节的 provider / web_fetch 安装，
+  并恢复 `~/.dsh-tui/model.json`；仓库的四个 profile 用 `bash install.sh` 或
+  `wheelchair-agent profiles sync` 对齐模板。
+- **已有 profile 的 provider 版本**：`profiles sync` 保留 profile 里已有的依赖声明，不会把模板里的
+  `0.21.1` 写进旧 profile。升级时只改两个拥有依赖的 profile：对 `wca` 执行
+  `dsh plugin --profile wca add @mars-sea/dsh-commandcode-provider@0.21.1 --config.minimumReleaseAge=0`，
+  对 donor `dsh-tui` 执行
+  `dsh plugin --profile dsh-tui add @mars-sea/dsh-commandcode-provider@0.21.1 @deepseek-harness-tui/dsh-tui@0.20.2 --config.minimumReleaseAge=0`，
+  再跑 `wheelchair-agent profiles sync`，把 `wca-spv-tui` / `wca-spv-web` / `wca-subspv` 的借包链接
+  指到新版本。**不要在 `wca-spv-tui`、`wca-spv-web`、`wca-subspv` 里跑 `dsh plugin add`**：
+  它们是 linked profile（`node_modules` 是指向 `dsh-tui` / `wca` 的符号链接，没有 pnpm-lock），
+  pnpm 会穿透链接改写 donor 的安装。
+- **`dsh-tui update` 会把 dsh 引擎与全局启动器一起升**：装原生模块时要带 `--allow-scripts`，
+  升级前确认 dsh-tui 的 peers 覆盖目标 dsh（`0.20.2` 覆盖 `0.2.2-rc.5`）。若误升到不兼容的组合，
+  用 `docs/setup/rollback-dsh-tui.sh` 回滚（该脚本默认目标是升级前那一对旧版本，回滚时 provider 也要
+  一起降回 `0.17.x`，因为 `0.21.1` 要求 dsh ≥ `0.2.2-rc.1`）。
 - **上游插件若以后实现 fetch**：会与自写 provider 抢 `commandcode` 这个 fetch id，注册会抛
   `WEB_DUPLICATE_PROVIDER`。届时删掉第 5 节的 `insert` 行和自写插件即可。
 - **`headless` profile 不挂凭据库**（`id: credentials` 为 `disabled: true`），只认环境变量；

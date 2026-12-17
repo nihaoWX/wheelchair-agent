@@ -117,6 +117,18 @@ function desiredLinks({ id, dir, dshHome, dependencies }) {
       fix: 'install the dsh-tui profile, then run "bash install.sh" (spv falls back to dsh-tui meanwhile)',
     })
   }
+  const wheelchair = dependencies['wheelchair-agent']
+  if (typeof wheelchair === 'string' && wheelchair.startsWith('link:')) {
+    const target = resolve(String(wheelchair.slice('link:'.length)))
+    if (existsSync(target)) links.push({ name: 'wheelchair-agent', target })
+    else {
+      critical = true
+      problems.push({
+        problem: `profile "wca-spv-tui": wheelchair-agent links to ${target}, which does not exist`,
+        fix: 'set DSH_WHEELCHAIR_AGENT_DIR to the wheelchair-agent checkout and rerun "wheelchair-agent profiles sync"',
+      })
+    }
+  }
   for (const name of ['@mars-sea/dsh-commandcode-provider', 'billion-context']) {
     if (existsSync(join(dshHome, 'node_modules', name))) continue
     // A real package in the profile is itself the answer; a symlink is ours to keep pointing at a
