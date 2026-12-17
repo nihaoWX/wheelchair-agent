@@ -120,7 +120,7 @@ function makeBox({ legacy = true, dshTui = true, registry = true, panelProfiles 
       name: 'dsh-profile-superagent',
       private: true,
       dependencies: {
-        '@mars-sea/dsh-commandcode-provider': '0.17.6',
+        '@mars-sea/dsh-commandcode-provider': '0.21.1',
         'billion-context': '^0.1.216',
         'dsh-context': '^0.84.1',
         'dsh-superagent': `link:${box.plugin}`,
@@ -141,7 +141,7 @@ function makeBox({ legacy = true, dshTui = true, registry = true, panelProfiles 
     writeJson(join(dir, 'package.json'), {
       name: 'dsh-profile-dsh-tui',
       private: true,
-      dependencies: { '@deepseek-harness-tui/dsh-tui': '^0.19.0', 'billion-context': '^0.1.216' },
+      dependencies: { '@deepseek-harness-tui/dsh-tui': '^0.20.2', 'billion-context': '^0.1.216' },
       dsh: { profile: { bundles: TUI_BUNDLES } },
     })
     symlinkDir(
@@ -246,6 +246,10 @@ function testMigration() {
       'the terminal profile links the dsh-tui package from the dsh-tui profile',
       linkTarget(join(tui, 'node_modules', '@deepseek-harness-tui')) ===
         join(box.dsh, 'profiles', 'dsh-tui', 'node_modules', '@deepseek-harness-tui'),
+    )
+    check(
+      'the terminal profile links wheelchair-agent for its llm-retry-always row',
+      linkTarget(join(tui, 'node_modules', 'wheelchair-agent')) === join(ROOT),
     )
     check('the terminal patch has no webserver row', !/id:\s*webserver/.test(readFileSync(join(tui, 'cordis.patch.yml'), 'utf8')))
     check('the terminal patch has no wheelchair-spv row', !/wheelchair-spv/.test(readFileSync(join(tui, 'cordis.patch.yml'), 'utf8')))
@@ -484,7 +488,7 @@ function testTerminalProfileRename() {
     writeJson(join(old, 'package.json'), {
       name: 'dsh-profile-wca-tui',
       private: true,
-      dependencies: { '@mars-sea/dsh-commandcode-provider': '0.17.7', 'billion-context': '^0.1.216' },
+      dependencies: { '@mars-sea/dsh-commandcode-provider': '0.21.1', 'billion-context': '^0.1.216' },
       dsh: { profile: { bundles: [...TUI_BUNDLES] } },
     })
     writeJson(join(old, 'profile-links.json'), { profile: oldName, linked: [] })

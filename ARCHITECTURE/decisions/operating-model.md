@@ -22,11 +22,9 @@
 
 **因此不要在本项目里加任何"消息分级规则"**——那是在架构之上叠规则，反而更脆。
 
-## dsh 版本锁 `0.2.1-rc.3`
+## dsh 基线 `0.2.2-rc.5`
 
-superagent 的 `engines.dsh = ^0.2.1-alpha.2`，semver 对 `0.x` 预发布版的规则使 `0.2.2-rc.1` 不满足。
-`dsh-tui@0.19.0` 的 peer 列表含 `0.2.1-rc.3`，两个 profile 共用同一个全局 dsh。
-**`dsh-tui update` 会升回 `0.2.2-rc.1`**，届时须手动降回并带 `--allow-scripts`（否则 `node-pty` 不编译）。
+`dsh-app-boot` 判 `engines.dsh` 带 `includePrerelease`，且有它时 peers 不参与 → superagent 的 `^0.2.1-alpha.2` 接受 `0.2.2-rc.5`（实测）。两 profile 共用全局 dsh；`dsh-tui` 无 `engines.dsh`，0.19.0 peers 止于 `0.2.2-rc.1` 被拒，须 0.20.2（peers 含 rc.5，实测 boot 通过）。`dsh-tui update` 会连引擎一起升，`node-pty` 需 `--allow-scripts`。
 
 ## GOAT 套餐可驱动任意 harness
 

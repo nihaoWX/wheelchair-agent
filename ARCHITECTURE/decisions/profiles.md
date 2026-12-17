@@ -136,6 +136,6 @@ host 判成"端口被占"，这条写进 `ARCHITECTURE/profiles.md` §4 以免�
 **证据**：preset 是 `@deepseek-ai/dsh-agent-preset` 的 `config.plugins` 整表，`applyEntryPatches` 只按 id
 覆盖顶层行的 `config`，内层工具行不可寻址——没有"继承 preset 再减几行"的机制。
 
-**决定**：`preset/profiles/wca-subspv.patch.yml` 复刻 `dsh-web-app@0.2.1-rc.3` 的 `standard`，给四组
+**决定**：`preset/profiles/wca-subspv.patch.yml` 复刻 `dsh-web-app@0.2.2-rc.5` 的 `standard`，给四组
 （`planning` 连同 `plan-mode`）置 `disabled: true`；`command-goal` 保留（斜杠命令，不是模型工具）。
 细节、取舍与闸门见 `ARCHITECTURE/profiles.md` §7。
