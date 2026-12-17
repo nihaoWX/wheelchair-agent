@@ -375,7 +375,7 @@
 			.wca-state-tag { font-weight: 400; }
 			.wca-repo { color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 20px; }
 			.wca-repo strong { color: var(--dsw-alias-label-primary); font-weight: 500; }
-			.wca-letter-title { margin: 0; font-size: 15px; font-weight: 600; line-height: 22px; }
+			.wca-letter-title { margin: 0; font-size: 15px; font-weight: 600; line-height: 22px; overflow-wrap: anywhere; }
 			.wca-meta {
 				display: flex;
 				align-items: baseline;

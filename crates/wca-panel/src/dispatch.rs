@@ -1,11 +1,18 @@
 //! Read-only view of the dispatch ledger at `<data root>/dispatch.db`.
 //!
 //! The panel is a reader only: this module opens the SQLite file with
-//! `SQLITE_OPEN_READ_ONLY` and never creates the file, its directory, tables or
-//! rows. `crates/wca-tools` remains the single writer. Every failure that can
-//! happen while reading a local ledger (missing file, empty file, missing
-//! `dispatch` table, corrupt bytes, lock timeout) is represented in the view
-//! and rendered as a page banner instead of becoming a 500.
+//! `SQLITE_OPEN_READ_ONLY` and never creates the main database file, its
+//! directory, tables or rows. `crates/wca-tools` remains the single writer.
+//! Because `wca-tools` enables WAL, a read-only open still makes SQLite use or
+//! create `dispatch.db-wal` and `dispatch.db-shm` sidecars in the data root and
+//! may leave them behind; the main database's bytes and mtime do not change.
+//! A non-writable data root prevents sidecar creation and the read degrades to
+//! `LedgerIssue::Unreadable`. The path is fixed at `<data root>/dispatch.db`
+//! and does not follow `wca-tools`'s `$WCA_DISPATCH_DB` / `--db` override.
+//! Every failure that can happen while reading a local ledger (missing file,
+//! empty file, missing `dispatch` table, corrupt bytes, lock timeout, read-only
+//! data root) is represented in the view and rendered as a page banner instead
+//! of becoming a 500.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -66,8 +73,9 @@ impl DispatchView {
         Self::issue(LedgerIssue::Unreadable(reason))
     }
 
-    /// Group rows by project and then by thread, with stable alphabetical
-    /// keys. Rows inside a thread are newest-updated first, then by id.
+    /// Group rows by project and then by thread, with stable bytewise
+    /// (case-sensitive) keys. Rows inside a thread are newest-updated first,
+    /// then by id. The SQL query does not order rows; this method does.
     pub fn grouped(&self) -> Vec<ProjectGroup<'_>> {
         let mut projects: BTreeMap<&str, BTreeMap<&str, Vec<&DispatchRow>>> = BTreeMap::new();
         for row in &self.rows {
@@ -111,12 +119,16 @@ pub struct ThreadGroup<'a> {
     pub rows: Vec<&'a DispatchRow>,
 }
 
-const SELECT_SQL: &str = "SELECT id, parent_id, actor, target, project, thread, state, ticket_id, created_at, updated_at \
-     FROM dispatch \
-     ORDER BY project COLLATE NOCASE, project, thread COLLATE NOCASE, thread, updated_at DESC, id";
+// The panel renders every matching row; there is no LIMIT or pagination yet.
+// Add a bounded query before the ledger can grow large.
+const SELECT_SQL: &str =
+    "SELECT id, parent_id, actor, target, project, thread, state, ticket_id, created_at, updated_at \
+     FROM dispatch";
 
-/// Read the ledger at `<data_root>/dispatch.db` without ever writing to it.
-/// This function never returns an error: all failures become a degraded view.
+/// Read the ledger at `<data_root>/dispatch.db`. The main database file is
+/// never written, but SQLite may create or leave WAL sidecars (`-wal`/`-shm`)
+/// in the data root. This function never returns an error: all failures become
+/// a degraded view.
 pub fn load(data_root: &Path) -> DispatchView {
     let path = data_root.join(DB_FILE);
     let metadata = match fs::metadata(&path) {
@@ -325,6 +337,15 @@ mod tests {
         assert_eq!(grouped[1].project, "tools/b");
     }
 
+    fn entries(path: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn reading_does_not_modify_the_ledger() {
         let dir = TempDir::new().unwrap();
@@ -333,10 +354,54 @@ mod tests {
             &path,
             &[row("d-1", "tools/a", "thread-a", "2026-12-16T01:00:00Z")],
         );
+        assert_eq!(entries(dir.path()), vec!["dispatch.db"]);
         let before = fs::read(&path).unwrap();
         let view = load(dir.path());
         assert!(view.issue.is_none(), "valid ledger must load: {view:?}");
         assert_eq!(view.rows.len(), 1);
         assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(
+            entries(dir.path()),
+            vec!["dispatch.db", "dispatch.db-shm", "dispatch.db-wal"],
+            "a WAL read leaves SQLite's sidecars in the data root"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_data_root_degrades_without_creating_sidecars() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(DB_FILE);
+        test_ledger(
+            &path,
+            &[row("d-1", "tools/a", "thread-a", "2026-12-16T01:00:00Z")],
+        );
+        assert_eq!(entries(dir.path()), vec!["dispatch.db"]);
+        let before = fs::read(&path).unwrap();
+        let original = fs::metadata(dir.path()).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_mode(0o555);
+        fs::set_permissions(dir.path(), readonly).unwrap();
+
+        let view = load(dir.path());
+
+        fs::set_permissions(dir.path(), original).unwrap();
+        let reason = match view.issue {
+            Some(LedgerIssue::Unreadable(reason)) => reason,
+            other => panic!("expected unreadable degradation, got {other:?}"),
+        };
+        assert!(
+            reason.to_ascii_lowercase().contains("readonly"),
+            "unexpected read failure: {reason}"
+        );
+        assert!(view.rows.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(
+            entries(dir.path()),
+            vec!["dispatch.db"],
+            "a read-only data root cannot create WAL sidecars"
+        );
     }
 }

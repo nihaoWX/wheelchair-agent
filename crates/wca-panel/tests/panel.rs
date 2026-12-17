@@ -257,7 +257,7 @@ async fn signed_in(base: &str) -> (Client, String) {
     (client, cookie)
 }
 
-fn write_dispatch_db(root: &Path) {
+fn dispatch_connection(root: &Path) -> Connection {
     let connection = Connection::open(root.join("dispatch.db")).unwrap();
     connection
         .execute_batch(
@@ -277,6 +277,24 @@ fn write_dispatch_db(root: &Path) {
              );",
         )
         .unwrap();
+    connection
+}
+
+fn write_empty_dispatch_db(root: &Path) {
+    drop(dispatch_connection(root));
+}
+
+fn remove_dispatch_sidecars(root: &Path) {
+    for name in ["dispatch.db-wal", "dispatch.db-shm"] {
+        let path = root.join(name);
+        if path.exists() {
+            fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+fn write_dispatch_db(root: &Path) {
+    let connection = dispatch_connection(root);
     let rows = [
         (
             "d-001",
@@ -1589,9 +1607,28 @@ async fn dispatch_ledger_groups_fields_and_degrades() {
     assert!(body.contains("Could not read dispatch.db"));
     assert_eq!(fs::read(&path).unwrap(), b"this is not sqlite");
 
+    // Empty dispatch table: 200 with the no-rows message, not an issue banner.
+    fs::remove_file(&path).unwrap();
+    write_empty_dispatch_db(dir.path());
+    let response = client
+        .get(format!("{base}/dispatches"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.unwrap();
+    assert!(!body.contains("data-dispatch-issue"));
+    assert!(body.contains("class=\"wca-empty\""));
+    assert!(body.contains("There are no dispatches in dispatch.db yet."));
+
     // Valid ledger: project -> thread -> card grouping and field rendering.
     fs::remove_file(&path).unwrap();
+    remove_dispatch_sidecars(dir.path());
     write_dispatch_db(dir.path());
+    remove_dispatch_sidecars(dir.path());
+    assert!(!dir.path().join("dispatch.db-wal").exists());
+    assert!(!dir.path().join("dispatch.db-shm").exists());
     let before = fs::read(&path).unwrap();
     let response = client
         .get(format!("{base}/dispatches"))
@@ -1618,20 +1655,27 @@ async fn dispatch_ledger_groups_fields_and_degrades() {
     let d2_end = d2 + body[d2..].find("</article>").unwrap();
     let card2 = &body[d2..d2_end];
     assert!(card2.contains("data-dispatch-state=\"done\""));
+    assert!(card2.contains("data-tone=\"success\""));
+    assert!(card2.contains("<h5 class=\"wca-letter-title\">d-002</h5>"));
     assert!(card2.contains("<dt>Ticket</dt>"));
     assert!(card2.contains("T-42"));
     assert!(card2.contains("<dt>Parent dispatch</dt>"));
     assert!(card2.contains("d-001"));
     let d1_end = d1 + body[d1..].find("</article>").unwrap();
     let card1 = &body[d1..d1_end];
+    assert!(card1.contains("data-tone=\"info\""));
     assert!(!card1.contains("<dt>Ticket</dt>"));
     assert!(!card1.contains("<dt>Parent dispatch</dt>"));
     assert!(!body.contains("<script>alert(1)</script>"));
     assert!(body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(
+        dir.path().join("dispatch.db-wal").exists() && dir.path().join("dispatch.db-shm").exists(),
+        "a WAL read leaves both sidecars behind"
+    );
     assert_eq!(
         fs::read(&path).unwrap(),
         before,
-        "reading must not rewrite the ledger"
+        "reading must not rewrite the main ledger file"
     );
 
     // Explicit Chinese rendering keeps the same fields.
@@ -1646,4 +1690,34 @@ async fn dispatch_ledger_groups_fields_and_degrades() {
         .unwrap();
     assert!(zh.contains("派单"));
     assert!(zh.contains("对方票号"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dispatch_ledger_readonly_data_root_degrades() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (base, _authority, dir, _state) = start().await;
+    let (client, cookie) = signed_in(&base).await;
+    write_dispatch_db(dir.path());
+    remove_dispatch_sidecars(dir.path());
+    let original = fs::metadata(dir.path()).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_mode(0o555);
+    fs::set_permissions(dir.path(), readonly).unwrap();
+
+    let response = client
+        .get(format!("{base}/dispatches"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+
+    fs::set_permissions(dir.path(), original).unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("data-dispatch-issue=\"unreadable\""));
+    assert!(body.contains("Could not read dispatch.db"));
+    assert!(!dir.path().join("dispatch.db-wal").exists());
+    assert!(!dir.path().join("dispatch.db-shm").exists());
 }

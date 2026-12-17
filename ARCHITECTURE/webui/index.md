@@ -401,8 +401,8 @@ Rust 面板的收件箱已对齐 `44d1cf3^`（退休 JS 版）的形态，这是
 
 ## 派单页的形态
 
-- **路由**：`GET /dispatches`，导航栏第六项；读 `<数据根>/dispatch.db` 的 `dispatch` 表，按 `project` 再按 `thread` 分组，组内按 `updated_at` 新到旧、`id` 次序排列。
-- **只读边界**：`crates/wca-panel/src/dispatch.rs` 用 `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` 打开，并设 `PRAGMA query_only`；不创建库/表、不写入行，写侧仍在 `crates/wca-tools`。WAL 模式下 SQLite 可能使用/创建 `-wal`、`-shm` 读协调文件，但登记行和库文件不变。
-- **展示字段**：`id`、`state`、`project`、`thread`、`actor`、`target`、`created_at`、`updated_at`；`parent_id` 与 `ticket_id` 非空才显示；`ask` 正文不读取、不展示。
-- **降级**：缺失库、空文件、非 SQLite/损坏库、缺少 `dispatch` 表都返回 200 与页面横幅（`data-dispatch-issue=missing|empty|unreadable`），其它页面不受影响；不猜数据、不自动建表。
-- **服务端测试**：`crates/wca-panel/tests/panel.rs` 的 `dispatch_ledger_groups_fields_and_degrades` 覆盖分组、字段、HTML 转义、票号/父单条件显示与三种降级；`crates/wca-panel/src/dispatch.rs` 单测覆盖无表空库、只读不改库。
+- **路由**：`GET /dispatches`，导航栏第五项；读 `<数据根>/dispatch.db` 的 `dispatch` 表（固定路径，不跟 `wca-tools` 的 `$WCA_DISPATCH_DB`/`--db` 覆盖），按 `project` 再按 `thread` 分组（分组键为字节序、区分大小写），组内按 `updated_at` 新到旧、`id` 次序排列；当前全量读取、无行数上限。
+- **只读边界**：`crates/wca-panel/src/dispatch.rs` 用 `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` 打开，并设 `PRAGMA query_only`；不创建主库/表、不写入行，写侧仍在 `crates/wca-tools`。登记表是 WAL 库（`wca-tools` 启用），因此面板读取会让 SQLite 使用/创建并可能遗留 `dispatch.db-wal`、`dispatch.db-shm` sidecar；主库文件字节/mtime 不变。数据根不可写时 sidecar 无法创建，该项降级为 `unreadable` 横幅。
+- **展示字段**：`id`、`state`、`project`、`thread`、`actor`、`target`、`created_at`、`updated_at`；`parent_id` 与 `ticket_id` 非空才显示，均为纯文本；`ask` 正文不读取、不展示。
+- **降级**：缺失库、空文件、非 SQLite/损坏库、缺少 `dispatch` 表、数据根不可写都返回 200 与页面横幅（`data-dispatch-issue=missing|empty|unreadable`），其它页面不受影响；不猜数据、不自动建表。
+- **服务端测试**：`crates/wca-panel/tests/panel.rs` 的 `dispatch_ledger_groups_fields_and_degrades` 覆盖分组、字段、HTML 转义、票号/父单条件显示、空表无记录与缺失/空/坏库降级，`dispatch_ledger_readonly_data_root_degrades` 覆盖不可写数据根；`crates/wca-panel/src/dispatch.rs` 单测覆盖 WAL sidecar 遗留、无表空库、主库字节不变与不可写数据根降级。

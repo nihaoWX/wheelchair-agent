@@ -70,7 +70,9 @@ subspv 任务 id 就是父 dispatch id：`subspv-watch` 的 `ask(text, {taskId})
 
 面板的 `GET /dispatches` 页读取 `<数据根>/dispatch.db` 的 `dispatch` 表并展示：
 
-- 按 `project` / `thread` 分组；每条显示 `id`、`state`、`project`、`thread`、`actor`、`target`、`created_at`、`updated_at`，`parent_id` 与 `ticket_id` 非空时才出现；不读取 `ask`。
-- `crates/wca-panel/src/dispatch.rs` 以只读方式打开 SQLite（不写行、不建表），因此不替代 `wca-tools advance`，也不需要面板里的写入口。
-- 库缺失、空文件、损坏或缺少 `dispatch` 表时页面保持 200，显示降级横幅；其它页面照常。
-- 服务端渲染与降级测试见 `crates/wca-panel/tests/panel.rs`（`dispatch_ledger_groups_fields_and_degrades`）与 `crates/wca-panel/src/dispatch.rs` 单测。
+- 按 `project` / `thread` 分组；每条显示 `id`、`state`、`project`、`thread`、`actor`、`target`、`created_at`、`updated_at`，`parent_id` 与 `ticket_id` 非空时才出现且均为纯文本；不读取 `ask`。
+- `crates/wca-panel/src/dispatch.rs` 以只读方式打开 SQLite（不创建主库/表、不写行），因此不替代 `wca-tools advance`，也不需要面板里的写入口。`wca-tools` 启用 WAL，所以读该库会让 SQLite 使用/创建并可能遗留 `dispatch.db-wal`、`dispatch.db-shm` sidecar；主库字节/mtime 不变。数据根不可写时读降级为 `unreadable`。
+- 面板固定读 `<数据根>/dispatch.db`，不识别 `wca-tools` 的 `$WCA_DISPATCH_DB` / `--db` 覆盖；若登记表被放到别处，面板按缺失库降级。
+- 当前全量读取和渲染，没有 `LIMIT` 或行数上限；登记表增长后需要补上限/分页。
+- 库缺失、空文件、损坏、缺少 `dispatch` 表或数据根不可写时页面保持 200，显示降级横幅（`dispatch` 表存在但 0 行时显示“还没有派单记录”）；其它页面照常。
+- 服务端渲染与降级测试见 `crates/wca-panel/tests/panel.rs`（`dispatch_ledger_groups_fields_and_degrades`、`dispatch_ledger_readonly_data_root_degrades`）与 `crates/wca-panel/src/dispatch.rs` 单测（覆盖 WAL sidecar 遗留、不可写数据根、无表空库与主库字节不变）。

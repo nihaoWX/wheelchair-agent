@@ -532,7 +532,7 @@ fn dispatch_card(row: &DispatchRow, lang: Lang) -> Markup {
                     (state)
                 }
             }
-            h3 class="wca-letter-title" { (row.id) }
+            h5 class="wca-letter-title" { (row.id) }
             div class="wca-letter-body" {
                 dl class="wca-dispatch-fields" {
                     (dispatch_field(lang, "dispatch.field.id", dispatch_value(&row.id, lang)))
@@ -742,5 +742,25 @@ mod tests {
         assert!(markup.contains("setup detail"));
         assert!(markup.contains("2 worker(s)"));
         assert!(markup.contains(":3099"));
+    }
+
+    #[test]
+    fn dispatch_empty_state_and_state_tones_render() {
+        let view = DispatchView {
+            rows: Vec::new(),
+            issue: None,
+        };
+        let markup = dispatches_page(&view, Lang::english(), "fluid").into_string();
+        assert!(markup.contains("class=\"wca-empty\""));
+        assert!(markup.contains("There are no dispatches in dispatch.db yet."));
+        assert!(!markup.contains("data-dispatch-issue"));
+        assert!(!markup.contains("wca-dispatches"));
+
+        assert_eq!(dispatch_tone("done"), "success");
+        assert_eq!(dispatch_tone("failed"), "danger");
+        assert_eq!(dispatch_tone("running"), "warning");
+        assert_eq!(dispatch_tone("accepted"), "info");
+        assert_eq!(dispatch_tone("dispatched"), "neutral");
+        assert_eq!(dispatch_tone("unknown"), "neutral");
     }
 }
