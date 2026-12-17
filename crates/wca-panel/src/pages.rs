@@ -8,6 +8,7 @@
 use maud::{html, Markup};
 
 use crate::copy::Lang;
+use crate::dispatch::{DispatchRow, DispatchView, LedgerIssue, ProjectGroup};
 use crate::hooks::{EventView, HooksView, RunRow};
 use crate::projects::{ProjectsView, WorkerView};
 use crate::render::{document, head, nav, stamp_label};
@@ -490,6 +491,166 @@ pub fn projects_page(view: &ProjectsView, lang: Lang, style: &str) -> Markup {
         lang,
     )
 }
+
+fn dispatch_tone(state: &str) -> &'static str {
+    match state {
+        "done" => "success",
+        "failed" => "danger",
+        "running" => "warning",
+        "accepted" => "info",
+        _ => "neutral",
+    }
+}
+
+fn dispatch_value<'a>(value: &'a str, lang: Lang) -> &'a str {
+    if value.trim().is_empty() {
+        lang.text("dispatch.unspecified")
+    } else {
+        value
+    }
+}
+
+fn dispatch_field(lang: Lang, label_key: &'static str, value: &str) -> Markup {
+    html! {
+        div class="wca-dispatch-field" {
+            dt { (lang.text(label_key)) }
+            dd { (value) }
+        }
+    }
+}
+
+fn dispatch_card(row: &DispatchRow, lang: Lang) -> Markup {
+    let state = dispatch_value(&row.state, lang);
+    html! {
+        article class="wca-letter" data-kind="dispatch" data-state=(row.state) data-dispatch-id=(row.id) {
+            div class="wca-letter-head" {
+                div class="wca-letter-origin" {
+                    span class="wca-letter-glyph" { "⇄" }
+                    span class="wca-kind" { (lang.text("dispatch.kind")) }
+                }
+                span class="wca-tag" data-dispatch-state=(row.state) data-tone=(dispatch_tone(&row.state)) {
+                    (state)
+                }
+            }
+            h3 class="wca-letter-title" { (row.id) }
+            div class="wca-letter-body" {
+                dl class="wca-dispatch-fields" {
+                    (dispatch_field(lang, "dispatch.field.id", dispatch_value(&row.id, lang)))
+                    (dispatch_field(lang, "dispatch.field.state", state))
+                    (dispatch_field(lang, "dispatch.field.project", dispatch_value(&row.project, lang)))
+                    (dispatch_field(lang, "dispatch.field.thread", dispatch_value(&row.thread, lang)))
+                    (dispatch_field(lang, "dispatch.field.actor", dispatch_value(&row.actor, lang)))
+                    (dispatch_field(lang, "dispatch.field.target", dispatch_value(&row.target, lang)))
+                    @if let Some(parent) = row.parent_id.as_deref().filter(|value| !value.trim().is_empty()) {
+                        (dispatch_field(lang, "dispatch.field.parent", parent))
+                    }
+                    @if let Some(ticket) = row.ticket_id.as_deref().filter(|value| !value.trim().is_empty()) {
+                        (dispatch_field(lang, "dispatch.field.ticket", ticket))
+                    }
+                    (dispatch_field(lang, "dispatch.field.created", &stamp_label(&row.created_at, lang)))
+                    (dispatch_field(lang, "dispatch.field.updated", &stamp_label(&row.updated_at, lang)))
+                }
+            }
+        }
+    }
+}
+
+fn issue_banner(issue: &LedgerIssue, lang: Lang) -> Markup {
+    match issue {
+        LedgerIssue::Missing => html! {
+            p class="wca-settings-banner" data-tone="info" data-dispatch-issue="missing" {
+                span class="wca-settings-banner-text" { (lang.text("dispatch.missing")) }
+            }
+        },
+        LedgerIssue::Empty => html! {
+            p class="wca-settings-banner" data-tone="info" data-dispatch-issue="empty" {
+                span class="wca-settings-banner-text" { (lang.text("dispatch.emptyDb")) }
+            }
+        },
+        LedgerIssue::Unreadable(reason) => html! {
+            p class="wca-settings-banner" data-tone="error" data-dispatch-issue="unreadable" {
+                span class="wca-settings-banner-text" {
+                    (lang.format("dispatch.unreadable", &[("error", reason)]))
+                }
+            }
+        },
+    }
+}
+
+fn dispatch_project(project: &ProjectGroup<'_>, lang: Lang) -> Markup {
+    let count: usize = project.threads.iter().map(|thread| thread.rows.len()).sum();
+    html! {
+        section class="wca-dispatch-project" data-project=(project.project) {
+            h3 class="wca-dispatch-project-title" {
+                span { (dispatch_value(project.project, lang)) }
+                span class="wca-dispatch-count" {
+                    " · " (lang.count("dispatch.count", count))
+                }
+            }
+            @for thread in &project.threads {
+                div class="wca-dispatch-thread" data-thread=(thread.thread) {
+                    div class="wca-dispatch-thread-head" {
+                        h4 class="wca-dispatch-thread-title" {
+                            span class="wca-dispatch-label" { (lang.text("dispatch.group.thread")) }
+                            " · "
+                            span { (dispatch_value(thread.thread, lang)) }
+                        }
+                        span class="wca-tag" data-tone="neutral" {
+                            (lang.count("dispatch.threadCount", thread.rows.len()))
+                        }
+                    }
+                    div class="wca-dispatch-list" {
+                        @for row in &thread.rows {
+                            (dispatch_card(row, lang))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn dispatches_page(view: &DispatchView, lang: Lang, style: &str) -> Markup {
+    document(
+        html! {
+            div class="wca-page" data-wca-style=(style) {
+                (head("wheelchair-agent", lang.text("panel.subtitle")))
+                (nav("dispatches", lang))
+                section class="wca-feature" {
+                    div class="wca-feature-head" {
+                        div class="wca-feature-heading" {
+                            h2 class="wca-feature-title" { (lang.text("feature.dispatches.title")) }
+                            p class="wca-feature-desc" { (lang.text("feature.dispatches.description")) }
+                        }
+                        div class="wca-toolbar" {
+                            a class="wca-btn" data-variant="outline" href=(lang.link("/dispatches")) {
+                                (lang.text("dispatch.refresh"))
+                            }
+                        }
+                    }
+                    div class="wca-feature-body" {
+                        @if let Some(issue) = &view.issue {
+                            (issue_banner(issue, lang))
+                        }
+                        @if view.rows.is_empty() {
+                            @if view.issue.is_none() {
+                                p class="wca-empty" { (lang.text("dispatch.empty")) }
+                            }
+                        } @else {
+                            div class="wca-dispatches" {
+                                @for project in view.grouped() {
+                                    (dispatch_project(&project, lang))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        lang,
+    )
+}
+
 
 pub fn review_error(message: &str) -> Markup {
     html! { span { (message) } }

@@ -3,6 +3,7 @@ use std::path::Path;
 
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
+use rusqlite::Connection;
 use serde_json::json;
 use tempfile::TempDir;
 use wca_core::mailbox::{self, BoxOp};
@@ -254,6 +255,54 @@ async fn signed_in(base: &str) -> (Client, String) {
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let cookie = cookie_header(&response);
     (client, cookie)
+}
+
+fn write_dispatch_db(root: &Path) {
+    let connection = Connection::open(root.join("dispatch.db")).unwrap();
+    connection
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;\
+             CREATE TABLE dispatch(\
+                 id TEXT PRIMARY KEY,\
+                 parent_id TEXT NULL,\
+                 actor TEXT NOT NULL,\
+                 target TEXT NOT NULL,\
+                 project TEXT NOT NULL,\
+                 thread TEXT NOT NULL,\
+                 ask TEXT NOT NULL,\
+                 state TEXT NOT NULL,\
+                 ticket_id TEXT NULL,\
+                 created_at TEXT NOT NULL,\
+                 updated_at TEXT NOT NULL\
+             );",
+        )
+        .unwrap();
+    let rows = [
+        ("d-001", None, "spv", "worker-a", "alpha", "thread-a", "accepted", None, "2026-12-01T01:00:00Z"),
+        ("d-002", Some("d-001"), "<script>alert(1)</script>", "worker-a", "alpha", "thread-a", "done", Some("T-42"), "2026-12-01T03:00:00Z"),
+        ("d-003", None, "spv", "worker-b", "beta", "thread-b", "running", None, "2026-12-01T02:00:00Z"),
+    ];
+    for (id, parent, actor, target, project, thread, state, ticket, updated) in rows {
+        connection
+            .execute(
+                "INSERT INTO dispatch (id, parent_id, actor, target, project, thread, ask, state, ticket_id, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                rusqlite::params![
+                    id,
+                    parent,
+                    actor,
+                    target,
+                    project,
+                    thread,
+                    "ask",
+                    state,
+                    ticket,
+                    "2026-12-01T00:00:00Z",
+                    updated,
+                ],
+            )
+            .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1461,4 +1510,106 @@ async fn box_corruption_is_a_banner_not_a_crash() {
         .await
         .unwrap();
     assert_eq!(write.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn dispatch_ledger_groups_fields_and_degrades() {
+    let (base, _authority, dir, _state) = start().await;
+    let (client, cookie) = signed_in(&base).await;
+    let path = dir.path().join("dispatch.db");
+
+    // Missing file: 200 with a banner, and no file is created.
+    let response = client
+        .get(format!("{base}/dispatches"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("data-dispatch-issue=\"missing\""));
+    assert!(body.contains("dispatch.db was not found"));
+    assert!(!path.exists());
+
+    // Empty file: 200 with its own banner, still empty afterwards.
+    fs::write(&path, b"").unwrap();
+    let response = client
+        .get(format!("{base}/dispatches"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("data-dispatch-issue=\"empty\""));
+    assert!(body.contains("empty file"));
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+
+    // Corrupt file: 200 with an error banner, bytes untouched.
+    fs::write(&path, b"this is not sqlite").unwrap();
+    let response = client
+        .get(format!("{base}/dispatches"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("data-dispatch-issue=\"unreadable\""));
+    assert!(body.contains("Could not read dispatch.db"));
+    assert_eq!(fs::read(&path).unwrap(), b"this is not sqlite");
+
+    // Valid ledger: project -> thread -> card grouping and field rendering.
+    fs::remove_file(&path).unwrap();
+    write_dispatch_db(dir.path());
+    let before = fs::read(&path).unwrap();
+    let response = client
+        .get(format!("{base}/dispatches"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("href=\"/dispatches\""));
+    let alpha = body.find("data-project=\"alpha\"").unwrap();
+    let beta = body.find("data-project=\"beta\"").unwrap();
+    assert!(alpha < beta, "projects must be sorted alphabetically");
+    let thread_a = body.find("data-thread=\"thread-a\"").unwrap();
+    let thread_b = body.find("data-thread=\"thread-b\"").unwrap();
+    assert!(thread_a < thread_b);
+    let d1 = body.find("data-dispatch-id=\"d-001\"").unwrap();
+    let d2 = body.find("data-dispatch-id=\"d-002\"").unwrap();
+    let d3 = body.find("data-dispatch-id=\"d-003\"").unwrap();
+    assert!(
+        thread_a < d2 && d2 < d1 && d1 < thread_b && thread_b < d3,
+        "threads and newest-updated cards must be ordered"
+    );
+    let d2_end = d2 + body[d2..].find("</article>").unwrap();
+    let card2 = &body[d2..d2_end];
+    assert!(card2.contains("data-dispatch-state=\"done\""));
+    assert!(card2.contains("<dt>Ticket</dt>"));
+    assert!(card2.contains("T-42"));
+    assert!(card2.contains("<dt>Parent dispatch</dt>"));
+    assert!(card2.contains("d-001"));
+    let d1_end = d1 + body[d1..].find("</article>").unwrap();
+    let card1 = &body[d1..d1_end];
+    assert!(!card1.contains("<dt>Ticket</dt>"));
+    assert!(!card1.contains("<dt>Parent dispatch</dt>"));
+    assert!(!body.contains("<script>alert(1)</script>"));
+    assert!(body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert_eq!(fs::read(&path).unwrap(), before, "reading must not rewrite the ledger");
+
+    // Explicit Chinese rendering keeps the same fields.
+    let zh = client
+        .get(format!("{base}/dispatches?lang=zh"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(zh.contains("派单"));
+    assert!(zh.contains("对方票号"));
 }

@@ -65,3 +65,12 @@ subspv 任务 id 就是父 dispatch id：`subspv-watch` 的 `ask(text, {taskId})
 `submitTask(..., {parentId})`，落成账本的 `parent_id`。模型不需要、也无法伪造这个参数。
 如果父 id 已不在账本（`parent_missing`），`recordDispatch` 用 `parent_id: null` 重试并照常投递，同时记一条
 去重的 `PARENT_ANOMALY_TITLE` 异常（detail 注明丢失的父 id）；派活不会因父行丢失而失败。
+
+## 读侧（`wca-panel`，只读）
+
+面板的 `GET /dispatches` 页读取 `<数据根>/dispatch.db` 的 `dispatch` 表并展示：
+
+- 按 `project` / `thread` 分组；每条显示 `id`、`state`、`project`、`thread`、`actor`、`target`、`created_at`、`updated_at`，`parent_id` 与 `ticket_id` 非空时才出现；不读取 `ask`。
+- `crates/wca-panel/src/dispatch.rs` 以只读方式打开 SQLite（不写行、不建表），因此不替代 `wca-tools advance`，也不需要面板里的写入口。
+- 库缺失、空文件、损坏或缺少 `dispatch` 表时页面保持 200，显示降级横幅；其它页面照常。
+- 服务端渲染与降级测试见 `crates/wca-panel/tests/panel.rs`（`dispatch_ledger_groups_fields_and_degrades`）与 `crates/wca-panel/src/dispatch.rs` 单测。

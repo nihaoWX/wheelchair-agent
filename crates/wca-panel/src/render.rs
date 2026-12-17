@@ -253,6 +253,7 @@ pub(crate) fn nav(active: &str, lang: Lang) -> Markup {
                 (tab("nav.settings", "/settings", "settings"))
                 (tab("nav.hooks", "/hooks", "hooks"))
                 (tab("nav.projects", "/projects", "projects"))
+                (tab("nav.dispatches", "/dispatches", "dispatches"))
             }
         }
     }

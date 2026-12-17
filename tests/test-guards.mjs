@@ -470,7 +470,8 @@ check('G5 the Box page contract is recorded in HARNESS', () => {
     errors.push('ARCHITECTURE/webui/index.md has no Box page contract table')
   } else {
     const pages = rows.get('页面数') ?? ''
-    if (!pages.startsWith('5')) errors.push(`Box page count is not 5: ${pages}`)
+    if (!pages.startsWith('6')) errors.push(`Panel page count is not 6: ${pages}`)
+    if (!pages.includes('派单')) errors.push('Panel page count does not name the dispatches page')
     const sections = rows.get('分区') ?? ''
     for (const id of ['inbox', 'anomaly', 'todo']) {
       if (!sections.includes(id)) errors.push(`Box sections do not name ${id}`)
