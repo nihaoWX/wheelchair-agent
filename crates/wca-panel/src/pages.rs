@@ -651,7 +651,6 @@ pub fn dispatches_page(view: &DispatchView, lang: Lang, style: &str) -> Markup {
     )
 }
 
-
 pub fn review_error(message: &str) -> Markup {
     html! { span { (message) } }
 }

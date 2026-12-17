@@ -278,9 +278,39 @@ fn write_dispatch_db(root: &Path) {
         )
         .unwrap();
     let rows = [
-        ("d-001", None, "spv", "worker-a", "alpha", "thread-a", "accepted", None, "2026-12-01T01:00:00Z"),
-        ("d-002", Some("d-001"), "<script>alert(1)</script>", "worker-a", "alpha", "thread-a", "done", Some("T-42"), "2026-12-01T03:00:00Z"),
-        ("d-003", None, "spv", "worker-b", "beta", "thread-b", "running", None, "2026-12-01T02:00:00Z"),
+        (
+            "d-001",
+            None,
+            "spv",
+            "worker-a",
+            "alpha",
+            "thread-a",
+            "accepted",
+            None,
+            "2026-12-01T01:00:00Z",
+        ),
+        (
+            "d-002",
+            Some("d-001"),
+            "<script>alert(1)</script>",
+            "worker-a",
+            "alpha",
+            "thread-a",
+            "done",
+            Some("T-42"),
+            "2026-12-01T03:00:00Z",
+        ),
+        (
+            "d-003",
+            None,
+            "spv",
+            "worker-b",
+            "beta",
+            "thread-b",
+            "running",
+            None,
+            "2026-12-01T02:00:00Z",
+        ),
     ];
     for (id, parent, actor, target, project, thread, state, ticket, updated) in rows {
         connection
@@ -1598,7 +1628,11 @@ async fn dispatch_ledger_groups_fields_and_degrades() {
     assert!(!card1.contains("<dt>Parent dispatch</dt>"));
     assert!(!body.contains("<script>alert(1)</script>"));
     assert!(body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
-    assert_eq!(fs::read(&path).unwrap(), before, "reading must not rewrite the ledger");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        before,
+        "reading must not rewrite the ledger"
+    );
 
     // Explicit Chinese rendering keeps the same fields.
     let zh = client

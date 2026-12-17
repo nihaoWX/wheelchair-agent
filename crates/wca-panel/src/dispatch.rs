@@ -194,10 +194,7 @@ pub fn load(data_root: &Path) -> DispatchView {
             return DispatchView::unreadable(format!("cannot read {}: {error}", path.display()));
         }
     };
-    DispatchView {
-        rows,
-        issue: None,
-    }
+    DispatchView { rows, issue: None }
 }
 
 /// Test helper: create a ledger with the same schema as `wca-tools`, so tests
@@ -291,7 +288,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join(DB_FILE);
         let connection = Connection::open(&path).unwrap();
-        connection.execute_batch("CREATE TABLE other(v TEXT);").unwrap();
+        connection
+            .execute_batch("CREATE TABLE other(v TEXT);")
+            .unwrap();
         drop(connection);
         let view = load(dir.path());
         assert_eq!(view.issue, Some(LedgerIssue::Empty));
