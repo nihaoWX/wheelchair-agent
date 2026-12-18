@@ -390,7 +390,7 @@ Rust 面板的收件箱已对齐 `44d1cf3^`（退休 JS 版）的形态，这是
 
 | 契约 | 值 |
 |---|---|
-| 页面数 | 5（Box/收件箱、设置、插口、项目、条目） |
+| 页面数 | 6（Box/收件箱、设置、插口、项目、条目、派单） |
 | 分区 | `inbox`、`anomaly`、`todo`；`section`/`status` 在 URL 里，刷新不丢 |
 | 异常状态 | `open`/`read`/`resolved`/`auto`；`auto` 是系统态，面板不能设成 auto，但 auto 行仍可改回 |
 | 待办状态 | `open`/`resolved`；两个分区都没有评论入口 |
@@ -398,3 +398,11 @@ Rust 面板的收件箱已对齐 `44d1cf3^`（退休 JS 版）的形态，这是
 | revision | 读接口给每条返回内容哈希 `revision`（`list`/`search`/`get`），由条目 JSON 规范化后算出；跨进程写（liveness 的 box-update、手改）也会使它失效，不依赖易撞车的 `updatedAt` |
 | stale | 锁忙快照带 `stale`/`snapshotAt`：顶部横幅提示的是**快照时间**（非渲染时间），状态按钮暂停；刷新后重读 |
 | 冲突 | 旧页面/另一标签页提交过期 revision → `409`，页面显示 “changed since this page was loaded … nothing was written”；直接 POST 缺 `expected` → `422`；两种都保留磁盘现状 |
+
+## 派单页的形态
+
+- **路由**：`GET /dispatches`，导航栏第五项；读 `<数据根>/dispatch.db` 的 `dispatch` 表（固定路径，不跟 `wca-tools` 的 `$WCA_DISPATCH_DB`/`--db` 覆盖），按 `project` 再按 `thread` 分组（分组键为字节序、区分大小写），组内按 `updated_at` 新到旧、`id` 次序排列；当前全量读取、无行数上限。
+- **只读边界**：`crates/wca-panel/src/dispatch.rs` 用 `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` 打开，并设 `PRAGMA query_only`；不创建主库/表、不写入行，写侧仍在 `crates/wca-tools`。登记表是 WAL 库（`wca-tools` 启用），因此面板读取会让 SQLite 使用/创建并可能遗留 `dispatch.db-wal`、`dispatch.db-shm` sidecar；主库文件字节/mtime 不变。数据根不可写时 sidecar 无法创建，该项降级为 `unreadable` 横幅。
+- **展示字段**：`id`、`state`、`project`、`thread`、`actor`、`target`、`created_at`、`updated_at`；`parent_id` 与 `ticket_id` 非空才显示，均为纯文本；`ask` 正文不读取、不展示。
+- **降级**：缺失库、空文件、非 SQLite/损坏库、缺少 `dispatch` 表、数据根不可写都返回 200 与页面横幅（`data-dispatch-issue=missing|empty|unreadable`），其它页面不受影响；不猜数据、不自动建表。
+- **服务端测试**：`crates/wca-panel/tests/panel.rs` 的 `dispatch_ledger_groups_fields_and_degrades` 覆盖分组、字段、HTML 转义、票号/父单条件显示、空表无记录与缺失/空/坏库降级，`dispatch_ledger_readonly_data_root_degrades` 覆盖不可写数据根；`crates/wca-panel/src/dispatch.rs` 单测覆盖 WAL sidecar 遗留、无表空库、主库字节不变与不可写数据根降级。

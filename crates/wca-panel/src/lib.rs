@@ -10,6 +10,7 @@ pub mod box_render;
 pub mod box_view;
 mod copy;
 mod credential;
+pub mod dispatch;
 mod filters;
 pub mod hooks;
 pub mod inbox;
@@ -562,6 +563,32 @@ async fn projects_page(
     }
 }
 
+async fn dispatches_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let lang = request_lang(&headers, Some(&query));
+    let (style, _, _) = shell_settings(&state.data_root);
+    let data_root = state.data_root.clone();
+    let view = match tokio::task::spawn_blocking(move || dispatch::load(&data_root)).await {
+        Ok(view) => view,
+        Err(error) => {
+            let reason = format!("background task failed: {error}");
+            eprintln!("[panel] dispatch read failed: {reason}");
+            dispatch::DispatchView {
+                rows: Vec::new(),
+                issue: Some(dispatch::LedgerIssue::Unreadable(reason)),
+            }
+        }
+    };
+    html_response(
+        StatusCode::OK,
+        "GET /dispatches",
+        pages::dispatches_page(&view, lang, &style),
+    )
+}
+
 async fn review_submit(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -722,6 +749,7 @@ pub fn router(state: AppState) -> Router {
         .route("/settings", get(settings_page).post(settings_save))
         .route("/hooks", get(hooks_page))
         .route("/projects", get(projects_page))
+        .route("/dispatches", get(dispatches_page))
         .route("/items/{id}", get(item_page))
         .route("/items/{id}/body", get(item_body))
         .route("/items/{id}/review", post(review_submit))

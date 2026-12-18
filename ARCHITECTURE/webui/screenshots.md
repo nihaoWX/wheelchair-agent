@@ -179,3 +179,30 @@ the real dsh host (Chromium against the profile's own page), not a mock.
 
 The captures confirm the visual side only; the revision/stale-409 behavior is asserted in
 `tests/test-hooks.mjs` and `tests/test-settings.mjs`.
+
+### Dispatch ledger page (this change)
+
+The before/after pair uses the **same seeded data root, the same 1440×1000 viewport and light theme**;
+the baseline is `main` @ `511897d`, and the after is this branch. Both runs used a throwaway
+`WHEELCHAIR_AGENT_HOME` under `/tmp` with one inbox fixture and a seeded `dispatch.db` (three rows:
+one `dispatched`, one `running` with a ticket reference, one `done` with both parent and ticket),
+`SPV_INBOX_INTERVAL_SECONDS=0`, and no live state. The after page shows the new fifth nav tab
+`Dispatches` and the read-only ledger grouped by project then thread; the baseline has no such tab
+and `/dispatches` returns 404.
+
+- `webui/docs/dispatch-panel-before-inbox-1440.png` — baseline inbox on `main` @ `511897d`: four nav
+  tabs, no Dispatches entry.
+- `webui/docs/dispatch-panel-before-route-1440.png` — baseline `/dispatches` on `main` @ `511897d`:
+  404, because the route did not exist yet.
+- `webui/docs/dispatch-panel-after-inbox-1440.png` — the same inbox on this branch: five nav tabs
+  including Dispatches.
+- `webui/docs/dispatch-panel-after-dispatches-1440.png` — `/dispatches` on this branch: two projects
+  (`bioagentforge/tools`, `wheelchair-agent`), one thread each, three dispatch cards with state tags,
+  ticket reference, parent dispatch text, actor/target and created/updated times all visible within
+  the viewport.
+- `webui/docs/dispatch-panel-after-dispatches-zh-1440.png` — the same page with `?lang=zh`: Chinese
+  labels and copy over the same data.
+
+The captures confirm the visual side only; grouping, conditional fields, HTML escaping, empty/degraded
+DB states, WAL sidecar left-behind behavior and the unchanged main ledger bytes are asserted in
+`crates/wca-panel/tests/panel.rs` and `crates/wca-panel/src/dispatch.rs` unit tests.
