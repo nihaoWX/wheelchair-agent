@@ -120,7 +120,7 @@ function makeBox({ legacy = true, dshTui = true, registry = true, panelProfiles 
       name: 'dsh-profile-superagent',
       private: true,
       dependencies: {
-        '@mars-sea/dsh-commandcode-provider': '0.17.6',
+        '@mars-sea/dsh-commandcode-provider': '0.21.4',
         'billion-context': '^0.1.216',
         'dsh-context': '^0.84.1',
         'dsh-superagent': `link:${box.plugin}`,
@@ -141,7 +141,7 @@ function makeBox({ legacy = true, dshTui = true, registry = true, panelProfiles 
     writeJson(join(dir, 'package.json'), {
       name: 'dsh-profile-dsh-tui',
       private: true,
-      dependencies: { '@deepseek-harness-tui/dsh-tui': '^0.19.0', 'billion-context': '^0.1.216' },
+      dependencies: { '@deepseek-harness-tui/dsh-tui': '^0.21.3', 'billion-context': '^0.1.216' },
       dsh: { profile: { bundles: TUI_BUNDLES } },
     })
     symlinkDir(
@@ -246,6 +246,10 @@ function testMigration() {
       'the terminal profile links the dsh-tui package from the dsh-tui profile',
       linkTarget(join(tui, 'node_modules', '@deepseek-harness-tui')) ===
         join(box.dsh, 'profiles', 'dsh-tui', 'node_modules', '@deepseek-harness-tui'),
+    )
+    check(
+      'the terminal profile links wheelchair-agent for its llm-retry-always row',
+      linkTarget(join(tui, 'node_modules', 'wheelchair-agent')) === join(ROOT),
     )
     check('the terminal patch has no webserver row', !/id:\s*webserver/.test(readFileSync(join(tui, 'cordis.patch.yml'), 'utf8')))
     check('the terminal patch has no wheelchair-spv row', !/wheelchair-spv/.test(readFileSync(join(tui, 'cordis.patch.yml'), 'utf8')))
@@ -436,6 +440,43 @@ function testUserInstalledBundles() {
   }
 }
 
+function testMissingTemplateLinkDependency() {
+  const box = makeBox()
+  try {
+    sync(box)
+    // The profile as it stood before #174 added the wheelchair-agent link row to the template:
+    // no dependency row, no symlink, no record. Sync preserved the surviving dependencies
+    // verbatim, so the row (and its link) never came back and dsh could not resolve
+    // `wheelchair-agent/llm-retry-always` from the profile directory.
+    const tui = join(box.dsh, 'profiles', 'wca-spv-tui')
+    const manifestFile = join(tui, 'package.json')
+    const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'))
+    delete manifest.dependencies['wheelchair-agent']
+    writeJson(manifestFile, manifest)
+    rmSync(join(tui, 'node_modules', 'wheelchair-agent'), { recursive: true, force: true })
+    const recordFile = join(tui, 'profile-links.json')
+    const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+    record.linked = record.linked.filter(link => link.name !== 'wheelchair-agent')
+    writeJson(recordFile, record)
+
+    const status = checkProfiles(box)
+    const text = profiles.formatCheckReport(status)
+    check('check reports the missing terminal wheelchair-agent link', !status.ok && /wca-spv-tui.*wheelchair-agent/.test(text), text)
+    const report = sync(box)
+    check('sync repairs the missing terminal wheelchair-agent link', report.problems.length === 0, profiles.formatSyncReport(report))
+    check(
+      'sync restored the template link dependency row',
+      JSON.parse(readFileSync(manifestFile, 'utf8')).dependencies['wheelchair-agent'] === `link:${join(ROOT)}`,
+      readFileSync(manifestFile, 'utf8'),
+    )
+    check('sync restored the wheelchair-agent symlink', linkTarget(join(tui, 'node_modules', 'wheelchair-agent')) === join(ROOT))
+    check('check passes after the repair', checkProfiles(box).ok, profiles.formatCheckReport(checkProfiles(box)))
+    check('a second sync after the repair is a no-op', sync(box).changed === false)
+  } finally {
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
 function testLinkRecordAndPrune() {
   const box = makeBox()
   try {
@@ -484,7 +525,7 @@ function testTerminalProfileRename() {
     writeJson(join(old, 'package.json'), {
       name: 'dsh-profile-wca-tui',
       private: true,
-      dependencies: { '@mars-sea/dsh-commandcode-provider': '0.17.7', 'billion-context': '^0.1.216' },
+      dependencies: { '@mars-sea/dsh-commandcode-provider': '0.21.4', 'billion-context': '^0.1.216' },
       dsh: { profile: { bundles: [...TUI_BUNDLES] } },
     })
     writeJson(join(old, 'profile-links.json'), { profile: oldName, linked: [] })
@@ -1200,6 +1241,7 @@ async function main() {
   testOnlyOldProfileChecksRed()
   testDriftRepair()
   testUserInstalledBundles()
+  testMissingTemplateLinkDependency()
   testLinkRecordAndPrune()
   testMissingDshTuiDonor()
   testTerminalProfileRename()

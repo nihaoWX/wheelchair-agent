@@ -3,8 +3,8 @@
 面板里已经加了新账号、某个 profile 却还在用旧账号时，按本文定位。
 安装与两端接入（模型 / web_search / web_fetch）见 `dsh-commandcode.md`；本文只讲**账号存在哪、哪个 profile 用哪把**。
 
-- 复核日期：2026-11-26
-- 环境：dsh `0.2.1-rc.3`，provider `0.17.7`（dsh-tui）/ `0.17.6`（superagent）
+- 复核日期：2026-11-26（2026-12-17 按 0.2.2 基线更新环境行）
+- 环境：dsh `0.2.2-rc.5`，provider `0.21.4`（所有 profile，见 dsh-commandcode.md 第 2 节）
 
 ## 1. 结论
 

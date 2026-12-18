@@ -16,7 +16,7 @@
 
 - [压缩成本：接受一次性 worker](decisions/operating-model.md) — 两种会话都避免不了压缩，顺 superagent 用一次性 worker；时机仍未解决。
 - [降噪靠架构，不靠规则](decisions/operating-model.md) — 消息承担状态才吵；过滤靠 worker 权限与 orchestrator，不再加分级规则。
-- [dsh 版本锁 `0.2.1-rc.3`](decisions/operating-model.md) — 两 profile 共用全局 dsh；`dsh-tui update` 会升错版本，须手动降回。
+- [dsh 升级到 `0.2.2-rc.5`](decisions/operating-model.md) — engines 按 includePrerelease 判、优先于 peers；dsh-tui 须 0.20.2。
 - [GOAT 套餐可驱动任意 harness](decisions/operating-model.md) — Provider API 与 CLI 共用额度，`maxWorkers=2` 为成本结论。
 - [派任务入口：CLI 可以，沙箱暂不做](decisions/operating-model.md) — CLI 不新增伪造 actor 的洞；`actor` 写死 `operator`，入口共用 `dispatch.js`。
 - [长任务不留在 worker 会话里](decisions/operating-model.md) — worker 回合结束后 shell job 最多 30 分钟，长任务交 systemd/`jobctl`。

@@ -25,6 +25,7 @@ import {
   resolveSpvSurface,
   resolveSpvWebOverlayTemplate,
   resolveSpvWebPort,
+  templateDependencies,
 } from './render.js'
 import { diffProfileBundles } from './bundles.js'
 import { desiredLinks, existsAsSymlink, linkTarget, readLinkRecord } from './links.js'
@@ -63,7 +64,7 @@ function danglingPluginProblem({ id, patchFile, patchText, fix }) {
   }
 }
 
-function compareProfile({ id, dir, dshHome, template, stateDir, port, presetDir, notes = [] }) {
+function compareProfile({ id, dir, dshHome, env, template, stateDir, port, presetDir, notes = [] }) {
   const problems = []
   const fix = 'run "wheelchair-agent profiles sync"'
   if (!existsSync(dir)) {
@@ -122,8 +123,15 @@ function compareProfile({ id, dir, dshHome, template, stateDir, port, presetDir,
   }
   if (!existsSync(join(dir, 'cordis.yml'))) problems.push({ problem: `profile "${id}" has no cordis.yml`, fix })
 
+  // Judge links against what sync would restore, not against the profile's own surviving rows:
+  // deriving the expectation from `current.dependencies` alone made a missing template `link:`
+  // row invisible to both sync and check (the `wca-spv-tui` `wheelchair-agent` row, #174).
   const currentDependencies = current?.dependencies ?? {}
-  const desired = desiredLinks({ id, dir, dshHome, dependencies: currentDependencies })
+  const expectedDependencies = { ...currentDependencies }
+  for (const [name, spec] of Object.entries(templateDependencies(template, { env, profileDir: dir }))) {
+    if (spec.startsWith('link:') && !(name in expectedDependencies)) expectedDependencies[name] = spec
+  }
+  const desired = desiredLinks({ id, dir, dshHome, dependencies: expectedDependencies })
   problems.push(...desired.problems)
   const record = readLinkRecord(dir)
   for (const link of desired.links) {
@@ -293,6 +301,7 @@ function checkProfiles(options = {}) {
         id: WCA_PROFILE_ID,
         dir: wcaDir,
         dshHome,
+        env,
         template: templates.profiles[WCA_PROFILE_ID],
         stateDir,
         presetDir: options.presetDir,
@@ -317,6 +326,7 @@ function checkProfiles(options = {}) {
         id: WCA_SPV_TUI_PROFILE_ID,
         dir: tuiDir,
         dshHome,
+        env,
         template: templates.profiles[WCA_SPV_TUI_PROFILE_ID],
         stateDir,
         presetDir: options.presetDir,
@@ -337,6 +347,7 @@ function checkProfiles(options = {}) {
         id: WCA_SPV_WEB_PROFILE_ID,
         dir: webDir,
         dshHome,
+        env,
         template: templates.profiles[WCA_SPV_WEB_PROFILE_ID],
         stateDir,
         presetDir: options.presetDir,
@@ -363,6 +374,7 @@ function checkProfiles(options = {}) {
         id: WCA_SUBSPV_PROFILE_ID,
         dir: subspvDir,
         dshHome,
+        env,
         template: templates.profiles[WCA_SUBSPV_PROFILE_ID],
         stateDir,
         presetDir: options.presetDir,

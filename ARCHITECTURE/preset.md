@@ -227,7 +227,7 @@ preset mount 失败，而失败只表现为 "never started"。
 - 失败表现是 `spv-tools (...): never started`，只有这一行，没有根因。
 
 同一个原因，`preset-default.patch.yml` 里的 `plugins:` 是从 `agent.cordis.yml` 直接内联生成的，而不是用
-`@deepseek-ai/cordis-plugin-include` 指过去 —— 在本机测过的 dsh 0.2.1-rc.3 + dsh-tui 0.19.0 上，
+`@deepseek-ai/cordis-plugin-include` 指过去 —— 在本机测过的 dsh 0.2.2-rc.5 + dsh-tui 0.20.2 上，
 preset 声明里的 include 行不挂载子行，也不报错。
 
 改了 `preset/`、`src/`、`commands/` 或 `bin/` 里的东西，要**先停服务、退出 SPV 会话，再重跑 `install.sh`**

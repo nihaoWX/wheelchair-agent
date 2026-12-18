@@ -123,7 +123,7 @@ subspv 会话建的时候不带 preset id（`subspv-watch.js` 只传 `{cwd}`）�
 「去掉的工具」要求 subspv 没有 `tool-goal` / `tool-schedule` / `tool-ask-user` / `PlanModeController`
 （`exit_plan_mode`），而 preset 是 `@deepseek-ai/dsh-agent-preset` 的 `config.plugins` 整表、只能整表替换，
 所以 `preset/profiles/wca-subspv.patch.yml` 末尾有一行 `- id: preset-standard`，逐行复刻
-`dsh-web-app@0.2.1-rc.3` 的 `standard`，给四组（`planning` 连组内 `plan-mode` 子行）加 `disabled: true`；
+`dsh-web-app@0.2.2-rc.5` 的 `standard`，给四组（`planning` 连组内 `plan-mode` 子行）加 `disabled: true`；
 `command-goal` 保留——它是斜杠命令，不是模型工具。
 
 **dsh 升级要重抄这张表**（和 §5 手抄插件行同一种已接受的漂移）。闸门：`doctor` 的
