@@ -76,3 +76,7 @@ subspv 任务 id 就是父 dispatch id：`subspv-watch` 的 `ask(text, {taskId})
 - 当前全量读取和渲染，没有 `LIMIT` 或行数上限；登记表增长后需要补上限/分页。
 - 库缺失、空文件、损坏、缺少 `dispatch` 表或数据根不可写时页面保持 200，显示降级横幅（`dispatch` 表存在但 0 行时显示“还没有派单记录”）；其它页面照常。
 - 服务端渲染与降级测试见 `crates/wca-panel/tests/panel.rs`（`dispatch_ledger_groups_fields_and_degrades`、`dispatch_ledger_readonly_data_root_degrades`）与 `crates/wca-panel/src/dispatch.rs` 单测（覆盖 WAL sidecar 遗留、不可写数据根、无表空库与主库字节不变）。
+
+## 只读索引（`wca-tools list`）
+
+`wca-tools list` 以 `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` 读 `dispatch` 表（不取 `ask`，按 rowid 顺序），`present:false` 表示库不存在/空文件/无 `dispatch` 表，损坏或不可读为 `storage_error`。它不创建库或表；WAL 下仍可能留下 `-wal/-shm` sidecar，主库字节不变。liveness 的 `scanLiveness` 每轮以它为首选索引（缺失/旧二进制/损坏时退回旧票字段启发式），状态摘要记在 `records/liveness.json` 的 `lastPatrol.ledger`。

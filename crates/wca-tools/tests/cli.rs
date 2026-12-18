@@ -730,3 +730,78 @@ fn a_failed_event_insert_rolls_back_the_transition_across_the_process_boundary()
         .expect("count the events");
     assert_eq!(events, 1, "only the creation event remains");
 }
+
+#[test]
+fn list_reads_every_row_without_ask_and_never_writes() {
+    let (_directory, database) = temp_db();
+    let database = database.to_string_lossy().to_string();
+
+    for id in ["d-1", "d-2"] {
+        let registered = run(
+            &["--db", &database, "register"],
+            &register_input(id),
+            &[],
+            &[],
+        );
+        assert_eq!(registered.code, 0, "stderr: {}", registered.stderr);
+    }
+    let before = std::fs::read(&database).expect("snapshot the ledger bytes");
+
+    let result = run(&["--db", &database, "list"], "{}", &[], &[]);
+    assert_eq!(result.code, 0, "stderr: {}", result.stderr);
+    let response = one_line(&result);
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["present"], true);
+    let rows = response["dispatches"]
+        .as_array()
+        .expect("dispatches is an array");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], "d-1");
+    assert_eq!(rows[0]["state"], "dispatched");
+    assert_eq!(rows[0]["ticket_id"], Value::Null);
+    assert!(rows[0].get("ask").is_none(), "the index never selects ask");
+    assert_eq!(
+        std::fs::read(&database).expect("re-snapshot the ledger bytes"),
+        before,
+        "the main database bytes are unchanged"
+    );
+}
+
+#[test]
+fn list_answers_missing_and_empty_ledgers_without_creating_them() {
+    let directory = tempfile::tempdir().expect("create a temp directory");
+    let missing = directory.path().join("nested/missing.db");
+    let missing_text = missing.to_string_lossy().to_string();
+    let result = run(&["--db", &missing_text, "list"], "{}", &[], &[]);
+    assert_eq!(result.code, 0, "stderr: {}", result.stderr);
+    let response = one_line(&result);
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["present"], false);
+    assert_eq!(response["dispatches"], json!([]));
+    assert!(!missing.exists(), "a read must not create the database");
+
+    let empty = directory.path().join("empty.db");
+    std::fs::write(&empty, "").expect("write an empty file");
+    let empty_text = empty.to_string_lossy().to_string();
+    let result = run(&["--db", &empty_text, "list"], "{}", &[], &[]);
+    assert_eq!(result.code, 0, "stderr: {}", result.stderr);
+    let response = one_line(&result);
+    assert_eq!(response["present"], false);
+    assert_eq!(response["dispatches"], json!([]));
+}
+
+#[test]
+fn list_reports_corrupt_bytes_as_storage_error_and_leaves_them_alone() {
+    let directory = tempfile::tempdir().expect("create a temp directory");
+    let corrupt = directory.path().join("corrupt.db");
+    std::fs::write(&corrupt, "not a sqlite database at all").expect("write corrupt bytes");
+    let before = std::fs::read(&corrupt).expect("snapshot corrupt bytes");
+    let text = corrupt.to_string_lossy().to_string();
+
+    let result = run(&["--db", &text, "list"], "{}", &[], &[]);
+    assert_eq!(result.code, 1, "stderr: {}", result.stderr);
+    let response = one_line(&result);
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["code"], "storage_error");
+    assert_eq!(std::fs::read(&corrupt).expect("re-snapshot"), before);
+}

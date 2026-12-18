@@ -14,6 +14,7 @@ wca-tools [--db <path>] register   < in.json   > out.json
 wca-tools [--db <path>] transition < in.json   > out.json
 wca-tools [--db <path>] get        < in.json   > out.json
 wca-tools [--db <path>] advance    < in.json   > out.json
+wca-tools [--db <path>] list       < in.json   > out.json
 wca-tools --version
 ```
 
@@ -38,8 +39,14 @@ wca-tools --version
   `invalid_path` (a relative environment path or `state_dirs` entry), plus `usage` for a bad invocation and
   `storage_error` for a database/filesystem failure.
 - Success envelope: `{"ok":true,"dispatch":{...}}`; `get` returns `{"ok":true,"dispatch":null}` for
-  an unknown id. `advance` returns `{"ok":true,"advanced":[...],"errors":[...],"event_log":...}`. `ok`
-  is always the first key, independent of which workspace crates are built.
+  an unknown id. `advance` returns `{"ok":true,"advanced":[...],"errors":[...],"event_log":...}`.
+  `list` takes `{}` and returns `{"ok":true,"present":<bool>,"dispatches":[{id,parent_id,actor,
+  target,project,thread,state,ticket_id,created_at,updated_at},...]}` (never `ask`). It is read-only:
+  it never creates the database, its directory or its tables. A missing or empty file (or one without
+  the `dispatch` table) is `present:false` with `dispatches:[]`; corrupt bytes or an unreadable file
+  are `storage_error`. Because the writer enables WAL, a read-only open may leave `-wal`/`-shm`
+  sidecars in the data root, but the main database's bytes and mtime do not change. `ok` is always
+  the first key, independent of which workspace crates are built.
 
 `--version` prints `{"v":1,"name":"wca-tools","build":"<short git sha or dev>"}`.
 

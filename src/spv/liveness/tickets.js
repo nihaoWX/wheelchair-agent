@@ -6,6 +6,7 @@
  * tests never open a socket.
  */
 import { safeSummary } from '../inbox/failures.js'
+import { livenessOp } from '../../shared/queue.js'
 
 /** Same limit the failure scan uses for one list page. */
 export const OPEN_LIMIT = 200
@@ -97,27 +98,7 @@ export function latestAssignment(ticket) {
  * record never loses why a ticket stopped.
  */
 export function retryBlocker(ticket) {
-  if (ticket === null || ticket === undefined) return '工单不存在'
-  if (ticket.ended !== undefined && ticket.ended !== null) {
-    const outcome = typeof ticket.ended?.outcome === 'string' ? ticket.ended.outcome : 'ended'
-    return `工单已结束（${outcome}）：只有 open 工单能重试`
-  }
-  const assignment = latestAssignment(ticket)
-  if (assignment === undefined) return '工单没有 assignment，无法重试'
-  const deliveryFailed = ticket.delivery !== undefined && ticket.delivery !== null
-  if (deliveryFailed) return null
-  if (assignment.report?.state === 'failed' || assignment.report?.state === 'blocked') {
-    const reportedAt = typeof assignment.report.at === 'string' ? assignment.report.at : ''
-    const interrupted = (Array.isArray(ticket.inputs) ? ticket.inputs : []).some(input =>
-      input?.kind === 'trigger' && input?.human === true && input?.context !== true &&
-      typeof input?.at === 'string' && input.at > reportedAt)
-    if (interrupted) return '失败后已有 operator 的新消息（waitsForPerson=false），重试会抢在人的回复前'
-    return null
-  }
-  if (assignment.state === 'running') {
-    return '最新 assignment 仍在 running：没有 failed/blocked 的 report，也没有失败的投递'
-  }
-  return `最新 assignment 状态为 ${String(assignment.state ?? 'unknown')}：只有 failed/blocked 的 report（或失败的投递）才能重试`
+  return livenessOp({ op: 'retry-blocker', ticket: ticket ?? null }).blocker
 }
 
 /**

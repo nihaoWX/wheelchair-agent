@@ -125,3 +125,17 @@ session 的 fallback 用 `provider/model:<首次失败时间>`）各存一条，
   `SPV_SERVICE_WATCH{,_INTERVAL_MS,_DOWN_MS}`、`WHEELCHAIR_LLM_RETRY_FOREVER`。
 - 已知边界：重试/held 账本是单宿主读改写（无锁）；patrol 只评估 open 工单，7 天未变的快照会被清掉；
   preflight 每次真实派单最多增加 8s。
+
+## 账本优先与 Rust 判定（巡检接管）
+
+`scanLiveness` 每轮先跑 `wca-tools list`（只读、不取 `ask`；WAL sidecar 同面板）。账本行是派单的权威索引：`ownerOf`（`target=worker` 且有 `actor`/无 subspv 线索为 orchestrator，subspv 行为 subspv）、`project`、`thread`、`queueId`（行 `id` 或 `ticket_id` 唯一匹配）。assignment/report/title/ended/mandate 明细仍来自票 API（HTTP），管理器缺失/旧二进制/损坏库时整段降级为旧票字段启发式，不阻塞 patrol；`lastPatrol.ledger` 记录 `ok|absent|unavailable|skipped` 与行数。判定逻辑搬到 `crates/wca-core/src/liveness.rs`（`livenessOp`）：cause 分类/可重试、`parseDuration`/`retryConfig`/`rungFor`、`retryBlocker`、`service`/`orchestrator`/`session` 平面、`staleAssignments`；`wca-core` 另提供 `probe`（`std::net::TcpStream` GET，仅环回、无重定向/重试）；四平面的 HTTP 探活目前仍由 JS 的 `node:http`（异步、不阻塞 watcher）注入，`probe` 作为不可注入场景的独立能力与测试覆盖。held 释放、`agent/request-error` 插件、box/inbox 写、`/proc` 与日志文件选择仍在 JS。
+
+| 判断 | 账本能给 | 仍要的源 |
+|---|---|---|
+| 派单身份/归属/project/thread/queueId | `dispatch` 行（`id`、`actor`、`target`、`project`、`thread`、`state`、`parent_id`、`ticket_id`） | — |
+| 四平面 | 无 | `/proc` 端口 pid、环回 HTTP、`~/.dsh/.artifacts` mtime、`subspv/host.json`、outbox |
+| 巡检 stale/report | 行 owner 收窄归属 | `orchestrator.sqlite`/票 API 的 assignments、report、ended、`records/liveness.json` |
+| retry 梯子 | `state`（仅参考） | `records/retries.json`、票 API、preflight、`POST retry` |
+| held 释放 | — | `records/held.json`、preflight、宿主拉起/`submitTask` |
+| watchdog | 无 | 部署注册表 + HTTP 探活 |
+| agent/request-error | 无 | 会话事件 jsonl、`records/llm-retries.json` |

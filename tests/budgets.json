@@ -118,5 +118,10 @@
     "lines": 160,
     "exports": 13,
     "reason": "the mailbox shell carries the system-only auto transition beside the manual states"
+  },
+  "src/shared/queue.js": {
+    "lines": 102,
+    "exports": 13,
+    "reason": "the one runCore bridge and the thin core subcommand wrappers (livenessOp joins queue/mailbox/inject)"
   }
 }

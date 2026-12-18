@@ -9,13 +9,13 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
 
 use crate::advance::AdvancedRow;
 use crate::error::Error;
 use crate::model::{
     advance_steps, is_legal, parse_state, validate_actor, validate_target, Dispatch, Evidence,
-    GetInput, RegisterInput, TransitionInput, DISPATCHED,
+    GetInput, ListRow, RegisterInput, TransitionInput, DISPATCHED,
 };
 use crate::time;
 
@@ -465,4 +465,116 @@ fn read_dispatch(connection: &Connection, id: &str) -> Result<Option<Dispatch>, 
         )
         .optional()
         .map_err(|error| Error::storage(format!("cannot read dispatch {id:?}: {error}")))
+}
+
+/// The read-only index: every dispatch row without `ask`, in insertion order.
+///
+/// This is a reader only. It never creates the database, its parent directory, or its tables, and it
+/// opens the file with `SQLITE_OPEN_READ_ONLY`. Because the writer enables WAL, a read-only open can
+/// still create/use `dispatch.db-wal` and `dispatch.db-shm` sidecars in the data root and may leave
+/// them behind; the main database's bytes and mtime do not change. A missing or empty file is the
+/// successful "no ledger yet" answer; corrupt bytes or an unreadable file are a `storage_error`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListResult {
+    /// False when there is no ledger file yet, or the file has no `dispatch` table.
+    pub present: bool,
+    pub dispatches: Vec<ListRow>,
+}
+
+const READ_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Read the ledger at `path` without writing. The caller resolves `path` through [`resolve_db_path`].
+pub fn list(path: &Path) -> Result<ListResult, Error> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ListResult {
+                present: false,
+                dispatches: Vec::new(),
+            });
+        }
+        Err(error) => {
+            return Err(Error::storage(format!(
+                "cannot inspect the database {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    if !metadata.is_file() {
+        return Err(Error::storage(format!(
+            "the database path {} is not a file",
+            path.display()
+        )));
+    }
+    if metadata.len() == 0 {
+        return Ok(ListResult {
+            present: false,
+            dispatches: Vec::new(),
+        });
+    }
+
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| {
+        Error::storage(format!(
+            "cannot open the database {}: {error}",
+            path.display()
+        ))
+    })?;
+    let _ = connection.busy_timeout(READ_BUSY_TIMEOUT);
+    let _ = connection.execute_batch("PRAGMA query_only = ON");
+
+    let table_exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dispatch')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| {
+            Error::storage(format!(
+                "cannot read the database {}: {error}",
+                path.display()
+            ))
+        })?;
+    if !table_exists {
+        return Ok(ListResult {
+            present: false,
+            dispatches: Vec::new(),
+        });
+    }
+
+    let mut statement = connection
+        .prepare(
+            "SELECT id, parent_id, actor, target, project, thread, state, ticket_id, created_at, updated_at \
+             FROM dispatch ORDER BY rowid",
+        )
+        .map_err(|error| Error::storage(format!("cannot read the database {}: {error}", path.display())))?;
+    let dispatches = statement
+        .query_map([], |row| {
+            Ok(ListRow {
+                id: row.get(0)?,
+                parent_id: row.get(1)?,
+                actor: row.get(2)?,
+                target: row.get(3)?,
+                project: row.get(4)?,
+                thread: row.get(5)?,
+                state: row.get(6)?,
+                ticket_id: row.get(7)?,
+                created_at: row.get(8)?,
+                updated_at: row.get(9)?,
+            })
+        })
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(|error| {
+            Error::storage(format!(
+                "cannot read the database {}: {error}",
+                path.display()
+            ))
+        })?;
+    Ok(ListResult {
+        present: true,
+        dispatches,
+    })
 }

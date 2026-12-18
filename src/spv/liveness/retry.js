@@ -18,6 +18,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 import { addEntry, KIND_ANOMALY, searchEntries } from '../../shared/box.js'
+import { livenessOp } from '../../shared/queue.js'
 import { createFailureMessage } from '../inbox/messages.js'
 import { resolveInboxRoot } from '../inbox/items.js'
 import { appendEntryDetail } from './box-update.js'
@@ -46,33 +47,17 @@ const REMIND_MS = 24 * 60 * 60 * 1000
  * but an operator typing `15` should get 15 minutes, not 15 milliseconds).
  */
 export function parseDuration(value) {
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return Math.round(value * 60_000)
-  const match = /^\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)?\s*$/i.exec(String(value ?? ''))
-  if (match === null) return null
-  const amount = Number(match[1])
-  if (!Number.isFinite(amount) || amount <= 0) return null
-  const unit = (match[2] ?? 'm').toLowerCase()
-  const factor = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }[unit]
-  return Math.round(amount * factor)
+  return livenessOp({ op: 'duration', value: value ?? null }).ms
 }
 
 /** Resolve `retry.ladder` / `retry.tail` from injected settings values, then env, then the defaults. */
 export function retryConfig({ env = process.env, values } = {}) {
-  const ladderRaw = values?.['retry.ladder'] ?? values?.retry?.ladder ?? env.SPV_RETRY_LADDER
-  const ladder = Array.isArray(ladderRaw)
-    ? ladderRaw.map(parseDuration).filter(item => item !== null && item > 0)
-    : String(ladderRaw ?? '').split(',').map(parseDuration).filter(item => item !== null && item > 0)
-  const tail = parseDuration(values?.['retry.tail'] ?? values?.retry?.tail ?? env.SPV_RETRY_TAIL) ?? parseDuration(DEFAULT_TAIL)
-  return {
-    ladder: ladder.length > 0 ? ladder : DEFAULT_LADDER.map(parseDuration),
-    tail,
-  }
+  return livenessOp({ op: 'retry-config', env, values: values ?? null })
 }
 
 /** The wait before the n-th (1-based) attempt; beyond the ladder it is the tail, forever. */
 export function rungFor(attempt, { ladder = DEFAULT_LADDER.map(parseDuration), tail = parseDuration(DEFAULT_TAIL) } = {}) {
-  const list = Array.isArray(ladder) && ladder.length > 0 ? ladder : [parseDuration(DEFAULT_TAIL)]
-  return attempt <= list.length ? list[Math.max(0, attempt - 1)] : tail
+  return livenessOp({ op: 'rung', attempt, ladder, tail }).ms
 }
 
 function emptyLedger() {

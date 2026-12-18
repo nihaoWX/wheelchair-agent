@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path'
 import { safeSummary } from '../inbox/failures.js'
 import { createFailureMessage } from '../inbox/messages.js'
 import { addEntry, KIND_ANOMALY } from '../../shared/box.js'
+import { listDispatches } from '../../shared/dispatch-ledger.js'
 import { causeAction, CAUSE_LABELS } from './cause.js'
 import { findCard } from './interrupt.js'
 import { deploymentPlanes, livenessConfig, staleAssignments } from './planes.js'
@@ -81,6 +82,10 @@ export async function scanLiveness({
     return { ...counts, planes: null, tickets: [] }
   }
   const planes = await deploymentPlanes(entry, { now: Date.parse(at), dshHome: deps.dshHome, config, deps })
+  // The dispatch ledger is the authoritative index for a dispatch's identity, owner, project,
+  // thread and state. Reading it is best-effort: a missing ledger, an old wca-tools binary or an
+  // unreadable database degrades to the ticket-scope heuristic, never to a failed patrol.
+  const ledger = await readLedger({ dataRoot, deps })
   // Read the log hint whenever the log is readable, not only when the session plane is stale: a fresh
   // log can already contain the provider error that killed the worker, and stale assignments fire at
   // 30m while a healthy session log may idle for a day.
@@ -124,18 +129,20 @@ export async function scanLiveness({
   const stale = staleAssignments({
     tickets: evaluated,
     planes,
+    ledger: ledger.rows,
     now: Date.parse(at),
     staleMs: config.staleMs,
     logText,
   })
   counts.stale = stale
-  if (cursorPath === null) return { ...counts, planes, tickets: evaluated }
+  if (cursorPath === null) return { ...counts, planes, ledger, tickets: evaluated }
   const reported = cursor.reported ?? {}
   const persist = async () => {
     cursor.reported = reported
     cursor.tickets = Object.fromEntries(merged)
     cursor.lastPatrol = {
       at,
+      ledger: { state: ledger.state, present: ledger.present, dispatches: ledger.dispatches },
       planes: Object.fromEntries(Object.entries(planes).map(([name, value]) => [name, { state: value.state, reason: value.reason }])),
     }
     await writeCursor(cursorPath, cursor)
@@ -205,7 +212,30 @@ export async function scanLiveness({
   } catch (error) {
     log(`warning: liveness patrol: could not write ${cursorPath} (${messageOf(error)})`)
   }
-  return { ...counts, planes, tickets: evaluated }
+  return { ...counts, planes, ledger, tickets: evaluated }
+}
+
+/**
+ * Read the ledger index for the patrol: `ok` (a present ledger), `absent` (no ledger/table yet),
+ * `unavailable` (old binary, unreadable/corrupt database) or `skipped` (no data root to anchor the
+ * default database). The patrol never throws from this read; the ticket-scope heuristic is the
+ * fallback.
+ */
+async function readLedger({ dataRoot, deps }) {
+  if (typeof dataRoot !== 'string' || dataRoot === '') return { state: 'skipped', present: false, dispatches: 0, rows: [] }
+  const env = deps.ledgerEnv ?? process.env
+  const options = { dataRoot, env }
+  if (typeof deps.ledgerBinary === 'string' && deps.ledgerBinary !== '') options.binary = deps.ledgerBinary
+  try {
+    const result = await listDispatches(options)
+    if (result.ok !== true) {
+      return { state: 'unavailable', present: false, dispatches: 0, rows: [], reason: result.message ?? result.code ?? 'ledger query failed' }
+    }
+    const rows = Array.isArray(result.dispatches) ? result.dispatches : []
+    return { state: result.present === true ? 'ok' : 'absent', present: result.present === true, dispatches: rows.length, rows }
+  } catch (error) {
+    return { state: 'unavailable', present: false, dispatches: 0, rows: [], reason: messageOf(error) }
+  }
 }
 
 /** Last few KB of a log, for a cause hint; a missing log is simply no hint. */

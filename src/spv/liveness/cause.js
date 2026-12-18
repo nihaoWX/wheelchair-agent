@@ -7,6 +7,7 @@
  * or a session-log tail and never calls the provider itself.
  */
 import { safeSummary } from '../inbox/failures.js'
+import { livenessOp } from '../../shared/queue.js'
 
 /**
  * The closed classification vocabulary. `provider-credit`/`provider-rate`/`provider-network` are the
@@ -65,17 +66,14 @@ export const CAUSE_LABELS = Object.freeze({
   other: '其他原因',
 })
 
-/** Classify free text; `other` is the honest answer when nothing matches. */
+/** Classify free text; `other` is the honest answer when nothing matches. The rules live in wca-core. */
 export function classifyCause(text) {
-  const body = String(text ?? '')
-  if (body.trim() === '') return 'other'
-  for (const rule of RULES) if (rule.re.test(body)) return rule.cause
-  return 'other'
+  return livenessOp({ op: 'classify', text: String(text ?? '') }).cause
 }
 
 /** Whether this cause should enter the retry ladder. */
 export function retryableCause(cause) {
-  return RETRYABLE_CAUSES.has(cause)
+  return livenessOp({ op: 'retryable', cause }).retryable
 }
 
 /**
@@ -83,25 +81,12 @@ export function retryableCause(cause) {
  * report with an interrupt-style reason is `interrupt` (the host walked away), never `other`.
  */
 export function causeOfAssignment(assignment) {
-  const report = assignment?.report
-  const reportText = typeof report?.summary === 'string' ? report.summary : ''
-  const endedReason = typeof assignment?.endedReason === 'string' ? assignment.endedReason : ''
-  if (stateOf(report) === 'failed') {
-    const cause = classifyCause(reportText)
-    if (cause !== 'other') return cause
-    return endedReason === '' ? 'other' : classifyCause(endedReason)
-  }
-  if (report === undefined || report === null) {
-    if (INTERRUPTED.test(endedReason)) return 'interrupt'
-    return classifyCause(endedReason)
-  }
-  return classifyCause([reportText, endedReason].filter(text => text !== '').join('\n'))
+  return livenessOp({ op: 'cause-assignment', assignment: assignment ?? null }).cause
 }
 
 /** Cause of a stale (still `running`) assignment: a provider hint in the log wins, otherwise the host went away. */
 export function causeOfStale({ logText = '' } = {}) {
-  const cause = classifyCause(logText)
-  return cause === 'provider-credit' || cause === 'provider-rate' || cause === 'provider-network' ? cause : 'interrupt'
+  return livenessOp({ op: 'cause-stale', logText: String(logText ?? '') }).cause
 }
 
 /** The anomaly title: the classification name plus the raw-but-safe summary. */
