@@ -65,7 +65,17 @@ function syncOneProfile({ id, dshHome, env, template, stateDir, port, presetDir,
     Object.keys(current.dependencies).length > 0
       ? { ...current.dependencies }
       : null
-  let dependencies = preservedDependencies ?? templateDependencies(template, { env, profileDir: existed ? dir : null })
+  // Preserved values win for ordinary dependencies. A `link:` dependency the template declares but
+  // the profile never had is still restored: without its row `desiredLinks` never wants the symlink,
+  // and the profile stays broken (the `wca-spv-tui` `wheelchair-agent` row added in #174). Repairing
+  // an *existing* link is the `dsh-superagent` block below, which keeps a person's custom checkout.
+  const templateDeps = templateDependencies(template, { env, profileDir: existed ? dir : null })
+  let dependencies = preservedDependencies ?? templateDeps
+  if (preservedDependencies !== null) {
+    for (const [name, spec] of Object.entries(templateDeps)) {
+      if (spec.startsWith('link:') && !(name in dependencies)) dependencies = { ...dependencies, [name]: spec }
+    }
+  }
   // dsh-superagent is vendored now: a preserved link that is a placeholder, dangling or still points at
   // the pre-vendoring ~/opt clone is re-rendered to the vendored checkout. Any other existing link is the
   // person's own choice and survives. This runs even when dependencies are preserved, which is why an
