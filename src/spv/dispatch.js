@@ -8,15 +8,17 @@
  * 可选的 `preset` 同样随 spread 进入 meta（`trigger.meta.preset`），由 superagent 决定 worker 跑哪个 dsh
  * agent preset；省略时 superagent 用自己的默认值。
  *
- * 同一个队列也承载 `message_worker`：给**已经活着**的 ticket 发一条消息。消息任务和派活任务用同一种记录、
- * 同一种原子写入，superagent 侧不需要任何改动；区别只在写入前先查 open tickets，没人活着就一个字节都不写
- * （往空队列写会被 intake 当成新的 operator 请求，凭空创建 ticket）。消息的 id 由线程/票据 + attemptKey 决定，
- * 判重与写入在同一把 attempt 锁里完成，所以重试同一 attemptKey 天然只送达一次；dsh-superagent 对同 id 不同正文
- * 是静默丢弃，这里则读到已存在的那条并比较正文，不同就报错。消息写入不产生新的 hook 事件：它不是一次派活，
- * hook 消费者不该被它触发。
+ * 同一个队列也承载 `message_worker`：给**已经活着**的 ticket 发一条消息。消息任务带 `kind: 'message'`，由
+ * `src/superagent/spv.js` 的 `triggerOf` 标成 `liveOnly: true`（仍然 `human: true`，所以既有的 worker 能把它当人的
+ * 消息收下）；dsh-superagent 的 intake 靠这个标记保证：它只投给该线程上活着的 ticket，绝不 resume 已结束的
+ * ticket，没有活 ticket 时也不会进 Eval 凭空造新票。消息和派活任务共用 `pending/` 与同一种原子写入，但消息用
+ * 独占 link 创建、带 attempt 锁，写入前先查 open tickets，没有活 ticket 就一个字节都不写。消息的 id 由线程/票据 +
+ * attemptKey 决定，判重与写入在同一把 attempt 锁里完成，所以重试同一 attemptKey 天然只送达一次；dsh-superagent 对同
+ * id 不同正文是静默丢弃，这里则读到已存在的那条并比较正文，不同就报错。消息写入不产生新的 hook 事件：它不是一次
+ * 派活，hook 消费者不该被它触发。
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { access, link, mkdir, open, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { access, link, mkdir, open, readdir, readFile, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { markDispatchFailed, recordDispatch } from '../shared/dispatch-ledger.js'
@@ -185,7 +187,7 @@ export async function submitTask(
   return record
 }
 
-/** 消息任务 id 的前缀；正文摘要也进文件名，所以同 attempt 不同正文在磁盘上可区分。 */
+/** 消息任务 id 的前缀；id 只由地址 + attemptKey 决定（正文不进 id），所以同一 attemptKey 永远对应同一个文件。 */
 const MESSAGE_PREFIX = 'msg-'
 /** 消息正文与任务正文同一上限。 */
 const MESSAGE_TEXT_LIMIT = TASK_LIMIT
@@ -333,12 +335,14 @@ function queueWriteFailure(error) {
  * （`writeNewTaskRecord`）只挡住“文件还在 pending/”的那一小段——文件被 orchestrator 取走进 done/ 之后，
  * 后来的写者又能创建同名文件。锁覆盖整段判定，所以同一 attemptKey 永远只有第一条被写入。
  *
- * 锁放在队列根的 `.message-locks/<attempt>`（watcher 只读 pending/，不会看见它）。写者崩溃会留下空锁，
- * 超过 60s 视为废弃；正在写的锁最多等 2s 再报错。
+ * 锁放在队列根的 `.message-locks/<attempt>`（watcher 只读 pending/，不会看见它）。锁只在写入期间持有，
+ * 正常结束/抛错都在 finally 里删除；进程被杀留下的空锁超过 60s 视为废弃，下一次调用会先清掉这些过期锁，
+ * 正常退出时如果目录已空就顺手删掉目录。正在写的锁最多等 2s 再报错。
  */
 async function withAttemptLock(dirs, attempt, run) {
   const lockRoot = join(dirs.pending, '..', '.message-locks')
   await mkdir(lockRoot, { recursive: true })
+  await pruneStaleAttemptLocks(lockRoot)
   const lock = join(lockRoot, attempt)
   const deadline = Date.now() + 2_000
   for (;;) {
@@ -346,6 +350,11 @@ async function withAttemptLock(dirs, attempt, run) {
     try {
       handle = await open(lock, 'wx', 0o644)
     } catch (error) {
+      if (error?.code === 'ENOENT') {
+        // The previous holder removed the empty lock directory after its own lock; recreate it and retry.
+        await mkdir(lockRoot, { recursive: true }).catch(() => {})
+        continue
+      }
       if (error?.code !== 'EEXIST') throw queueWriteFailure(error)
       if (await staleLock(lock)) {
         await rm(lock, { force: true })
@@ -364,7 +373,25 @@ async function withAttemptLock(dirs, attempt, run) {
     } finally {
       await handle.close().catch(() => {})
       await rm(lock, { force: true }).catch(() => {})
+      await rmdir(lockRoot).catch(() => {})
     }
+  }
+}
+
+/** Remove lock files a killed writer left behind (older than 60s); errors are left for the open path to report. */
+async function pruneStaleAttemptLocks(lockRoot) {
+  let entries
+  try {
+    entries = await readdir(lockRoot, { withFileTypes: true })
+  } catch (error) {
+    if (error?.code === 'ENOENT') return
+    throw queueWriteFailure(error)
+  }
+  for (const entry of entries) {
+    if (!entry.isFile()) continue
+    const lock = join(lockRoot, entry.name)
+    if (!(await staleLock(lock))) continue
+    await rm(lock, { force: true }).catch(() => {})
   }
 }
 
@@ -399,6 +426,7 @@ export async function submitMessage(dirs, { project, thread, ticket, text, attem
   const id = messageIdOf({ thread, ticket, attemptKey })
   const record = {
     id,
+    kind: 'message',
     thread,
     text,
     at: new Date().toISOString(),
@@ -516,10 +544,10 @@ function whereOf(probed) {
 function noLiveError({ thread, ticket, probed }) {
   const subject = ticket === undefined ? `thread "${thread}"` : `ticket ${ticket}`
   return new Error(
-    `there is no live worker (没有在跑的 worker) for ${subject}: no running, queued or waiting ticket ` +
-      `matched in ${probed.length} deployment${probed.length === 1 ? '' : 's'} (${whereOf(probed)}). ` +
-      'Nothing was queued: a message into an empty queue would create a ticket nobody asked for, or resume ' +
-      'an ended one. Dispatch a worker on that thread first, or pass the id of a live ticket.',
+    `there is no live worker (没有在跑的 worker) for ${subject}: no live open ticket (running, queued, waiting, ` +
+      `blocked or failed) matched in ${probed.length} deployment${probed.length === 1 ? '' : 's'} (${whereOf(probed)}). ` +
+      'Nothing was queued: an ended ticket is never resumed by a message, and a message into an empty queue would ' +
+      'create a ticket nobody asked for. Dispatch a worker on that thread first, or pass the id of a live ticket.',
   )
 }
 
@@ -674,8 +702,8 @@ export function stopTicket(config = {}, { project } = {}) {
 /**
  * `message_worker` 的工具定义，SPV 与 subspv 共用；两个宿主只负责给自己的部署列表。
  *
- * 这里的描述就是模型看到的接口说明：它必须讲清"只发给活 ticket、没人就报错"与 attemptKey 的语义，
- * 否则模型会把消息当成一次异步派活，或者用空队列凭空造 ticket。
+ * 这里的描述就是模型看到的接口说明：它必须讲清"只发给活着的 open ticket（含 blocked/failed）、已结束票拒绝且
+ * 不会被 resume、没有活票就报错"与 attemptKey 的语义，否则模型会把消息当成一次异步派活，或者用空队列凭空造 ticket。
  */
 export function messageWorkerTool({
   resolveTargets,
@@ -692,13 +720,14 @@ export function messageWorkerTool({
       'extra constraint, a decision or a heads-up; use dispatch_worker / dispatch_subspv to start new work, ' +
       'and expect results to arrive by themselves instead of reporting them here.\n\n' +
       'The message is written as a task into the deployment queue and delivered by the orchestrator as a ' +
-      'mentioned human message: every live ticket (running, queued or waiting) on the thread receives the same ' +
-      'input in one broadcast. A running worker gets it as a steer; a queued or idle one gets it on its next ' +
-      'round. Pass "ticket" to address exactly one ticket; pass only "thread" to broadcast, and the result lists ' +
-      'the ticket ids it went to.\n\n' +
-      'Nothing is written unless the orchestrator reports a live ticket: with no live worker the call fails, ' +
-      'because a message into an empty queue would create a ticket nobody asked for and could resume an ended ' +
-      'one. A thread that is live in more than one deployment also fails; pass "ticket" then.\n\n' +
+      'mentioned human message: every live open ticket (running, queued, waiting, blocked or failed) on the ' +
+      'thread receives the same input in one broadcast. A running worker gets it as a steer; a queued or idle one ' +
+      'gets it on its next round; a blocked or failed one gets it as a person reply. An ended ticket is never ' +
+      'resumed by a message. Pass "ticket" to address exactly one ticket; pass only "thread" to broadcast, and the ' +
+      'result lists the ticket ids it went to.\n\n' +
+      'Nothing is written unless the orchestrator reports a live open ticket: with no live worker the call fails, ' +
+      'because an ended ticket must not be resumed and a message into an empty queue would create a ticket nobody ' +
+      'asked for. A thread that is live in more than one deployment also fails; pass "ticket" then.\n\n' +
       'For retries pass the same "attemptKey": the same queued message (same id) is not written again, and the ' +
       'original id is returned. Reusing an attemptKey with different text is rejected instead of being silently ' +
       'dropped by the duplicate-id check. Omitting attemptKey generates a fresh one per call, so two calls with ' +

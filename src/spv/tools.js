@@ -1,18 +1,19 @@
 /**
- * SPV preset 的自定义工具（dispatch_worker / dispatch_subspv / message_subspv / message_worker /
+ * SPV preset 的自定义工具（dispatch_worker / dispatch_subspv / message_subspv / message_worker / stop_ticket /
  * queue_wca_status / wca_box_list / wca_box_add / wca_box_resolve），外加把结果推进会话的后台注入器。
  *
  * 这是**工具插件**（`ctx.tools.register`），不是斜杠命令：用户希望 SPV 这个 agent 自己调用它们来派活，所以它们必须出现在
  * 模型的工具表里，由模型决定何时调用。
  *
- * 与 superagent 侧严格分开：本文件不 import `~/opt/dsh-plugins/dsh-superagent/` 的任何东西，只按下文描述的文件布局与它对话。
- * 唯一的接口是 `<queue>/{pending,done,outbox}/` 里的 JSON 文件（见 `src/shared/queue.js` 与 `ARCHITECTURE/spv-source.md`）。
+ * 与 superagent 侧按文件布局对话：本文件不 import vendored `dsh-superagent/` 的任何模块（也不需要它），接口仍是
+ * `<queue>/{pending,done,outbox,ticket-command}/` 里的 JSON 文件（见 `src/shared/queue.js` 与 `ARCHITECTURE/spv-source.md`）。
  *
  * 工具：
  *   dispatch_worker   确保该部署在跑，写 pending/，立刻返回 id/thread/project
  *   dispatch_subspv   把任务写进某个部署的 subspv 队列，返回 id/thread
  *   message_subspv    给某个部署的 subspv 留一条消息，下次唤醒时送达
- *   message_worker    给该线程/票据上**已经活着**的 worker 发消息；没人活着就报错且不写队列
+ *   message_worker    给该线程/票据上**活着的 open ticket**（含 blocked/failed）发消息；没有活票就报错且不写队列；
+ *                     已结束的票不会被消息 resume（任务带 kind:'message'，superagent 侧标为 liveOnly）
  *   queue_wca_status  非阻塞：pending 里还没取走的任务 + 已到但未读的消息
  *   wca_box_list / wca_box_add / wca_box_resolve  读写共享信箱
  *
@@ -128,7 +129,7 @@ function startSubspvHostOf(config) {
 }
 
 /**
- * 三个工具的定义。派单按项目解析：`queueDir` 设置 > `$SPV_QUEUE_DIR` > 注册表中该项目 > 报错。
+ * 工具的定义。派单按项目解析：`queueDir` 设置 > `$SPV_QUEUE_DIR` > 注册表中该项目 > 报错。
  * 挂载时不知道这次会话会派给哪个项目，所以 `dispatch_worker` 在调用时用 `config` 再解析一次。
  * `queue_wca_status` 也按注册表现场解析，逐份部署分组汇报，`--project` 只报一份；注册表不存在（或本进程无法
  * 识别自己属于哪份部署）时，把原因作为 `problem` 报出来，而不是退回旧队列。
@@ -168,7 +169,7 @@ export function defineSpvTools(root, state, config = {}) {
         'ticket, because the new task would silently continue that ticket\'s old scope. For dsh plugin, dsh web UI or panel ' +
         'work pass preset "cordis" (creator mode); otherwise omit it. Do not use this for a project that has a ' +
         'subspv deployment and should be handled by that subspv: use `dispatch_subspv`. Do not use it to send ' +
-        'a note: use `message_subspv`.\n\n' +
+        'a note: use `message_worker` for a live worker on that thread, or `message_subspv` for a subspv.\n\n' +
         'Do not wait, do not poll, and do not look for a tool that reads the result: there is no timeout and ' +
         'no such tool. The result arrives later by itself as a new user message on the thread; "reply" means ' +
         'the worker finished, "notice" needs the operator\'s attention. The deployment that reads the ' +
@@ -505,13 +506,13 @@ export function defineSpvTools(root, state, config = {}) {
       },
     },
     queueStatusTool({ config }),
-    // 本宿主本地挂载的工具：共享信箱三件套 + message_worker（队列写入口只有 dispatch.js 一份）。
+    // 本宿主本地挂载的工具：共享信箱三件套 + message_worker + stop_ticket（队列写入口只有 dispatch.js 一份）。
     ...localTools(),
   ].map(withAgent)
 }
 
 /**
- * 注册三个工具，并让插件自己持有结果注入器。
+ * 注册本宿主的全部工具，并让插件自己持有结果注入器。
  *
  * 注入器每轮重新解析注册表，监听**所有**已登记部署的队列（外加旧规则那条），所以会话运行期间新增的部署
  * 也会被接上，它第一次出现时取自己的基线、不重放积压结果。派活时 `dispatch_worker` 再按项目解析。

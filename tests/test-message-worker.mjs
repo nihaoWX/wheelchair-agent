@@ -8,7 +8,7 @@
  * attemptKey, refuse an attemptKey whose text changed, and report consumption instead of assuming it.
  */
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -111,6 +111,7 @@ async function singleTicketChecks() {
   assert.equal(record.text, 'tighten the test')
   assert.equal(record.actor, 'operator')
   assert.equal(record.source, 'spv_tools')
+  assert.equal(record.kind, 'message', 'the task is marked as a liveOnly message, not a dispatch')
   assert.equal(record.project, 'tools/demo')
   assert.equal('ticket' in record, false, 'a thread-only message does not claim a ticket')
   assert.equal('preset' in record, false, 'a message is not a dispatch with a preset')
@@ -236,6 +237,50 @@ async function consumptionChecks() {
   assert.equal(result.consumed, true)
   assert.equal(result.state, 'consumed')
   ok('consumption: a rename into done/ is reported as consumed while the tool waits')
+}
+
+async function lockResidueChecks() {
+  // A completed message leaves no lock file and no empty `.message-locks/` directory behind.
+  const root = await queueRoot()
+  const tool = toolOver(root, [ticket('a', ['spv:main'])])
+  const first = await tool.execute({ text: 'clean up', attemptKey: 'lock-clean' })
+  assert.equal((await readdir(join(root, '.message-locks')).catch(error => error.code)), 'ENOENT',
+    'a finished message removes its lock and the empty lock directory')
+
+  // A killed writer leaves an empty lock file; any later call reaps stale ones before taking its own lock.
+  await mkdir(join(root, '.message-locks'), { recursive: true })
+  const stale = join(root, '.message-locks', 'killed-writer')
+  await writeFile(stale, '', 'utf8')
+  const old = new Date(Date.now() - 120_000)
+  await utimes(stale, old, old)
+  const second = await tool.execute({ text: 'after kill', attemptKey: 'lock-after-kill' })
+  assert.notEqual(second.id, first.id)
+  assert.equal((await readdir(join(root, '.message-locks')).catch(error => error.code)), 'ENOENT',
+    'the stale lock from a killed writer is reaped, so no empty file survives')
+
+  // A fresh lock (another live writer) is never removed; the call still writes and leaves that lock alone.
+  await mkdir(join(root, '.message-locks'), { recursive: true })
+  const fresh = join(root, '.message-locks', 'live-writer')
+  await writeFile(fresh, '', 'utf8')
+  await tool.execute({ text: 'while another writes', attemptKey: 'lock-live-other' })
+  assert.deepEqual(await readdir(join(root, '.message-locks')), ['live-writer'],
+    'a fresh lock belongs to a live writer and is kept')
+  await rm(join(root, '.message-locks'), { recursive: true, force: true })
+
+  // The same stale-lock reaping holds for stop_ticket's `.ticket-locks/` and leaves no residue after success.
+  const stopRoot = await queueRoot()
+  const stop = stopToolOver(stopRoot, [ticket('t1', ['spv:main'])])
+  await stop.execute({ ticket: 't1', reason: 'stop one' })
+  assert.equal((await readdir(join(stopRoot, '.ticket-locks')).catch(error => error.code)), 'ENOENT',
+    'a finished stop_ticket call removes its lock and the empty lock directory')
+  await mkdir(join(stopRoot, '.ticket-locks'), { recursive: true })
+  const stopStale = join(stopRoot, '.ticket-locks', 'killed-writer')
+  await writeFile(stopStale, '', 'utf8')
+  await utimes(stopStale, old, old)
+  await stop.execute({ ticket: 't1', reason: 'stop two' })
+  assert.equal((await readdir(join(stopRoot, '.ticket-locks')).catch(error => error.code)), 'ENOENT',
+    'stop_ticket reaps a stale lock from a killed writer')
+  ok('locks: no empty lock file or lock directory survives a finished call; stale locks are reaped, live locks kept')
 }
 
 async function concurrencyChecks() {
@@ -423,6 +468,7 @@ async function main() {
   await dedupeChecks()
   await consumptionChecks()
   await concurrencyChecks()
+  await lockResidueChecks()
   await writeFailureChecks()
   await stopTicketChecks()
   await hostWiringChecks()

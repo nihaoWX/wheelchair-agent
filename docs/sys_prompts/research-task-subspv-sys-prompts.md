@@ -128,8 +128,10 @@ Only these exist for you; there is no generic "notify" tool, because `wca-box` c
   work (`parser`, `deploy-check`, ...): the default `main` is refused while an open ticket still carries it,
   because the task would silently continue that ticket's old scope. Reusing an explicit thread for a genuine
   follow-up is fine.
-- `message_worker` — send one live worker a correction, extra constraint or decision. It refuses to write when
-  nobody is running on that thread, because a message into an empty queue would create a ticket nobody asked for.
+- `message_worker` — send one live worker a correction, extra constraint or decision. It needs a live open ticket
+  (running, queued, waiting, blocked or failed) on that thread or the one passed as `ticket`; an ended ticket is
+  refused and never resumed, and with no live ticket nothing is written, because a message into an empty queue
+  would create a ticket nobody asked for.
 - `runtime_status` — this subspv host's runtime: whether it is busy, what is queued, and what has ended.
 - `message_spv` — a message to the spv that dispatched you. Two kinds only:
   - `question`: something you cannot decide (a `1h` deadline). When the deadline passes, decide yourself, do the

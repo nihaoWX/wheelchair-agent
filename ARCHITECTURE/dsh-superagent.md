@@ -9,7 +9,7 @@
 |---|---|
 | 上游仓库 | `deepseek-ai/dsh-superagent-prototype` |
 | 上游基线 | `8c32a9d`（feat: add the dsh-superagent research prototype） |
-| 入库提交 | `92540d0` = 基线 + 下面 7 个本地补丁 |
+| 入库提交 | `92540d0` = 基线 + 下面 1–7 号本地补丁 |
 | 本仓位置 | `dsh-superagent/` |
 | 官方文档 | `dsh-superagent/docs/**`（只读；升级时不要改它来“适配”本仓） |
 
@@ -35,7 +35,9 @@
 不再有独立 fork 提交，第 8 条就是这样记的——所以这张表要随每次改动 vendored 源码的 PR 一起更新，
 `install.sh --check` 只能发现"源码变了没重建"，发现不了"表格没跟"。
 
-补丁 6/7/8/9 与本仓 `src/spv` 的队列布局/事件消费耦合，升级时要一起核对。
+| 10 | 本仓本轮（`message_worker` 四尾巴 PR） | `message_worker` 的 Trigger 带 `liveOnly: true`（`spv` Source 对 `kind: 'message'` 任务标记）：`intake` 只把它投给线程上活着的 Ticket，绝不 resume 已结束的 Ticket；没有活 Ticket 接收时不进 Eval（不凭空造新票）；`queueForEval` 也拒绝这样的 Trigger |
+
+补丁 6/7/8/9/10 与本仓 `src/spv` 的队列布局/事件消费耦合，升级时要一起核对。
 
 ## 3. installer 接管构建
 
@@ -80,14 +82,16 @@ pnpm build
 pnpm exec vitest run --testNamePattern '^(?!.*takes in the event lines).*'
 ```
 
-`tests/sources.spec.ts` 的 feishu consumer 用例依赖 mock 往 stderr 写 `ready` 与 stdout 写事件行的顺序；两条管道的实际顺序相反，所以其中的 malformed-line 断言在上游 `8c32a9d` 就确定性失败（该文件与我们 7 个补丁无关）。CI 只按名字排除这一个用例，其余 1258 个仍然作为 vendored 树的回归门；上游修好后删掉这个过滤。
+`tests/sources.spec.ts` 的 feishu consumer 用例依赖 mock 往 stderr 写 `ready` 与 stdout 写事件行的顺序；两条管道的实际顺序相反，所以其中的 malformed-line 断言在上游 `8c32a9d` 就确定性失败（该文件与我们 10 个补丁无关）。CI 只按名字排除这一个用例，其余 1258 个仍然作为 vendored 树的回归门；上游修好后删掉这个过滤。
 
 主 `ci` job 不装 pnpm：`tests/test-install.sh` 用上面的假 pnpm seam 覆盖 installer 的构建分支。
+
+`tests/test-message-live-only.mjs`（经 `node --experimental-transform-types` 导入 `src/core/index.ts`）钉住：`liveOnly` 的 Trigger 不 resume 已结束票、不进 Eval、不新建票，但会投给活着的 Ticket（含等待人的 blocked/failed）；普通人类 Trigger 的 resume 行为不变。
 
 ## 6. 升级上游
 
 1. 取上游纯快照：`~/bioagentforge/docs/repositories/dsh-superagent-prototype`（只读参考件）；
-2. 以 `8c32a9d` 为基线，把新提交与我们 7 个补丁**逐个人工 diff**（不要直接覆盖 `dsh-superagent/`，也不要改
+2. 以 `8c32a9d` 为基线，把新提交与我们 10 个补丁**逐个人工 diff**（不要直接覆盖 `dsh-superagent/`，也不要改
    `dsh-superagent/docs/**` 来消除冲突）；
 3. 更新 `dsh-superagent/` 源码，同步更新本文件 §1/§2 的提交表；
 4. `bash install.sh`（重建 `lib/`）→ `bash install.sh --check` → 子目录 `pnpm test` → 根 `node tests/run-suite.mjs`。
