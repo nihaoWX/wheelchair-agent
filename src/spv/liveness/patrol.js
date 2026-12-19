@@ -68,7 +68,10 @@ export function ledgerNote(ledger) {
   if (state === 'ok' && ledger.fresh !== false) return null
   const age = Number.isFinite(ledger.ageMs) ? `，mtime ${Math.round(ledger.ageMs / 60000)} 分钟前` : ''
   const reason = typeof ledger.reason === 'string' && ledger.reason !== '' ? `：${ledger.reason}` : ''
-  return `账本：${state}${age}${reason}（warning：wca-tools list 读不到/不新鲜，巡检按旧票字段启发式判定；运行 wheelchair-agent doctor 检查账本与 wca-tools）`
+  if (state === 'ok') {
+    return `账本：ok${age}${reason}（warning：账本未跟上；仍以账本行作索引，巡检结果可能滞后；运行 wheelchair-agent doctor 检查账本与 wca-tools）`
+  }
+  return `账本：${state}${age}${reason}（warning：wca-tools list 读不到，巡检按旧票字段启发式判定；运行 wheelchair-agent doctor 检查账本与 wca-tools）`
 }
 
 /** The body the operator sees; it names the fact that disagrees, not just the word "stale". */
@@ -117,12 +120,15 @@ export async function scanLiveness({
   // thread and state. Reading it is best-effort: a missing ledger, an old wca-tools binary or an
   // unreadable database degrades to the ticket-scope heuristic, never to a failed patrol.
   const ledger = await readLedger({ dataRoot, deps, nowMs: Date.parse(at), staleMs: ledgerStaleMs(deps.ledgerEnv ?? process.env) })
-  // Absent ledgers are normal before the first dispatch, so only an unreadable/old ledger and a
-  // ledger that has stopped moving are warnings; every degraded state still shows in the result,
-  // the anomaly detail and `lastPatrol.ledger`. An ok-but-stale ledger is still the index (it is
-  // not falling back), so its warning says freshness, not the heuristic fallback.
+  // Every degraded state warns: `unavailable` (old binary/unreadable/corrupt), `absent` (no ledger
+  // or no `dispatch` table yet, so the patrol is on the ticket-scope heuristic) and `fresh:false`
+  // (the ledger exists but has stopped moving). All of them also show in the result, the anomaly
+  // detail and `lastPatrol.ledger`. An ok-but-stale ledger is still the index (it is not falling
+  // back), so its warning names freshness, not the heuristic fallback.
   if (ledger.state === 'unavailable') {
     log(`warning: liveness patrol: dispatch ledger ${ledger.state}${ledger.reason ? ` (${ledger.reason})` : ''}; falling back to the ticket-scope heuristic`)
+  } else if (ledger.state === 'absent') {
+    log(`warning: liveness patrol: dispatch ledger is absent (${ledger.reason ?? 'no ledger yet'}); falling back to the ticket-scope heuristic`)
   } else if (ledger.fresh === false) {
     const age = Number.isFinite(ledger.ageMs) ? `, mtime ${Math.round(ledger.ageMs / 60000)}m ago` : ''
     log(`warning: liveness patrol: dispatch ledger is stale (fresh=false${age}); the index may not have kept up`)

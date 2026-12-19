@@ -429,6 +429,17 @@ function startInboxWatcher({
 }
 
 /**
+ * The watcher's one-word ledger count: the read state, except that an `ok` ledger whose files have
+ * not moved within the freshness threshold is reported as `stale` (still used as the index, but
+ * visibly behind). `skipped` when the patrol did not read a ledger this round.
+ */
+export function ledgerCount(ledger) {
+  const state = ledger?.state ?? 'skipped'
+  if (state === 'ok' && ledger?.fresh === false) return 'stale'
+  return state
+}
+
+/**
  * 轮询一轮：每个仓库一次 `gh pr list`，只写新增或关键字段变化的 item。
  *
  * 单仓库失败只记 `warning:` 并继续——一个仓库的 PR 拉不到，不该让其他仓库的收件箱也空着。
@@ -685,7 +696,7 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
       log,
     })
     counts.liveness = liveness.stale
-    counts.ledger = liveness.ledger?.state ?? 'skipped'
+    counts.ledger = ledgerCount(liveness.ledger)
     counts.retried = liveness.retries?.retried ?? 0
     counts.released = liveness.held?.released ?? 0
     counts.stalePending = liveness.stalePending?.reported?.length ?? 0

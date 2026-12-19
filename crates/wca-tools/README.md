@@ -43,16 +43,24 @@ wca-tools --version
   `list` takes `{}` and returns `{"ok":true,"present":<bool>,"dispatches":[{id,parent_id,actor,
   target,project,thread,state,ticket_id,created_at,updated_at},...]}` (never `ask`). It is read-only:
   it never creates or modifies anything under the data root — no database, directory, table,
-  `-wal`/`-shm` sidecar or mtime change. It takes a private snapshot of the main database plus any
-  `-wal` sidecar into a fresh temporary directory, reads that copy with
-  `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`, and removes the snapshot afterwards. A missing or
-  empty file (or one without the `dispatch` table) is `present:false` with `dispatches:[]`; corrupt
-  bytes or an unreadable file are `storage_error`. Because the snapshot includes the WAL, rows the
-  writer has not checkpointed are visible, and an unwritable/read-only data root still returns all
-  rows (the normal read-only open would fail there with "attempt to write a readonly database"). The
-  writer itself (and `get`/`register`/`transition`/`advance`) still opens the live database and
-  creates/uses the `-wal`/`-shm` sidecars. `ok` is always the first key, independent of which
-  workspace crates are built.
+  `-wal`/`-shm` sidecar or mtime change. It takes a full byte snapshot of the main database plus any
+  `-wal` sidecar into a fresh temporary directory under the process temp root (`wca-tools-list-*`),
+  reads that copy with `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`, and removes the snapshot
+  afterwards. **The snapshot contains the raw `ask` text** (it is a byte copy of the whole
+  database), even though the query and the response never select `ask`; it is therefore created in
+  a `0700` directory with every copied file at `0600`, only the current user can read it, and a
+  snapshot left by a killed process is swept by the next `list` once it is older than an hour
+  (younger leftovers of a live reader are never touched). A missing or empty file (or one without
+  the `dispatch` table) is `present:false` with `dispatches:[]`; corrupt bytes or an unreadable file
+  are `storage_error`. Because the snapshot includes the WAL, rows the writer has not checkpointed
+  are visible, and an unwritable/read-only data root still returns all rows (the normal read-only
+  open would fail there with "attempt to write a readonly database"). The writer itself (and
+  `get`/`register`/`transition`/`advance`) still opens the live database and creates/uses the
+  `-wal`/`-shm` sidecars. `ok` is always the first key, independent of which workspace crates are
+  built. Cost: there is no `LIMIT`, pagination or column filter on the copied database yet, so every
+  `list` copies the whole file (plus WAL) into the temp root; I/O and temp-space use grow with the
+  ledger (a ~80 MB ledger is one ~80 MB copy per call, and the patrol calls `list` once per round).
+  Reducing that with a filtered rebuild or pagination is future work.
 
 `--version` prints `{"v":1,"name":"wca-tools","build":"<short git sha or dev>"}`.
 

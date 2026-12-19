@@ -413,7 +413,8 @@ fn exceeded_credit_or_quota(haystack: &str) -> bool {
 }
 
 /// JS `/rate.?limit/`. `.` matches one character except a line terminator (`\n`, `\r`,
-/// U+2028, U+2029), and zero or one character may sit between `rate` and `limit`. Iterating
+/// U+2028, U+2029), counted in UTF-16 code units: one BMP character, never a non-BMP character
+/// (which is two code units in JS). So `rate中limit` matches, `rate😀limit` does not. Iterating
 /// `match_indices` keeps every slice start on a UTF-8 character boundary, so non-ASCII text
 /// (Chinese tickets/logs) never panics.
 fn rate_limit(haystack: &str) -> bool {
@@ -427,6 +428,7 @@ fn rate_limit(haystack: &str) -> bool {
         match chars.next() {
             Some(character)
                 if !matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+                    && (character as u32) <= 0xFFFF
                     && chars.as_str().starts_with("limit") =>
             {
                 return true;
@@ -1319,7 +1321,13 @@ fn probe(
     } else {
         host.trim().to_string()
     };
-    let port = number_of(port).map(|value| value as u16).unwrap_or(0);
+    // Accept only an integer in 1..=65535. Anything else (0, negative, 70001, 65536, a
+    // fractional number, a string, null) is an invalid port: never silently wrap through `as u16`.
+    let valid_port = number_of(port)
+        .filter(|value| {
+            value.is_finite() && value.fract() == 0.0 && *value >= 1.0 && *value <= 65535.0
+        })
+        .map(|value| value as u16);
     let path = string_of(path);
     let path = if path.is_empty() {
         "/".to_string()
@@ -1331,7 +1339,24 @@ fn probe(
     let timeout_ms = number_of(timeout_ms)
         .filter(|value| *value > 0.0)
         .unwrap_or(800.0);
-    let result = http_get(&host, port, &path, timeout_ms, headers);
+    let result = match valid_port {
+        Some(port) => http_get(&host, port, &path, timeout_ms, headers),
+        None => {
+            let raw = match port {
+                Some(Value::Number(number)) => number.to_string(),
+                Some(Value::String(text)) => text.clone(),
+                _ => String::new(),
+            };
+            ProbeResponse {
+                reachable: false,
+                status: None,
+                body: String::new(),
+                reason: Some(format!(
+                    "probing http://{host}:{raw}{path} failed: invalid port"
+                )),
+            }
+        }
+    };
     let mut object = serde_json::Map::new();
     object.insert("reachable".to_string(), Value::Bool(result.reachable));
     object.insert(
@@ -1349,9 +1374,10 @@ fn probe(
     Value::Object(object)
 }
 
-/// Why a probe refused a host: only loopback (`127.0.0.0/8`, `::1`, `localhost`) may be
-/// probed. A hostname is accepted only when every resolved address is loopback, so a name that
-/// points at a remote address cannot slip past the literal check.
+/// Why a probe refused a host: only loopback may be probed. Literals in `127.0.0.0/8` and `::1`,
+/// plus the exact name `localhost` (whose resolved addresses are then checked in `http_get`), are
+/// accepted. Every other hostname is refused outright before any socket is opened; `http_get` also
+/// refuses a `localhost` resolution that yields any non-loopback address.
 fn loopback_refusal(host: &str) -> Option<String> {
     let trimmed = host.trim();
     if trimmed.eq_ignore_ascii_case("localhost") {
@@ -1745,10 +1771,13 @@ mod tests {
         assert_eq!(classify("时间timeout"), "provider-network");
         assert_eq!(classify("请求超时，time out"), "provider-network");
         assert_eq!(classify("限流：rate limit"), "provider-rate");
-        // JS parity: `.` in /rate.?limit/ does not cross a line terminator.
+        // JS parity: `.` in /rate.?limit/ does not cross a line terminator, and counts one UTF-16
+        // code unit, so a non-BMP emoji (two code units) does not sit between rate and limit.
         assert_eq!(classify("rate\nlimit"), "other");
         assert_eq!(classify("rate\rlimit"), "other");
         assert_eq!(classify("rate\u{2028}limit"), "other");
+        assert_eq!(classify("rate😀limit"), "other");
+        assert_eq!(classify("rate中limit"), "provider-rate");
         // JS parity: /402/ is a bare substring, unlike the word-bounded /\b401\b/.
         assert_eq!(classify("x402"), "provider-credit");
         assert_eq!(classify("x401"), "other");
@@ -1816,6 +1845,55 @@ mod tests {
         assert_eq!(loopback_refusal("::1"), None);
         assert_eq!(loopback_refusal("localhost"), None);
         assert!(loopback_refusal("172.29.247.165").is_some());
+    }
+
+    #[test]
+    fn probe_refuses_invalid_ports_instead_of_wrapping() {
+        // Port 70001 used to wrap through `as u16` to 65535 and report "nothing is listening on
+        // :65535"; every out-of-range or non-integer port must be "invalid port" before any socket.
+        let cases: Vec<(Option<Value>, &str)> = vec![
+            (Some(json!(0)), "0"),
+            (Some(json!(70001)), "70001"),
+            (Some(json!(65536)), "65536"),
+            (Some(json!(-1)), "-1"),
+            (Some(json!(1.5)), "1.5"),
+            (Some(json!("80")), "80"),
+            (Some(Value::Null), ""),
+            (None, ""),
+        ];
+        for (port, label) in cases {
+            let result = probe(
+                Some(&json!("127.0.0.1")),
+                port.as_ref(),
+                Some(&json!("/")),
+                Some(&json!(200)),
+                None,
+            );
+            assert_eq!(result["reachable"], false, "port {label}: {result}");
+            assert_eq!(result["status"], Value::Null, "port {label}");
+            let reason = result["reason"].as_str().unwrap_or("");
+            assert!(
+                reason.contains("invalid port"),
+                "port {label} must be refused as invalid, got {reason:?}"
+            );
+            assert!(
+                !reason.contains(":65535") && !reason.contains("nothing is listening"),
+                "port {label} must not wrap into a socket attempt: {reason:?}"
+            );
+        }
+        // The accepted edges still reach the socket path (nothing listening on a closed loopback).
+        let accepted = probe(
+            Some(&json!("127.0.0.1")),
+            Some(&json!(65535)),
+            Some(&json!("/")),
+            Some(&json!(100)),
+            None,
+        );
+        let reason = accepted["reason"].as_str().unwrap_or("");
+        assert!(
+            !reason.contains("invalid port"),
+            "65535 is a valid port: {reason:?}"
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { access, utimes } from 'node:fs/promises'
+import { access, chmod, stat, utimes } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -23,6 +23,7 @@ import { waitFor } from './lib/wait.mjs'
 import { listDispatches } from '../src/shared/dispatch-ledger.js'
 import { livenessOp } from '../src/shared/queue.js'
 import { listEntries } from '../src/shared/box.js'
+import { ledgerCount } from '../src/spv/inbox/watcher.js'
 import {
   orchestratorPlane,
   servicePlane,
@@ -134,6 +135,32 @@ async function testReadOnlyList() {
   const emptyResult = runTools(['--db', empty, 'list'], '{}')
   assert.equal(emptyResult.status, 0, emptyResult.stderr)
   assert.deepEqual(JSON.parse(emptyResult.stdout), { ok: true, present: false, dispatches: [] })
+
+  // A file the current user cannot read is storage_error, and the read must not alter its mode,
+  // bytes or the data root. (Skip when running as root: root reads chmod-000 files.)
+  if (process.getuid?.() !== 0) {
+    const unreadableDir = await tempDir('wca-liveness-ledger-unreadable-')
+    const unreadable = join(unreadableDir, 'dispatch.db')
+    await registerRow(REAL_TOOLS, unreadable, {
+      id: 'u-1',
+      actor: 'spv',
+      target: 'worker',
+      project: 'tools/demo',
+      thread: 'main',
+      ask: 'secret ask text',
+    })
+    const unreadableBefore = sha256(await readFile(unreadable))
+    await chmod(unreadable, 0o000)
+    const unreadableResult = runTools(['--db', unreadable, 'list'], '{}')
+    const modeAfter = (await stat(unreadable)).mode & 0o777
+    await chmod(unreadable, 0o600)
+    assert.equal(unreadableResult.status, 1, unreadableResult.stderr)
+    const unreadableEnvelope = JSON.parse(unreadableResult.stdout)
+    assert.equal(unreadableEnvelope.ok, false)
+    assert.equal(unreadableEnvelope.code, 'storage_error')
+    assert.equal(modeAfter, 0, 'the read leaves the unreadable ledger mode alone')
+    assert.equal(sha256(await readFile(unreadable)), unreadableBefore)
+  }
 
   // Corrupt bytes are reported as storage_error, never silently empty, and are left untouched.
   const corrupt = join(dir, 'corrupt.db')
@@ -351,6 +378,7 @@ async function testPatrolReadsLedgerFirst() {
   await mkdir(inbox2, { recursive: true })
   await mkdir(join(root2, 'dsh', '.artifacts'), { recursive: true })
   await writeFile(join(root2, 'dsh', '.artifacts', 'superagent.log'), 'tick\n')
+  const fallbackWarnings = []
   const fallback = await scanLiveness({
     entry: { ...entry, port: 41100 },
     dataRoot: data2,
@@ -358,12 +386,23 @@ async function testPatrolReadsLedgerFirst() {
     now: new Date(now).toISOString(),
     config,
     deps: { ...deps, dshHome: join(root2, 'dsh') },
+    log: line => fallbackWarnings.push(line),
     tickets: [{ ...ticket, mandate: { basis: { scope: { queueId: 'q-1', source: 'subspv_tools' } } } }],
   })
   assert.equal(fallback.ledger.state, 'absent')
   assert.equal(fallback.ledger.present, false)
   assert.equal(fallback.stale.length, 1)
   assert.equal(fallback.stale[0].queue, 'subspv', 'absent ledger falls back to the ticket scope heuristic')
+  // The documented warning behaviour is pinned: absent logs one warning (not silent), and the
+  // watcher's one-word count reflects state and freshness (`stale` for ok + fresh:false).
+  assert.ok(
+    fallbackWarnings.some(line => /warning: liveness patrol: dispatch ledger is absent/.test(line)),
+    fallbackWarnings.join('\n'),
+  )
+  assert.equal(ledgerCount(fallback.ledger), 'absent')
+  assert.equal(ledgerCount({ state: 'ok', fresh: false }), 'stale')
+  assert.equal(ledgerCount({ state: 'ok', fresh: true }), 'ok')
+  assert.equal(ledgerCount(null), 'skipped')
 
   // An unreadable/old ledger degrades to the fallback and says so in the result, without throwing.
   const unavailableEnvRoot = await tempDir('wca-liveness-ledger-patrol3-')
@@ -441,6 +480,7 @@ async function testPatrolReadsLedgerFirst() {
   assert.equal(staleLedger.ledger.fresh, false, JSON.stringify(staleLedger.ledger))
   assert.ok(staleLedger.ledger.ageMs >= 24 * 60 * MIN, `ageMs=${staleLedger.ledger.ageMs}`)
   assert.ok(warnings.some(line => /warning: liveness patrol: dispatch ledger/.test(line)), warnings.join('\n'))
+  assert.equal(ledgerCount(staleLedger.ledger), 'stale')
   const staleBoxes = await listEntries(staleData, { now: new Date(realNow).toISOString() })
   assert.match(staleBoxes.entries[0].detail, /账本：ok/, staleBoxes.entries[0].detail)
   assert.match(staleBoxes.entries[0].detail, /不新鲜|超过新鲜度阈值|分钟前/)
@@ -476,6 +516,7 @@ function testCoreCauseAndRetryDecisions() {
     ['rate limit', 'provider-rate'],
     ['rate\nlimit', 'other'],
     ['rate中limit', 'provider-rate'],
+    ['rate😀limit', 'other'],
     ['时间 timeout', 'provider-network'],
     ['任务失败：工单无法继续', 'other'],
     ['', 'other'],
@@ -578,6 +619,14 @@ async function testHttpProbe() {
     const refused = await livenessOp({ op: 'probe', host, port: 80, path: '/', timeoutMs: 100 })
     assert.equal(refused.reachable, false, `${host} must be refused: ${JSON.stringify(refused)}`)
     assert.match(refused.reason, /not a loopback/i, `${host}: ${refused.reason}`)
+  }
+
+  // Invalid ports are refused as "invalid port"; out-of-range values never wrap through to a valid
+  // port (port 70001 previously became 65535 in the core's `as u16` conversion).
+  for (const port of [0, 70001, 65536, -1, 1.5, '80', null]) {
+    const invalid = await livenessOp({ op: 'probe', host: '127.0.0.1', port, path: '/', timeoutMs: 100 })
+    assert.equal(invalid.reachable, false, `port ${port} must be refused: ${JSON.stringify(invalid)}`)
+    assert.match(invalid.reason, /invalid port/, `port ${port}: ${invalid.reason}`)
   }
 
   // A trickling response (headers, then one byte every 25ms) must hit the one total deadline, not be
