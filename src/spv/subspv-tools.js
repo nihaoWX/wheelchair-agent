@@ -17,6 +17,8 @@
 import { join } from 'node:path'
 
 import { defineSubspvTools } from '../subspv/tools.js'
+import { messageTargetsFor } from './targets.js'
+import { startStopCommandDeliverer } from './ticket-command.js'
 
 /**
  * dsh's tool registry requires an `output` descriptor with a `render` function on every tool
@@ -127,5 +129,22 @@ export function apply(ctx, config = {}) {
   const toolConfig = { ...config, currentTaskId }
   const tools = defineSubspvTools({ root, project, config: toolConfig }).map(withOutput)
   for (const tool of tools) ctx.tools.register(tool)
+  // A stop_ticket called with the id dispatch_worker just returned is held until the orchestrator
+  // creates the ticket; this host's deliverer forwards it to the one deployment this subspv serves.
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(
+      () =>
+        startStopCommandDeliverer({
+          resolveTargets: () => messageTargetsFor(toolConfig, { project: project === '' ? undefined : project }),
+          openTickets: config.openTickets,
+          ttlMs: config.stopDeferTtlMs,
+          intervalMs: config.stopDeliverIntervalMs,
+          timers: config.stopDeliverTimers,
+          now: config.now,
+          logger: ctx.logger,
+        }),
+      'subspv stop-command deliverer',
+    )
+  }
   return { root, tools: tools.map(tool => tool.name) }
 }

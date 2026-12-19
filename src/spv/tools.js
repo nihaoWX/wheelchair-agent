@@ -54,7 +54,9 @@ import {
 import { probe, serviceDown, deploymentState } from './health.js'
 import { providerGate } from './liveness/gate.js'
 import { startResultInjector } from './injector.js'
+import { startStopCommandDeliverer } from './ticket-command.js'
 import { missingQueue, resolveDeploymentEntry, resolveRoot, resolveRoots } from './paths.js'
+import { messageTargetsFor } from './targets.js'
 import { queueStatusTool } from './queue-status.js'
 import { ensureSubspvHostStarted } from './subspv-ensure.js'
 import { checkThreadMerge } from './thread-guard.js'
@@ -559,5 +561,21 @@ export function apply(ctx, config = {}) {
         logger: ctx.logger,
       }),
     'spv result injector',
+  )
+  // A stop_ticket called with the id dispatch_worker just returned is held in ticket-command/deferred/
+  // until the orchestrator creates the ticket; this timer forwards it under the real ticket id. The
+  // deliverer reads each deployment's own queue, so it uses the same target resolution as the tool.
+  ctx.effect(
+    () =>
+      startStopCommandDeliverer({
+        resolveTargets: () => messageTargetsFor(config, {}),
+        openTickets: config.openTickets,
+        ttlMs: config.stopDeferTtlMs,
+        intervalMs: config.stopDeliverIntervalMs,
+        timers: config.stopDeliverTimers,
+        now: config.now,
+        logger: ctx.logger,
+      }),
+    'spv stop-command deliverer',
   )
 }

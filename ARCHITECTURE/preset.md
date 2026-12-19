@@ -126,7 +126,7 @@ SPV 的系统提示词与普通 dsh 会话完全一致（操作者 2026-11-18 �
 | `dispatch_subspv` | `project`、`goal`、`acceptance`、`thread?`、`allowMerge?`、`timeoutMs?`、`preset?` | 写 subspv 的 `pending/`；每个 SPV 项目最多两个可唤醒任务，第三个排队等槽位 |
 | `message_subspv` | `project`、Markdown `body`、`thread?` | 往 subspv 的 `inbox/` 缓冲一条消息，下次唤醒时按写入顺序投递；不派新活 |
 | `message_worker` | `text`、`thread?`（默认 `main`）、`ticket?`、`attemptKey?` | 给该 thread / ticket 上活着的 open ticket（running / queued / waiting / blocked / failed）发一条消息；已结束的票不会被 resume；没有活 ticket 就报错且不写队列；同一 `attemptKey` 重试只送达一次 |
-| `stop_ticket` | `ticket`、`reason`（必填） | 往 `<queue>/ticket-command/` 写一条停单命令，等 dsh-superagent 的 ticket-command Source 消费；`reason` 是人的原话，结果以 notice 回到该工单 |
+| `stop_ticket` | `ticket`、`reason`（必填） | 往 `<queue>/ticket-command/` 写一条停单命令，等 dsh-superagent 的 ticket-command Source 消费；`reason` 是人的原话，结果以 notice 回到该工单。派单后太早调用（orchestrator 还没建出票）不报错：记录暂存在 `ticket-command/deferred/`，由后台投递器在票出现后换成真票号送入消费目录 |
 | `queue_wca_status` | `project?`、`thread?`、`unread?`、`limit?`、`kind?`、`since?`、`json?` | 默认每部署一行（等待/未读 actionable/未送达（含 subspv outbox）/运行中）+ ≤3 条 attention；`unread` 等才展开；首扫归档 acknowledgement，不注入 |
 | `wca_box_list` | `kind?`、`status?`、`id?`、`query?`、`limit?` | 先 `remind` 再查询共享信箱；只读 |
 | `wca_box_add` | `kind`、`title`、`detail?`、`project?`、`thread?`、`ticket?` | 往共享信箱写一条待办/异常；不派 worker、不等待答复 |
@@ -146,6 +146,17 @@ SPV 的系统提示词与普通 dsh 会话完全一致（操作者 2026-11-18 �
 的内容摘要（不是时间戳），`project` 是工单所属项目。去重按 `ticket + reason`：同票同理由 5 分钟内返回旧 id 且报
 `duplicate: true`，不同理由写新记录。消费方是 vendored `dsh-superagent/src/sources/ticket-command.ts` 的 ticket-command Source：它轮询该
 目录、处理后把文件移进 `ticket-command/read/`；本工具只报 `queued: true`，停单结果随后以 notice 回到该工单。
+
+**刚派出的窗口（`deferred`）**：调用 `stop_ticket` 时如果各部署的 open 列表里都没有这张票，但传入的 id 是某个部署
+`pending/` 或 `done/` 里一份 30 分钟内写入的 dispatch_worker 任务文件、且 ended 列表里没有它，就说明
+`dispatch_worker` 已成功而 orchestrator 还没建票。此时不抛错：命令写到 `ticket-command/deferred/<cmd-id>.json`
+（消费方只读顶层文件，不会在票出现前误消费），返回 `queued: true, deferred: true` 和给模型的说明（前面的
+`dispatch_worker` 已成功、票还没被建出、停止命令会在票出现后自动送达、不要重发）。`src/spv/tools.js`（SPV）与
+`src/spv/subspv-tools.js`（subspv）挂在插件 fiber 上的投递器按 `STOP_DELIVER_INTERVAL_MS` 轮询：open 票的
+`id` 等于 dispatch id、或其 `mandate.basis.scope.queueId` 等于 dispatch id 时，把记录改写成真票号、在真票号锁与
+去重标记下写入顶层 `ticket-command/<cmd-id>.json` 并删除 deferred 记录；超过 `STOP_DEFER_TTL_MS` 仍未出现则丢弃；
+探测失败或无 deferred 记录时不动作。真票号调用也会先按 `basis.scope.queueId` 解析（去重与投递按真票号），票已结束、
+多部署重复、探测失败、写失败都仍抛错。
 
 ### 结果怎么回来
 
