@@ -76,7 +76,7 @@
 
 1. **骨架只写**：建登记表 + 两条适配器，不参与任何决策。
 2. **派活双写**：现有路径照旧，额外写一份登记行。
-3. **回流接管**：读的一方改用登记表回答"到哪了 / 结果如何"。读侧收尾的 ④（面板读侧）已落地：`crates/wca-panel/src/dispatch.rs` 只读 `<数据根>/dispatch.db` 并在 `/dispatches` 按 project / thread 展示现状与引用（见 `ARCHITECTURE/dispatch.md` 的读侧一节与 `ARCHITECTURE/webui/index.md` 的派单页形态）；⑤ `liveness` 读 `dispatch.db` 仍待做。
+3. **回流接管**：读的一方改用登记表回答"到哪了 / 结果如何"。读侧收尾的 ④（面板读侧）已落地：`crates/wca-panel/src/dispatch.rs` 只读 `<数据根>/dispatch.db` 并在 `/dispatches` 按 project / thread 展示现状与引用（见 `ARCHITECTURE/dispatch.md` 的读侧一节与 `ARCHITECTURE/webui/index.md` 的派单页形态）；⑤ `liveness` 读 `dispatch.db` 已接上（`ARCHITECTURE/liveness.md` 的账本优先一节）。
 4. **巡检接管**：超时与"没交代"改由交代层产生。
 5. **断旧路径**：旧目录 JSON 只当"给对方送信"，被架空的模块删除。
 

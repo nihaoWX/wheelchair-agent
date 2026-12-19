@@ -8,11 +8,13 @@
  * failure: one `anomaly` in `wca-box` plus one notice to the dispatcher's inbox.
  */
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { safeSummary } from '../inbox/failures.js'
 import { createFailureMessage } from '../inbox/messages.js'
 import { addEntry, KIND_ANOMALY } from '../../shared/box.js'
+import { listDispatches } from '../../shared/dispatch-ledger.js'
 import { causeAction, CAUSE_LABELS } from './cause.js'
 import { findCard } from './interrupt.js'
 import { deploymentPlanes, livenessConfig, staleAssignments } from './planes.js'
@@ -20,6 +22,22 @@ import { openTickets } from './tickets.js'
 
 /** The cursor file, next to the failure/end cursors. */
 export const LIVENESS_CURSOR = 'liveness.json'
+
+/**
+ * How old the dispatch ledger may be before the patrol stops treating it as "everything is
+ * indexed". `wca-tools advance` appends `event_log.cursor` to the ledger's `kv` on every tick that
+ * consumes events; nothing else writes the ledger, and its file mtime moves with every register,
+ * transition, advance or event cursor. An mtime older than this (default 24h, `SPV_LIVENESS_LEDGER_STALE_MS`)
+ * means the ledger is very likely not being advanced, so patrol output marks it stale rather than
+ * letting "ledger did not keep up" look like "everything is normal".
+ */
+export const LEDGER_STALE_MS = 24 * 60 * 60 * 1000
+
+/** Read the ledger freshness threshold; a malformed env value falls back to the default. */
+export function ledgerStaleMs(env = process.env) {
+  const number = Number(env?.SPV_LIVENESS_LEDGER_STALE_MS)
+  return Number.isFinite(number) && number > 0 ? number : LEDGER_STALE_MS
+}
 
 /** Read the cursor; a corrupt file is treated as empty (no reports were lost that a re-report helps). */
 export async function readLivenessCursor(file, log = () => {}) {
@@ -37,6 +55,23 @@ async function writeCursor(file, value) {
   const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
   await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o644 })
   await rename(temporary, file)
+}
+
+/**
+ * The ledger degraded/stale note the operator sees in every patrol anomaly body: the ledger state,
+ * whether the file is older than the freshness threshold, and the one direct command to inspect it.
+ * Empty when `ledger` is null/undefined (the unit-level stale body used without a patrol read).
+ */
+export function ledgerNote(ledger) {
+  if (ledger === null || ledger === undefined) return null
+  const state = String(ledger.state ?? 'unknown')
+  if (state === 'ok' && ledger.fresh !== false) return null
+  const age = Number.isFinite(ledger.ageMs) ? `，mtime ${Math.round(ledger.ageMs / 60000)} 分钟前` : ''
+  const reason = typeof ledger.reason === 'string' && ledger.reason !== '' ? `：${ledger.reason}` : ''
+  if (state === 'ok') {
+    return `账本：ok${age}${reason}（warning：账本未跟上；仍以账本行作索引，巡检结果可能滞后；运行 wheelchair-agent doctor 检查账本与 wca-tools）`
+  }
+  return `账本：${state}${age}${reason}（warning：wca-tools list 读不到，巡检按旧票字段启发式判定；运行 wheelchair-agent doctor 检查账本与 wca-tools）`
 }
 
 /** The body the operator sees; it names the fact that disagrees, not just the word "stale". */
@@ -81,6 +116,23 @@ export async function scanLiveness({
     return { ...counts, planes: null, tickets: [] }
   }
   const planes = await deploymentPlanes(entry, { now: Date.parse(at), dshHome: deps.dshHome, config, deps })
+  // The dispatch ledger is the authoritative index for a dispatch's identity, owner, project,
+  // thread and state. Reading it is best-effort: a missing ledger, an old wca-tools binary or an
+  // unreadable database degrades to the ticket-scope heuristic, never to a failed patrol.
+  const ledger = await readLedger({ dataRoot, deps, nowMs: Date.parse(at), staleMs: ledgerStaleMs(deps.ledgerEnv ?? process.env) })
+  // Every degraded state warns: `unavailable` (old binary/unreadable/corrupt), `absent` (no ledger
+  // or no `dispatch` table yet, so the patrol is on the ticket-scope heuristic) and `fresh:false`
+  // (the ledger exists but has stopped moving). All of them also show in the result, the anomaly
+  // detail and `lastPatrol.ledger`. An ok-but-stale ledger is still the index (it is not falling
+  // back), so its warning names freshness, not the heuristic fallback.
+  if (ledger.state === 'unavailable') {
+    log(`warning: liveness patrol: dispatch ledger ${ledger.state}${ledger.reason ? ` (${ledger.reason})` : ''}; falling back to the ticket-scope heuristic`)
+  } else if (ledger.state === 'absent') {
+    log(`warning: liveness patrol: dispatch ledger is absent (${ledger.reason ?? 'no ledger yet'}); falling back to the ticket-scope heuristic`)
+  } else if (ledger.fresh === false) {
+    const age = Number.isFinite(ledger.ageMs) ? `, mtime ${Math.round(ledger.ageMs / 60000)}m ago` : ''
+    log(`warning: liveness patrol: dispatch ledger is stale (fresh=false${age}); the index may not have kept up`)
+  }
   // Read the log hint whenever the log is readable, not only when the session plane is stale: a fresh
   // log can already contain the provider error that killed the worker, and stale assignments fire at
   // 30m while a healthy session log may idle for a day.
@@ -124,18 +176,27 @@ export async function scanLiveness({
   const stale = staleAssignments({
     tickets: evaluated,
     planes,
+    ledger: ledger.rows,
     now: Date.parse(at),
     staleMs: config.staleMs,
     logText,
   })
   counts.stale = stale
-  if (cursorPath === null) return { ...counts, planes, tickets: evaluated }
+  if (cursorPath === null) return { ...counts, planes, ledger, tickets: evaluated }
   const reported = cursor.reported ?? {}
   const persist = async () => {
     cursor.reported = reported
     cursor.tickets = Object.fromEntries(merged)
     cursor.lastPatrol = {
       at,
+      ledger: {
+        state: ledger.state,
+        present: ledger.present,
+        dispatches: ledger.dispatches,
+        fresh: ledger.fresh,
+        ageMs: ledger.ageMs ?? null,
+        ...(ledger.reason ? { reason: ledger.reason } : {}),
+      },
       planes: Object.fromEntries(Object.entries(planes).map(([name, value]) => [name, { state: value.state, reason: value.reason }])),
     }
     await writeCursor(cursorPath, cursor)
@@ -160,10 +221,11 @@ export async function scanLiveness({
         if (existing?.id !== undefined && existing.id !== null) {
           boxId = existing.id
         } else {
+          const note = ledgerNote(ledger)
           const boxEntry = await addEntry(dataRoot, {
             kind: KIND_ANOMALY,
             title: noticeTitle(item),
-            detail: staleBody(item, '本条目'),
+            detail: note === null ? staleBody(item, '本条目') : `${staleBody(item, '本条目')}\n${note}`,
             ...(item.project === '' ? {} : { project: item.project }),
             thread: item.thread,
             ticket: item.ticketId,
@@ -187,7 +249,12 @@ export async function scanLiveness({
       continue
     }
     try {
-      await createFailureMessage(inboxRoot, { title: noticeTitle(item), body: staleBody(item, boxId), thread: item.thread })
+      const note = ledgerNote(ledger)
+      await createFailureMessage(inboxRoot, {
+        title: noticeTitle(item),
+        body: note === null ? staleBody(item, boxId) : `${staleBody(item, boxId)}\n${note}`,
+        thread: item.thread,
+      })
       counts.injected += 1
       log(`liveness ${item.ticketId}/${item.assignmentId}: recorded ${boxId} and injected to ${item.queue}`)
       if (typeof deps.afterInject === 'function') await deps.afterInject({ key, boxId })
@@ -205,7 +272,91 @@ export async function scanLiveness({
   } catch (error) {
     log(`warning: liveness patrol: could not write ${cursorPath} (${messageOf(error)})`)
   }
-  return { ...counts, planes, tickets: evaluated }
+  return { ...counts, planes, ledger, tickets: evaluated }
+}
+
+/**
+ * Read the ledger index for the patrol: `ok` (a present ledger), `absent` (no ledger/table yet),
+ * `unavailable` (old binary, unreadable/corrupt database) or `skipped` (no data root to anchor the
+ * default database). `ok` also carries `fresh`: whether the newest `dispatch.db`/`-wal`/`-shm`
+ * mtime is within the freshness threshold (`fresh === false` is the ledger stale criterion; `null`
+ * means the mtime could not be read). The patrol never throws from this read; the ticket-scope
+ * heuristic is the fallback and `degraded` marks every state except fresh `ok`.
+ */
+async function readLedger({ dataRoot, deps, nowMs = Date.now(), staleMs = LEDGER_STALE_MS }) {
+  if (typeof dataRoot !== 'string' || dataRoot === '') {
+    return { state: 'skipped', present: false, dispatches: 0, rows: [], fresh: null, ageMs: null, degraded: true }
+  }
+  const env = deps.ledgerEnv ?? process.env
+  const options = { dataRoot, env }
+  if (typeof deps.ledgerBinary === 'string' && deps.ledgerBinary !== '') options.binary = deps.ledgerBinary
+  let ageMs = null
+  try {
+    const stat = deps.statLedger ?? statSync
+    // WAL writes (advance's event cursor, state transitions) land in `-wal` before a checkpoint
+    // touches the main database; the newest of the three files is the ledger's real activity time.
+    const newest = Math.max(
+      ...[
+        join(dataRoot, 'dispatch.db'),
+        join(dataRoot, 'dispatch.db-wal'),
+        join(dataRoot, 'dispatch.db-shm'),
+      ]
+        .map(path => {
+          try {
+            return Number(stat(path).mtimeMs)
+          } catch {
+            return Number.NaN
+          }
+        })
+        .filter(Number.isFinite),
+    )
+    ageMs = Number.isFinite(newest) ? Math.max(0, nowMs - newest) : null
+  } catch {
+    ageMs = null
+  }
+  try {
+    const result = await listDispatches(options)
+    if (result.ok !== true) {
+      return {
+        state: 'unavailable',
+        present: false,
+        dispatches: 0,
+        rows: [],
+        fresh: null,
+        ageMs,
+        degraded: true,
+        reason: result.message ?? result.code ?? 'ledger query failed',
+      }
+    }
+    const rows = Array.isArray(result.dispatches) ? result.dispatches : []
+    const present = result.present === true
+    if (!present) {
+      return {
+        state: 'absent',
+        present: false,
+        dispatches: 0,
+        rows,
+        fresh: null,
+        ageMs,
+        degraded: true,
+        reason: 'dispatch.db 不存在或没有 dispatch 表',
+      }
+    }
+    const fresh = ageMs === null ? null : ageMs <= staleMs
+    return {
+      state: 'ok',
+      present: true,
+      dispatches: rows.length,
+      rows,
+      fresh,
+      ageMs,
+      degraded: fresh !== true,
+      ...(fresh === false ? { reason: '账本超过新鲜度阈值未更新' } : {}),
+      ...(fresh === null ? { reason: '无法读取 dispatch.db 的 mtime' } : {}),
+    }
+  } catch (error) {
+    return { state: 'unavailable', present: false, dispatches: 0, rows: [], fresh: null, ageMs, degraded: true, reason: messageOf(error) }
+  }
 }
 
 /** Last few KB of a log, for a cause hint; a missing log is simply no hint. */

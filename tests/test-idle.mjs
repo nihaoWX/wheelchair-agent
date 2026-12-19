@@ -107,8 +107,11 @@ function letter(box, name) {
   return JSON.parse(readFileSync(join(box.queue, 'outbox', name), 'utf8'))
 }
 
-function anomalies(box) {
-  return listEntries(box.data, { kind: 'anomaly', status: 'all', limit: 100 }).then(listed => listed.entries)
+// The fixtures run at the simulated T0 (2026-12-11), so every box read passes a simulated `now`
+// after the scenario's last operation. Without it the Rust mailbox sweeps entries against the real
+// wall clock, and a scenario older than the 7-day auto-expire window reads its own open card as `auto`.
+function anomalies(box, now = at(2_000_000)) {
+  return listEntries(box.data, { kind: 'anomaly', status: 'all', limit: 100, now }).then(listed => listed.entries)
 }
 
 const PURE = { spvQueueDir: '/nonexistent', subspvQueueDir: '/nonexistent' }
@@ -196,7 +199,7 @@ async function testNotifyOnceThenStateChange() {
     // 新报告 = 新回合，可以再报；anomaly 仍按 assignment 复用，但 detail 必须更新；解决过的卡会重开。
     const originalId = (await anomalies(box))[0].id
     await resolveEntry(box.data, { id: originalId, now: at(1_100_000) })
-    assert.equal((await getEntry(box.data, originalId)).status, 'resolved')
+    assert.equal((await getEntry(box.data, originalId, { now: at(1_100_000) })).status, 'resolved')
     const T1 = at(1_000_000)
     const changed = [ticket({ assignments: [waiting('a1', { at: T1, summary: 'Still waiting for the merge window.' })] })]
     const second = await recordIdleNotices({ ...args, tickets: changed, now: at(1_000_000 + 200_000) })

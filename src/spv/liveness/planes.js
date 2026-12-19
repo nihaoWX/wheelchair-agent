@@ -18,11 +18,10 @@ import { join } from 'node:path'
 import { readHeartbeat } from '../../shared/subspv/heartbeat.js'
 import { readHostRecord, processAlive, processStartTime, subspvLifecycle } from '../../shared/subspv/lifecycle.js'
 import { subspvRootOf } from '../../shared/subspv/state.js'
-import { ticketDirectory } from '../../shared/tickets.js'
-import { causeOfStale } from './cause.js'
+import { livenessOp } from '../../shared/queue.js'
+import { probe } from '../health.js'
 import { cmdlineOfProcess, portListenerPid, probePanelHttp } from '../panel-instance.js'
 import { subspvHostState, subspvPaths } from '../subspv-host.js'
-import { probe } from '../health.js'
 
 /** Defaults; every one can be overridden by env for an operator or a test. */
 export const LIVENESS_DEFAULTS = Object.freeze({
@@ -91,16 +90,8 @@ export function servicePlane(entry, {
   if (!Number.isInteger(port) || port <= 0) return plane('unknown', 'registry 里的部署没有端口，无法确认服务进程')
   const pid = listenerPid(port)
   const answers = reachable(port)
-  if (!answers) {
-    return plane('stale', `端口 ${port} 没有应答（服务进程/套接字不在）`, { port, pid, http: false })
-  }
-  if (pid === null) {
-    return plane('stale', `HTTP 有应答，但找不到持有端口 ${port} 的进程（旧 socket/backlog）`, { port, pid, http: true })
-  }
-  if (alive(pid) === false) {
-    return plane('stale', `HTTP 有应答，但持有端口 ${port} 的进程 ${pid} 已退出（旧 socket/backlog）`, { port, pid, http: true })
-  }
-  return plane('running', `端口 ${port} 有监听且有 HTTP 应答`, { port, pid, http: true })
+  const pidAlive = pid === null ? null : alive(pid)
+  return livenessOp({ op: 'service-plane', port, pid, answers, pidAlive })
 }
 
 /**
@@ -118,22 +109,23 @@ export function sessionPlane({
 } = {}) {
   const chosen = resolveSessionLog({ dshHome, configured, readdir, stat })
   let info
+  let infoKind = 'missing'
   try {
     info = stat(chosen.path)
+    infoKind = info.isFile() ? 'file' : 'not-file'
   } catch {
-    return plane('unknown', `找不到 spv 会话日志 ${chosen.path}，无法确认会话`, { path: chosen.path, picked: chosen.picked })
+    info = null
   }
-  if (!info.isFile()) return plane('unknown', `会话日志 ${chosen.path} 不是普通文件`, { path: chosen.path })
-  if (info.size === 0) return plane('stale', `会话日志 ${chosen.path} 是 0 字节（没有启动证据）`, { path: chosen.path, size: 0 })
-  const ageMs = Math.max(0, now - info.mtimeMs)
-  if (ageMs > idleMs) {
-    return plane('stale', `会话日志 ${chosen.path} 已 ${Math.round(ageMs / 60000)} 分钟没有更新（阈值 ${Math.round(idleMs / 60000)} 分钟）`, {
-      path: chosen.path,
-      ageMs,
-      mtimeMs: info.mtimeMs,
-    })
-  }
-  return plane('running', `会话日志 ${chosen.path} 最近有更新`, { path: chosen.path, ageMs, mtimeMs: info.mtimeMs })
+  return livenessOp({
+    op: 'session',
+    path: chosen.path,
+    picked: chosen.picked,
+    infoKind,
+    size: info?.size,
+    mtimeMs: info?.mtimeMs,
+    now,
+    idleMs,
+  })
 }
 
 /**
@@ -150,25 +142,14 @@ export async function orchestratorPlane(entry, {
   const numeric = Number(port)
   const pid = listenerPid(numeric)
   let health
+  let probeError
   try {
     health = await probeImpl(`http://127.0.0.1:${numeric}`)
   } catch (error) {
-    return plane('unknown', `orchestrator 探活失败：${messageOf(error)}`, { port: numeric, pid })
+    probeError = messageOf(error)
   }
-  if (health?.alive !== true) {
-    return plane('stale', `orchestrator HTTP 不答：${health?.reason ?? 'unknown'}`, { port: numeric, pid, http: false })
-  }
-  if (pid === null) {
-    return plane('stale', `orchestrator HTTP 说 running，但找不到持有端口 ${numeric} 的 pid（无法确认宿主）`, { port: numeric, pid: null, http: true })
-  }
-  const pidAlive = alive(pid)
-  if (pidAlive === false) {
-    return plane('stale', `orchestrator HTTP 说 running，但 pid ${pid} 已死`, { port: numeric, pid, http: true, pidAlive: false })
-  }
-  if (pidAlive === null) {
-    return plane('unknown', `orchestrator HTTP 有应答，但无法确认 pid ${pid} 是否存活`, { port: numeric, pid, http: true })
-  }
-  return plane('running', `orchestrator HTTP 正常，pid ${pid} 存活`, { port: numeric, pid, http: true, pidAlive: true })
+  const pidAlive = pid === null ? null : alive(pid)
+  return livenessOp({ op: 'orchestrator-plane', port: numeric, pid, health: health ?? null, probeError, pidAlive })
 }
 
 /**
@@ -246,69 +227,16 @@ export async function deploymentPlanes(entry, { now = Date.now(), dshHome, confi
  * running. The owner comes from the mandate's queue: a subspv queue is owned by the subspv plane,
  * anything else by the orchestrator. `cause` is the log-hinted provider family or `interrupt`.
  */
-export function staleAssignments({ tickets = [], planes, now = Date.now(), staleMs = LIVENESS_DEFAULTS.staleMs, logText = '' } = {}) {
-  const stale = []
-  for (const ticket of tickets) {
-    if (ticket?.ended !== undefined && ticket?.ended !== null) continue
-    const assignments = Array.isArray(ticket?.assignments) ? ticket.assignments : []
-    for (const assignment of assignments) {
-      if (assignment?.state !== 'running') continue
-      const last = lastActivity(ticket, assignment)
-      if (last === null) continue
-      const ageMs = Math.max(0, now - last)
-      if (ageMs <= staleMs) continue
-      const owner = ownerOf(ticket)
-      const ownerPlane = owner === 'subspv' ? planes?.subspv : planes?.orchestrator
-      if (ownerPlane?.state === 'running') continue
-      stale.push({
-        ticketId: String(ticket.id ?? ''),
-        ticketTitle: String(ticket.title ?? ''),
-        assignmentId: String(assignment.id ?? ''),
-        project: projectOf(ticket),
-        thread: threadOf(ticket),
-        queue: owner,
-        queueId: queueIdOf(ticket),
-        ageMs,
-        lastAt: new Date(last).toISOString(),
-        cause: causeOfStale({ logText }),
-        plane: ownerPlane?.state ?? 'unknown',
-        planeReason: ownerPlane?.reason ?? '没有该平面的结论',
-      })
-    }
-  }
-  return stale
-}
-
-/** Latest of the assignment timestamps and the ticket's own `updatedAt`. */
-export function lastActivity(ticket, assignment) {
-  const values = [assignment?.startedAt, assignment?.deliveredAt, assignment?.report?.at, ticket?.updatedAt]
-    .map(value => (typeof value === 'string' ? Date.parse(value) : Number.NaN))
-    .filter(value => Number.isFinite(value))
-  return values.length === 0 ? null : Math.max(...values)
-}
-
-/** `subspv` when the mandate says so, else `orchestrator`. */
-export function ownerOf(ticket) {
-  const scope = ticket?.mandate?.basis?.scope
-  const queueId = String(scope?.queueId ?? '')
-  const source = String(scope?.source ?? '')
-  if (queueId.startsWith('subspv') || source.includes('subspv')) return 'subspv'
-  return 'orchestrator'
-}
-
-function projectOf(ticket) {
-  const scope = ticket?.mandate?.basis?.scope
-  return String(scope?.project ?? '').trim() || ticketDirectory(ticket)
-}
-
-function threadOf(ticket) {
-  const thread = ticket?.mandate?.basis?.scope?.thread ?? ticket?.channels?.[0]?.thread
-  return typeof thread === 'string' && thread !== '' ? thread : 'main'
-}
-
-function queueIdOf(ticket) {
-  const queueId = ticket?.mandate?.basis?.scope?.queueId
-  return typeof queueId === 'string' ? queueId : ''
+export function staleAssignments({ tickets = [], planes, ledger = [], now = Date.now(), staleMs = LIVENESS_DEFAULTS.staleMs, logText = '' } = {}) {
+  return livenessOp({
+    op: 'stale',
+    tickets,
+    planes,
+    ledger,
+    now,
+    staleMs,
+    logText,
+  }).stale
 }
 
 function positive(value, fallback) {

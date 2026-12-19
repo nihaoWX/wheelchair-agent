@@ -10,9 +10,10 @@ use std::process::ExitCode;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
-use wca_core::mailbox::{self, BoxRequest};
 use wca_core::hooks::{self, HooksRequest};
 use wca_core::inject::{self, InjectRequest};
+use wca_core::liveness::{self, LivenessRequest};
+use wca_core::mailbox::{self, BoxRequest};
 use wca_core::queue::{self, QueueRequest};
 use wca_core::schema::{self, SchemaCheckRequest};
 use wca_core::settings::{self, SettingsRequest};
@@ -28,12 +29,13 @@ fn main() -> ExitCode {
         [command] if command == "hooks" => hooks_op(),
         [command] if command == "inject" => inject_op(),
         [command] if command == "wca-box" => wca_box_op(),
+        [command] if command == "liveness" => liveness_op(),
         [command] if command == "schema" => schema(),
         [] => usage(
-            "missing subcommand; expected \"work-plan\", \"queue-op\", \"schema-check\", \"settings\", \"hooks\", \"inject\", \"wca-box\" or \"schema\"",
+            "missing subcommand; expected \"work-plan\", \"queue-op\", \"schema-check\", \"settings\", \"hooks\", \"inject\", \"wca-box\", \"liveness\" or \"schema\"",
         ),
         [command] => usage(&format!(
-            "unknown subcommand {:?}; expected \"work-plan\", \"queue-op\", \"schema-check\", \"settings\", \"hooks\", \"inject\", \"wca-box\" or \"schema\"",
+            "unknown subcommand {:?}; expected \"work-plan\", \"queue-op\", \"schema-check\", \"settings\", \"hooks\", \"inject\", \"wca-box\", \"liveness\" or \"schema\"",
             command
         )),
         _ => usage("expected exactly one subcommand"),
@@ -169,6 +171,26 @@ fn wca_box_op() -> ExitCode {
         }
     };
     match mailbox::run(&request.root, &request.op) {
+        Ok(data) => {
+            emit(&Envelope::success(data));
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            emit_failure(&error.code, &error.message);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn liveness_op() -> ExitCode {
+    let request: LivenessRequest = match read_request() {
+        Ok(request) => request,
+        Err(message) => {
+            emit_failure("invalid_request", &message);
+            return ExitCode::from(1);
+        }
+    };
+    match liveness::run(&request) {
         Ok(data) => {
             emit(&Envelope::success(data));
             ExitCode::SUCCESS

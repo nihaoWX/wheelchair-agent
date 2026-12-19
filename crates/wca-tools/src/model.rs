@@ -70,6 +70,28 @@ pub struct GetInput {
     pub id: String,
 }
 
+/// `wca-tools list` input. The read-only query takes no options yet; an empty object keeps the
+/// one-JSON-document-on-stdin contract uniform across every subcommand.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListInput {}
+
+/// One row of the read-only dispatch index. `ask` is deliberately absent: liveness only needs the
+/// row's identity, owner, project/thread and state, never the task text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ListRow {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub actor: String,
+    pub target: String,
+    pub project: String,
+    pub thread: String,
+    pub state: String,
+    pub ticket_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 /// `actor` is `operator`, `spv`, or `subspv:<project>` (project non-empty).
 pub fn validate_actor(actor: &str) -> Result<(), Error> {
     if actor == "operator" || actor == "spv" {

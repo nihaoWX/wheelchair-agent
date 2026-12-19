@@ -7,43 +7,13 @@
  * or a session-log tail and never calls the provider itself.
  */
 import { safeSummary } from '../inbox/failures.js'
+import { livenessOp } from '../../shared/queue.js'
 
 /**
  * The closed classification vocabulary. `provider-credit`/`provider-rate`/`provider-network` are the
  * retryable provider families; `auth` is the 100%-fail class (a dead key cannot heal by waiting).
  */
 export const CAUSES = ['provider-credit', 'provider-rate', 'provider-network', 'interrupt', 'auth', 'other']
-
-/** Causes that enter the retry ladder (the three provider families plus a host interrupt). */
-export const RETRYABLE_CAUSES = new Set(['provider-credit', 'provider-rate', 'provider-network', 'interrupt'])
-
-/** The session-log pattern existing failures already used for "the host went away under the worker". */
-export const INTERRUPTED = /restart|interrupt|shutdown|crash|host|killed|abort/i
-
-const RULES = [
-  {
-    // A dead key / no permission is a configuration error: retrying it just burns the ladder forever,
-    // so it is checked before the credit words (a 401 body often says "insufficient credits" too).
-    cause: 'auth',
-    re: /\b401\b|\b403\b|invalid api key|invalid (?:credential|token)|unauthori[sz]ed|authentication|forbidden/i,
-  },
-  {
-    cause: 'provider-credit',
-    re: /insufficient credit|credit balance|out of credit|credits? (?:are|is)? ?(?:exhausted|exceeded|used up)|exceeded (?:its|the|your)? ?(?:credit|quota)|quota exceeded|payment required|billing|402/i,
-  },
-  {
-    cause: 'provider-rate',
-    re: /rate.?limit|too many requests|429|slow down|throttl/i,
-  },
-  {
-    cause: 'provider-network',
-    re: /ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|fetch failed|network (?:is|was)? ?unreachable|connection (?:refused|reset|timed out)|timed? ?out/i,
-  },
-  {
-    cause: 'interrupt',
-    re: INTERRUPTED,
-  },
-]
 
 /** One actionable sentence per cause; every provider class names the key switch or top-up and the retry command. */
 export const CAUSE_ACTIONS = Object.freeze({
@@ -65,17 +35,14 @@ export const CAUSE_LABELS = Object.freeze({
   other: '其他原因',
 })
 
-/** Classify free text; `other` is the honest answer when nothing matches. */
+/** Classify free text; `other` is the honest answer when nothing matches. The rules live in wca-core. */
 export function classifyCause(text) {
-  const body = String(text ?? '')
-  if (body.trim() === '') return 'other'
-  for (const rule of RULES) if (rule.re.test(body)) return rule.cause
-  return 'other'
+  return livenessOp({ op: 'classify', text: String(text ?? '') }).cause
 }
 
 /** Whether this cause should enter the retry ladder. */
 export function retryableCause(cause) {
-  return RETRYABLE_CAUSES.has(cause)
+  return livenessOp({ op: 'retryable', cause }).retryable
 }
 
 /**
@@ -83,25 +50,12 @@ export function retryableCause(cause) {
  * report with an interrupt-style reason is `interrupt` (the host walked away), never `other`.
  */
 export function causeOfAssignment(assignment) {
-  const report = assignment?.report
-  const reportText = typeof report?.summary === 'string' ? report.summary : ''
-  const endedReason = typeof assignment?.endedReason === 'string' ? assignment.endedReason : ''
-  if (stateOf(report) === 'failed') {
-    const cause = classifyCause(reportText)
-    if (cause !== 'other') return cause
-    return endedReason === '' ? 'other' : classifyCause(endedReason)
-  }
-  if (report === undefined || report === null) {
-    if (INTERRUPTED.test(endedReason)) return 'interrupt'
-    return classifyCause(endedReason)
-  }
-  return classifyCause([reportText, endedReason].filter(text => text !== '').join('\n'))
+  return livenessOp({ op: 'cause-assignment', assignment: assignment ?? null }).cause
 }
 
 /** Cause of a stale (still `running`) assignment: a provider hint in the log wins, otherwise the host went away. */
 export function causeOfStale({ logText = '' } = {}) {
-  const cause = classifyCause(logText)
-  return cause === 'provider-credit' || cause === 'provider-rate' || cause === 'provider-network' ? cause : 'interrupt'
+  return livenessOp({ op: 'cause-stale', logText: String(logText ?? '') }).cause
 }
 
 /** The anomaly title: the classification name plus the raw-but-safe summary. */
@@ -115,8 +69,4 @@ export function causeAction(cause, ticketId) {
   const action = CAUSE_ACTIONS[cause] ?? CAUSE_ACTIONS.other
   if (ticketId === undefined || ticketId === null || ticketId === '') return action
   return action.split('<ticket>').join(String(ticketId))
-}
-
-function stateOf(report) {
-  return typeof report?.state === 'string' ? report.state : ''
 }

@@ -333,7 +333,41 @@ async function patrolChecks() {
   assert.equal(fresh.stale.length, 1)
   assert.equal(fresh.stale[0].cause, 'provider-credit')
   assert.equal((await listEntries(data3, { now: new Date(now).toISOString() })).entries[0].title, 'worker 掉了（provider-credit）：Fresh log / c1')
-  ok('patrol: reports once, stays quiet on the next poll, and does not re-report after recovery')
+
+  // A Chinese session-log tail used to panic in classify and make scanLiveness throw (the watcher's
+  // catch then skipped the whole round). It must classify as interrupt and still report.
+  const root4 = await tempDir('wca-liveness-chinese-log-')
+  const data4 = join(root4, 'data')
+  const inbox4 = join(root4, 'inbox')
+  const state4 = join(root4, 'state')
+  const dsh4 = join(root4, 'dsh')
+  await mkdir(data4, { recursive: true })
+  await mkdir(inbox4, { recursive: true })
+  await mkdir(state4, { recursive: true })
+  await mkdir(join(dsh4, '.artifacts'), { recursive: true })
+  const chineseLog = join(dsh4, '.artifacts', 'superagent.log')
+  await writeFile(chineseLog, '任务失败：工单无法继续；时间 timeout\n')
+  await utimes(chineseLog, new Date(now - 2 * MIN), new Date(now - 2 * MIN))
+  const chineseTicket = {
+    id: 't5',
+    title: '中文标题',
+    updatedAt: old,
+    mandate: { basis: { scope: { project: 'tools/demo', thread: 'main', queueId: 'spv:t5' } } },
+    assignments: [{ id: 'd1', state: 'running', startedAt: old }],
+  }
+  const chinese = await scanLiveness({
+    entry: { project: 'tools/demo', port: 41100, stateDir: state4, queueDir: join(state4, 'spv') },
+    dataRoot: data4,
+    inboxRoot: inbox4,
+    tickets: [chineseTicket],
+    now: new Date(now).toISOString(),
+    config: { staleMs: 30 * MIN, sessionIdleMs: 24 * 60 * MIN },
+    deps: { ...deps(null), dshHome: dsh4 },
+  })
+  assert.equal(chinese.stale.length, 1, 'a Chinese log tail must not abort the patrol round')
+  assert.equal(chinese.stale[0].cause, 'provider-network')
+  assert.match((await listEntries(data4, { now: new Date(now).toISOString() })).entries[0].title, /中文标题/)
+  ok('patrol: reports once, stays quiet on the next poll, does not re-report after recovery, and handles Chinese log tails')
 }
 
 async function crashChecks() {
@@ -443,8 +477,22 @@ async function main() {
   assert.equal(classifyCause('connect ECONNREFUSED 127.0.0.1:443'), 'provider-network')
   assert.equal(classifyCause('the worker was killed by the host during restart'), 'interrupt')
   assert.equal(classifyCause('some other failure'), 'other')
+  // Non-ASCII text must never panic (or abort the patrol round): the classifier scans UTF-8 safely
+  // and glued tokens like `rate中limit` / `时间 timeout` still match their ASCII substrings.
+  assert.equal(classifyCause('任务失败：工单无法继续'), 'other')
+  assert.equal(classifyCause('会话被中断，任务失败'), 'other')
+  assert.equal(classifyCause('host 重启导致中断'), 'interrupt')
+  assert.equal(classifyCause('rate中limit'), 'provider-rate')
+  assert.equal(classifyCause('时间 timeout'), 'provider-network')
+  assert.equal(classifyCause('request timed out'), 'provider-network')
   assert.match(causeAction('provider-credit', 't9'), /COMMANDCODE_API_KEY_2/)
   assert.match(causeAction('provider-credit', 't9'), /wheelchair-agent retry t9/)
+
+  // Parity edges of the Rust rules: 402 is a bare substring in JS (`x402` is credit), while `rate`
+  // followed by a newline is NOT `rate.?limit` (`.` does not match a line terminator).
+  assert.equal(classifyCause('x402'), 'provider-credit')
+  assert.equal(classifyCause('rate\nlimit'), 'other')
+  assert.equal(classifyCause('rate limit'), 'provider-rate')
 
   // A dead key is the 100%-fail class: it must be classified before the credit words a 401 body
   // often carries, and it must never be retryable.

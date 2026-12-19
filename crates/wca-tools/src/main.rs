@@ -11,10 +11,10 @@ use std::process::ExitCode;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use wca_tools::advance::{self, AdvanceInput, AdvanceResult};
-use wca_tools::model::{GetInput, RegisterInput, TransitionInput};
+use wca_tools::model::{GetInput, ListInput, RegisterInput, TransitionInput};
 use wca_tools::{build_label, store, Error, NAME, VERSION};
 
-const USAGE: &str = "usage: wca-tools [--db <path>] <register|transition|get|advance>  (one JSON request on stdin)\n       wca-tools --version";
+const USAGE: &str = "usage: wca-tools [--db <path>] <register|transition|get|advance|list>  (one JSON request on stdin)\n       wca-tools --version";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -39,6 +39,12 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> Result<(), Error> {
     let cli = Cli::parse(args)?;
     let db_path = store::resolve_db_path(cli.db.as_deref())?;
+    if let Command::List = cli.command {
+        // A read must never create the ledger or its tables: skip `store::open` entirely.
+        let _: ListInput = read_input()?;
+        let result = store::list(&db_path)?;
+        return emit_list(&result);
+    }
     let mut connection = store::open(&db_path)?;
     match cli.command {
         Command::Register => {
@@ -61,6 +67,7 @@ fn run(args: &[String]) -> Result<(), Error> {
             let result = advance::advance(&mut connection, &input)?;
             emit_advance(&result)
         }
+        Command::List => unreachable!("handled before opening the writer"),
     }
 }
 
@@ -70,6 +77,7 @@ enum Command {
     Transition,
     Get,
     Advance,
+    List,
 }
 
 impl Command {
@@ -79,8 +87,9 @@ impl Command {
             "transition" => Ok(Self::Transition),
             "get" => Ok(Self::Get),
             "advance" => Ok(Self::Advance),
+            "list" => Ok(Self::List),
             other => Err(Error::usage(format!(
-                "unknown subcommand {other:?}; expected \"register\", \"transition\", \"get\" or \"advance\""
+                "unknown subcommand {other:?}; expected \"register\", \"transition\", \"get\", \"advance\" or \"list\""
             ))),
         }
     }
@@ -153,6 +162,21 @@ struct AdvanceSuccess {
     advanced: Vec<wca_tools::AdvancedRow>,
     errors: Vec<wca_tools::AdvanceError>,
     event_log: Option<wca_tools::EventLogReport>,
+}
+
+#[derive(Serialize)]
+struct ListSuccess {
+    ok: bool,
+    present: bool,
+    dispatches: Vec<wca_tools::ListRow>,
+}
+
+fn emit_list(result: &store::ListResult) -> Result<(), Error> {
+    write_line(&ListSuccess {
+        ok: true,
+        present: result.present,
+        dispatches: result.dispatches.clone(),
+    })
 }
 
 fn emit_advance(result: &AdvanceResult) -> Result<(), Error> {

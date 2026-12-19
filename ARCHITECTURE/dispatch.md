@@ -76,3 +76,7 @@ subspv 任务 id 就是父 dispatch id：`subspv-watch` 的 `ask(text, {taskId})
 - 当前全量读取和渲染，没有 `LIMIT` 或行数上限；登记表增长后需要补上限/分页。
 - 库缺失、空文件、损坏、缺少 `dispatch` 表或数据根不可写时页面保持 200，显示降级横幅（`dispatch` 表存在但 0 行时显示“还没有派单记录”）；其它页面照常。
 - 服务端渲染与降级测试见 `crates/wca-panel/tests/panel.rs`（`dispatch_ledger_groups_fields_and_degrades`、`dispatch_ledger_readonly_data_root_degrades`）与 `crates/wca-panel/src/dispatch.rs` 单测（覆盖 WAL sidecar 遗留、不可写数据根、无表空库与主库字节不变）。
+
+## 只读索引（`wca-tools list`）
+
+`wca-tools list` 以 `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` 读 `dispatch` 表（不取 `ask`，按 rowid 顺序），`present:false` 表示库不存在/空文件/无 `dispatch` 表，损坏或不可读为 `storage_error`。它不创建库、目录或表，也不在数据根写 sidecar：`list` 先把主库与 `-wal`（若存在）整库复制到进程临时根下的 `wca-tools-list-*` 目录再打开该副本，读完删除；因此不可写的数据根仍能读，未 checkpoint 的 WAL 行也可见，主库字节、目录内容与 mtime 都不变。**副本含 `ask` 原文**（查询和输出不取 `ask`，但整库字节拷贝会带上它），所以快照目录权限是 `0700`、每个副本文件 `0600`（仅当前用户可读）；进程被杀留下的快照在下一次 `list` 且超过 1 小时后清理（活进程的年轻快照不会被删）。`list` 没有 LIMIT/分页/列过滤，每次调用都整库（加 WAL）拷贝，开销随账本增长（约 80MB 的库每次一轮巡检约 56ms 拷贝），减负留给未来分页/重建副本。liveness 的 `scanLiveness` 每轮以它为首选索引（缺失/旧二进制/损坏时退回旧票字段启发式），状态摘要记在 `records/liveness.json` 的 `lastPatrol.ledger`（含 `fresh`/`ageMs`）。

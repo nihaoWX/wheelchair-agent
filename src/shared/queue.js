@@ -173,3 +173,15 @@ export function mailboxOp(request) {
 export function injectOp(request) {
   return coreOp('inject', request)
 }
+
+/**
+ * One raw `liveness` request, for the patrol/retry pure decisions (`src/spv/liveness/*`).
+ *
+ * The classifier, duration/retry-ladder arithmetic, stale-assignment rule and the loopback HTTP
+ * probe live in `crates/wca-core/src/liveness.rs`; those modules keep the file/process seams and
+ * pass their data here. Like the other core subcommands this crosses the single `runCore` call
+ * site above.
+ */
+export function livenessOp(request) {
+  return coreOp('liveness', request)
+}

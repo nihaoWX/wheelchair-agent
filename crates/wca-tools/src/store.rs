@@ -7,15 +7,19 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
 
 use crate::advance::AdvancedRow;
 use crate::error::Error;
 use crate::model::{
     advance_steps, is_legal, parse_state, validate_actor, validate_target, Dispatch, Evidence,
-    GetInput, RegisterInput, TransitionInput, DISPATCHED,
+    GetInput, ListRow, RegisterInput, TransitionInput, DISPATCHED,
 };
 use crate::time;
 
@@ -465,4 +469,331 @@ fn read_dispatch(connection: &Connection, id: &str) -> Result<Option<Dispatch>, 
         )
         .optional()
         .map_err(|error| Error::storage(format!("cannot read dispatch {id:?}: {error}")))
+}
+
+/// The read-only index: every dispatch row without `ask`, in insertion order.
+///
+/// This is a reader only. It never creates the database, its parent directory, its tables, or
+/// `-wal`/`-shm` sidecars, and it never writes anything under the data root: a read-only open of a
+/// WAL database would normally create/use sidecars (making an unwritable data root fail with
+/// "attempt to write a readonly database"). Instead `list` takes a snapshot of the main database
+/// plus any `-wal` sidecar and reads only that copy. The snapshot is a full byte copy of the
+/// database, so it *does* contain the raw `ask` text on disk even though the query and the response
+/// never select `ask`; it is therefore created inside a `0700` directory and every copied file is
+/// `0600` (only the current user can read it), removed when the read ends, and leftovers from a
+/// killed process are swept by the next `list` once they are older than an hour. A WAL that has not
+/// been checkpointed is visible, the data root stays untouched (read-only or not), and a
+/// missing/empty file is the successful "no ledger yet" answer; corrupt bytes or an unreadable file
+/// are `storage_error`.
+///
+/// Cost: every call copies the entire database plus its WAL into the temp directory (there is no
+/// LIMIT, pagination or column filter on the copy yet), so the I/O grows with the ledger size; the
+/// patrol calls this once per round. Pagination/filtering is future work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListResult {
+    /// False when there is no ledger file yet, or the file has no `dispatch` table.
+    pub present: bool,
+    pub dispatches: Vec<ListRow>,
+}
+
+const READ_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
+const SNAPSHOT_DIR_MODE: u32 = 0o700;
+const SNAPSHOT_FILE_MODE: u32 = 0o600;
+/// A snapshot directory left by a killed process is removed by the next `list` after this age.
+const SNAPSHOT_STALE_MS: f64 = 60.0 * 60.0 * 1000.0;
+const SNAPSHOT_PREFIX: &str = "wca-tools-list-";
+
+/// A private (`0700`) temp directory holding the snapshot; removed on drop even if a query fails.
+struct SnapshotDir(PathBuf);
+
+impl Drop for SnapshotDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Create `base` as a `0700` directory. The mode is masked by umask, so it is set explicitly
+/// afterwards as well; the unchanged default umask still leaves at least the owner bits.
+fn create_private_dir(base: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(SNAPSHOT_DIR_MODE);
+    builder.create(base)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(base, std::fs::Permissions::from_mode(SNAPSHOT_DIR_MODE))?;
+    Ok(())
+}
+
+/// Copy one file into the snapshot, creating the destination owner-only (`0600`) from the start so
+/// there is no world-readable window between copy and chmod. The source is opened read-only.
+fn copy_private(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(SNAPSHOT_FILE_MODE);
+    }
+    let mut destination = options.open(to)?;
+    std::io::copy(&mut source, &mut destination)?;
+    std::io::Write::flush(&mut destination)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(SNAPSHOT_FILE_MODE))?;
+    Ok(())
+}
+
+/// Remove snapshot directories left behind by a killed process. Only `wca-tools-list-*` directories
+/// under `temp_root` older than one hour are removed, so a live reader's snapshot is never touched.
+fn sweep_stale_snapshots(temp_root: &Path, now_ms: f64) {
+    let Ok(entries) = std::fs::read_dir(temp_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(SNAPSHOT_PREFIX) {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
+            continue;
+        };
+        let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH) else {
+            continue;
+        };
+        if now_ms - since_epoch.as_millis() as f64 > SNAPSHOT_STALE_MS {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn snapshot_database(path: &Path, source_dir: &Path) -> Result<(SnapshotDir, PathBuf), Error> {
+    snapshot_database_in(&std::env::temp_dir(), path, source_dir, time::now_ms())
+}
+
+fn snapshot_database_in(
+    temp_root: &Path,
+    path: &Path,
+    source_dir: &Path,
+    now_ms: f64,
+) -> Result<(SnapshotDir, PathBuf), Error> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    sweep_stale_snapshots(temp_root, now_ms);
+    let stamp = time::now_ms();
+    let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let base = temp_root.join(format!(
+        "{SNAPSHOT_PREFIX}{}-{stamp}-{sequence}",
+        std::process::id()
+    ));
+    let snapshot = SnapshotDir(base.clone());
+    create_private_dir(&base).map_err(|error| {
+        Error::storage(format!(
+            "cannot prepare a read-only snapshot of {}: {error}",
+            path.display()
+        ))
+    })?;
+    let copy = |name: &str| -> Result<(), Error> {
+        let from = source_dir.join(name);
+        let to = base.join(name);
+        match copy_private(&from, &to) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(Error::storage(format!(
+                "cannot snapshot {}: {error}",
+                from.display()
+            ))),
+        }
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            Error::storage(format!(
+                "the database path {} has no usable file name",
+                path.display()
+            ))
+        })?;
+    copy(file_name)?;
+    // Copy only the WAL, not `-shm`: the shared-memory index carries live lock state and SQLite
+    // rebuilds it in the writable snapshot directory when the read-only connection opens the WAL.
+    copy(&format!("{file_name}-wal"))?;
+    Ok((snapshot, base.join(file_name)))
+}
+
+/// Read the ledger at `path` without writing. The caller resolves `path` through [`resolve_db_path`].
+pub fn list(path: &Path) -> Result<ListResult, Error> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ListResult {
+                present: false,
+                dispatches: Vec::new(),
+            });
+        }
+        Err(error) => {
+            return Err(Error::storage(format!(
+                "cannot inspect the database {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    if !metadata.is_file() {
+        return Err(Error::storage(format!(
+            "the database path {} is not a file",
+            path.display()
+        )));
+    }
+    if metadata.len() == 0 {
+        return Ok(ListResult {
+            present: false,
+            dispatches: Vec::new(),
+        });
+    }
+
+    let source_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let (_snapshot, snapshot_path) = snapshot_database(path, source_dir)?;
+    let connection = Connection::open_with_flags(
+        &snapshot_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| {
+        Error::storage(format!(
+            "cannot open the database {}: {error}",
+            path.display()
+        ))
+    })?;
+    let _ = connection.busy_timeout(READ_BUSY_TIMEOUT);
+    let _ = connection.execute_batch("PRAGMA query_only = ON");
+
+    let table_exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dispatch')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| {
+            Error::storage(format!(
+                "cannot read the database {}: {error}",
+                path.display()
+            ))
+        })?;
+    if !table_exists {
+        return Ok(ListResult {
+            present: false,
+            dispatches: Vec::new(),
+        });
+    }
+
+    let mut statement = connection
+        .prepare(
+            "SELECT id, parent_id, actor, target, project, thread, state, ticket_id, created_at, updated_at \
+             FROM dispatch ORDER BY rowid",
+        )
+        .map_err(|error| Error::storage(format!("cannot read the database {}: {error}", path.display())))?;
+    let dispatches = statement
+        .query_map([], |row| {
+            Ok(ListRow {
+                id: row.get(0)?,
+                parent_id: row.get(1)?,
+                actor: row.get(2)?,
+                target: row.get(3)?,
+                project: row.get(4)?,
+                thread: row.get(5)?,
+                state: row.get(6)?,
+                ticket_id: row.get(7)?,
+                created_at: row.get(8)?,
+                updated_at: row.get(9)?,
+            })
+        })
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(|error| {
+            Error::storage(format!(
+                "cannot read the database {}: {error}",
+                path.display()
+            ))
+        })?;
+    Ok(ListResult {
+        present: true,
+        dispatches,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_directory_and_copies_are_owner_only_and_removed_on_drop() {
+        let temp = tempfile::tempdir().expect("temp root");
+        let source = tempfile::tempdir().expect("source dir");
+        let database = source.path().join("dispatch.db");
+        let wal = source.path().join("dispatch.db-wal");
+        std::fs::write(&database, b"main bytes").expect("write main db");
+        std::fs::write(&wal, b"wal bytes").expect("write wal");
+        // A permissive source must not leak into the snapshot.
+        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o644))
+            .expect("make the source world-readable");
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o644))
+            .expect("make the wal world-readable");
+
+        let (snapshot, snapshot_path) =
+            snapshot_database_in(temp.path(), &database, source.path(), time::now_ms())
+                .expect("snapshot");
+        let base = snapshot.0.clone();
+        assert!(snapshot_path.starts_with(&base));
+        let dir_mode = std::fs::metadata(&base)
+            .expect("snapshot dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "snapshot directory must be 0700, got {dir_mode:o}"
+        );
+        for name in ["dispatch.db", "dispatch.db-wal"] {
+            let file_mode = std::fs::metadata(base.join(name))
+                .expect("snapshot file metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600, "{name} must be 0600, got {file_mode:o}");
+        }
+        drop(snapshot);
+        assert!(!base.exists(), "the snapshot directory is removed on drop");
+    }
+
+    #[test]
+    fn stale_snapshots_from_a_killed_process_are_swept_but_fresh_ones_stay() {
+        let temp = tempfile::tempdir().expect("temp root");
+        let old = temp.path().join(format!("{SNAPSHOT_PREFIX}old"));
+        let fresh = temp.path().join(format!("{SNAPSHOT_PREFIX}fresh"));
+        let unrelated = temp.path().join("unrelated-dir");
+        for dir in [&old, &fresh, &unrelated] {
+            std::fs::create_dir(dir).expect("create candidate dir");
+        }
+        let now = std::time::SystemTime::now();
+        let two_hours_ago = now - Duration::from_secs(2 * 60 * 60);
+        std::fs::File::open(&old)
+            .expect("open old snapshot dir")
+            .set_modified(two_hours_ago)
+            .expect("age the old snapshot dir");
+        let now_ms = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("epoch")
+            .as_millis() as f64;
+
+        sweep_stale_snapshots(temp.path(), now_ms);
+        assert!(!old.exists(), "a snapshot older than an hour is swept");
+        assert!(fresh.exists(), "a young snapshot is never touched");
+        assert!(
+            unrelated.exists(),
+            "unrelated temp directories are never touched"
+        );
+    }
 }

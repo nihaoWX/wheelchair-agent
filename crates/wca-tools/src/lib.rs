@@ -7,8 +7,10 @@
 //!
 //! The contract lives in `README.md` next to this crate; the short version:
 //!
-//! - `register`, `transition`, `get` read one JSON object from stdin;
-//! - success is `{"ok":true,"dispatch":…}` (a missing `get` is `null`);
+//! - `register`, `transition`, `get`, `list` read one JSON object from stdin;
+//! - success is `{"ok":true,"dispatch":…}` (a missing `get` is `null`), `advance` returns its
+//!   report, and `list` returns `{"ok":true,"present":…,"dispatches":[…]}` without `ask`;
+//! - `list` is read-only: it never creates the database, its directory or its tables;
 //! - refusal is `{"ok":false,"code":…,"message":…}` with exit `1`;
 //! - a malformed invocation or JSON is the same envelope with exit `2`.
 
@@ -19,11 +21,10 @@ pub mod model;
 pub mod store;
 pub mod time;
 
-
 pub use advance::{AdvanceError, AdvanceInput, AdvanceResult, AdvancedRow, EventLogReport};
 pub use error::Error;
 pub use event_log::CursorSummary;
-pub use model::{Dispatch, GetInput, RegisterInput, TransitionInput};
+pub use model::{Dispatch, GetInput, ListInput, ListRow, RegisterInput, TransitionInput};
 
 /// The contract version printed by `wca-tools --version`.
 pub const VERSION: u64 = 1;

@@ -145,6 +145,13 @@ function invoke(subcommand, input, options) {
             ...(Object.hasOwn(envelope, 'event_log') ? { event_log: envelope.event_log } : {}),
           }
         }
+        if (subcommand === 'list') {
+          return {
+            ok: true,
+            present: envelope.present === true,
+            dispatches: Array.isArray(envelope.dispatches) ? envelope.dispatches : [],
+          }
+        }
         return { ok: true, dispatch: envelope.dispatch }
       }
       return {
@@ -198,6 +205,15 @@ export function advance(stateDirs, options = {}) {
 /** Register one dispatch. Returns the envelope; it never throws for a ledger refusal. */
 export function register(input, options = {}) {
   return invoke('register', input, options)
+}
+
+/**
+ * Read the ledger's dispatch index (no `ask`) without writing. A missing ledger is the successful
+ * `{ok:true,present:false,dispatches:[]}` answer; an old binary or an unreadable/corrupt ledger is a
+ * degraded `{ok:false,code,message}` the caller may fall back from, never a throw.
+ */
+export function listDispatches(options = {}) {
+  return invoke('list', {}, options)
 }
 
 /** Read one dispatch back by id. */
