@@ -74,6 +74,7 @@ export async function livenessRound({
     : await stalePendingPass({ entry, dataRoot, now, deps, log })
   return {
     planes: scan.planes,
+    ledger: scan.ledger ?? null,
     stale: scan.stale.length,
     recorded: scan.recorded,
     injected: scan.injected,

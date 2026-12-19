@@ -31,6 +31,23 @@ const RETRYABLE: [&str; 4] = [
 ];
 const MAX_PROBE_BODY: usize = 4 * 1024 * 1024;
 
+/// Absent field -> `None` (serde's default; this function is not called), explicit `null` ->
+/// `Some(Some(Value::Null))`, any other value -> `Some(Some(value))`.
+fn double_option<'de, D>(deserializer: D) -> Result<Option<Option<Value>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Deserialize as a plain Value, then wrap: a JSON `null` arrives as Value::Null, while an
+    // absent field never calls this function at all (serde's `default`).
+    Value::deserialize(deserializer).map(|value| Some(Some(value)))
+}
+
+/// Map the double option back to the JavaScript argument shape: `None` (absent/undefined) stays
+/// `None`, while a present `Value::Null` or value stays present.
+fn double_value(value: Option<&Option<Value>>) -> Option<&Value> {
+    value.and_then(|inner| inner.as_ref())
+}
+
 /// One liveness request. Every field is optional JSON so a malformed caller value degrades to the
 /// JavaScript answer (empty text, unknown cause) instead of failing the whole patrol round.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -63,12 +80,14 @@ pub enum LivenessRequest {
         values: Option<Value>,
     },
     Rung {
-        #[serde(default)]
-        attempt: Option<Value>,
-        #[serde(default)]
-        ladder: Option<Value>,
-        #[serde(default)]
-        tail: Option<Value>,
+        // Double options keep "field absent" (None / JS undefined) distinct from an explicit JSON
+        // `null` (Some(None) -> Some(Value::Null)): rungFor's tail fallback depends on that boundary.
+        #[serde(default, deserialize_with = "double_option")]
+        attempt: Option<Option<Value>>,
+        #[serde(default, deserialize_with = "double_option")]
+        ladder: Option<Option<Value>>,
+        #[serde(default, deserialize_with = "double_option")]
+        tail: Option<Option<Value>>,
     },
     RetryBlocker {
         #[serde(default)]
@@ -181,7 +200,13 @@ pub fn run(request: &LivenessRequest) -> Result<Value, LivenessError> {
             attempt,
             ladder,
             tail,
-        } => Ok(json!({ "ms": rung_for(attempt.as_ref(), ladder.as_ref(), tail.as_ref()) })),
+        } => Ok(json!({
+            "ms": rung_for(
+                double_value(attempt.as_ref()),
+                double_value(ladder.as_ref()),
+                double_value(tail.as_ref()),
+            )
+        })),
         LivenessRequest::RetryBlocker { ticket } => {
             Ok(json!({ "blocker": retry_blocker(ticket.as_ref()) }))
         }
@@ -290,7 +315,6 @@ fn number_of(value: Option<&Value>) -> Option<f64> {
         .filter(|amount| amount.is_finite())
 }
 
-
 /// `Math.round()` for the non-negative amounts this module deals in.
 fn round_js(amount: f64) -> f64 {
     (amount + 0.5).floor()
@@ -388,19 +412,26 @@ fn exceeded_credit_or_quota(haystack: &str) -> bool {
     false
 }
 
-/// `/rate.?limit/`
+/// JS `/rate.?limit/`. `.` matches one character except a line terminator (`\n`, `\r`,
+/// U+2028, U+2029), and zero or one character may sit between `rate` and `limit`. Iterating
+/// `match_indices` keeps every slice start on a UTF-8 character boundary, so non-ASCII text
+/// (Chinese tickets/logs) never panics.
 fn rate_limit(haystack: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    for start in 0..haystack.len() {
-        if !haystack[start..].starts_with("rate") {
-            continue;
-        }
+    for (start, _) in haystack.match_indices("rate") {
         let after = start + 4;
-        if haystack[after..].starts_with("limit") {
+        let rest = &haystack[after..];
+        if rest.starts_with("limit") {
             return true;
         }
-        if after < bytes.len() && haystack[after + 1..].starts_with("limit") {
-            return true;
+        let mut chars = rest.chars();
+        match chars.next() {
+            Some(character)
+                if !matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+                    && chars.as_str().starts_with("limit") =>
+            {
+                return true;
+            }
+            _ => {}
         }
     }
     false
@@ -428,13 +459,10 @@ fn network_unreachable(haystack: &str) -> bool {
     false
 }
 
-/// `/timed? ?out/`
+/// `/timed? ?out/`, scanned on ASCII match offsets (always UTF-8 char boundaries).
 fn timed_out(haystack: &str) -> bool {
     let bytes = haystack.as_bytes();
-    for start in 0..haystack.len() {
-        if !haystack[start..].starts_with("time") {
-            continue;
-        }
+    for (start, _) in haystack.match_indices("time") {
         let mut offset = start + 4;
         if bytes.get(offset).copied() == Some(b'd') {
             offset += 1;
@@ -470,7 +498,8 @@ fn is_provider_credit(haystack: &str) -> bool {
         || haystack.contains("quota exceeded")
         || haystack.contains("payment required")
         || haystack.contains("billing")
-        || contains_word(haystack, "402")
+        // JS `/402/` is a bare substring (unlike `/\b401\b/` for auth), so "x402" is credit.
+        || haystack.contains("402")
 }
 
 fn is_provider_rate(haystack: &str) -> bool {
@@ -718,11 +747,45 @@ fn milliseconds_of(value: Option<&Value>) -> Option<i64> {
     }
 }
 
-fn rung_for(attempt: Option<&Value>, ladder: Option<&Value>, tail: Option<&Value>) -> i64 {
-    let attempt = number_of(attempt).unwrap_or(0.0) as i64;
-    let tail = match tail {
-        None | Some(Value::Null) => DEFAULT_TAIL,
-        Some(_) => milliseconds_of(tail).unwrap_or(DEFAULT_TAIL),
+/// JS `Number(value)` for the attempt argument: `undefined`/non-numeric -> NaN (no rung, the
+/// tail), explicit `null` -> 0, booleans -> 0/1, numeric strings -> their number.
+fn js_number(value: Option<&Value>) -> Option<f64> {
+    match value {
+        None => None,
+        Some(Value::Null) => Some(0.0),
+        Some(Value::Bool(flag)) => Some(if *flag { 1.0 } else { 0.0 }),
+        Some(Value::Number(number)) => number.as_f64().filter(|amount| amount.is_finite()),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Some(0.0)
+            } else {
+                trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|amount| amount.is_finite())
+            }
+        }
+        Some(_) => None,
+    }
+}
+
+/// The wait for the n-th (1-based) attempt. Mirrors `rungFor(attempt, {ladder, tail})` in the old
+/// JS: the ladder is a resolved config array of millisecond numbers; a missing ladder uses
+/// `[1m, 5m, 15m]`, while an explicit `null`/empty/non-array ladder uses `[15m]` (the JS
+/// `parseDuration(DEFAULT_TAIL)` fallback, independent of the configured tail). A fractional
+/// attempt inside the ladder has no array index in JS and returns `None` (`undefined` there,
+/// `null` on the wire here); a fractional attempt beyond the ladder returns the tail. An explicit
+/// `null` tail returns `None` (JS returns `null`); only a missing tail defaults to 15m. Ladder
+/// entries are coerced like `millisecondsOf` (numbers are rounded ms, strings parse as durations)
+/// so a resolved config with numeric ms behaves identically; raw strings in a ladder are not part
+/// of the config contract and are coerced here rather than returned as strings.
+fn rung_for(attempt: Option<&Value>, ladder: Option<&Value>, tail: Option<&Value>) -> Option<i64> {
+    let number = js_number(attempt);
+    let tail_ms: Option<i64> = match tail {
+        None => Some(DEFAULT_TAIL),
+        Some(Value::Null) => None,
+        Some(_) => Some(milliseconds_of(tail).unwrap_or(DEFAULT_TAIL)),
     };
     let list: Vec<i64> = match ladder {
         None => DEFAULT_LADDER.to_vec(),
@@ -730,15 +793,20 @@ fn rung_for(attempt: Option<&Value>, ladder: Option<&Value>, tail: Option<&Value
             .iter()
             .map(|item| milliseconds_of(Some(item)).unwrap_or(0))
             .collect(),
-        // An empty/other ladder falls back to [parseDuration(DEFAULT_TAIL)] in JS, so a later
-        // attempt lands on the configured tail (not a hard-coded 15m).
-        Some(_) => vec![tail],
+        // JS: `Array.isArray(ladder) && ladder.length > 0 ? ladder : [parseDuration(DEFAULT_TAIL)]`.
+        Some(_) => vec![DEFAULT_TAIL],
     };
-    if attempt <= list.len() as i64 {
-        let index = std::cmp::max(0, attempt - 1) as usize;
-        list.get(index).copied().unwrap_or(tail)
+    let Some(attempt) = number else {
+        return tail_ms;
+    };
+    if attempt <= list.len() as f64 {
+        let index = (attempt - 1.0).max(0.0);
+        if index.fract() != 0.0 {
+            return None;
+        }
+        list.get(index as usize).copied()
     } else {
-        tail
+        tail_ms
     }
 }
 
@@ -1281,6 +1349,37 @@ fn probe(
     Value::Object(object)
 }
 
+/// Why a probe refused a host: only loopback (`127.0.0.0/8`, `::1`, `localhost`) may be
+/// probed. A hostname is accepted only when every resolved address is loopback, so a name that
+/// points at a remote address cannot slip past the literal check.
+fn loopback_refusal(host: &str) -> Option<String> {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    match trimmed.parse::<std::net::IpAddr>() {
+        Ok(address) if address.is_loopback() => None,
+        Ok(_) => Some(format!(
+            "probing refused: {trimmed} is not a loopback address"
+        )),
+        Err(_) => Some(format!(
+            "probing refused: {trimmed} is not a loopback address or localhost"
+        )),
+    }
+}
+
+fn did_not_answer(url: &str, timeout_ms: f64) -> ProbeResponse {
+    ProbeResponse {
+        reachable: false,
+        status: None,
+        body: String::new(),
+        reason: Some(format!(
+            "{url} did not answer within {}ms",
+            timeout_ms.round() as u64
+        )),
+    }
+}
+
 fn http_get(
     host: &str,
     port: u16,
@@ -1297,11 +1396,20 @@ fn http_get(
             reason: Some(format!("probing {url} failed: invalid port")),
         };
     }
+    if let Some(reason) = loopback_refusal(host) {
+        return ProbeResponse {
+            reachable: false,
+            status: None,
+            body: String::new(),
+            reason: Some(reason),
+        };
+    }
+    let started = Instant::now();
     let timeout = Duration::from_millis(timeout_ms.round().max(1.0) as u64);
     let address = match (host, port).to_socket_addrs() {
-        Ok(mut addresses) => match addresses.next() {
-            Some(address) => address,
-            None => {
+        Ok(addresses) => {
+            let mut resolved: Vec<std::net::SocketAddr> = addresses.collect();
+            if resolved.is_empty() {
                 return ProbeResponse {
                     reachable: false,
                     status: None,
@@ -1309,7 +1417,18 @@ fn http_get(
                     reason: Some(format!("the host in {url} cannot be resolved")),
                 };
             }
-        },
+            if resolved.iter().any(|address| !address.ip().is_loopback()) {
+                return ProbeResponse {
+                    reachable: false,
+                    status: None,
+                    body: String::new(),
+                    reason: Some(format!(
+                        "probing refused: {host} resolves to a non-loopback address"
+                    )),
+                };
+            }
+            resolved.remove(0)
+        }
         Err(error) => {
             return ProbeResponse {
                 reachable: false,
@@ -1319,7 +1438,11 @@ fn http_get(
             };
         }
     };
-    let mut stream = match TcpStream::connect_timeout(&address, timeout) {
+    let connect_budget = timeout.saturating_sub(started.elapsed());
+    if connect_budget.is_zero() {
+        return did_not_answer(&url, timeout_ms);
+    }
+    let mut stream = match TcpStream::connect_timeout(&address, connect_budget) {
         Ok(stream) => stream,
         Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
             return ProbeResponse {
@@ -1346,8 +1469,11 @@ fn http_get(
             };
         }
     };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(
+        timeout
+            .saturating_sub(started.elapsed())
+            .max(Duration::from_millis(1)),
+    ));
 
     let mut request = format!("GET {path} HTTP/1.1\r\n");
     let mut host_header: Option<String> = None;
@@ -1387,13 +1513,19 @@ fn http_get(
         };
     }
 
-    let started = Instant::now();
     let mut buffer: Vec<u8> = Vec::new();
     let mut headers_end: Option<usize> = None;
     let mut status: Option<u16> = None;
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
     loop {
+        // One total deadline for the whole exchange: a gradual (trickle) response cannot keep the
+        // probe alive by sending a byte just before each per-read timeout expires.
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return did_not_answer(&url, timeout_ms);
+        }
+        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
         let mut chunk = [0_u8; 4096];
         match stream.read(&mut chunk) {
             Ok(0) => break,
@@ -1448,18 +1580,7 @@ fn http_get(
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                if headers_end.is_none() {
-                    return ProbeResponse {
-                        reachable: false,
-                        status: None,
-                        body: String::new(),
-                        reason: Some(format!(
-                            "{url} did not answer within {}ms",
-                            started.elapsed().as_millis()
-                        )),
-                    };
-                }
-                break;
+                return did_not_answer(&url, timeout_ms);
             }
             Err(error) => {
                 if headers_end.is_none() {
@@ -1473,16 +1594,8 @@ fn http_get(
                 break;
             }
         }
-        if started.elapsed() > timeout && headers_end.is_none() {
-            return ProbeResponse {
-                reachable: false,
-                status: None,
-                body: String::new(),
-                reason: Some(format!(
-                    "{url} did not answer within {}ms",
-                    timeout_ms.round() as u64
-                )),
-            };
+        if started.elapsed() >= timeout {
+            return did_not_answer(&url, timeout_ms);
         }
     }
     let Some(end) = headers_end else {
@@ -1620,6 +1733,144 @@ mod tests {
         assert_eq!(classify("   "), "other");
         assert_eq!(classify("x401x"), "other");
         assert_eq!(classify("HTTP 401"), "auth");
+    }
+
+    #[test]
+    fn non_ascii_and_glued_tokens_classify_without_panicking() {
+        // Regression: byte-index slicing in rate_limit/timed_out panicked on any non-ASCII text,
+        // which broke every patrol round with Chinese ticket/worker/log text.
+        assert_eq!(classify("任务失败：工单无法继续"), "other");
+        assert_eq!(classify("rate中limit"), "provider-rate");
+        assert_eq!(classify("时间 timeout"), "provider-network");
+        assert_eq!(classify("时间timeout"), "provider-network");
+        assert_eq!(classify("请求超时，time out"), "provider-network");
+        assert_eq!(classify("限流：rate limit"), "provider-rate");
+        // JS parity: `.` in /rate.?limit/ does not cross a line terminator.
+        assert_eq!(classify("rate\nlimit"), "other");
+        assert_eq!(classify("rate\rlimit"), "other");
+        assert_eq!(classify("rate\u{2028}limit"), "other");
+        // JS parity: /402/ is a bare substring, unlike the word-bounded /\b401\b/.
+        assert_eq!(classify("x402"), "provider-credit");
+        assert_eq!(classify("x401"), "other");
+    }
+
+    #[test]
+    fn rung_for_matches_js_edge_cases() {
+        let ladder = json!([60_000, 300_000, 900_000]);
+        let cases = [
+            (
+                json!(2.7),
+                json!([60_000, 300_000, 900_000]),
+                json!(900_000),
+                None,
+            ),
+            (
+                json!(2.7),
+                json!([60_000, 300_000]),
+                json!(900_000),
+                Some(900_000),
+            ),
+            (json!(1.5), ladder.clone(), json!(900_000), None),
+            (json!(0.5), ladder.clone(), json!(900_000), Some(60_000)),
+            (json!(1), json!([]), json!(180_000), Some(900_000)),
+            (json!(2), json!([]), json!(180_000), Some(180_000)),
+            (json!(4), ladder.clone(), Value::Null, None),
+            (json!(1), Value::Null, json!(180_000), Some(900_000)),
+            // A non-numeric attempt is NaN in JS: it never indexes the ladder, so the tail wins.
+            (json!("x"), json!([60_000]), json!(180_000), Some(180_000)),
+            // A non-array ladder is [15m] in JS regardless of the configured tail.
+            (json!(1), json!(180_000), json!(180_000), Some(900_000)),
+            (json!("2"), ladder.clone(), json!(900_000), Some(300_000)),
+            (Value::Null, ladder.clone(), json!(900_000), Some(60_000)),
+        ];
+        for (attempt, ladder_value, tail, expected) in cases {
+            assert_eq!(
+                rung_for(Some(&attempt), Some(&ladder_value), Some(&tail)),
+                expected,
+                "rung_for({attempt}, {ladder_value}, {tail})"
+            );
+        }
+        assert_eq!(rung_for(None, None, None), Some(900_000));
+    }
+
+    #[test]
+    fn probe_refuses_any_non_loopback_host() {
+        for host in ["172.29.247.165", "192.0.2.1", "10.0.0.1", "example.com"] {
+            let refused = probe(
+                Some(&json!(host)),
+                Some(&json!(80)),
+                None,
+                Some(&json!(300)),
+                None,
+            );
+            assert_eq!(refused["reachable"], false, "{host}: {refused}");
+            assert_eq!(refused["status"], Value::Null, "{host}");
+            let reason = refused["reason"].as_str().unwrap_or("");
+            assert!(
+                reason.contains("not a loopback"),
+                "{host} must be refused as non-loopback, got {reason:?}"
+            );
+        }
+        assert_eq!(loopback_refusal("127.0.0.1"), None);
+        assert_eq!(loopback_refusal("127.0.0.42"), None);
+        assert_eq!(loopback_refusal("::1"), None);
+        assert_eq!(loopback_refusal("localhost"), None);
+        assert!(loopback_refusal("172.29.247.165").is_some());
+    }
+
+    #[test]
+    fn probe_has_one_total_deadline_against_a_trickling_response() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback listener");
+        let port = listener.local_addr().expect("listener address").port();
+        // The server thread blocks in accept() until the probe connects, so the probe is called
+        // right after spawning it (a "ready" handshake before accept would deadlock).
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept the probe connection");
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n")
+                .expect("write probe headers");
+            // Trickle one byte per 25ms for three seconds: a probe that resets its read timeout on
+            // every read (or has no total deadline) stays alive until this loop ends; the total
+            // deadline stops it at ~300ms.
+            let body = b"x";
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(3) {
+                if stream.write_all(body).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        let began = Instant::now();
+        let result = probe(
+            Some(&json!("127.0.0.1")),
+            Some(&json!(port)),
+            None,
+            Some(&json!(300)),
+            None,
+        );
+        let elapsed = began.elapsed();
+
+        server.join().expect("the trickle server exits");
+        assert_eq!(
+            result["reachable"], false,
+            "a trickling body times out: {result}"
+        );
+        let reason = result["reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains("did not answer within 300ms"),
+            "the reason names the configured timeout, got {reason:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "the total deadline must stop the probe around 300ms, took {elapsed:?}"
+        );
     }
 
     #[test]

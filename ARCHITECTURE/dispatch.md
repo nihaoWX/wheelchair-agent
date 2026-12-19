@@ -79,4 +79,4 @@ subspv 任务 id 就是父 dispatch id：`subspv-watch` 的 `ask(text, {taskId})
 
 ## 只读索引（`wca-tools list`）
 
-`wca-tools list` 以 `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` 读 `dispatch` 表（不取 `ask`，按 rowid 顺序），`present:false` 表示库不存在/空文件/无 `dispatch` 表，损坏或不可读为 `storage_error`。它不创建库或表；WAL 下仍可能留下 `-wal/-shm` sidecar，主库字节不变。liveness 的 `scanLiveness` 每轮以它为首选索引（缺失/旧二进制/损坏时退回旧票字段启发式），状态摘要记在 `records/liveness.json` 的 `lastPatrol.ledger`。
+`wca-tools list` 以 `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` 读 `dispatch` 表（不取 `ask`，按 rowid 顺序），`present:false` 表示库不存在/空文件/无 `dispatch` 表，损坏或不可读为 `storage_error`。它不创建库、目录或表，也不在数据根写 sidecar：`list` 先把主库与 `-wal`（若存在）复制到私有临时目录再打开该副本，读完删除；因此不可写的数据根仍能读，未 checkpoint 的 WAL 行也可见，主库字节、目录内容与 mtime 都不变。liveness 的 `scanLiveness` 每轮以它为首选索引（缺失/旧二进制/损坏时退回旧票字段启发式），状态摘要记在 `records/liveness.json` 的 `lastPatrol.ledger`（含 `fresh`/`ageMs`）。

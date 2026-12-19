@@ -685,6 +685,7 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
       log,
     })
     counts.liveness = liveness.stale
+    counts.ledger = liveness.ledger?.state ?? 'skipped'
     counts.retried = liveness.retries?.retried ?? 0
     counts.released = liveness.held?.released ?? 0
     counts.stalePending = liveness.stalePending?.reported?.length ?? 0

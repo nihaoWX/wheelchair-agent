@@ -11,7 +11,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { access } from 'node:fs/promises'
+import { access, utimes } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -252,7 +252,29 @@ async function testLedgerFirstOwnerInStaleAssignments() {
   })
   assert.equal(byTicketId[0].queueId, 'unrelated-id', 'a ticket_id match takes the ledger id as queueId')
 
-  ok('staleAssignments: ledger rows are authoritative for owner, project, thread and queueId')
+  // The stale threshold is inclusive at the boundary (`ageMs <= staleMs` is NOT stale): an
+  // assignment exactly `staleMs` old is left alone; one millisecond older is stale.
+  const exactly = new Date(now - 30 * MIN).toISOString()
+  const oneMsOlder = new Date(now - 30 * MIN - 1).toISOString()
+  const boundaryTicket = id => ({
+    id: 't-boundary',
+    title: 'Boundary',
+    updatedAt: exactly,
+    mandate: { basis: { scope: { project: 'tools/demo', thread: 'main', queueId: 'q-1' } } },
+    assignments: [{ id, state: 'running', startedAt: exactly }],
+  })
+  assert.equal(
+    staleAssignments({ tickets: [boundaryTicket('a-exact')], planes: { orchestrator: { state: 'stale', reason: 'down' } }, now, staleMs: 30 * MIN }).length,
+    0,
+    'ageMs === staleMs is not stale (<=)',
+  )
+  assert.equal(
+    staleAssignments({ tickets: [{ ...boundaryTicket('a-older'), updatedAt: oneMsOlder, assignments: [{ id: 'a-older', state: 'running', startedAt: oneMsOlder }] }], planes: { orchestrator: { state: 'stale', reason: 'down' } }, now, staleMs: 30 * MIN }).length,
+    1,
+    'ageMs === staleMs + 1 is stale',
+  )
+
+  ok('staleAssignments: ledger rows are authoritative, the age boundary is <= staleMs, and fractional rungs match JS')
 }
 
 async function testPatrolReadsLedgerFirst() {
@@ -367,7 +389,73 @@ async function testPatrolReadsLedgerFirst() {
   assert.equal(unavailable.ledger.present, false)
   assert.equal(unavailable.stale.length, 1, 'fallback still detects the stale assignment')
 
-  ok('patrol: dispatch.db is read first with the state summary, and missing/unreadable ledgers fall back')
+  // The ledger freshness criterion: a ledger whose files have not moved for longer than the
+  // threshold is marked stale, logged, and noted in the anomaly body + lastPatrol; unavailable and
+  // absent ledgers also carry a note so "ledger did not keep up" cannot look like "all normal".
+  const staleRoot = await tempDir('wca-liveness-ledger-stale-')
+  const staleData = join(staleRoot, 'data')
+  const staleInbox = join(staleRoot, 'inbox')
+  await mkdir(staleData, { recursive: true })
+  await mkdir(staleInbox, { recursive: true })
+  await mkdir(join(staleRoot, 'dsh', '.artifacts'), { recursive: true })
+  await writeFile(join(staleRoot, 'dsh', '.artifacts', 'superagent.log'), 'tick\n')
+  const staleDb = join(staleData, 'dispatch.db')
+  await registerRow(REAL_TOOLS, staleDb, {
+    id: 'q-1',
+    actor: 'spv',
+    target: 'worker',
+    project: 'tools/ledger',
+    thread: 'ops',
+    ask: 'work',
+  })
+  const staleAt = Date.parse('2026-01-01T12:00:00Z')
+  // Simulated patrol time is 12:00; make the ledger files 25h older than that (mtime in real time
+  // is "now", so move them into the past relative to the simulated clock is impossible; instead
+  // evaluate near the real now and age the files).
+  const realNow = Date.now()
+  const aged = new Date(realNow - 25 * 60 * MIN)
+  for (const name of ['dispatch.db', 'dispatch.db-wal', 'dispatch.db-shm']) {
+    try {
+      await utimes(join(staleData, name), aged, aged)
+    } catch {
+      // sidecar absent
+    }
+  }
+  const warnings = []
+  const staleLedger = await scanLiveness({
+    entry: { ...entry, stateDir: join(staleRoot, 'state') },
+    dataRoot: staleData,
+    inboxRoot: staleInbox,
+    tickets: [{ ...ticket, mandate: { basis: { scope: { queueId: 'q-1', source: 'spv_tools' } } } }],
+    now: new Date(realNow).toISOString(),
+    config,
+    deps: {
+      ...deps,
+      dshHome: join(staleRoot, 'dsh'),
+      ledgerEnv: { ...process.env, SPV_LIVENESS_LEDGER_STALE_MS: String(24 * 60 * MIN) },
+      log: line => warnings.push(line),
+    },
+    log: line => warnings.push(line),
+  })
+  assert.equal(staleLedger.ledger.state, 'ok')
+  assert.equal(staleLedger.ledger.fresh, false, JSON.stringify(staleLedger.ledger))
+  assert.ok(staleLedger.ledger.ageMs >= 24 * 60 * MIN, `ageMs=${staleLedger.ledger.ageMs}`)
+  assert.ok(warnings.some(line => /warning: liveness patrol: dispatch ledger/.test(line)), warnings.join('\n'))
+  const staleBoxes = await listEntries(staleData, { now: new Date(realNow).toISOString() })
+  assert.match(staleBoxes.entries[0].detail, /账本：ok/, staleBoxes.entries[0].detail)
+  assert.match(staleBoxes.entries[0].detail, /不新鲜|超过新鲜度阈值|分钟前/)
+  const staleCursor = JSON.parse(await readFile(join(staleData, 'records', 'liveness.json'), 'utf8'))
+  assert.equal(staleCursor.lastPatrol.ledger.fresh, false)
+  assert.ok(Number.isFinite(staleCursor.lastPatrol.ledger.ageMs))
+
+  // An absent ledger also notes the degraded fallback in the anomaly detail, not silently.
+  const absentBoxes = await listEntries(data2, { now: new Date(now).toISOString() })
+  assert.match(absentBoxes.entries[0].detail, /账本：absent/, absentBoxes.entries[0].detail)
+  const absentCursor = JSON.parse(await readFile(join(data2, 'records', 'liveness.json'), 'utf8'))
+  assert.equal(absentCursor.lastPatrol.ledger.state, 'absent')
+  assert.equal(absentCursor.lastPatrol.ledger.fresh, null)
+
+  ok('patrol: dispatch.db is read first with the state summary, stale/absent/unreadable ledgers are visible and fall back')
 }
 
 function testCoreCauseAndRetryDecisions() {
@@ -382,6 +470,14 @@ function testCoreCauseAndRetryDecisions() {
     ['HTTP 401 body says: insufficient credits', 'auth'],
     ['insufficient credits', 'provider-credit'],
     ['402 payment required', 'provider-credit'],
+    ['x402', 'provider-credit'],
+    ['401 invalid api key', 'auth'],
+    ['x401x', 'other'],
+    ['rate limit', 'provider-rate'],
+    ['rate\nlimit', 'other'],
+    ['rate中limit', 'provider-rate'],
+    ['时间 timeout', 'provider-network'],
+    ['任务失败：工单无法继续', 'other'],
     ['', 'other'],
     ['   ', 'other'],
   ]
@@ -431,7 +527,16 @@ function testCoreCauseAndRetryDecisions() {
   assert.equal(rungFor(4, config), 15 * MIN)
   assert.equal(rungFor(99, config), 15 * MIN)
   assert.equal(rungFor(2, { ladder: [], tail: 3 * MIN }), 3 * MIN)
+  assert.equal(rungFor(1, { ladder: [], tail: 3 * MIN }), 15 * MIN, 'empty ladder uses [15m], not the tail')
   assert.equal(rungFor(1), MIN, 'missing config falls back to the default ladder')
+  // Parity edges documented in crates/wca-core/src/liveness.rs rung_for: a fractional attempt inside
+  // the ladder is undefined in JS (null on the wire here) and the tail once beyond it; an explicit
+  // null tail is null; the empty-ladder fallback ignores a custom tail.
+  assert.equal(rungFor(2.7, { ladder: [MIN, 5 * MIN, 15 * MIN], tail: 15 * MIN }), null)
+  assert.equal(rungFor(2.7, { ladder: [MIN, 5 * MIN], tail: 15 * MIN }), 15 * MIN)
+  assert.equal(rungFor(1.5, { ladder: [MIN, 5 * MIN, 15 * MIN], tail: 15 * MIN }), null)
+  assert.equal(rungFor(4, { ladder: [MIN], tail: null }), null)
+  assert.equal(rungFor(4, { ladder: [MIN], tail: 7 * MIN }), 7 * MIN)
 
   assert.deepEqual(retryConfig({ env: { SPV_RETRY_LADDER: '2m, 1m', SPV_RETRY_TAIL: '30s' } }), { ladder: [2 * MIN, MIN], tail: 30 * 1000 })
   assert.deepEqual(retryConfig({ env: {}, values: { 'retry.ladder': ['1m'], 'retry.tail': '7m' } }), { ladder: [MIN], tail: 7 * MIN })
@@ -467,6 +572,50 @@ async function testHttpProbe() {
   assert.equal(closed.reachable, false)
   assert.equal(closed.status, null)
   assert.match(closed.reason, /nothing is listening|ECONNREFUSED|refused/i)
+
+  // Only loopback may be probed: a non-loopback literal is refused before any socket is opened.
+  for (const host of ['192.0.2.1', '10.0.0.1', 'example.com']) {
+    const refused = await livenessOp({ op: 'probe', host, port: 80, path: '/', timeoutMs: 100 })
+    assert.equal(refused.reachable, false, `${host} must be refused: ${JSON.stringify(refused)}`)
+    assert.match(refused.reason, /not a loopback/i, `${host}: ${refused.reason}`)
+  }
+
+  // A trickling response (headers, then one byte every 25ms) must hit the one total deadline, not be
+  // reset by each read. The server runs in its own child because spawnSync blocks this event loop.
+  const trickleScript = `
+    const { createServer } = await import('node:net')
+    const server = createServer(socket => {
+      socket.on('data', () => {
+        socket.write('HTTP/1.1 200 OK\\r\\nContent-Length: 1000000\\r\\n\\r\\n')
+        const timer = setInterval(() => {
+          if (socket.destroyed) return clearInterval(timer)
+          socket.write('x')
+        }, 25)
+        socket.on('close', () => clearInterval(timer))
+      })
+    })
+    server.listen(0, '127.0.0.1', () => process.stdout.write(String(server.address().port) + '\\n'))
+  `
+  const trickle = spawnTracked(process.execPath, ['--input-type=module', '-e', trickleScript], { stdio: ['ignore', 'pipe', 'pipe'] }, 'probe trickle server')
+  try {
+    let out = ''
+    trickle.stdout.on('data', chunk => {
+      out += chunk
+    })
+    const tricklePort = await waitFor(() => {
+      const line = out.split('\n')[0].trim()
+      return /^\d+$/.test(line) ? Number(line) : null
+    }, { label: 'the trickle server port', describe: () => ({ out, exitCode: trickle.exitCode }) })
+    const began = Date.now()
+    const timeout = await livenessOp({ op: 'probe', host: '127.0.0.1', port: tricklePort, path: '/', timeoutMs: 300 })
+    const elapsed = Date.now() - began
+    assert.equal(timeout.reachable, false, JSON.stringify(timeout))
+    assert.match(timeout.reason, /did not answer within 300ms/, timeout.reason)
+    assert.ok(elapsed < 1200, `the total deadline must stop a trickling body near 300ms, took ${elapsed}ms`)
+  } finally {
+    trickle.kill('SIGKILL')
+    await new Promise(resolve => trickle.once('exit', resolve))
+  }
 
   // The probe is a synchronous core call, so the HTTP server runs in its own tracked child process;
   // an in-process server could not answer while spawnSync blocks the event loop.
@@ -538,7 +687,7 @@ async function testHttpProbe() {
     server.kill('SIGTERM')
     await new Promise(resolve => server.once('exit', resolve))
   }
-  ok('wca-core liveness probe: loopback GET works, headers are sent, closed ports degrade cleanly')
+  ok('wca-core liveness probe: loopback GET works, headers are sent, closed ports and trickling bodies degrade cleanly, non-loopback hosts are refused')
 }
 
 async function testSessionPlaneStillDecidedByCore() {

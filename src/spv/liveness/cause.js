@@ -15,37 +15,6 @@ import { livenessOp } from '../../shared/queue.js'
  */
 export const CAUSES = ['provider-credit', 'provider-rate', 'provider-network', 'interrupt', 'auth', 'other']
 
-/** Causes that enter the retry ladder (the three provider families plus a host interrupt). */
-export const RETRYABLE_CAUSES = new Set(['provider-credit', 'provider-rate', 'provider-network', 'interrupt'])
-
-/** The session-log pattern existing failures already used for "the host went away under the worker". */
-export const INTERRUPTED = /restart|interrupt|shutdown|crash|host|killed|abort/i
-
-const RULES = [
-  {
-    // A dead key / no permission is a configuration error: retrying it just burns the ladder forever,
-    // so it is checked before the credit words (a 401 body often says "insufficient credits" too).
-    cause: 'auth',
-    re: /\b401\b|\b403\b|invalid api key|invalid (?:credential|token)|unauthori[sz]ed|authentication|forbidden/i,
-  },
-  {
-    cause: 'provider-credit',
-    re: /insufficient credit|credit balance|out of credit|credits? (?:are|is)? ?(?:exhausted|exceeded|used up)|exceeded (?:its|the|your)? ?(?:credit|quota)|quota exceeded|payment required|billing|402/i,
-  },
-  {
-    cause: 'provider-rate',
-    re: /rate.?limit|too many requests|429|slow down|throttl/i,
-  },
-  {
-    cause: 'provider-network',
-    re: /ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|fetch failed|network (?:is|was)? ?unreachable|connection (?:refused|reset|timed out)|timed? ?out/i,
-  },
-  {
-    cause: 'interrupt',
-    re: INTERRUPTED,
-  },
-]
-
 /** One actionable sentence per cause; every provider class names the key switch or top-up and the retry command. */
 export const CAUSE_ACTIONS = Object.freeze({
   'provider-credit': '切换 COMMANDCODE_API_KEY_2 / COMMANDCODE_API_KEY_3（或充值）后运行 wheelchair-agent retry <ticket>。',
@@ -100,8 +69,4 @@ export function causeAction(cause, ticketId) {
   const action = CAUSE_ACTIONS[cause] ?? CAUSE_ACTIONS.other
   if (ticketId === undefined || ticketId === null || ticketId === '') return action
   return action.split('<ticket>').join(String(ticketId))
-}
-
-function stateOf(report) {
-  return typeof report?.state === 'string' ? report.state : ''
 }

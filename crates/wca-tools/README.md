@@ -42,11 +42,17 @@ wca-tools --version
   an unknown id. `advance` returns `{"ok":true,"advanced":[...],"errors":[...],"event_log":...}`.
   `list` takes `{}` and returns `{"ok":true,"present":<bool>,"dispatches":[{id,parent_id,actor,
   target,project,thread,state,ticket_id,created_at,updated_at},...]}` (never `ask`). It is read-only:
-  it never creates the database, its directory or its tables. A missing or empty file (or one without
-  the `dispatch` table) is `present:false` with `dispatches:[]`; corrupt bytes or an unreadable file
-  are `storage_error`. Because the writer enables WAL, a read-only open may leave `-wal`/`-shm`
-  sidecars in the data root, but the main database's bytes and mtime do not change. `ok` is always
-  the first key, independent of which workspace crates are built.
+  it never creates or modifies anything under the data root — no database, directory, table,
+  `-wal`/`-shm` sidecar or mtime change. It takes a private snapshot of the main database plus any
+  `-wal` sidecar into a fresh temporary directory, reads that copy with
+  `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`, and removes the snapshot afterwards. A missing or
+  empty file (or one without the `dispatch` table) is `present:false` with `dispatches:[]`; corrupt
+  bytes or an unreadable file are `storage_error`. Because the snapshot includes the WAL, rows the
+  writer has not checkpointed are visible, and an unwritable/read-only data root still returns all
+  rows (the normal read-only open would fail there with "attempt to write a readonly database"). The
+  writer itself (and `get`/`register`/`transition`/`advance`) still opens the live database and
+  creates/uses the `-wal`/`-shm` sidecars. `ok` is always the first key, independent of which
+  workspace crates are built.
 
 `--version` prints `{"v":1,"name":"wca-tools","build":"<short git sha or dev>"}`.
 

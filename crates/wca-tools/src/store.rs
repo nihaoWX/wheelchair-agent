@@ -7,6 +7,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -469,11 +470,13 @@ fn read_dispatch(connection: &Connection, id: &str) -> Result<Option<Dispatch>, 
 
 /// The read-only index: every dispatch row without `ask`, in insertion order.
 ///
-/// This is a reader only. It never creates the database, its parent directory, or its tables, and it
-/// opens the file with `SQLITE_OPEN_READ_ONLY`. Because the writer enables WAL, a read-only open can
-/// still create/use `dispatch.db-wal` and `dispatch.db-shm` sidecars in the data root and may leave
-/// them behind; the main database's bytes and mtime do not change. A missing or empty file is the
-/// successful "no ledger yet" answer; corrupt bytes or an unreadable file are a `storage_error`.
+/// This is a reader only. It never creates the database, its parent directory, its tables, or
+/// `-wal`/`-shm` sidecars, and it never writes anything under the data root: a read-only open of a
+/// WAL database would normally create/use sidecars (making an unwritable data root fail with
+/// "attempt to write a readonly database"). Instead `list` takes a private snapshot of the main
+/// database plus any `-wal` sidecar into a fresh temporary directory and reads only that copy. A WAL that has not been checkpointed is therefore visible, the data root stays untouched
+/// (read-only or not), and a missing/empty file is the successful "no ledger yet" answer; corrupt
+/// bytes or an unreadable file are `storage_error`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListResult {
     /// False when there is no ledger file yet, or the file has no `dispatch` table.
@@ -482,6 +485,58 @@ pub struct ListResult {
 }
 
 const READ_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// A private temp directory holding the snapshot; removed on drop even if a query fails.
+struct SnapshotDir(PathBuf);
+
+impl Drop for SnapshotDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn snapshot_database(path: &Path, source_dir: &Path) -> Result<(SnapshotDir, PathBuf), Error> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let stamp = time::now_ms();
+    let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!(
+        "wca-tools-list-{}-{stamp}-{sequence}",
+        std::process::id()
+    ));
+    let snapshot = SnapshotDir(base.clone());
+    std::fs::create_dir_all(&base).map_err(|error| {
+        Error::storage(format!(
+            "cannot prepare a read-only snapshot of {}: {error}",
+            path.display()
+        ))
+    })?;
+    let copy = |name: &str| -> Result<(), Error> {
+        let from = source_dir.join(name);
+        let to = base.join(name);
+        match std::fs::copy(&from, &to) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(Error::storage(format!(
+                "cannot snapshot {}: {error}",
+                from.display()
+            ))),
+        }
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            Error::storage(format!(
+                "the database path {} has no usable file name",
+                path.display()
+            ))
+        })?;
+    copy(file_name)?;
+    // Copy only the WAL, not `-shm`: the shared-memory index carries live lock state and SQLite
+    // rebuilds it in the writable snapshot directory when the read-only connection opens the WAL.
+    copy(&format!("{file_name}-wal"))?;
+    Ok((snapshot, base.join(file_name)))
+}
 
 /// Read the ledger at `path` without writing. The caller resolves `path` through [`resolve_db_path`].
 pub fn list(path: &Path) -> Result<ListResult, Error> {
@@ -513,8 +568,10 @@ pub fn list(path: &Path) -> Result<ListResult, Error> {
         });
     }
 
+    let source_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let (_snapshot, snapshot_path) = snapshot_database(path, source_dir)?;
     let connection = Connection::open_with_flags(
-        path,
+        &snapshot_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|error| {

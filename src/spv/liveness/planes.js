@@ -239,23 +239,6 @@ export function staleAssignments({ tickets = [], planes, ledger = [], now = Date
   }).stale
 }
 
-/** Latest of the assignment timestamps and the ticket's own `updatedAt`. */
-export function lastActivity(ticket, assignment) {
-  const values = [assignment?.startedAt, assignment?.deliveredAt, assignment?.report?.at, ticket?.updatedAt]
-    .map(value => (typeof value === 'string' ? Date.parse(value) : Number.NaN))
-    .filter(value => Number.isFinite(value))
-  return values.length === 0 ? null : Math.max(...values)
-}
-
-/** `subspv` when the mandate says so, else `orchestrator`. */
-export function ownerOf(ticket) {
-  const scope = ticket?.mandate?.basis?.scope
-  const queueId = String(scope?.queueId ?? '')
-  const source = String(scope?.source ?? '')
-  if (queueId.startsWith('subspv') || source.includes('subspv')) return 'subspv'
-  return 'orchestrator'
-}
-
 function positive(value, fallback) {
   const number = Number(value)
   return Number.isFinite(number) && number > 0 ? number : fallback

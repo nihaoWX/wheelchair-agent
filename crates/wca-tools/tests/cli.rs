@@ -791,6 +791,136 @@ fn list_answers_missing_and_empty_ledgers_without_creating_them() {
 }
 
 #[test]
+fn list_reads_a_readonly_data_root_without_creating_sidecars() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().expect("create a temp directory");
+    let database = directory.path().join("dispatch.db");
+    for id in ["ro-1", "ro-2"] {
+        let registered = register(&database, id);
+        assert_eq!(registered.code, 0, "stderr: {}", registered.stderr);
+    }
+    // Drop every WAL sidecar, then make the data root unwritable: a plain read-only open of a WAL
+    // database would fail with "attempt to write a readonly database" or recreate -wal/-shm.
+    for name in ["dispatch.db-wal", "dispatch.db-shm"] {
+        let _ = std::fs::remove_file(directory.path().join(name));
+    }
+    let before_bytes = std::fs::read(&database).expect("snapshot the ledger bytes");
+    let before_entries = {
+        let mut names: Vec<String> = std::fs::read_dir(directory.path())
+            .expect("list the temp directory")
+            .filter_map(|entry| {
+                entry
+                    .ok()
+                    .map(|item| item.file_name().to_string_lossy().to_string())
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    let original = std::fs::metadata(directory.path()).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_mode(0o555);
+    std::fs::set_permissions(directory.path(), readonly).expect("make the data root read-only");
+
+    let text = database.to_string_lossy().to_string();
+    let result = run(&["--db", &text, "list"], "{}", &[], &[]);
+
+    let after_entries = {
+        let mut names: Vec<String> = std::fs::read_dir(directory.path())
+            .expect("list the temp directory")
+            .filter_map(|entry| {
+                entry
+                    .ok()
+                    .map(|item| item.file_name().to_string_lossy().to_string())
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    std::fs::set_permissions(directory.path(), original)
+        .expect("restore the data root permissions");
+
+    assert_eq!(result.code, 0, "stderr: {}", result.stderr);
+    let response = one_line(&result);
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["present"], true);
+    let rows = response["dispatches"]
+        .as_array()
+        .expect("dispatches is an array");
+    assert_eq!(rows.len(), 2, "both rows are visible from the snapshot");
+    assert_eq!(rows[0]["id"], "ro-1");
+    assert_eq!(rows[1]["id"], "ro-2");
+    assert_eq!(
+        before_entries, after_entries,
+        "the data root gains no -wal/-shm sidecars"
+    );
+    assert_eq!(
+        std::fs::read(&database).expect("re-snapshot the ledger bytes"),
+        before_bytes,
+        "the main database bytes are unchanged"
+    );
+}
+
+#[test]
+fn list_reads_uncheckpointed_wal_rows_from_a_readonly_data_root() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().expect("create a temp directory");
+    let database = directory.path().join("dispatch.db");
+    let writer = Connection::open(&database).expect("open the writer");
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;\n\
+             CREATE TABLE dispatch(id TEXT PRIMARY KEY, parent_id TEXT NULL, actor TEXT NOT NULL, \
+               target TEXT NOT NULL, project TEXT NOT NULL, thread TEXT NOT NULL, ask TEXT NOT NULL, \
+               state TEXT NOT NULL, ticket_id TEXT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);\n\
+             INSERT INTO dispatch VALUES('wal-1', NULL, 'spv', 'worker', 'tools/demo', 'main', \
+               'ask', 'dispatched', NULL, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');\n\
+             PRAGMA wal_checkpoint(PASSIVE);",
+        )
+        .expect("create the ledger and checkpoint the base row");
+    // This row lives only in dispatch.db-wal until a later checkpoint; the writer keeps the file open.
+    writer
+        .execute_batch(
+            "INSERT INTO dispatch VALUES('wal-2', NULL, 'subspv:tools/demo', 'worker', 'tools/other', \
+               'ops', 'ask', 'accepted', NULL, '2026-01-01T00:01:00.000Z', '2026-01-01T00:01:00.000Z');",
+        )
+        .expect("insert an uncheckpointed row");
+    assert!(
+        std::fs::metadata(directory.path().join("dispatch.db-wal"))
+            .map(|metadata| metadata.len() > 0)
+            .unwrap_or(false),
+        "the WAL sidecar holds the uncheckpointed row"
+    );
+
+    let original = std::fs::metadata(directory.path()).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_mode(0o555);
+    std::fs::set_permissions(directory.path(), readonly).expect("make the data root read-only");
+    let text = database.to_string_lossy().to_string();
+    let result = run(&["--db", &text, "list"], "{}", &[], &[]);
+    std::fs::set_permissions(directory.path(), original)
+        .expect("restore the data root permissions");
+    drop(writer);
+
+    assert_eq!(result.code, 0, "stderr: {}", result.stderr);
+    let response = one_line(&result);
+    assert_eq!(response["present"], true);
+    let ids: Vec<&str> = response["dispatches"]
+        .as_array()
+        .expect("dispatches is an array")
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["wal-1", "wal-2"],
+        "the snapshot includes WAL-only rows"
+    );
+}
+
+#[test]
 fn list_reports_corrupt_bytes_as_storage_error_and_leaves_them_alone() {
     let directory = tempfile::tempdir().expect("create a temp directory");
     let corrupt = directory.path().join("corrupt.db");
