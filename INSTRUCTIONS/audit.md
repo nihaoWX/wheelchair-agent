@@ -4,6 +4,10 @@
 
 # 待办
 
+## superagent报的系统问题没有报`anomaly`
+
+2026-12-19日我看到部署在wheelchair-agent的superagent的webui挂了这个`AggregateError: Stopping the background work of worker-e4ce0e7e88de26addc20ab9ec62347d2 failed`，然后我检查了box的`anomaly`，发现没有任何提示。
+
 ## worker中断问题和相关失败保护没有解决
 
 1. 截止到`PR#174`, `Command Code returned no answer text or tool call and reported a token-limit...`这个中断仍然会发生。其实这个中断常发生在command code上游压力大才断的，重试多几次就行了。
