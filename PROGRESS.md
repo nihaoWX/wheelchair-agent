@@ -1,6 +1,6 @@
 # Current State
 
-main 在 `56a1e7d`（2026-12-16）。`#171` 四份 profile 模板去掉 `activeAccount` 钉住（去钉后默认槽优先、accounts 槽兜底）；`#172` 注入数据面搬进 Rust `wca-core`（`inject` 子命令 mount/take/requeue/delivered/format/stop，JS 壳只留 `agent.followup` 与生命周期，所有 wca 注入统一 `source.kind = "wca"`；state 缺失/损坏/session 不符只 warning 不归档不消费，mount 失败每 tick 重试）。派活账的写侧与读侧都落了：`#167` 账本本体（`crates/wca-tools`，
+main 在 `a8d71a4`（2026-12-19）。`#171` 四份 profile 模板去掉 `activeAccount` 钉住（去钉后默认槽优先、accounts 槽兜底）；`#172` 注入数据面搬进 Rust `wca-core`（`inject` 子命令 mount/take/requeue/delivered/format/stop，JS 壳只留 `agent.followup` 与生命周期，所有 wca 注入统一 `source.kind = "wca"`；state 缺失/损坏/session 不符只 warning 不归档不消费，mount 失败每 tick 重试）。派活账的写侧与读侧都落了：`#167` 账本本体（`crates/wca-tools`，
 `register|transition|get`），`#168` **双写**（`submitTask` `src/spv/dispatch.js:128` 与 subspv 派单
 `src/shared/subspv/tasks.js:154` 都先记账再写 `pending/<id>.json`；库只一个 `<数据根>/dispatch.db`，换 `HOME` 会分叉；
 语义拒绝不投递，账本故障重试一次后照旧投递并记去重 anomaly），`#169` **读侧状态推进**：`wca-tools advance` 由
@@ -9,14 +9,19 @@ main 在 `56a1e7d`（2026-12-16）。`#171` 四份 profile 模板去掉 `activeA
 任务文件与 `subspv/outbox/read`（`releasedAt`、`done` 无 report 都判终态 failed）；每行单事务、幂等、没证据不动、
 单行失败不挡其它；`ticket_id` 只在空时填；`parent_id` 串联已接（`parent_missing` 降级 null + anomaly）。`#170` **运行时事件 jsonl**：TS 端在票/派工状态变化（提交后）往
 `$WCA_EVENT_LOG` 追加 `{v,at,kind,ticketId,state}`，`advance` 按 `(inode,offset)` 游标消费（`kv` 里存 256 条
-已消费行 sha256 环 + 4KiB 前缀指纹：截断/轮转不重放、同批新行照常交付、坏行救回最后一个可解析对象），输出带 `event_log:{consumed,cursor}`；只感知不做真相；路径由 manager/watcher/ledger 转绝对路径注入。**注入、面板、巡检仍读旧文件**。
+已消费行 sha256 环 + 4KiB 前缀指纹：截断/轮转不重放、同批新行照常交付、坏行救回最后一个可解析对象），输出带 `event_log:{consumed,cursor}`；只感知不做真相；路径由 manager/watcher/ledger 转绝对路径注入。**注入、面板、巡检都已读账本/新数据面**（`#172`、`#173`、`#176`）。
 
-**已冷装到 `452d386`**（2026-12-16，`install --check` 全绿，`doctor` 48/0/3——3 条警告是 3083/3084/3085 三个部署没起；`profiles check` ok，已装 preset 模板与各 profile 均已去钉）。`WCA_EVENT_LOG=/home/nihao/.wheelchair-agent/events.jsonl` 已注入 orchestrator。
+**未冷装**：真机装在 `452d386`，`#173`/`#176` 之后 preset/CLI/core 需要一次冷装（`install.sh --check` 会报 preset 与 core 落后）。上一次冷装是 **`452d386`**（2026-12-16，`install --check` 全绿，`doctor` 48/0/3——3 条警告是 3083/3084/3085 三个部署没起；`profiles check` ok，已装 preset 模板与各 profile 均已去钉）。`WCA_EVENT_LOG=/home/nihao/.wheelchair-agent/events.jsonl` 已注入 orchestrator。
 
 装后清理已完成（2026-12-13）：两份 dsh-superagent 克隆已删、部署注册已移除、旧服务 3088 已停。
 
 # Completed
 
+- `#176` 巡检接管：`dispatch.db` 成为派单的权威索引（`wca-tools list`，快照读 0700/0600、`/tmp` 残留 1h 清扫；
+  缺失/过期/损坏回落旧的 ticket 启发式，`absent`/`unavailable`/`fresh:false` 各写一行 warning 并把
+  `账本：<state>` 追加进 anomaly 正文；`counts.ledger` 把 `ok+fresh:false` 记为 `stale`），纯巡检规则搬进
+  Rust `wca-core liveness`（归因/重试、时长与档位、阻塞重试、四平面、本地环回 `probe` 带单一总超时 +
+  非环回拒绝 + 端口不回绕；中文文本按字符边界分类不 panic）。`#173` 面板读 `dispatch.db`。
 - `#165` wca-box 同一工单异常合并（subspv 试点自做自合并）：数据面在 Rust——`anomaly` 且 `ticket` 非空时，距旧条目
   最近一次出现（`lastAt`，旧行用 `createdAt`）**24 小时滑动窗口**内再次 add，只把 `count` 加一、`lastAt` 前移，保留
   首条的 `id`/`createdAt`/`title`/`detail`/`status`（新正文不追加）；`merged: true` 只回给写者、不落盘。`todo`、
@@ -36,7 +41,7 @@ main 在 `56a1e7d`（2026-12-16）。`#171` 四份 profile 模板去掉 `activeA
 
 # In Progress
 
-- 无（下一次动作是冷装，见 Next Steps 1）。
+- 未派出：`message_worker` 四个小尾巴；`waiting` 报告从外部不可见；`user-inbox` 接入 wca-box 门面。
 
 # Known Issues
 
@@ -72,10 +77,11 @@ main 在 `56a1e7d`（2026-12-16）。`#171` 四份 profile 模板去掉 `activeA
    派一次单看 preflight 是否已被 flash 取代（`wheelchair-agent preflight --json` 的 `model` 字段）。
 2. ~~派活登记表第二步（双写）~~（2026-12-14 完成，`#168`）。留下来的是：装一次（新增 `src/shared/dispatch-ledger.js`、
    `src/shared/doctor/checks/ledger.js`、`install.sh`、`build/build-core.sh`，Rust 侧也是新的）。
-3. **派活读侧**（`#169`状态推进、`#170`运行时 jsonl、`#172` 注入数据面搬 `wca-core`+`source.kind` 统一 `wca` 已完成）：
-   ④ `wca-panel` 读 `dispatch.db`；⑤ `liveness` 读 `dispatch.db` 并搬 `wca-core`。非阻塞遗留见 box todo。
-   之后跑几天对账（文件 vs 库）确认无差，再删 `tasks/<id>.json` 与 `state.json` 的汇总副本。
-4. **下一批**：① `message_worker` 四个小尾巴；② 派单/汇报链路上还没走到的分支（`waiting` 报告从外部不可见）。
+3. ~~派活读侧~~ 已完成（`#169`/`#170`/`#172` 注入搬 `wca-core`、`#173` 面板读 `dispatch.db`、`#176` 巡检读
+   `dispatch.db` 并搬 `wca-core`）。之后跑几天对账（文件 vs 库）确认无差，再删 `tasks/<id>.json` 与
+   `state.json` 的汇总副本。非阻塞遗留见 box todo（`dispatch.md` / `liveness.md` 里记的）。
+4. **下一批**：① `message_worker` 四个小尾巴；② 派单/汇报链路上还没走到的分支（`waiting` 报告从外部不可见）；
+   ③ `user-inbox` 接入 wca-box 门面。
 
 **已决定不做（2026-12-13）**：不给 subspv 也开 worktree。它与 worker 的差异是有意的——worker 拿一份
 独立克隆，subspv 直接在项目目录改（它是项目的负责人）。改成 worktree 会连带打碎两件事：subspv 的
