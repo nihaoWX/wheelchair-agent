@@ -10,6 +10,11 @@
  *   actor.id in policy.allowed
  *
  * The queue holds one JSON task per file; `src/spv/dispatch.js` writes it and `src/shared/queue.js` documents the layout.
+ *
+ * `human: true` is also carried by `message_worker` tasks (record `kind: 'message'`), which an agent writes on the
+ * operator's behalf. That flag makes the Trigger addressed as a human message so a worker that waits for a person gets
+ * it, but such a task is `liveOnly: true`: it steers live tickets on its thread only, never resumes an ended ticket,
+ * and goes to no Eval when no live ticket receives it (see `dsh-superagent/src/core/intake.ts`).
  */
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
@@ -108,6 +113,8 @@ const taskAt = value => {
 /**
  * Translate one task file into a Trigger, or undefined when it carries no text.
  * The id comes from the task's own id (else its file name), so replaying the same file is a duplicate, not new work.
+ * A `kind: 'message'` task (message_worker) is marked `liveOnly: true`: it is delivered as a human message to live tickets
+ * on its thread, never resumes an ended ticket, and is never queued for Eval.
  */
 export function triggerOf(task, file, config) {
   if (!task || typeof task !== 'object' || Array.isArray(task)) return undefined
@@ -124,6 +131,7 @@ export function triggerOf(task, file, config) {
     actor: { source: SOURCE, id: actor },
     human: true,
     addressed: 'mention',
+    ...(task.kind === 'message' ? { liveOnly: true } : {}),
     at: taskAt(task.at),
     text: body,
     channel: { source: SOURCE, thread, address: { thread } },
