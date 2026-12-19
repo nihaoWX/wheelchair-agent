@@ -2,9 +2,10 @@
  * The atomic writers for the deployment queue.
  *
  * A record is visible to its consumer only after the final rename, so a crash mid-write can never hand
- * it half a JSON document. `submitTask()` (dispatch) and `submitMessage()` (a live worker message) share
- * `writeTaskRecord`; `stop_ticket` writes through `writeTicketCommand` into `ticket-command/`, a sibling
- * of `pending/` — never into `pending/`, which is the Source's human-message queue.
+ * it half a JSON document. `submitTask()` (dispatch) uses `writeTaskRecord`; `submitMessage()` (a live
+ * worker message, marked `kind: 'message'`) writes exclusively through `link` in dispatch.js, not here;
+ * `stop_ticket` writes through `writeTicketCommand` into `ticket-command/`, a sibling of `pending/` —
+ * never into `pending/`, which is the Source's human-message queue.
  */
 import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'

@@ -5,8 +5,8 @@
  * explicit request or authorization in their own words.
  *
  * The command is written to `<queue>/ticket-command/<id>.json`, a sibling of `pending/`. `pending/` is
- * the Source's human-message queue; a stop record there would be consumed as a person's request. A
- * dsh-superagent ticket-command Source (another repository) polls the `ticket-command/` directory,
+ * the Source's human-message queue; a stop record there would be consumed as a person's request. The
+ * vendored `dsh-superagent/src/sources/ticket-command.ts` Source polls the `ticket-command/` directory,
  * handles the record and moves it into `ticket-command/read/`. Nothing about the outcome comes back
  * through this tool: it arrives as a notice on that ticket, which is why the result says `queued`.
  *
@@ -18,7 +18,7 @@
  * remembers recent commands after the consumer has moved their files away.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { dirsOf } from '../shared/queue.js'
@@ -119,7 +119,8 @@ async function locateTicket({ resolveTargets, openTickets: openTicketsImpl, tick
       .join('; ')
     throw new Error(
       `ticket ${ticket} is not open in ${probed.length} deployment${probed.length === 1 ? '' : 's'} (${where}). ` +
-        'stop_ticket only ends a running, queued, waiting or blocked ticket; an ended ticket needs no stop. ' +
+        'stop_ticket only ends a live open ticket (running, queued, waiting, blocked or failed); an ended ticket needs ' +
+        'no stop. ' +
         'Nothing was queued.',
     )
   }
@@ -133,10 +134,15 @@ async function locateTicket({ resolveTargets, openTickets: openTicketsImpl, tick
   return found[0]
 }
 
-/** Serializes "read the marker, decide, write" for one ticket; without it two simultaneous calls both queue. */
+/**
+ * Serializes "read the marker, decide, write" for one ticket; without it two simultaneous calls both queue.
+ * The lock file exists only while the call runs; the directory is removed once empty. A lock a killed
+ * writer left behind (older than 60s) is cleared by the next caller before it takes the lock.
+ */
 async function withTicketLock(dirs, ticket, run) {
   const lockRoot = join(dirs.root, '.ticket-locks')
   await mkdir(lockRoot, { recursive: true })
+  await pruneStaleLocks(lockRoot)
   const lock = join(lockRoot, ticket)
   const deadline = Date.now() + 2_000
   let handle
@@ -145,18 +151,13 @@ async function withTicketLock(dirs, ticket, run) {
       handle = await open(lock, 'wx', 0o644)
       break
     } catch (error) {
-      if (error?.code !== 'EEXIST') throw error
-      let stale = false
-      try {
-        stale = Date.now() - (await stat(lock)).mtimeMs > 60_000
-      } catch (statError) {
-        if (statError?.code !== 'ENOENT') throw statError
-        stale = true
-      }
-      if (stale) {
-        await rm(lock, { force: true })
+      if (error?.code === 'ENOENT') {
+        // The previous holder removed the empty lock directory; recreate it and retry.
+        await mkdir(lockRoot, { recursive: true }).catch(() => {})
         continue
       }
+      if (error?.code !== 'EEXIST') throw error
+      if (await pruneStaleLock(lock)) continue
       if (Date.now() > deadline) {
         throw new Error('another stop_ticket call for this ticket is still writing; retry shortly. Nothing was queued.')
       }
@@ -168,7 +169,37 @@ async function withTicketLock(dirs, ticket, run) {
   } finally {
     await handle.close().catch(() => {})
     await rm(lock, { force: true }).catch(() => {})
+    await rmdir(lockRoot).catch(() => {})
   }
+}
+
+/** Remove lock files older than the 60s stale cutoff; ignore anything that vanished or cannot be removed. */
+async function pruneStaleLocks(lockRoot) {
+  let entries
+  try {
+    entries = await readdir(lockRoot, { withFileTypes: true })
+  } catch (error) {
+    if (error?.code === 'ENOENT') return
+    throw error
+  }
+  for (const entry of entries) {
+    if (!entry.isFile()) continue
+    await pruneStaleLock(join(lockRoot, entry.name))
+  }
+}
+
+/** Delete `lock` when it is stale; true when gone (so the caller retries the exclusive open). */
+async function pruneStaleLock(lock) {
+  let stale = false
+  try {
+    stale = Date.now() - (await stat(lock)).mtimeMs > 60_000
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+    return true
+  }
+  if (!stale) return false
+  await rm(lock, { force: true })
+  return true
 }
 
 /** Recent commands for this ticket, oldest first; missing/corrupt reads as none. */
@@ -213,8 +244,8 @@ export function stopTicketTool({ resolveTargets, openTickets: openTicketsImpl, w
     description:
       'Stop one whole ticket (outcome "stopped"). Use it only when the user explicitly asks to stop or ' +
       'abandon that ticket: stopping is the human\'s power, so "reason" must quote the user\'s request or ' +
-      'authorization. This is not a way to correct a running worker (use message_worker) and not a retry: ' +
-      'a stopped ticket is ended, and waking a failed/blocked one is message_worker\'s job. The command is ' +
+      'authorization. This is not a way to correct a live worker (use message_worker) and not a retry: ' +
+      'a stopped ticket is ended and no message can resume it. The command is ' +
       'written into the deployment\'s ticket-command queue and the result arrives later as a notice on that ' +
       'ticket; this tool never returns the outcome. The same ticket and reason within the window return the ' +
       'command already queued instead of writing another; a different reason is a new command.',
