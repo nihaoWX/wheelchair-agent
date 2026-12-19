@@ -433,7 +433,7 @@ function startInboxWatcher({
  * not moved within the freshness threshold is reported as `stale` (still used as the index, but
  * visibly behind). `skipped` when the patrol did not read a ledger this round.
  */
-export function ledgerCount(ledger) {
+function ledgerCount(ledger) {
   const state = ledger?.state ?? 'skipped'
   if (state === 'ok' && ledger?.fresh === false) return 'stale'
   return state
@@ -725,5 +725,6 @@ export {
   resolveInboxIntervalSeconds,
   startInboxWatcher,
   pollOnce,
+  ledgerCount,
   watch,
 }
