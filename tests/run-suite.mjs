@@ -106,6 +106,7 @@ export const COMMANDS = [
   ['node', ['tests/test-ticket-status.mjs']],
   ['node', ['tests/test-box.mjs']],
   ['node', ['tests/test-liveness.mjs']],
+  ['node', ['tests/test-health-watch.mjs']],
   ['node', ['tests/test-liveness-ledger.mjs']],
   ['node', ['tests/test-preflight.mjs']],
   ['node', ['tests/test-retry.mjs']],

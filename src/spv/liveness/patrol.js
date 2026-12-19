@@ -5,18 +5,20 @@
  * Report-once is a cursor (`<dataRoot>/records/liveness.json`) keyed by
  * `ticketId:assignmentId:liveness`, so a still-stale ticket is not re-reported on the next poll, and a
  * recovered ticket never re-enters the report set. The report itself is the same path as a worker
- * failure: one `anomaly` in `wca-box` plus one notice to the dispatcher's inbox.
+ * failure: one `anomaly` in `wca-box` plus one notice to the dispatcher's own queue channel
+ * (`inbox/notify.js`: SPV outbox or subspv inbox — not the operator inbox).
  */
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { safeSummary } from '../inbox/failures.js'
-import { createFailureMessage } from '../inbox/messages.js'
+import { deliverNotice, noticeId, queueDirs } from '../inbox/notify.js'
 import { addEntry, KIND_ANOMALY } from '../../shared/box.js'
 import { listDispatches } from '../../shared/dispatch-ledger.js'
 import { causeAction, CAUSE_LABELS } from './cause.js'
 import { findCard } from './interrupt.js'
+import { watchHealth } from './health-watch.js'
 import { deploymentPlanes, livenessConfig, staleAssignments } from './planes.js'
 import { openTickets } from './tickets.js'
 
@@ -103,7 +105,8 @@ function noticeTitle(stale) {
 export async function scanLiveness({
   entry,
   dataRoot,
-  inboxRoot,
+  spvQueueDir,
+  subspvQueueDir,
   tickets,
   now = new Date().toISOString(),
   config = livenessConfig(),
@@ -111,9 +114,10 @@ export async function scanLiveness({
   log = () => {},
 } = {}) {
   const counts = { recorded: 0, injected: 0, injectionFailed: 0, duplicates: 0, stale: [] }
+  const dirs = queueDirs({ entry, spvQueueDir, subspvQueueDir })
   const at = typeof now === 'string' ? now : new Date(now).toISOString()
   if (entry === null || entry === undefined) {
-    return { ...counts, planes: null, tickets: [] }
+    return { ...counts, planes: null, health: null, tickets: [] }
   }
   const planes = await deploymentPlanes(entry, { now: Date.parse(at), dshHome: deps.dshHome, config, deps })
   // The dispatch ledger is the authoritative index for a dispatch's identity, owner, project,
@@ -182,7 +186,25 @@ export async function scanLiveness({
     logText,
   })
   counts.stale = stale
-  if (cursorPath === null) return { ...counts, planes, ledger, tickets: evaluated }
+  // superagent 的 health 非 ready 条目（worker/models）进 wca-box：只对持续超过去抖窗口的 error 记录，
+  // 同一指纹只记一次，恢复不刷屏。与四平面同轮读到的状态，不额外发请求。
+  let health = { observed: 0, errors: 0, recorded: 0, duplicates: 0, pending: 0 }
+  try {
+    health = await watchHealth({
+      health: planes.orchestrator?.health === undefined || planes.orchestrator?.health === null
+        ? null
+        : { ...planes.orchestrator.health },
+      dataRoot,
+      tickets: evaluated,
+      entry,
+      config: { env: deps.env ?? process.env },
+      now: at,
+      log,
+    })
+  } catch (error) {
+    log(`warning: health watch failed: ${messageOf(error)}; retried next poll`)
+  }
+  if (cursorPath === null) return { ...counts, planes, ledger, health, tickets: evaluated }
   const reported = cursor.reported ?? {}
   const persist = async () => {
     cursor.reported = reported
@@ -250,13 +272,21 @@ export async function scanLiveness({
     }
     try {
       const note = ledgerNote(ledger)
-      await createFailureMessage(inboxRoot, {
-        title: noticeTitle(item),
-        body: note === null ? staleBody(item, boxId) : `${staleBody(item, boxId)}\n${note}`,
+      const body = note === null ? staleBody(item, boxId) : `${staleBody(item, boxId)}\n${note}`
+      const delivered = await deliverNotice({
+        dispatcher: item.queue === 'subspv' ? 'subspv' : 'spv',
+        id: noticeId('liveness', item.ticketId, item.assignmentId),
+        ticketId: item.ticketId,
+        assignmentId: item.assignmentId,
         thread: item.thread,
+        text: `${noticeTitle(item)}\n\n${body}`,
+        source: 'liveness',
+        spvQueueDir: dirs.spvQueueDir,
+        subspvQueueDir: dirs.subspvQueueDir,
+        at,
       })
-      counts.injected += 1
-      log(`liveness ${item.ticketId}/${item.assignmentId}: recorded ${boxId} and injected to ${item.queue}`)
+      if (delivered.delivered) counts.injected += 1
+      log(`liveness ${item.ticketId}/${item.assignmentId}: recorded ${boxId} and injected to ${item.queue}${delivered.already ? ' (already delivered)' : ''}`)
       if (typeof deps.afterInject === 'function') await deps.afterInject({ key, boxId })
       reported[key].injected = true
       await persist()
@@ -272,7 +302,7 @@ export async function scanLiveness({
   } catch (error) {
     log(`warning: liveness patrol: could not write ${cursorPath} (${messageOf(error)})`)
   }
-  return { ...counts, planes, ledger, tickets: evaluated }
+  return { ...counts, planes, ledger, health, tickets: evaluated }
 }
 
 /**

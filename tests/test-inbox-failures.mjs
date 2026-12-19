@@ -4,18 +4,19 @@
  * 每个场景都在临时目录里跑一个假的本部署 HTTP API（`/orchestrator/api/tickets`）与假 `gh`，不碰真实
  * 收件箱、registry 或服务。覆盖：failed report、ended 但没有 report 的中断、同一工单的重复失败合并成
  * 一条带 count 的 anomaly（§2）、幂等（第二轮 0 新增）、
- * subspv 派单（两种派单方都写 `kind: failure`，用 source 区分），以及投递失败时 anomaly 保持 open、
- * `wca_box` 的 remind 仍能报出来。
+ * subspv 派单（SPV 派写 outbox 的 reply，subspv 派写它的 inbox，均不再写用户收件箱的 `kind: failure`
+ * 信），以及投递失败时 anomaly 保持 open、`wca_box` 的 remind 仍能报出来。
  */
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { addEntry, getEntry, listEntries, remind } from '../src/shared/box.js'
 import { pollOnce } from '../src/spv/inbox.js'
 import { readItems } from '../src/spv/inbox/items.js'
+import { readSpvMessages } from '../src/shared/subspv/messages.js'
 import { coreHint, mailboxOp } from '../src/shared/queue.js'
 import { alreadyInBox, failuresOf, recordFailures, safeSummary } from '../src/spv/inbox/failures.js'
 
@@ -182,6 +183,16 @@ function itemsIn(box) {
   return readItems(box.inbox).then(items => items)
 }
 
+/** SPV 队列 outbox 里的消息（派单方通知）。 */
+function spvOutboxMessages(box) {
+  const dir = join(box.queue, 'outbox')
+  if (!existsSync(dir)) return []
+  return readdirSync(dir)
+    .filter(name => name.endsWith('.json') && !name.startsWith('.'))
+    .sort()
+    .map(name => JSON.parse(readFileSync(join(dir, name), 'utf8')))
+}
+
 async function testPureHelpers() {
   const summary = safeSummary(`first ${SECRET}\n${TOKEN}\nthird\nfourth`)
   assert.ok(!summary.includes(SECRET), `the key is redacted: ${summary}`)
@@ -265,22 +276,23 @@ async function testSpvInjectionAndIdempotency() {
       assert.ok(!entry.detail.includes('supersecret-value'), 'the box detail hides tokens')
     }
 
-    const items = await itemsIn(box)
-    assert.equal(items.length, 2)
-    assert.ok(items.every(item => item.kind === 'failure'))
-    assert.deepEqual(
-      items.map(item => item.thread).sort(),
-      ['alpha', 'alpha'],
-    )
-    assert.ok(items.every(item => !item.body.includes(SECRET)), 'the inbox body is redacted')
-    assert.ok(items.every(item => /已先记入 wca-box：box-/.test(item.body)), 'the body names the anomaly id')
-    assert.ok(items.every(item => /派单方：spv（q-alpha）/.test(item.body)), 'the body names the dispatcher')
-    const recorded = items.map(item => item.body.match(/已先记入 wca-box：([^\n（]+)/)?.[1])
+    // 失败通知不再写操作者收件箱（user-inbox）：两条都进 SPV 队列的 outbox，由注入器交给 SPV 会话。
+    assert.deepEqual(await itemsIn(box), [], 'no failure letter is written to the user inbox any more')
+    const outbox = spvOutboxMessages(box)
+    assert.equal(outbox.length, 2, `two dispatcher notices were delivered: ${JSON.stringify(logs)}`)
+    assert.ok(outbox.every(message => message.kind === 'reply' && message.source === 'spv' && message.thread === 'alpha'))
+    assert.ok(outbox.every(message => message.ticketId === 't1'))
+    assert.ok(outbox.every(message => !String(message.text).includes(SECRET)), 'the notice body is redacted')
+    assert.ok(outbox.every(message => /已先记入 wca-box：box-/.test(message.text)), 'the body names the anomaly id')
+    assert.ok(outbox.every(message => /派单方：spv（q-alpha）/.test(message.text)), 'the body names the dispatcher')
+    const recorded = outbox.map(message => message.text.match(/已先记入 wca-box：([^\n（]+)/)?.[1])
     assert.equal(new Set(recorded).size, 1, `both notices point at the same merged anomaly: ${JSON.stringify(recorded)}`)
     assert.deepEqual(
-      items.map(item => item.title).sort(),
-      ['worker 失败：Alpha 工单 (aaaa1111)', 'worker 失败：Alpha 工单 (cccc2222)'],
+      outbox.map(message => message.id).sort(),
+      ['failure-t1-aaaa1111bbbb', 'failure-t1-cccc2222dddd'],
+      'the deterministic id names the failure (ticket + assignment)',
     )
+    assert.ok(outbox.every(message => /worker 失败：Alpha 工单/.test(message.text)))
 
     const cursor = JSON.parse(readFileSync(join(box.data, 'records', 'failure-notices.json'), 'utf8'))
     assert.deepEqual(Object.keys(cursor.handled).sort(), ['t1:aaaa1111bbbb', 't1:cccc2222dddd'])
@@ -296,7 +308,8 @@ async function testSpvInjectionAndIdempotency() {
     )
     assert.equal((await listEntries(box.data, { status: 'all' })).total, 1, 'the box keeps one merged anomaly')
     assert.equal((await listEntries(box.data, { status: 'all' })).entries[0].count, 2, 'and the merge count is not bumped twice')
-    assert.equal((await itemsIn(box)).length, 2, 'the inbox stays at two notices')
+    assert.equal(spvOutboxMessages(box).length, 2, 'the dispatcher outbox stays at two notices')
+    assert.deepEqual(await itemsIn(box), [], 'the user inbox stays empty')
     ok('a failed worker enters wca-box first, is injected once, and the second poll is a no-op')
   } finally {
     await api.close()
@@ -318,16 +331,22 @@ async function testSubspvChannel() {
   try {
     const counts = await pollOnce({ root: box.inbox, projectsRoot: box.projects, gh: ghNeverCalled(box), dataRoot: box.data })
     assert.equal(counts.failures, 1)
-    const items = await itemsIn(box)
-    assert.equal(items.length, 1)
-    assert.equal(items[0].kind, 'failure', 'a subspv-dispatched failure is still a failure letter')
-    assert.equal(items[0].thread, 'beta')
-    assert.equal(items[0].title, 'worker 失败：Beta 工单 (1111aaaa)', 'the failure title is kept')
-    assert.match(items[0].body, /Beta 工单/)
-    assert.match(items[0].body, /派单方：subspv（q-beta）/, 'the body names the subspv dispatcher')
+    // subspv 派出的失败写进 subspv 队列 `inbox/`（数字文件名），由 subspv-consumer 交给会话；用户收件箱不写。
+    const messages = await readSpvMessages(box.subspv)
+    assert.equal(messages.length, 1)
+    assert.equal(messages[0].dispatcher, 'subspv')
+    assert.equal(messages[0].source, 'subspv:q-beta')
+    assert.equal(messages[0].thread, 'beta')
+    assert.equal(messages[0].ticketId, 't2')
+    assert.equal(messages[0].assignmentId, '1111aaaa2222')
+    assert.match(messages[0].body, /Beta 工单/)
+    assert.match(messages[0].body, /派单方：subspv（q-beta）/, 'the body names the subspv dispatcher')
+    assert.match(messages[0].body, /已先记入 wca-box：box-/)
+    assert.equal(messages[0].id, 'failure-t2-1111aaaa2222')
+    assert.deepEqual(await itemsIn(box), [], 'no failure letter is written to the user inbox')
     const entry = (await listEntries(box.data, { status: 'all' })).entries[0]
     assert.equal(entry.source, 'subspv:q-beta')
-    ok('a subspv-dispatched failure keeps its title and is recorded once as a failure letter')
+    ok('a subspv-dispatched failure keeps its title and is recorded once in the subspv inbox')
   } finally {
     await api.close()
     restore()
@@ -340,16 +359,16 @@ async function testInjectionFailureStaysOpen() {
   const restore = withEnv(box)
   mkdirSync(join(box.queue, 'done'), { recursive: true })
   writeFileSync(join(box.queue, 'done', 'q-alpha.json'), '{}')
-  // 收件箱根是一个普通文件：writeItem 的 mkdir 必然失败，模拟「信箱暂时写不进去」。
-  const inboxFile = join(box.base, 'inbox-is-a-file')
-  writeFileSync(inboxFile, 'not a directory')
+  // SPV 队列的 outbox 是一个普通文件：`write-message` 的 mkdir 必然失败，模拟「派单方通道暂时写不进去」。
+  const outboxFile = join(box.queue, 'outbox')
+  writeFileSync(outboxFile, 'not a directory')
   const api = await fakeApi(box, {
     open: [{ id: 't1', title: 'Alpha 工单', state: 'open', ended: null, updatedAt: '2026-12-05T05:00:00.000Z' }],
     details: { t1: failedTicket() },
   })
   try {
     const logs = []
-    const counts = await pollOnce({ root: inboxFile, projectsRoot: box.projects, gh: ghNeverCalled(box), log: line => logs.push(line), dataRoot: box.data })
+    const counts = await pollOnce({ root: box.inbox, projectsRoot: box.projects, gh: ghNeverCalled(box), log: line => logs.push(line), dataRoot: box.data })
     assert.equal(counts.failures, 0, 'no notification was written')
     assert.ok(logs.some(line => /stays open, injection to spv failed/.test(line)), `the failure is logged: ${JSON.stringify(logs)}`)
     const entries = (await listEntries(box.data, { status: 'open' })).entries
@@ -361,12 +380,84 @@ async function testInjectionFailureStaysOpen() {
     assert.equal(reminded.new, 1, 'wca_box remind reports the un-injected merged anomaly')
     assert.equal(reminded.unresolvedAnomalies, 1)
 
-    const again = await pollOnce({ root: inboxFile, projectsRoot: box.projects, gh: ghNeverCalled(box), log: () => {}, dataRoot: box.data })
+    const again = await pollOnce({ root: box.inbox, projectsRoot: box.projects, gh: ghNeverCalled(box), log: () => {}, dataRoot: box.data })
     assert.equal(again.failures, 0, 'the cursor prevents a duplicate notification on the next poll')
     assert.equal((await listEntries(box.data, { status: 'all' })).total, 1)
     ok('a failed injection keeps the anomaly open for wca_box remind and is not duplicated')
   } finally {
     await api.close()
+    restore()
+    rmSync(box.base, { recursive: true, force: true })
+  }
+}
+
+async function testRejected400EndIsNotified() {
+  const box = makeBox()
+  const restore = withEnv(box)
+  try {
+    const now = '2026-02-01T00:00:00.000Z'
+    // The exact upstream refusal from docs/PITFALLS/worker-400-invalid-request-error-images.md:
+    // a worker turn (or a report) blocked on HTTP 400 invalid_request_error. The request is never
+    // retryable, so the dispatcher must still be told once.
+    const refusal =
+      'LlmError: Command Code 请求失败（HTTP 400）（错误类型：invalid_request_error）：服务端拒绝了本次请求，请检查模型、套餐和请求设置。   (PROVIDER_HTTP_ERROR, status 400)'
+    const ticket = {
+      id: 't400',
+      title: '400 rejected ticket',
+      updatedAt: now,
+      mandate: { basis: { scope: { project: 'tools/alpha', thread: 'panel-dispatch-ledger', queueId: 'spv:q-alpha' } } },
+      assignments: [
+        {
+          id: 'aaaa1111bbbb',
+          state: 'ended',
+          startedAt: '2026-01-01T00:00:00.000Z',
+          endedAt: now,
+          endedReason: refusal,
+          report: { state: 'blocked', summary: refusal, at: now },
+        },
+      ],
+    }
+    const notices = failuresOf(ticket, { spvQueueDir: box.queue, subspvQueueDir: box.subspv })
+    assert.equal(notices.length, 1, 'a blocked report whose text is the 400 refusal is a failure notice')
+    assert.match(notices[0].title, /worker 请求被拒（400）：400 rejected ticket/)
+    assert.match(notices[0].detail, /invalid_request_error/)
+    const counts = await recordFailures({
+      tickets: [ticket],
+      dataRoot: box.data,
+      spvQueueDir: box.queue,
+      subspvQueueDir: box.subspv,
+      log: () => {},
+      now,
+    })
+    assert.equal(counts.recorded, 1)
+    assert.equal(counts.injected, 1)
+    const entries = (await listEntries(box.data, { status: 'all', now })).entries
+    assert.equal(entries.length, 1)
+    assert.equal(entries[0].kind, 'anomaly')
+    assert.equal(entries[0].ticket, 't400')
+    // One notice to the dispatcher's own channel, not a user-inbox failure letter.
+    const outbox = readdirSync(join(box.queue, 'outbox')).filter(name => name.endsWith('.json'))
+    assert.equal(outbox.length, 1)
+    const notice = JSON.parse(readFileSync(join(box.queue, 'outbox', outbox[0]), 'utf8'))
+    assert.equal(notice.kind, 'reply')
+    assert.equal(notice.ticketId, 't400')
+    assert.match(notice.text, /已先记入 wca-box：box-/)
+    assert.deepEqual(existsSync(box.inbox) ? readdirSync(box.inbox).filter(name => name.endsWith('.json')) : [], [], 'the user inbox stays untouched')
+    // Second poll is a no-op (cursor), and a blocked report that is NOT a 400 refusal is not a notice.
+    const again = await recordFailures({
+      tickets: [ticket],
+      dataRoot: box.data,
+      spvQueueDir: box.queue,
+      subspvQueueDir: box.subspv,
+      log: () => {},
+      now,
+    })
+    assert.equal(again.recorded, 0)
+    assert.equal(again.injected, 0)
+    const waiting = { ...ticket, id: 't401', assignments: [{ ...ticket.assignments[0], endedReason: 'waiting for the human', report: { state: 'blocked', summary: '等待操作者确认', at: now } }] }
+    assert.equal(failuresOf(waiting, { spvQueueDir: box.queue, subspvQueueDir: box.subspv }).length, 0, 'an ordinary blocked report stays out of the failure scan')
+    ok('400 invalid_request_error blocked/waiting end: one anomaly + one dispatcher notice, no user-inbox letter')
+  } finally {
     restore()
     rmSync(box.base, { recursive: true, force: true })
   }
@@ -526,6 +617,7 @@ async function main() {
   await testSpvInjectionAndIdempotency()
   await testSubspvChannel()
   await testInjectionFailureStaysOpen()
+  await testRejected400EndIsNotified()
   await testRecoveryAfterFailure()
   await testStaleBoxDoesNotMarkOrDuplicate()
   await testMergedEntryAnswersEveryAssignment()

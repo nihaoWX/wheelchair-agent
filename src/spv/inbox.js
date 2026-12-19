@@ -5,7 +5,7 @@
  *   pr           一个 GitHub PR；watcher 轮询 `gh pr list` 写入
  *   spv_message  一次 SPV 在无人看管时自己做出的决定；CLI 的 `inbox add` 写入
  *   subspv_message  一条来自 subspv 的消息（提问超时自决、由 subspv 合并的分支/PR 等）
- *   failure      worker/工单失败的通知；watcher 在同一轮里先记 `wca-box`，再注入派单方（failures.js）
+ *   failure     旧版 worker 失败通知（legacy 只读）；新失败只进 `wca-box` anomaly 并注入派单方队列通道
  *
  * 这是收件箱的**唯一**实现。CLI（`wheelchair-agent inbox ...`）与 dsh 的 webui 插件都 import 它：
  * webui 的 host 半身 import 的是 `install.sh` 从本文件复制进 profile 的副本（`lib/core/inbox.js`），
@@ -17,7 +17,8 @@
  *   inbox/notices.js  审查结果 → outbox/队列/钩子
  *   inbox/merge.js    已合并 PR 的 pull 与冷安装通知
  *   inbox/watcher.js  gh 轮询循环
- *   inbox/failures.js worker 失败 → wca-box anomaly → 派单方收件箱
+ *   inbox/failures.js worker 失败 → wca-box anomaly → 派单方队列通道（notify.js）
+ *   inbox/notify.js 派单方通知通道（SPV outbox / subspv inbox），不再写用户收件箱
  *
  * 纯 Node builtins：不 import dsh，不 `process.exit`。
  *
@@ -76,7 +77,7 @@ function queryOf(req) {
 function filterItems(items, { kind, repo, since, until }) {
   const wantedKind = String(kind ?? '').trim()
   if (wantedKind !== '' && wantedKind !== 'all' && !KINDS.has(wantedKind)) {
-    throw invalid(`kind must be "pr", "spv_message", "subspv_message", "failure" or "all", got ${JSON.stringify(kind)}.`)
+    throw invalid(`kind must be "pr", "spv_message", "subspv_message", "failure" or "all", got ${JSON.stringify(kind)}.`) // failure = legacy read-only
   }
   const wantedRepo = String(repo ?? '').trim()
   const from = String(since ?? '').trim()

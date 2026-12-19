@@ -24,6 +24,16 @@ import {
 import { listEntries } from '../src/shared/box.js'
 import { clearStopMarker, readStopMarker, writeStopMarker } from '../src/shared/llm-retry-stop.js'
 
+/** SPV outbox notices for one section's queue dir: the dispatcher channel (not the user inbox). */
+async function outboxCount(queueDir) {
+  try {
+    return (await readdir(join(queueDir, 'outbox'))).filter(name => name.endsWith('.json') && !name.startsWith('.')).length
+  } catch (error) {
+    if (error?.code === 'ENOENT') return 0
+    throw error
+  }
+}
+
 const MIN = 60 * 1000
 const HOUR = 60 * MIN
 const T0 = Date.parse('2026-01-01T00:00:00Z')
@@ -111,6 +121,7 @@ async function main() {
   const base = await mkdtemp(join(tmpdir(), 'wheelchair-agent-llm-retry-'))
   process.env.WHEELCHAIR_AGENT_HOME = join(base, 'home')
   process.env.SPV_INBOX_DIR = join(base, 'inbox')
+  process.env.SPV_QUEUE_DIR = join(base, 'spv')
   process.env.SPV_QUEUE_DIR = join(base, 'spv')
   process.env.DSH_SUPERAGENT_STATE_DIR = join(base, 'state')
   try {
@@ -289,6 +300,71 @@ async function main() {
       ok('classification: credit/rate/network/5xx retry; 401/context/413/400/model/plan do not')
     }
 
+    // 10a. Upstream pressure (token limit / empty response / reasoning stall, and the provider's
+    // "still failed after N automatic retries" wording) retries a bounded number of times (6) and
+    // then becomes a must-fail card with exactly one dispatcher notice; 400 is never retried.
+    {
+      assert.equal(classifyFailure({ code: 'OUTPUT_TOKEN_LIMIT' }).retry, true)
+      assert.deepEqual(classifyFailure({ code: 'OUTPUT_TOKEN_LIMIT' }), { retry: true, cause: 'output_token_limit', bounded: true })
+      assert.equal(classifyFailure({ code: 'EMPTY_RESPONSE' }).retry, true)
+      assert.equal(classifyFailure({ code: 'REASONING_LIMIT' }).retry, true)
+      assert.equal(classifyFailure({ message: 'Command Code 请求在 3 次自动重试后仍失败，请稍后再试' }).bounded, true)
+      assert.equal(classifyFailure({ message: 'still failed after 3 retries' }).bounded, true)
+      // The exact upstream refusal (docs/PITFALLS/worker-400-invalid-request-error-images.md).
+      const refusal = 'LlmError: Command Code 请求失败（HTTP 400）（错误类型：invalid_request_error）：服务端拒绝了本次请求，请检查模型、套餐和请求设置。   (PROVIDER_HTTP_ERROR, status 400)'
+      const rejected = classifyFailure({ code: 'PROVIDER_HTTP_ERROR', status: 400, message: refusal })
+      assert.equal(rejected.retry, false)
+      assert.match(rejected.reason, /400-class/)
+      assert.equal(classifyFailure({ code: 'PROVIDER_HTTP_ERROR', message: refusal }).retry, false, 'the text alone still means a 400 request error')
+
+      const dataRoot = join(base, 'pressure')
+      const queueDir = join(base, 'queue-pressure')
+      const h = harness({ dataRoot, spvQueueDir: queueDir, subspvQueueDir: join(base, 'subspv-pressure') })
+      const payload = { agent: { session: { id: 'sess-pressure' } }, turn: { id: 'turn-p' }, step: 1, provider: 'commandcode', model: 'm', failure: { code: 'OUTPUT_TOKEN_LIMIT', status: 0, message: 'max output tokens reached' } }
+      // Attempts 1..6 wait and retry.
+      for (let attempt = 1; attempt <= 6; attempt += 1) {
+        const pending = h.emit(payload, async () => undefined)
+        await settle(h.timers)
+        h.timers.fireAll()
+        assert.deepEqual(await pending, { kind: 'retry' }, `pressure attempt ${attempt} retries`)
+      }
+      assert.equal(await outboxCount(queueDir), 1, 'one injection from attempt 4, not before')
+      // Attempt 7 is the bound: terminal card, one more dispatcher notice, no timer, no more attempts.
+      const last = await h.emit(payload, async () => undefined)
+      assert.equal(last, undefined, 'the bounded pressure failure stops after 6 attempts')
+      assert.equal(h.timers.size, 0, 'no further timer')
+      const cards = (await listEntries(dataRoot, { status: 'all' })).entries
+      assert.equal(cards.length, 1, 'the same card')
+      assert.equal(cards[0].status, 'open')
+      assert.match(cards[0].title, /（不会自动重试）$/)
+      assert.match(cards[0].detail, /不会自动重试：output_token_limit.*重试 6 次/)
+      assert.equal(await outboxCount(queueDir), 2, 'the terminal failure sends one more dispatcher notice')
+      // A 400 invalid_request_error never retries and sends exactly one notice.
+      const dataRoot400 = join(base, 'rejected400')
+      const queue400 = join(base, 'queue-400')
+      const h400 = harness({ dataRoot: dataRoot400, spvQueueDir: queue400, subspvQueueDir: join(base, 'subspv-400') })
+      const stop = await h400.emit({
+        agent: { session: { id: 'sess-400' } },
+        turn: { id: 'turn-400' },
+        step: 1,
+        provider: 'commandcode',
+        model: 'm',
+        failure: { code: 'PROVIDER_HTTP_ERROR', status: 400, message: refusal },
+      }, async () => undefined)
+      assert.equal(stop, undefined)
+      assert.equal(h400.timers.size, 0)
+      const cards400 = (await listEntries(dataRoot400, { status: 'all' })).entries
+      assert.equal(cards400.length, 1)
+      assert.equal(cards400[0].status, 'open')
+      assert.match(cards400[0].detail, /不会自动重试：400-class request error.*invalid_request_error/s)
+      assert.equal(await outboxCount(queue400), 1, 'one dispatcher notice for the 400 refusal')
+      const notice = JSON.parse(await readFile(join(queue400, 'outbox', (await readdir(join(queue400, 'outbox'))).find(name => name.endsWith('.json'))), 'utf8'))
+      assert.equal(notice.kind, 'reply')
+      assert.match(notice.text, /这次中断不会自动重试/)
+      assert.match(notice.text, /已记入 wca-box anomaly：box-/)
+      ok('pressure: token-limit/empty/reasoning retry up to 6 then must-fail + one notice; 400 invalid_request_error never retries and notifies once')
+    }
+
     // 10b. `retry --stop-all` writes the shared stop marker; a live plugin stops once and says so.
     {
       const dataRoot = join(base, 'stop')
@@ -332,17 +408,10 @@ async function main() {
     // carries the next time from attempt 4, one injection, success resolves, must-fail stays open.
     {
       const dataRoot = join(base, 'part2')
-      // Earlier sections share the sandbox inbox; isolate this block so its injection count is exact.
-      process.env.SPV_INBOX_DIR = join(base, 'inbox-part2')
-      const h = harness({ dataRoot })
-      const inboxCount = async () => {
-        try {
-          return (await readdir(process.env.SPV_INBOX_DIR)).filter(name => name.endsWith('.json')).length
-        } catch (error) {
-          if (error?.code === 'ENOENT') return 0
-          throw error
-        }
-      }
+      // Earlier sections share the sandbox dispatcher queue; isolate this block so its count is exact.
+      const queueDir = join(base, 'queue-part2')
+      const h = harness({ dataRoot, spvQueueDir: queueDir, subspvQueueDir: join(base, 'subspv-part2') })
+      const inboxCount = () => outboxCount(queueDir)
       const payload = {
         agent: { session: { id: 'sess-1' } },
         turn: { id: 'turn-1' },
@@ -409,16 +478,16 @@ async function main() {
       assert.ok(mustCard, 'a must-fail request gets exactly one card')
       assert.equal(mustCard.status, 'open')
       assert.match(mustCard.detail, /不会自动重试：INVALID_CREDENTIAL/)
-      assert.equal(await inboxCount(), before)
-      ok('plugin: one card per request, silent 1-3, one injection, next-time title, success resolves, must-fail open')
+      assert.equal(await inboxCount(), before + 1, 'a must-fail now sends one dispatcher notice')
+      assert.match(mustCard.detail, /不会自动重试：INVALID_CREDENTIAL/)
+      ok('plugin: one card per request, silent 1-3, one injection, next-time title, success resolves, must-fail open + notice')
     }
 
     // 10e. The turn stop boundary is the success signal: no request-error follows a real recovery, so
     // `agent/turn-stopping` resolves the open card for that session/turn. A must-fail card stays open.
     {
       const dataRoot = join(base, 'part3')
-      process.env.SPV_INBOX_DIR = join(base, 'inbox-part3')
-      const h = harness({ dataRoot })
+      const h = harness({ dataRoot, spvQueueDir: join(base, 'queue-part3'), subspvQueueDir: join(base, 'subspv-part3') })
       const payload = {
         agent: { session: { id: 'sess-3' } },
         turn: { id: 'turn-3' },
@@ -487,8 +556,7 @@ async function main() {
     // inherit the resolved interruption's tail position.
     {
       const dataRoot = join(base, 'ladder-reset')
-      process.env.SPV_INBOX_DIR = join(base, 'inbox-ladder-reset')
-      const h = harness({ dataRoot })
+      const h = harness({ dataRoot, spvQueueDir: join(base, 'queue-ladder'), subspvQueueDir: join(base, 'subspv-ladder') })
       const first = {
         agent: { session: { id: 'sess-a' } },
         turn: { id: 'turn-a' },
@@ -524,15 +592,8 @@ async function main() {
     // honest recovered count (the ledger is the only memory a fresh process has).
     {
       const dataRoot = join(base, 'restart-part2')
-      process.env.SPV_INBOX_DIR = join(base, 'inbox-restart2')
-      const inboxCount = async () => {
-        try {
-          return (await readdir(process.env.SPV_INBOX_DIR)).filter(name => name.endsWith('.json')).length
-        } catch (error) {
-          if (error?.code === 'ENOENT') return 0
-          throw error
-        }
-      }
+      const queueDir = join(base, 'queue-restart2')
+      const inboxCount = () => outboxCount(queueDir)
       const payload = {
         agent: { session: { id: 'sess-r' } },
         turn: { id: 'turn-r' },
@@ -541,7 +602,7 @@ async function main() {
         model: 'm',
         failure: creditFailure,
       }
-      const first = harness({ dataRoot })
+      const first = harness({ dataRoot, spvQueueDir: queueDir, subspvQueueDir: join(base, 'subspv-restart2') })
       for (let attempt = 1; attempt <= 2; attempt += 1) {
         const pending = first.emit(payload, async () => undefined)
         await settle(first.timers)
@@ -550,7 +611,7 @@ async function main() {
       }
       first.dispose()
 
-      const second = harness({ dataRoot })
+      const second = harness({ dataRoot, spvQueueDir: queueDir, subspvQueueDir: join(base, 'subspv-restart2') })
       for (let attempt = 3; attempt <= 5; attempt += 1) {
         const pending = second.emit(payload, async () => undefined)
         await settle(second.timers)
@@ -578,8 +639,7 @@ async function main() {
     // failure behind a "recovered" status.
     {
       const dataRoot = join(base, 'reopen')
-      process.env.SPV_INBOX_DIR = join(base, 'inbox-reopen')
-      const h = harness({ dataRoot })
+      const h = harness({ dataRoot, spvQueueDir: join(base, 'queue-reopen'), subspvQueueDir: join(base, 'subspv-reopen') })
       const payload = {
         agent: { session: { id: 'sess-x' } },
         turn: { id: 'turn-x' },
@@ -611,8 +671,7 @@ async function main() {
     // writable and no card exists, its ladder entry is forgotten so the NEXT interruption starts at 1m.
     {
       const dataRoot = join(base, 'silent')
-      process.env.SPV_INBOX_DIR = join(base, 'inbox-silent')
-      const h = harness({ dataRoot })
+      const h = harness({ dataRoot, spvQueueDir: join(base, 'queue-silent'), subspvQueueDir: join(base, 'subspv-silent') })
       // A file where the mailbox directory belongs: card creation fails, the ledger still writes.
       await mkdir(dataRoot, { recursive: true })
       await writeFile(join(dataRoot, 'wca-box'), 'not a directory')
@@ -653,7 +712,7 @@ async function main() {
     // 10j. A ledger entry from a DIFFERENT unresolved interruption must not lend its ladder position.
     {
       const dataRoot = join(base, 'inherit')
-      process.env.SPV_INBOX_DIR = join(base, 'inbox-inherit')
+      
       await mkdir(join(dataRoot, 'records'), { recursive: true })
       await writeFile(
         join(dataRoot, 'records', 'llm-retries.json'),
@@ -666,7 +725,7 @@ async function main() {
           firstRetryAt: 1,
         } } })}\n`,
       )
-      const h = harness({ dataRoot })
+      const h = harness({ dataRoot, spvQueueDir: join(base, 'queue-inherit'), subspvQueueDir: join(base, 'subspv-inherit') })
       const pending = h.emit({
         agent: { session: { id: 'sess-new' } },
         turn: { id: 'turn-new' },
@@ -690,8 +749,7 @@ async function main() {
     // restart continues each one's own attempt, and resolving one leaves the other alone.
     {
       const dataRoot = join(base, 'concurrent')
-      process.env.SPV_INBOX_DIR = join(base, 'inbox-concurrent')
-      const h = harness({ dataRoot })
+      const h = harness({ dataRoot, spvQueueDir: join(base, 'queue-concurrent'), subspvQueueDir: join(base, 'subspv-concurrent') })
       const mk = id => ({
         agent: { session: { id } },
         turn: { id: `turn-${id}` },

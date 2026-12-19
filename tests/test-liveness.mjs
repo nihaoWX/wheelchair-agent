@@ -233,6 +233,14 @@ async function patrolChecks() {
     fetchImpl,
   })
   const entry = { project: 'tools/demo', port: 41100, stateDir, queueDir: join(stateDir, 'spv') }
+  const outboxOf = async dir => {
+    try {
+      return (await readdir(join(dir, 'outbox'))).filter(name => name.endsWith('.json') && !name.startsWith('.')).sort()
+    } catch (error) {
+      if (error?.code === 'ENOENT') return []
+      throw error
+    }
+  }
   const first = await scanLiveness({ entry, dataRoot, inboxRoot, now: new Date(now).toISOString(), config: { staleMs: 30 * MIN, sessionIdleMs: 24 * 60 * MIN }, deps: deps(null) })
   assert.equal(first.stale.length, 1)
   assert.equal(first.recorded, 1)
@@ -250,17 +258,22 @@ async function patrolChecks() {
   assert.match(anomaly.detail, /原因分类：interrupt/)
   assert.match(anomaly.detail, /已记入 wca-box/)
 
-  const notices = (await readdir(inboxRoot)).filter(name => name.endsWith('.json'))
-  assert.equal(notices.length, 1)
-  const notice = JSON.parse(await readFile(join(inboxRoot, notices[0]), 'utf8'))
-  assert.equal(notice.title, 'worker 掉了（interrupt）：Alpha / a1')
-  assert.equal(notice.kind, 'failure')
+  // 派单方通知写进 SPV 队列 outbox（注入器照常交给会话），不再写用户收件箱的 failure 信。
+  const outbox = await outboxOf(entry.queueDir)
+  assert.equal(outbox.length, 1)
+  const notice = JSON.parse(await readFile(join(entry.queueDir, 'outbox', outbox[0]), 'utf8'))
+  assert.equal(notice.kind, 'reply')
+  assert.equal(notice.source, 'spv')
+  assert.equal(notice.ticketId, 't1')
+  assert.equal(notice.id, 'liveness-t1-a1')
+  assert.match(notice.text, /worker 掉了（interrupt）：Alpha \/ a1/)
+  assert.equal((await readdir(inboxRoot).catch(() => [])).filter(name => name.endsWith('.json')).length, 0, 'the user inbox stays untouched')
 
   const second = await scanLiveness({ entry, dataRoot, inboxRoot, now: new Date(now).toISOString(), config: { staleMs: 30 * MIN, sessionIdleMs: 24 * 60 * MIN }, deps: deps(null) })
   assert.equal(second.recorded, 0)
   assert.equal(second.duplicates, 1)
   assert.equal((await listEntries(dataRoot, { now: new Date(now).toISOString() })).entries.length, 1)
-  assert.equal((await readdir(inboxRoot)).filter(name => name.endsWith('.json')).length, 1)
+  assert.equal((await outboxOf(entry.queueDir)).length, 1)
 
   tickets = [{ ...ticket, updatedAt: new Date(now).toISOString(), assignments: [{ id: 'a1', state: 'running', startedAt: new Date(now).toISOString() }] }]
   const recovered = await scanLiveness({ entry, dataRoot, inboxRoot, now: new Date(now).toISOString(), config: { staleMs: 30 * MIN, sessionIdleMs: 24 * 60 * MIN }, deps: deps(99) })
@@ -404,7 +417,14 @@ async function crashChecks() {
     const config = { staleMs: 30 * MIN, sessionIdleMs: 24 * 60 * MIN }
     return { data, inbox, entry, ticket, config, now }
   }
-  const noticesOf = async inbox => (await readdir(inbox)).filter(name => name.endsWith('.json')).length
+  const noticesOf = async entry => {
+    try {
+      return (await readdir(join(entry.queueDir, 'outbox'))).filter(name => name.endsWith('.json') && !name.startsWith('.')).length
+    } catch (error) {
+      if (error?.code === 'ENOENT') return 0
+      throw error
+    }
+  }
 
   // Crash between the box entry and the injection: the cursor remembers `{id, injected:false}`, so a
   // fresh poll injects that same card and never adds a second anomaly.
@@ -419,7 +439,7 @@ async function crashChecks() {
     deps: { ...baseDeps, afterBox: async () => { throw new Error('crash after the box write') } },
   })
   assert.equal((await listEntries(one.data, { now: new Date(one.now).toISOString() })).entries.length, 1)
-  assert.equal(await noticesOf(one.inbox), 0)
+  assert.equal(await noticesOf(one.entry), 0)
   assert.equal((await readFile(join(one.data, 'records', 'liveness.json'), 'utf8')).includes('"injected": false'), true)
   const resumed = await scanLiveness({
     entry: one.entry,
@@ -431,7 +451,7 @@ async function crashChecks() {
     deps: baseDeps,
   })
   assert.equal((await listEntries(one.data, { now: new Date(one.now).toISOString() })).entries.length, 1)
-  assert.equal(await noticesOf(one.inbox), 1)
+  assert.equal(await noticesOf(one.entry), 1)
   assert.ok(resumed.injected >= 1)
   ok('cursor: a crash after the box write leaves one card and the next poll injects it once')
 
@@ -449,7 +469,7 @@ async function crashChecks() {
   })
   assert.equal(injected.injectionFailed, 1)
   assert.equal((await listEntries(two.data, { now: new Date(two.now).toISOString() })).entries.length, 1)
-  assert.equal(await noticesOf(two.inbox), 1)
+  assert.equal(await noticesOf(two.entry), 1)
   const again = await scanLiveness({
     entry: two.entry,
     dataRoot: two.data,
@@ -460,9 +480,11 @@ async function crashChecks() {
     deps: baseDeps,
   })
   assert.equal((await listEntries(two.data, { now: new Date(two.now).toISOString() })).entries.length, 1)
-  assert.equal(await noticesOf(two.inbox), 2)
-  assert.ok(again.injected >= 1)
-  ok('cursor: a crash after the injection re-injects (at-least-once notice, one box entry)')
+  // The deterministic message id makes the replay idempotent: the notice exists once, so the retry
+  // writes nothing new and the cursor is advanced to `injected:true`.
+  assert.equal(await noticesOf(two.entry), 1)
+  assert.equal((await readFile(join(two.data, 'records', 'liveness.json'), 'utf8')).includes('"injected": true'), true)
+  ok('cursor: a crash after the injection replays idempotently (one notice, one box entry)')
 }
 
 async function main() {

@@ -242,6 +242,7 @@ async function loadHostApply(box) {
     ['src/spv/inbox/watcher.js', 'lib/core/inbox/watcher.js'],
     ['src/spv/inbox/failures.js', 'lib/core/inbox/failures.js'],
     ['src/spv/inbox/messages.js', 'lib/core/inbox/messages.js'],
+    ['src/spv/inbox/notify.js', 'lib/core/inbox/notify.js'],
     ['src/shared/box.js', 'lib/shared/box.js'],
     ['src/spv/panel-routes.js', 'lib/core/panel-routes.js'],
     ['src/spv/projects-view.js', 'lib/core/projects-view.js'],

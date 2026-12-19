@@ -45,7 +45,8 @@ async function stalePendingPass({ entry, dataRoot, now, deps, log }) {
 export async function livenessRound({
   entry = null,
   dataRoot,
-  inboxRoot,
+  spvQueueDir,
+  subspvQueueDir,
   tickets,
   now = new Date().toISOString(),
   deps = {},
@@ -53,14 +54,14 @@ export async function livenessRound({
 } = {}) {
   let scan = { planes: {}, stale: [], tickets: Array.isArray(tickets) ? tickets : [], recorded: 0, injected: 0, duplicates: 0, injectionFailed: 0 }
   if (entry !== null && entry !== undefined) {
-    scan = await scanLiveness({ entry, dataRoot, inboxRoot, tickets, now, deps, log })
+    scan = await scanLiveness({ entry, dataRoot, spvQueueDir, subspvQueueDir, tickets, now, deps, log })
   } else if (Array.isArray(tickets)) {
     scan.tickets = tickets
   }
-  const scheduled = await enqueueRetries({ tickets: scan.tickets, stale: scan.stale, dataRoot, now, log })
+  const scheduled = await enqueueRetries({ tickets: scan.tickets, stale: scan.stale, dataRoot, entry, spvQueueDir, subspvQueueDir, now, log })
   const retries = entry === null || entry === undefined
     ? null
-    : await tickRetries({ entry, dataRoot, now, preflight: deps.preflight, fetchImpl: deps.fetchImpl, log })
+    : await tickRetries({ entry, dataRoot, spvQueueDir, subspvQueueDir, now, preflight: deps.preflight, fetchImpl: deps.fetchImpl, log })
   const held = await tickHeld({
     dataRoot,
     now,

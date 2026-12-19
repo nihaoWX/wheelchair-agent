@@ -86,15 +86,20 @@
 ## worker 失败 → anomaly → 注入派单方（`#107`，`src/spv/inbox/failures.js`）
 
 住在收件箱轮询里（不是新进程、不是新配置开关）：每轮读**本部署**的 loopback API，按
-`mandate.basis.scope.queueId` 认派单方，然后**先** `addEntry(KIND_ANOMALY)`、**再**投递收件箱 `kind: failure`。
+`mandate.basis.scope.queueId` 认派单方，然后**先** `addEntry(KIND_ANOMALY)`、**再**经
+`src/spv/inbox/notify.js` 注入派单方自己的队列通道（SPV 走 outbox `kind: reply`，subspv 走
+`<stateDir>/subspv/inbox/` 的数字文件；**不再写操作者的用户收件箱 `kind: failure` 信**）。
 
 | 判据 | 结果 |
 |---|---|
 | `report.state === 'failed'` | 记 `failed`；摘要取 `report.summary`（前 3 行 / 400 字，`sk-…`、`Bearer`、`token=` 脱敏） |
 | `state === 'ended'`、无 `report`、`endedReason` 命中 `/restart\|interrupt\|shutdown\|crash\|host\|killed\|abort/i` | 记 `ended without report`（宿主重启/被杀） |
+| `state === 'ended'`、有 `report`、`report.state` 是 `blocked`/`waiting`、摘要或 `endedReason` 命中 400 `invalid_request_error`/`PROVIDER_HTTP_ERROR, status 400` | 记 `report blocked/waiting (400 request rejected)`，标题 `worker 请求被拒（400）：…`（不可重试的请求被拒也通知派单方一次） |
 | `state === 'ended'`、无 `report`、`endedReason` 为空 | 只打一行 `warning:`，不投递（历史残留；`endAssignment()` 恒写 reason） |
 
-- **幂等**：`<数据根>/records/failure-notices.json` 的 `handled[ticketId:assignmentId]` + 写库前按 assignment 查一次信箱。
+- **幂等**：`<数据根>/records/failure-notices.json` 的 `handled[ticketId:assignmentId]` + 写库前按 assignment 查一次信箱；
+  通知 id 固定为 `failure-<ticket>-<assignment>`，`notify.js` 再按 id 查派单方目录（outbox/outbox read 或 subspv inbox），
+  与重试梯子的确定性失败通知共用同一个 id，先到先写。
 - **顺序不可换**：入库失败整条跳过、下轮重来；投递失败**不**标已投递，anomaly 留 `open` 等 `wca_box_list` 的 `remind`。
 - **稳态成本**：`seen[ticketId] = updatedAt` 让没变的工单不再拉详情（实测第二轮 2 次列表、0 次详情）。
 
@@ -161,8 +166,9 @@ worker 不会立刻又算「静置很久」）。**`deliveredAt >= report.at` �
 
 - **不做部署隔离**：信箱在数据根下，一个数据根一个信箱。
 - **不只按 ticket 合并**：键必须带 `project`（见「合并」一节），否则跨项目的同名 ticket 会互相吞掉。
-- **不解析 `subspv/inbox/` 里的失败**：subspv 派的失败写成同一份 `kind: failure` 收件箱信
-  （`source: subspv:<queueId>`）。该目录现在由 `deliverSpvInbox()` 消费，但只消费 `#116` 的结束通知。
+- **不解析 `subspv/inbox/` 里的失败**：subspv 派的失败由 `notify.js` 写成 subspv inbox 的数字文件（带
+  `source: subspv:<queueId>`、`dispatcher: 'subspv'`），由 `deliverSpvInbox()` 交给 subspv 会话；旧用户收件箱里
+  已有的 `kind: 'failure'` 信只作 legacy 读取，不再新增。
 
 证据：`crates/wca-core/tests/mailbox.rs`（并发、截断、游标边界、reopen 重提醒、全量计数）、
 `tests/test-box.mjs`（CLI 八子命令、

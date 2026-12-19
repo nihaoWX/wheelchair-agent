@@ -8,9 +8,8 @@
  * 顺序与语义（INSTRUCTIONS `## worker失败保护`）：
  *   1. 先 `wca-box add`（`kind: anomaly`，status `open`）：入库失败就整条跳过、下一轮重试，绝不出现
  *      "只通知、没记录"；
- *   2. 再按 `mandate.basis.scope.queueId` 认派单方，两种派单方都写操作者收件箱的 `kind: failure`，用
- *      `source: spv:<queueId>` / `subspv:<queueId>` 区分来源（`subspv_message` 留给 subspv 自己的消息，
- *      别混用）；
+ *   2. 再按 `mandate.basis.scope.queueId` 认派单方，**写进派单方自己的队列通道**（`inbox/notify.js`：SPV
+ *      走 outbox 的 `kind: reply`，subspv 走它的 `inbox/` 数字文件），不再写操作者收件箱（旧通道已停）；
  *   3. 投递失败只记一行并保留 anomaly 的 `open`：`wca_box_list` 的 `remind` 会再次把它报给操作者。
  *
  * 幂等键是 `ticketId + assignmentId`，游标在 `<数据根>/records/failure-notices.json`。除了游标，写库
@@ -24,7 +23,7 @@ import { dirname, join } from 'node:path'
 import { KIND_ANOMALY, addEntry, searchEntries } from '../../shared/box.js'
 import { ticketDirectory } from '../../shared/tickets.js'
 import { messageOf } from './items.js'
-import { createFailureMessage } from './messages.js'
+import { deliverNotice, failureNoticeId, queueDirs } from './notify.js'
 
 /** 游标文件名；与审查通知的 `records/` 同级，便于备份和排查。 */
 export const FAILURE_CURSOR = 'failure-notices.json'
@@ -39,6 +38,11 @@ const SUMMARY_LINES = 3
 const SUMMARY_CHARS = 400
 /** 任务「中断」而不是「失败」的特征：宿主重启/进程被杀，assignment 没来得及写 report。 */
 const INTERRUPTED = /restart|interrupt|shutdown|crash|host|killed|abort/i
+/**
+ * 400 `invalid_request_error`（请求本身被上游拒绝，重试也不会好）的特征。带 report 的 `blocked`/
+ * `waiting` 结束也由这里认领：worker 把它写进了 report，但工单停在等人，派单方仍要收到一次通知。
+ */
+const REQUEST_REJECTED = /invalid_request_error|PROVIDER_HTTP_ERROR, status 400\b/i
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/
 
 function text(value) {
@@ -122,11 +126,18 @@ export function failuresOf(ticket, { spvQueueDir, subspvQueueDir, log = () => {}
       continue
     }
     const interrupted = ended && withoutReport && INTERRUPTED.test(endedReason)
-    if (!failed && !interrupted) continue
-    const summary = safeSummary(failed ? report?.summary : '')
+    // 带 report 的 blocked/waiting 本不走失败扫描；只有报告正文是 400 请求被拒时才算一次不可恢复的
+    // 中断，让派单方知道这张票停在等人而不会自动恢复。
+    const rejectedReport = ended && !failed && !withoutReport &&
+      (report?.state === 'blocked' || report?.state === 'waiting') &&
+      REQUEST_REJECTED.test(`${text(report?.summary)}\n${endedReason}`)
+    if (!failed && !interrupted && !rejectedReport) continue
+    const summary = safeSummary(failed || rejectedReport ? report?.summary : '')
     const short = assignmentId.slice(0, 8)
-    const title = `worker 失败：${ticketTitle.slice(0, 400)} (${short})`
-    const state = failed ? 'failed' : 'ended without report'
+    const title = rejectedReport
+      ? `worker 请求被拒（400）：${ticketTitle.slice(0, 400)} (${short})`
+      : `worker 失败：${ticketTitle.slice(0, 400)} (${short})`
+    const state = failed ? 'failed' : interrupted ? 'ended without report' : `report ${report?.state} (400 request rejected)`
     const why = endedReason === '' ? state : `${state}（${endedReason}）`
     const detail = [
       `工单：${ticketId} ${ticketTitle}`,
@@ -148,6 +159,7 @@ export function failuresOf(ticket, { spvQueueDir, subspvQueueDir, log = () => {}
       queue,
       queueId: text(scope.queueId),
       eventAt: eventAtOf(assignment, ticket),
+      id: failureNoticeId(ticketId, assignmentId),
       title,
       detail,
       summary,
@@ -312,13 +324,14 @@ function bodyOf(notice, entryId) {
  * 入库 + 投递。返回本轮计数；`recorded` 统计入库成功的失败条数（新建一条，或并入同一工单已有的
  * anomaly），`injected` 只统计写进收件箱的通知。
  *
- * `dataRoot` 是数据根字符串（信箱 `addEntry(root)` 要的就是它），`inboxRoot` 是 spv 收件箱目录。
- * `cursor` 可由 `scanFailures()` 传入（同一轮已经读过共享的 `seen`）；不传就自己读。
+ * `dataRoot` 是数据根字符串（信箱 `addEntry(root)` 要的就是它）；通知写进派单方自己的队列通道
+ * （`entry` 或 `spvQueueDir`/`subspvQueueDir`）。`cursor` 可由 `scanFailures()` 传入（同一轮已经读过
+ * 共享的 `seen`）；不传就自己读。
  */
 export async function recordFailures({
   tickets = [],
   dataRoot,
-  inboxRoot,
+  entry = null,
   spvQueueDir,
   subspvQueueDir,
   cursor,
@@ -326,14 +339,15 @@ export async function recordFailures({
   now = new Date().toISOString(),
 } = {}) {
   const counts = { recorded: 0, injected: 0, injectionFailed: 0, duplicates: 0 }
-  if (typeof dataRoot !== 'string' || dataRoot === '' || typeof inboxRoot !== 'string' || inboxRoot === '') return counts
+  if (typeof dataRoot !== 'string' || dataRoot === '') return counts
+  const dirs = queueDirs({ entry, spvQueueDir, subspvQueueDir })
   const cursorPath = join(dataRoot, 'records', FAILURE_CURSOR)
   const state = cursor ?? (await readCursor(cursorPath, log))
   const handled = state.handled ?? {}
   const seen = state.seen ?? {}
   const retry = new Set()
   let dirty = false
-  const notices = tickets.flatMap(ticket => failuresOf(ticket, { spvQueueDir, subspvQueueDir, log }))
+  const notices = tickets.flatMap(ticket => failuresOf(ticket, { spvQueueDir: dirs.spvQueueDir, subspvQueueDir: dirs.subspvQueueDir, log }))
   for (const notice of notices) {
     if (handled[notice.key] !== undefined) {
       counts.duplicates += 1
@@ -374,10 +388,21 @@ export async function recordFailures({
     dirty = true
     counts.recorded += 1
     try {
-      const body = bodyOf(notice, entry?.id ?? '(wca-box)')
-      await createFailureMessage(inboxRoot, { title: notice.title, body, thread: notice.thread })
-      counts.injected += 1
-      log(`failure ${notice.ticketId}/${notice.assignmentId}: recorded ${entry?.id ?? '?'} and injected to ${notice.queue}`)
+      const body = `${notice.title}\n\n${bodyOf(notice, entry?.id ?? '(wca-box)')}`
+      const delivered = await deliverNotice({
+        dispatcher: notice.queue === 'subspv' ? 'subspv' : 'spv',
+        id: notice.id,
+        ticketId: notice.ticketId,
+        assignmentId: notice.assignmentId,
+        thread: notice.thread,
+        text: body,
+        source: `${notice.queue}${notice.queueId === '' ? '' : `:${notice.queueId}`}`,
+        spvQueueDir: dirs.spvQueueDir,
+        subspvQueueDir: dirs.subspvQueueDir,
+        at: now,
+      })
+      if (delivered.delivered) counts.injected += 1
+      log(`failure ${notice.ticketId}/${notice.assignmentId}: recorded ${entry?.id ?? '?'} and injected to ${notice.queue}${delivered.already ? ' (already delivered)' : ''}`)
     } catch (error) {
       // 投递失败不 resolve、不推进任何东西：anomaly 仍是 open，`wca_box_list` 的 remind 会再次报出来。
       counts.injectionFailed += 1
@@ -403,7 +428,6 @@ export async function recordFailures({
 export async function scanFailures({
   entry,
   dataRoot,
-  inboxRoot,
   spvQueueDir,
   subspvQueueDir,
   fetchImpl,
@@ -412,7 +436,7 @@ export async function scanFailures({
   now = new Date().toISOString(),
 } = {}) {
   const counts = { recorded: 0, injected: 0, injectionFailed: 0, duplicates: 0, tickets: [] }
-  if (typeof dataRoot !== 'string' || dataRoot === '' || typeof inboxRoot !== 'string' || inboxRoot === '') return counts
+  if (typeof dataRoot !== 'string' || dataRoot === '') return counts
   if (entry === null || entry === undefined) return counts
   const port = Number(entry.port)
   if (!Number.isInteger(port) || port <= 0) {
@@ -431,7 +455,7 @@ export async function scanFailures({
   if (tickets.length === 0) return counts
   let recorded
   try {
-    recorded = await recordFailures({ tickets, dataRoot, inboxRoot, spvQueueDir, subspvQueueDir, cursor, log, now })
+    recorded = await recordFailures({ tickets, dataRoot, entry, spvQueueDir, subspvQueueDir, cursor, log, now })
   } catch (error) {
     // 游标读不了/写不了也不能让收件箱轮询失败；下一轮再试。
     log(`warning: failure scan: ${messageOf(error)}; retried next poll`)

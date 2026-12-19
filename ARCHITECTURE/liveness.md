@@ -9,7 +9,9 @@
 
 这一层补三个东西：
 
-1. 部署内 patrol：四个平面 + stale assignment 检测，把「worker 掉了」写成 wca-box anomaly 并注入派单方；
+1. 部署内 patrol：四个平面 + stale assignment 检测 + 部署 `/orchestrator/api/state` 的 `health` 错误条目
+   （`src/spv/liveness/health-watch.js`），把「worker 掉了」和 superagent 的 health error 写成 wca-box
+   anomaly 并注入派单方；
 2. SPV 父进程的外部 watchdog：探测每个部署的宿主，宿主从 running 变 down 时发一条消息；
 3. 两条重试：supervisor 侧 ticket 级梯子（宿主可死可重启），以及会话内 `agent/request-error` 重发
    （worker 会话不因一次 provider 报错结束）。
@@ -29,6 +31,27 @@ stale assignment：`state === 'running'`、最后活动（`startedAt|deliveredAt
 早于 `SPV_LIVENESS_STALE_MS`（默认 30m），且**所属平面**的 orchestrator 不是 running（按 mandate 区分
 spv / subspv）。只读宿主事实：不探测非部署端口，`/proc` 只读。
 
+## health error → anomaly（`src/spv/liveness/health-watch.js`）
+
+部署 `/orchestrator/api/state` 的 `health` 记录（dsh-superagent 的 `worker`、`models` 等）以前没人读：
+worker 后台事件出错（例如 `AggregateError: Stopping the background work of worker-<ticket> failed`）在
+webui 可见，box 里却没有 anomaly。现在 `orchestratorPlane` 把 `state:'error'` 的条目挂到
+`planes.orchestrator.health`（没有健康板时为 `undefined`，不是「全部恢复」），`scanLiveness` 每轮交给
+`watchHealth()`：
+
+- 只处理 `state === 'error'`；`starting|paused|ready` 不算异常。
+- **去抖**：同一 entry + `detail` 原文的指纹要连续存在超过 `SPV_HEALTH_GRACE_MS`（默认 5 分钟）才写
+  anomaly；30s 级抖动或两次 tick 之间恢复的不报。
+- **去重**：游标 `<dataRoot>/records/health-watch.json` 记 `{fingerprint, firstSeenAt, lastSeenAt,
+  recorded:{boxId,at}}`；同一指纹只记一次，恢复（条目消失/变 ready）清掉该 entry，之后的新错误重新计时。
+  内容变了（新指纹）从当前时刻重新计时。
+- **归因**：`detail` 里的 `worker-<ticketId>` 对到本轮已知工单的 project/thread；未知 ticket 也用该票号，
+  project 取部署 project、thread `main`；没有会话名时用部署 project + 合成 ticket
+  `superagent-health-<entry>`。`assignment` 是 `health-<entry>`，`source` 是 `superagent-health`，正文保留
+  `detail` 原文与开始时间。
+- 结果计入 `scanLiveness().health`（`observed/errors/recorded/duplicates/pending`）；写库失败不推进，
+  下轮重试。
+
 ## 一次中断一条 anomaly（三种结局）
 
 游标 `<dataRoot>/records/liveness.json`，键 `ticketId:assignmentId:liveness`。先写 wca-box、再写游标、
@@ -44,6 +67,13 @@ spv / subspv）。只读宿主事实：不探测非部署端口，`/proc` 只读
 - 重试成功（已解决）：同一个 id 自动 resolved，追加 `recovered after N attempts, <耗时>`，不再注入。
 - 确定性失败（不解决）：保持 open，标题加「（不会自动重试）」，追加失败原因（密钥无效/上下文超长/
   请求体畸形/`notRetryable`/操作者 stop），正文说明不会自动重试。
+
+**派单方通知通道**（`src/spv/inbox/notify.js`，SPV 走 outbox `kind: reply`、subspv 走
+`<stateDir>/subspv/inbox/` 的数字文件；**不再写操作者的用户收件箱 `kind: failure` 信**）：失败扫描、
+stale patrol、重试梯子的确定性失败、LLM 中断的 notRetryable/耗尽都通过它按确定性 id 去重投递；
+`retry.js` 的不可重试 cause 与 `failures.js` 的 400 `invalid_request_error` `blocked`/`waiting` 结束都会
+有一次 anomaly + 一次派单方通知，幂等键是 `failure-<ticket>-<assignment>`，失败扫描与重试梯子先到先写。
+旧 inbox 里已有的 `kind:'failure'` 信仍可读（`items.js` 保留为 legacy kind），只是不再新增。
 
 `cause.js` 在 credit/rate/network/interrupt/other 之外增加 `auth`（401/403、invalid key/credential、
 unauthorized），`auth` 不进入可重试集合：ticket 级梯子直接写 must-fail，preflight 只有**全部**槽位
@@ -97,7 +127,11 @@ unauthorized），`auth` 不进入可重试集合：ticket 级梯子直接写 mu
 `src/spv/llm-retry-always.js`，插件名 `wheelchair-agent/llm-retry-always`，挂在 dsh 公开水位线
 `agent/request-error`：先 `await next()`，其他 handler（如 `dsh-llm-retry`）已有决定就返回它；否则对
 credit/rate/5xx/429/timeout/transport 返回 `{kind:'retry'}`，同一会话重发本次请求，assistant 消息不落盘。
-梯子同样是 `1m/5m/15m` 后 15m 无限；`failure.providerRetryAfterMs` 不超过 15m 时优先用它。等待可被
+梯子同样是 `1m/5m/15m` 后 15m 无限；`failure.providerRetryAfterMs` 不超过 15m 时优先用它。**上游压力错误**
+（`OUTPUT_TOKEN_LIMIT`/`EMPTY_RESPONSE`/`REASONING_LIMIT`，以及 provider 的「N 次自动重试后仍失败」文案）
+是**有界**重试：默认最多 6 次（`transientAttempts` 可配），之后转成 must-fail 卡（`不会自动重试`）并发一次
+派单方通知；400 `invalid_request_error`/401/413/上下文超长仍是立即不重试。`verdict.retry === false` 或耗尽时
+都会 `mustFailCard` + 通知派单方一次（`llm-notretryable-<ticket>-<session>`，`state.notified` 去重）。等待可被
 `payload.signal` 取消（不泄漏 timer），超过 setTimeout 上限的等待分段重挂。插件也维护「一次中断一条
 anomaly」：第 1–3 次静默，第 4 次起改标题并只注入一次；`agent/turn-stopping` 是**成功**信号，resolve
 同一 session/turn 的卡（`attempts>0`）并写 `recovered after N attempts`，取消的 turn 写
@@ -117,11 +151,11 @@ session 的 fallback 用 `provider/model:<首次失败时间>`）各存一条，
 
 ## 文件与变量
 
-- 代码：`src/spv/liveness/{planes,patrol,retry,held,gate,release,preflight,cause,tickets,box-update,service-watch,round,interrupt}.js`、
+- 代码：`src/spv/liveness/{planes,patrol,retry,held,gate,release,preflight,cause,tickets,box-update,service-watch,round,interrupt,health-watch}.js`、
   `src/cli/{preflight,retry}.js`、`src/spv/llm-retry-always.js`、`src/shared/{llm-retry-stop,subspv/lifecycle}.js`；
   inbox 接入在 `src/spv/inbox/watcher.js`。
-- 记录：`records/{liveness,retries,held,service-watch,llm-retries}.json`。
-- 环境变量：`SPV_LIVENESS_STALE_MS`、`SPV_LIVENESS_SESSION_IDLE_MS`、`SPV_RETRY_LADDER`、`SPV_RETRY_TAIL`、
+- 记录：`records/{liveness,retries,held,service-watch,llm-retries,health-watch}.json`。
+- 环境变量：`SPV_LIVENESS_STALE_MS`、`SPV_LIVENESS_SESSION_IDLE_MS`、`SPV_HEALTH_GRACE_MS`、`SPV_RETRY_LADDER`、`SPV_RETRY_TAIL`、
   `SPV_SERVICE_WATCH{,_INTERVAL_MS,_DOWN_MS}`、`WHEELCHAIR_LLM_RETRY_FOREVER`。
 - 已知边界：重试/held 账本是单宿主读改写（无锁）；patrol 只评估 open 工单，7 天未变的快照会被清掉；
   preflight 每次真实派单最多增加 8s。

@@ -588,7 +588,6 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
   const failures = await scanFailures({
     entry: own.entry,
     dataRoot,
-    inboxRoot: root,
     spvQueueDir: own.entry.queueDir,
     subspvQueueDir: join(own.entry.stateDir, 'subspv'),
     log,
@@ -690,7 +689,8 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
     const liveness = await livenessRound({
       entry: own.entry,
       dataRoot,
-      inboxRoot: root,
+      spvQueueDir: own.entry.queueDir,
+      subspvQueueDir: join(own.entry.stateDir, 'subspv'),
       tickets: failures.tickets,
       deps: livenessDeps ?? {},
       log,
