@@ -13,8 +13,6 @@ main 在 `a8d71a4`（2026-12-19）。`#171` 四份 profile 模板去掉 `activeA
 
 **未冷装**：真机装在 `452d386`，`#173`/`#176` 之后 preset/CLI/core 需要一次冷装（`install.sh --check` 会报 preset 与 core 落后）。上一次冷装是 **`452d386`**（2026-12-16，`install --check` 全绿，`doctor` 48/0/3——3 条警告是 3083/3084/3085 三个部署没起；`profiles check` ok，已装 preset 模板与各 profile 均已去钉）。`WCA_EVENT_LOG=/home/nihao/.wheelchair-agent/events.jsonl` 已注入 orchestrator。
 
-装后清理已完成（2026-12-13）：两份 dsh-superagent 克隆已删、部署注册已移除、旧服务 3088 已停。
-
 # Completed
 
 - `#176` 巡检接管：`dispatch.db` 成为派单的权威索引（`wca-tools list`，快照读 0700/0600、`/tmp` 残留 1h 清扫；
@@ -52,10 +50,8 @@ main 在 `a8d71a4`（2026-12-19）。`#171` 四份 profile 模板去掉 `activeA
   （判断安装依据是 **main 的 HEAD**，不是工作树 HEAD）。SPV 验证一律在独立 worktree/临时克隆做，或等 subspv
   收工；反过来 worktree 里的 `doctor` 有 1 条必错 `profiles.dsh-superagent`（profile 指向主树），不要照它的
   `install.sh` 去改 profile，以主树 `doctor` 为准（`#165` 实测：主树 47/0、worktree 47/1）。
-- **`queue_wca_status` 的 `undelivered` 现在只统计可投递条目**；`read/superseded/` 里的归档不再计数。
 - **`<stateDir>/work` 里 29 份克隆按设计不会被自动删**（`#163` 三道闸保留"有未推送提交"的克隆）：
   它们大多带着从未 push 的本地提交（例：`subspv-queue-e53f7a0cf09f` 有 6 个），要回收需要人工判断。
-- **`message_worker` 四个小尾巴**：陈旧注释、`human:true` 会 resume 已结束票、提示词与闸门口径不一致、空锁文件。
 - **部署没跑时 inbox 轮询与冷装提醒不触发**（钩子在部署宿主里，不是 bug）。
 - **`dsh-superagent` 已入库**（`dsh-superagent/`，`#160`），构建/安装由 `install.sh` 接管；它的官方
   `docs/007-architecture.md` 仍是上游文档，本仓的基线/补丁记录在 `ARCHITECTURE/dsh-superagent.md`。
@@ -75,11 +71,9 @@ main 在 `a8d71a4`（2026-12-19）。`#171` 四份 profile 模板去掉 `activeA
    装后核：`install.sh --check` 全绿；`doctor` 0 failed；`queue_wca_status` 显示 `scope:` 与逐单状态；
    `subspv status --project tools/wheelchair-agent` 对新起的宿主报 `running`（心跳生效）；
    派一次单看 preflight 是否已被 flash 取代（`wheelchair-agent preflight --json` 的 `model` 字段）。
-2. ~~派活登记表第二步（双写）~~（2026-12-14 完成，`#168`）。留下来的是：装一次（新增 `src/shared/dispatch-ledger.js`、
-   `src/shared/doctor/checks/ledger.js`、`install.sh`、`build/build-core.sh`，Rust 侧也是新的）。
-3. ~~派活读侧~~ 已完成（`#169`/`#170`/`#172` 注入搬 `wca-core`、`#173` 面板读 `dispatch.db`、`#176` 巡检读
-   `dispatch.db` 并搬 `wca-core`）。之后跑几天对账（文件 vs 库）确认无差，再删 `tasks/<id>.json` 与
-   `state.json` 的汇总副本。非阻塞遗留见 box todo（`dispatch.md` / `liveness.md` 里记的）。
+2. ~~派活登记表第二步（双写）~~（2026-12-14 完成，`#168`）。
+3. ~~派活读侧~~ 已完成（`#169`/`#170`/`#172`–`#176`：注入搬 `wca-core`、面板与巡检读 `dispatch.db`）。之后跑几天
+   对账（文件 vs 库）确认无差，再删 `tasks/<id>.json` 与 `state.json` 的汇总副本；非阻塞遗留见 box todo（`dispatch.md` / `liveness.md`）。
 4. **下一批**：① `message_worker` 四个小尾巴；② 派单/汇报链路上还没走到的分支（`waiting` 报告从外部不可见）；
    ③ `user-inbox` 接入 wca-box 门面。
 

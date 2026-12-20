@@ -30,6 +30,11 @@ export interface Trigger {
   human: boolean
   /** Source-declared: the sender addressed the agent, by mentioning it or in a direct message to it. */
   addressed?: 'mention' | 'direct'
+  /**
+   * Source-declared: the event only steers live Tickets on the Threads it reaches. It never resumes an ended Ticket, and
+   * when no live Ticket receives it, it is not queued for Eval (a message_worker task; see ARCHITECTURE/dsh-superagent.md).
+   */
+  liveOnly?: true
   at: string
   text: string
   channel?: ChannelRef
