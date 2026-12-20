@@ -17,7 +17,13 @@ const REVIEW_LIMIT = 5000
 /** 决策信的标题与正文上限；正文够放一段完整的判断依据，又不会撑爆面板与工具输出。 */
 const TITLE_LIMIT = 500
 const MESSAGE_BODY_LIMIT = 20000
-/** item 的 `kind`；旧磁盘记录没有这个字段，读取时按 `pr` 处理。`failure` 是失败通知（worker 失败保护）。 */
+/**
+ * item 的 `kind`；旧磁盘记录没有这个字段，读取时按 `pr` 处理。
+ *
+ * `failure` 是旧版 worker 失败保护写下的通知（`kind: "failure"`）。新代码不再写它（失败只入 wca-box
+ * 异常并注入派单方队列通道），但磁盘上既有的 failure 信仍要按原样可读、可筛：保留这个 kind，
+ * 不把旧文件悄悄当成 `pr`。面板 `crates/wca-panel` 同样保留 failure 的只读渲染。
+ */
 const KINDS = new Set(['pr', 'spv_message', 'subspv_message', 'failure'])
 /** item 文件名：轮询器生成的 `<owner>-<name>-<number>`、`spv-…` 与 POST 传来的 id 共用同一套约束。 */
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/

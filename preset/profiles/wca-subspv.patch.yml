@@ -96,6 +96,11 @@
       name: "wheelchair-agent/subspv-tools"
       config:
         stateDir: !!js process.env.WHEELCHAIR_SUBSPV_STATE_DIR
+    # Same request-layer retry plugin as the SPV/deployment profiles: a subspv session must not die on a
+    # provider credit/quota or transient failure either. Its terminal notices go to the subspv inbox
+    # (the session id it runs under is matched against `<stateDir>/subspv/state.json`).
+    - id: llm-retry-always
+      name: 'wheelchair-agent/llm-retry-always'
 # subspv drops four groups the dsh standard preset gives every session (INSTRUCTIONS/4_agent.md
 # 「去掉的工具」): `tool-goal`, `tool-schedule`, `tool-ask-user` and `PlanModeController`/`plan-mode`.
 # subspv has no goal mode, is never woken on a timer (spv owns cron), can only ask spv through

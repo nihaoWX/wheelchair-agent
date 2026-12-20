@@ -771,6 +771,54 @@ async function testApproveCredentialDrain() {
   }
 }
 
+/** 旧磁盘上的 `kind: "failure"` 信（停止写之后的兼容读）：列表、筛选与 review POST 都不能崩。 */
+async function testLegacyFailureKind() {
+  const box = await sandbox()
+  const legacy = {
+    id: 'failure-legacy-1',
+    kind: 'failure',
+    title: 'worker 失败：旧工单 (aaaa1111)',
+    body: '旧版失败通知正文',
+    thread: 'alpha',
+    at: '2026-12-17T10:00:00.000Z',
+    review: [],
+  }
+  await writeItem(box.inbox, legacy)
+  const all = await getItems(box.inbox)
+  assert.equal(all.status, 200)
+  assert.deepEqual(idsOf(all.body), ['failure-legacy-1'], 'a legacy failure letter is still listed')
+  assert.equal(all.body.items[0].kind, 'failure', 'the raw legacy kind is preserved, not collapsed to pr')
+  const filtered = await getItems(box.inbox, '?kind=failure')
+  assert.equal(filtered.status, 200)
+  assert.deepEqual(idsOf(filtered.body), ['failure-legacy-1'], '?kind=failure still selects legacy letters')
+  const prs = await getItems(box.inbox, '?kind=pr')
+  assert.deepEqual(idsOf(prs.body), [], 'a legacy failure letter is not reported as a PR')
+  const since = await getItems(box.inbox, '?since=2026-12-16T00:00:00.000Z')
+  assert.deepEqual(idsOf(since.body), ['failure-legacy-1'], 'the legacy at timestamp still participates in time filters')
+  // Reviewing a legacy letter as a PR must answer 400 (it has no repo or PR number), never 500.
+  const handler = createInboxHandler({ root: box.inbox })
+  async function* chunks(text) {
+    yield Buffer.from(text, 'utf8')
+  }
+  const req = chunks(JSON.stringify({ id: 'failure-legacy-1', kind: 'issue', text: 'look' }))
+  req.headers = { 'content-type': 'application/json' }
+  req.method = 'POST'
+  req.url = '/wheelchair-inbox/review'
+  const response = await new Promise(resolve => {
+    const res = {
+      statusCode: 0,
+      headers: {},
+      text: '',
+      setHeader(name, value) { this.headers[String(name).toLowerCase()] = value },
+      end(chunk) { if (chunk !== undefined) this.text += String(chunk); resolve({ status: this.statusCode, body: JSON.parse(this.text || '{}') }) },
+    }
+    handler(req, res).catch(error => resolve({ status: 500, error }))
+  })
+  assert.equal(response.status, 400, `a legacy failure letter cannot be reviewed as a PR: ${JSON.stringify(response)}`)
+  assert.equal((await readItem(box.inbox, 'failure-legacy-1')).kind, 'failure')
+  process.stdout.write('  (legacy failure kind read/filter checked)\n')
+}
+
 // ------------------------------------------------------------------- main
 
 try {
@@ -789,6 +837,7 @@ try {
   await testIssueOnSpvMessage()
   await testRepeatedIssueDoesNotStack()
   await testLegacyPrTimeFilter()
+  await testLegacyFailureKind()
   await testFilters()
   await testSplitWriteDeliverAndCredentialDrain()
   await testApproveCredentialDrain()

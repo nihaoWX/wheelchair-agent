@@ -7,7 +7,8 @@
  *   - `ensureCard` adopts the anomaly #107/the patrol already wrote for the assignment, or creates the
  *     first one when an interrupt-ended assignment never had a failure notice;
  *   - `announceAttempt` is silent for the first three attempts, then rewrites the title with the next
- *     retry time, appends one line and — once per card, persisted by the caller — injects one notice;
+ *     retry time, appends one line and — once per card, persisted by the caller — injects one notice
+ *     into the dispatcher's own queue channel (SPV outbox or subspv inbox; never the operator inbox);
  *   - `resolveCard` closes the card with `recovered after N attempts, <elapsed>`;
  *   - `mustFailCard` keeps it open with the reason and `不会自动重试`.
  *
@@ -16,7 +17,7 @@
  * unwritable data root must not break retrying or a session.
  */
 import { addEntry, getEntry, KIND_ANOMALY, listEntries } from '../../shared/box.js'
-import { createFailureMessage } from '../inbox/messages.js'
+import { deliverNotice, noticeId, queueDirs } from '../inbox/notify.js'
 import { appendEntryDetail, updateEntry } from './box-update.js'
 
 /** `HH:MM` in the operator's local timezone: "next 03:05" must mean the operator's 03:05. */
@@ -115,7 +116,12 @@ export async function ensureCard({
  */
 export async function announceAttempt({
   dataRoot,
-  inboxRoot,
+  dispatcher = 'spv',
+  noticeIdOf = null,
+  ticketId = '',
+  assignmentId = '',
+  spvQueueDir,
+  subspvQueueDir,
   cardId,
   baseTitle,
   attempts,
@@ -145,7 +151,21 @@ export async function announceAttempt({
   if (injected === true) return { injected }
   // The attempt line is always part of the notice, whether or not the caller supplied a body.
   const noticeBody = body === '' ? `${title}（${line}）` : `${body}\n${line}`
-  const injectedNow = await injectCard({ inboxRoot, title, body: noticeBody, thread, log })
+  const injectedNow = await injectCard({
+    dispatcher,
+    id: typeof noticeIdOf === 'function'
+      ? noticeIdOf()
+      : noticeId('attempt', ticketId === '' ? 'llm' : ticketId, assignmentId === '' ? cardId : assignmentId),
+    ticketId,
+    assignmentId,
+    spvQueueDir,
+    subspvQueueDir,
+    title,
+    body: noticeBody,
+    thread,
+    now,
+    log,
+  })
   // At-least-once notice: a crash between the injection and the caller's `injected` persist may send
   // it twice. The card itself stays exactly-once (adopted by ticket+assignment, updated in place).
   return { injected: injectedNow }
@@ -210,14 +230,43 @@ async function currentCard(dataRoot, cardId, log) {
   }
 }
 
-/** One failure notice to the dispatcher; never throws, because visibility must not break the work. */
-export async function injectCard({ inboxRoot, title, body, thread = 'main', log = () => {} } = {}) {
-  if (typeof inboxRoot !== 'string' || inboxRoot === '') return false
+/**
+ * One interruption notice to the dispatcher's own queue channel; never throws, because visibility must
+ * not break the work. A deterministic `id` (see `inbox/notify.js`) makes a crash-and-retry idempotent:
+ * an already-delivered message is not written twice.
+ */
+export async function injectCard({
+  dispatcher = 'spv',
+  id = '',
+  ticketId = '',
+  assignmentId = '',
+  spvQueueDir,
+  subspvQueueDir,
+  title,
+  body,
+  thread = 'main',
+  now = new Date().toISOString(),
+  log = () => {},
+} = {}) {
+  const dirs = queueDirs({ spvQueueDir, subspvQueueDir })
   try {
-    await createFailureMessage(inboxRoot, { title, body, thread })
-    return true
+    const delivered = await deliverNotice({
+      dispatcher,
+      id: id === '' ? noticeId('interruption', ticketId || 'llm', assignmentId || now) : id,
+      ticketId,
+      assignmentId,
+      thread,
+      // The mailbox entry carries the title; the dispatcher notice repeats it as the first line so the
+      // message is readable on its own.
+      text: String(title ?? '').trim() === '' ? String(body ?? '') : `${title}\n${body ?? ''}`,
+      source: 'interruption',
+      spvQueueDir: dirs.spvQueueDir,
+      subspvQueueDir: dirs.subspvQueueDir,
+      at: now,
+    })
+    return delivered.delivered
   } catch (error) {
-    log(`warning: interruption: injection to ${inboxRoot} failed (${messageOf(error)})`)
+    log(`warning: interruption: injection to ${dispatcher} failed (${messageOf(error)})`)
     return false
   }
 }

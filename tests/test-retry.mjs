@@ -59,15 +59,22 @@ function failedTicket({ id = 't1', assignment = 'a1', summary = 'insufficient cr
 }
 
 async function dueTick(dataRoot, now, extra) {
-  return tickRetries({ entry: { port: 9 }, dataRoot, now: iso(now), config: CONFIG, ...extra })
+  // Each section's dataRoot carries its own queue dirs so the dispatcher-notice counts never leak
+  // across sections (production passes the deployment's entry.queueDir / stateDir).
+  return tickRetries({
+    entry: { port: 9, queueDir: join(dataRoot, 'spv'), stateDir: join(dataRoot, 'state') },
+    dataRoot,
+    now: iso(now),
+    config: CONFIG,
+    ...extra,
+  })
 }
 
-/** Files in the sandbox inbox: one per injected notice. */
+/** 派单方通道（SPV 队列 outbox）里的通知：一条通知一个文件，不再写用户收件箱。 */
 async function inboxFiles(dataRoot) {
-  const root = process.env.SPV_INBOX_DIR
-  if (!root) return []
+  const root = join(dataRoot, 'spv', 'outbox')
   try {
-    return (await readdir(root)).filter(name => !name.startsWith('.'))
+    return (await readdir(root)).filter(name => name.endsWith('.json') && !name.startsWith('.'))
   } catch (error) {
     if (error?.code === 'ENOENT') return []
     throw error
@@ -320,8 +327,6 @@ async function main() {
 
     // G: operator stop leaves a terminal card, not a card promising "重试中".
     const g = join(base, 'g')
-    // Isolate the shared sandbox inbox: this section announces attempts 4/5 and injects one notice.
-    process.env.SPV_INBOX_DIR = join(g, 'inbox')
     const ticketG = failedTicket({ id: 't7', assignment: 'g1' })
     const SHORT = { ladder: [MIN, MIN], tail: MIN }
     await enqueueRetries({ tickets: [ticketG], dataRoot: g, now: iso(T0), config: SHORT })
@@ -345,7 +350,6 @@ async function main() {
     assert.match(gCards[0].title, /不会自动重试/)
     assert.match(gCards[0].detail, /不会自动重试：operator stop/)
     assert.equal((await dueTick(g, T0 + 7 * MIN, { config: SHORT, ticket: ticketG, preflight: async () => ({ result: 'ok' }) })).due, 0)
-    process.env.SPV_INBOX_DIR = join(base, 'inbox')
     ok('operator stop: a stopped record is never due again and its card turns terminal')
 
     // H: `--stop-all` also stops live plugin retries through the shared marker.
@@ -450,8 +454,8 @@ async function main() {
     // J: must-fail — one card left open with the reason and "不会自动重试", no injection.
     const j = join(base, 'j')
     const ticketJ = failedTicket({ id: 't9', assignment: 'j1' })
-    await enqueueRetries({ tickets: [ticketJ], dataRoot: j, now: iso(T0), config: CONFIG })
-    const inboxBeforeJ = (await inboxFiles()).length
+    await enqueueRetries({ tickets: [ticketJ], dataRoot: j, entry: { queueDir: join(j, 'spv'), stateDir: join(j, 'state') }, now: iso(T0), config: CONFIG })
+    const inboxBeforeJ = (await inboxFiles(j)).length
     const refusedJ = await dueTick(j, T0 + MIN, {
       ticket: ticketJ,
       preflight: async () => ({ result: 'ok' }),
@@ -462,8 +466,8 @@ async function main() {
     assert.equal(cardsJ.length, 1)
     assert.equal(cardsJ[0].status, 'open')
     assert.match(cardsJ[0].detail, /不会自动重试：model_not_allowed/)
-    assert.equal((await inboxFiles()).length, inboxBeforeJ)
-    ok('must-fail: one open card, the exact reason, "不会自动重试", no injection')
+    assert.equal((await inboxFiles(j)).length, inboxBeforeJ + 1, 'a terminal must-fail now injects one dispatcher notice')
+    ok('must-fail: one open card, the exact reason, "不会自动重试", and one dispatcher notice')
 
     // J2: a late notRetryable (the ladder already announced "next HH:MM") flips the same card to the
     // must-fail wording and drops the retry suffix.
@@ -492,11 +496,11 @@ async function main() {
     ok('late must-fail: the announced title is stripped and names the must-fail state')
 
     // L: 100%-fail at enqueue time (a dead key) never enters the ladder; it gets one card with the
-    // must-fail note and no injection (the #107 failure notice already covered the interruption).
+    // must-fail note and one dispatcher notice (deterministic id dedupes with the failure scan's).
     const l = join(base, 'l')
-    const inboxBeforeL = (await inboxFiles()).length
+    const inboxBeforeL = (await inboxFiles(l)).length
     const authTicket = failedTicket({ id: 't12', assignment: 'l1', summary: 'HTTP 401 invalid api key' })
-    const authEnqueue = await enqueueRetries({ tickets: [authTicket], dataRoot: l, now: iso(T0), config: CONFIG })
+    const authEnqueue = await enqueueRetries({ tickets: [authTicket], dataRoot: l, entry: { queueDir: join(l, 'spv'), stateDir: join(l, 'state') }, now: iso(T0), config: CONFIG })
     assert.equal(authEnqueue.created, 0)
     assert.equal(authEnqueue.refused, 1)
     assert.deepEqual(Object.keys((await readRetries(l)).retries), [])
@@ -506,11 +510,43 @@ async function main() {
     assert.match(cardsL[0].title, /（不会自动重试）$/)
     assert.doesNotMatch(cardsL[0].title, /重试中/)
     assert.match(cardsL[0].detail, /不会自动重试：密钥无效（auth）/)
-    assert.equal((await inboxFiles()).length, inboxBeforeL)
-    const authAgain = await enqueueRetries({ tickets: [authTicket], dataRoot: l, now: iso(T0 + MIN), config: CONFIG })
+    assert.equal((await inboxFiles(l)).length, inboxBeforeL + 1, 'a dead-key enqueue injects one dispatcher notice')
+    const authAgain = await enqueueRetries({ tickets: [authTicket], dataRoot: l, entry: { queueDir: join(l, 'spv'), stateDir: join(l, 'state') }, now: iso(T0 + MIN), config: CONFIG })
     assert.equal(authAgain.refused, 0)
     assert.equal((await listAt(l)).entries.length, 1)
+    assert.equal((await inboxFiles(l)).length, inboxBeforeL + 1, 'a second enqueue does not notify again')
     ok('enqueue: a dead key is a must-fail card, never a ladder, and never a second entry')
+
+    // L2: the 400 invalid_request_error interruption (docs/PITFALLS/worker-400-invalid-request-error-images.md)
+    // is non-retryable (`other` cause), so at enqueue time it gets exactly one anomaly, one must-fail
+    // card and one dispatcher notice — and the deterministic failure id dedupes with the failure scan.
+    const l2 = join(base, 'l2')
+    const refusal =
+      'LlmError: Command Code 请求失败（HTTP 400）（错误类型：invalid_request_error）：服务端拒绝了本次请求，请检查模型、套餐和请求设置。   (PROVIDER_HTTP_ERROR, status 400)'
+    const ticket400 = failedTicket({ id: 't400', assignment: 'p1', summary: refusal })
+    const enq400 = await enqueueRetries({ tickets: [ticket400], dataRoot: l2, entry: { queueDir: join(l2, 'spv'), stateDir: join(l2, 'state') }, now: iso(T0), config: CONFIG })
+    assert.equal(enq400.created, 0)
+    assert.equal(enq400.refused, 1)
+    assert.deepEqual(Object.keys((await readRetries(l2)).retries), [], 'a 400 refusal never enters the ladder')
+    const cards400 = (await listAt(l2)).entries
+    assert.equal(cards400.length, 1, 'one anomaly for the 400 interruption')
+    assert.equal(cards400[0].status, 'open')
+    assert.equal(cards400[0].ticket, 't400')
+    assert.match(cards400[0].title, /不会自动重试/)
+    assert.match(cards400[0].detail, /不会自动重试：其他原因（other）/)
+    const noticeFiles400 = await inboxFiles(l2)
+    assert.equal(noticeFiles400.length, 1, 'one notice to the dispatcher channel (not the user inbox)')
+    assert.equal(noticeFiles400[0], 'failure-t400-p1.json', 'the deterministic failure notice id')
+    const notice400 = JSON.parse(await readFile(join(l2, 'spv', 'outbox', noticeFiles400[0]), 'utf8'))
+    assert.equal(notice400.kind, 'reply')
+    assert.equal(notice400.ticketId, 't400')
+    assert.match(notice400.text, /这次中断不会自动重试/)
+    assert.match(notice400.text, /已记入 wca-box anomaly：box-/)
+    // The same ticket scanned again is already refused and never notified twice.
+    const enq400again = await enqueueRetries({ tickets: [ticket400], dataRoot: l2, entry: { queueDir: join(l2, 'spv'), stateDir: join(l2, 'state') }, now: iso(T0 + MIN), config: CONFIG })
+    assert.equal(enq400again.refused, 0)
+    assert.equal((await inboxFiles(l2)).length, 1)
+    ok('400 invalid_request_error: non-retryable at enqueue, one anomaly + one dispatcher notice, never a ladder')
 
     // M: preflight auth (every slot 401/403) stops instead of waiting the tail forever.
     const m = join(base, 'm')

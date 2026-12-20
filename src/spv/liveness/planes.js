@@ -20,6 +20,7 @@ import { readHostRecord, processAlive, processStartTime, subspvLifecycle } from 
 import { subspvRootOf } from '../../shared/subspv/state.js'
 import { livenessOp } from '../../shared/queue.js'
 import { probe } from '../health.js'
+import { healthErrors } from './health-watch.js'
 import { cmdlineOfProcess, portListenerPid, probePanelHttp } from '../panel-instance.js'
 import { subspvHostState, subspvPaths } from '../subspv-host.js'
 
@@ -149,7 +150,18 @@ export async function orchestratorPlane(entry, {
     probeError = messageOf(error)
   }
   const pidAlive = pid === null ? null : alive(pid)
-  return livenessOp({ op: 'orchestrator-plane', port: numeric, pid, health: health ?? null, probeError, pidAlive })
+  const plane = livenessOp({ op: 'orchestrator-plane', port: numeric, pid, health: health ?? null, probeError, pidAlive })
+  // The health board's non-ready entries are a JS-side observation (the Rust plane only keeps
+  // alive/pid). Attach the error entries (not the whole board) so the patrol's health watch can
+  // report worker/models errors; `undefined` when the probe did not answer, i.e. "no observation",
+  // never "everything recovered".
+  if (health !== undefined && health?.alive === true) {
+    const board = health.state?.health
+    if (board !== null && typeof board === 'object' && !Array.isArray(board)) {
+      plane.health = healthErrors(board)
+    }
+  }
+  return plane
 }
 
 /**

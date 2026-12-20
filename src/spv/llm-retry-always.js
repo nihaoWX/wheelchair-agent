@@ -13,17 +13,26 @@
  * stops the session, sets `WHEELCHAIR_LLM_RETRY_FOREVER=0`, or sends a message. Waits are cancellable
  * through the request's own signal; a disposed plugin aborts every wait it owns.
  *
+ * **上游压力类错误多试几次**：`OUTPUT_TOKEN_LIMIT` / `EMPTY_RESPONSE` / `REASONING_LIMIT` 是上游压力导致
+ * 的空响应/截断（重试通常可恢复），默认最多重试 `DEFAULT_TRANSIENT_ATTEMPTS`（6）次后才按不重试处理；在这
+ * 几次里仍走同一条 1m/5m/15m 梯子。永久性错误（401/413/400 invalid_request_error/模型与套餐配置错）
+ * 仍然一次都不重试，见 `classifyFailure()`。
+ *
  * Visibility is one line per attempt plus one summary per consecutive 24h in the session log, so a
  * stuck session is diagnosable without hourly noise, and `records/llm-retries.json` keeps the same
- * facts across restarts.
+ * facts across restarts. Deterministic (not retryable) interruptions also write one anomaly and inject
+ * one notice to the dispatcher's own queue channel (SPV outbox / subspv inbox; never the user inbox).
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 import { readStopMarker } from '../shared/llm-retry-stop.js'
-import { resolveInboxRoot } from './inbox/items.js'
+import { listDeployments } from '../shared/deployments.js'
+import { deliverNotice, noticeId, queueDirs } from './inbox/notify.js'
+import { queueKind } from './inbox/failures.js'
 import { announceAttempt, ensureCard, mustFailCard, resolveCard } from './liveness/interrupt.js'
+import { ticketById } from './liveness/tickets.js'
 
 /** The plugin name, unique in the preset and in the whole-process profiles that mount it. */
 export const NAME = 'wheelchair-agent:llm-retry-always'
@@ -48,6 +57,16 @@ const SUMMARY_MS = 24 * 60 * 60 * 1000
 // A session killed before its turn boundary never asks us to forget its slot. Drop those after a week
 // so `records/llm-retries.json` cannot grow one dead `session:turn:step` entry per crashed turn forever.
 const LEDGER_TTL_MS = 7 * 24 * 60 * 60 * 1000
+
+/**
+ * Upstream-pressure codes: a transient empty response / output truncation / reasoning stall that
+ * retrying usually recovers. They are retried like other transient failures, but bounded: after
+ * `DEFAULT_TRANSIENT_ATTEMPTS` attempts the failure is terminal (must-fail card + dispatcher notice),
+ * instead of the forever ladder. HTTP 400 invalid_request_error is never in this set.
+ */
+const TRANSIENT_PRESSURE_CODES = new Set(['OUTPUT_TOKEN_LIMIT', 'EMPTY_RESPONSE', 'REASONING_LIMIT'])
+/** Extra attempts for an upstream-pressure failure before giving up (6 in total, provider-side plus ours). */
+const DEFAULT_TRANSIENT_ATTEMPTS = 6
 
 /** A failure whose `code` is in this set is worth another request. */
 const RETRYABLE_CODES = new Set(['RATE_LIMIT', 'THROTTLED', 'PROVIDER_HTTP_5XX', 'TIMEOUT', 'TRANSPORT', 'SERVER'])
@@ -118,7 +137,7 @@ export function classifyFailure(failure = {}) {
   if (/insufficient credits?|credit balance|out of credits|quota|额度不足|余额不足/.test(lower)) {
     return { retry: true, cause: 'credit' }
   }
-  if (status === 400 || code === 'INVALID_REQUEST' || code === 'BAD_REQUEST') {
+  if (status === 400 || code === 'INVALID_REQUEST' || code === 'BAD_REQUEST' || /invalid_request_error|PROVIDER_HTTP_ERROR, status 400\b/i.test(message)) {
     return { retry: false, reason: `400-class request error${message === '' ? '' : ` (${message.slice(0, 200)})`}` }
   }
   if (/model[^.]{0,40}(not found|not available|unsupported)|invalid (model|request|parameter)/.test(lower)) {
@@ -126,6 +145,13 @@ export function classifyFailure(failure = {}) {
   }
   if (/plan[^.]{0,40}(not allowed|disallowed)|not allowed for (this|your) plan/.test(lower)) {
     return { retry: false, reason: 'plan-not-allowed (the account cannot use this model)' }
+  }
+  if (TRANSIENT_PRESSURE_CODES.has(code)) return { retry: true, cause: code.toLowerCase(), bounded: true }
+  // The provider's own bounded budget stopped after a few transient retries (SERVER / EMPTY_RESPONSE /
+  // REASONING_LIMIT / TIMEOUT / THROTTLED); the text arrives as a plain Error (dsh-llm calls it
+  // UNKNOWN), but it is upstream pressure we can still retry a few more times, not a request error.
+  if (/自动重试后仍失败|automatic retries|still failed after \d+ retr/.test(message)) {
+    return { retry: true, cause: 'upstream-pressure', bounded: true }
   }
   if (RETRYABLE_CODES.has(code)) return { retry: true, cause: code.toLowerCase() }
   if (status === 429) return { retry: true, cause: 'status 429' }
@@ -357,7 +383,16 @@ export function apply(ctx, config = {}) {
     ledgerFile: config.ledgerFile,
     now: typeof config.now === 'function' ? config.now : () => Date.now(),
     timers: config.timers ?? { setTimeout, clearTimeout },
-    inboxRoot: config.inboxRoot,
+    spvQueueDir: config.spvQueueDir,
+    subspvQueueDir: config.subspvQueueDir,
+    subspvStateDir: config.subspvStateDir,
+    entryPort: config.entryPort,
+    port: config.port,
+    fetchImpl: typeof config.fetchImpl === 'function' ? config.fetchImpl : undefined,
+    env: config.env ?? process.env,
+    transientAttempts: Number.isInteger(config.transientAttempts) && config.transientAttempts > 0
+      ? config.transientAttempts
+      : DEFAULT_TRANSIENT_ATTEMPTS,
   }
   const lifetime = new AbortController()
   const active = new Set()
@@ -396,13 +431,137 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  function inboxRootOf() {
-    if (settings.inboxRoot !== undefined) return settings.inboxRoot
+  /** Dispatcher queue dirs for notices; explicit config dirs win over the process env. */
+  function noticeDirs() {
+    const stateDir = String(settings.subspvStateDir ?? '').trim()
+    const subspvQueueDir = settings.subspvQueueDir ?? (stateDir === '' ? undefined : join(stateDir, 'subspv'))
+    return queueDirs({ spvQueueDir: settings.spvQueueDir, subspvQueueDir, env: settings.env })
+  }
+
+  /** The deployment's management API port: explicit config, then the environment URL/port, then the registry entry for this queue. */
+  function entryPortOf(dirs) {
+    const explicit = Number(settings.entryPort ?? settings.port ?? 0)
+    if (Number.isInteger(explicit) && explicit > 0) return explicit
+    const env = settings.env ?? process.env
+    const configured = String(env.DSH_SUPERAGENT_URL ?? env.SPV_SUPERAGENT_URL ?? '').trim()
+    if (configured !== '') {
+      const match = /:([0-9]+)(?:\/|$)/.exec(configured)
+      if (match !== null) {
+        const port = Number(match[1])
+        if (Number.isInteger(port) && port > 0) return port
+      }
+    }
+    const envPort = Number(String(env.DSH_SUPERAGENT_PORT ?? env.SPV_SUPERAGENT_PORT ?? '').trim() || 0)
+    if (Number.isInteger(envPort) && envPort > 0) return envPort
+    const dir = String(dirs.spvQueueDir ?? '').trim()
+    if (dir === '') return 0
     try {
-      return resolveInboxRoot({})
+      const lookups = { ...env, WHEELCHAIR_AGENT_HOME: settings.dataRoot }
+      const entry = listDeployments({ env: lookups }).deployments.find(item => item.queueDir === dir)
+      const port = Number(entry?.port ?? 0)
+      return Number.isInteger(port) && port > 0 ? port : 0
+    } catch {
+      return 0
+    }
+  }
+
+  /**
+   * Whether `sessionId` is the subspv host session of the deployment whose ledger is at
+   * `<subspvQueueDir>/state.json`. The subspv host records its controller-created `session-<uuid>` in
+   * that ledger (`subspv-watch` appends `session.id`), so a ledger match is the durable, verifiable
+   * basis for "this session is the subspv of this project" — not a session-id prefix.
+   */
+  function subspvSessionOf(sessionId, dirs) {
+    const files = new Set()
+    if (String(settings.subspvStateDir ?? '').trim() !== '') {
+      files.add(join(String(settings.subspvStateDir).trim(), 'subspv', 'state.json'))
+    }
+    if (String(dirs.subspvQueueDir ?? '').trim() !== '') {
+      files.add(join(String(dirs.subspvQueueDir).trim(), 'state.json'))
+    }
+    for (const file of files) {
+      try {
+        const value = JSON.parse(readFileSync(file, 'utf8'))
+        const recorded = typeof value?.session?.id === 'string' ? value.session.id.trim() : ''
+        if (recorded !== '' && recorded === sessionId) {
+          return { matched: true, project: String(value?.session?.project ?? value?.spvProject ?? '').trim() }
+        }
+      } catch {
+        // Missing/unreadable ledger: not a match, keep the SPV fallback.
+      }
+    }
+    return { matched: false, project: '' }
+  }
+
+  /**
+   * Which dispatcher a session's interruptions belong to (`spv` or `subspv`, and the ticket / task they
+   * were dispatched for). The basis is verifiable state, never a session-id prefix:
+   *   - a worker session is `worker-<ticketId>` (dsh-superagent sets that id explicitly); its stored
+   *     ticket's `mandate.basis.scope` says who dispatched it (`source` / `queueId` via `queueKind`);
+   *   - a subspv host session has a controller-created `session-<uuid>` recorded under `session.id` in
+   *     the subspv ledger (`<stateDir>/subspv/state.json`);
+   *   - anything else is the SPV host session itself.
+   */
+  async function dispatcherOf(state) {
+    const dirs = noticeDirs()
+    const sessionId = state.sessionId === null ? '' : String(state.sessionId)
+    if (sessionId.startsWith('worker-')) {
+      const ticketId = sessionId.slice('worker-'.length)
+      const port = entryPortOf(dirs)
+      let ticket = null
+      if (Number.isInteger(port) && port > 0) {
+        try {
+          ticket = await ticketById({ port, id: ticketId, fetchImpl: settings.fetchImpl })
+        } catch (error) {
+          logger.info(`llm-retry-always: cannot read ticket ${ticketId} for the dispatcher notice (${error?.message ?? error})`)
+        }
+      }
+      const scope = ticket?.mandate?.basis?.scope ?? null
+      const dispatcher = scope === null
+        ? 'spv'
+        : (queueKind({ scope, spvQueueDir: dirs.spvQueueDir, subspvQueueDir: dirs.subspvQueueDir }) === 'subspv' ? 'subspv' : 'spv')
+      return {
+        dirs,
+        dispatcher,
+        ticketId,
+        assignmentId: `llm-${state.key}`,
+        thread: String(scope?.thread ?? 'main') || 'main',
+      }
+    }
+    const subspv = subspvSessionOf(sessionId, dirs)
+    if (subspv.matched) {
+      return { dirs, dispatcher: 'subspv', ticketId: sessionId, assignmentId: `llm-${state.key}`, thread: 'main' }
+    }
+    // The SPV host session (or an unknown session) is the SPV itself: its own channel is the SPV queue
+    // outbox when a deployment queue is known; otherwise the notice stays in the anomaly.
+    return { dirs, dispatcher: 'spv', ticketId: 'spv-session', assignmentId: `llm-${state.key}`, thread: 'main' }
+  }
+
+  /** One deterministic notice to the dispatcher for a terminal (never-retried) interruption. */
+  async function notifyTerminal(state, cause, reason, at, cardId) {
+    const target = await dispatcherOf(state)
+    try {
+      const delivered = await deliverNotice({
+        dispatcher: target.dispatcher,
+        id: noticeId('llm-notretryable', target.ticketId, state.key),
+        ticketId: target.ticketId,
+        assignmentId: target.assignmentId,
+        thread: target.thread,
+        text: [
+          `LLM 中断（${state.provider}/${state.model}）：这次中断不会自动重试，需要你决定是否重发或改请求。`,
+          `原因：${cause}（${reason}）`,
+          ...(cardId === null || cardId === undefined ? [] : [`已记入 wca-box anomaly：${cardId}`]),
+        ].join('\n'),
+        source: 'llm-notretryable',
+        spvQueueDir: target.dirs.spvQueueDir,
+        subspvQueueDir: target.dirs.subspvQueueDir,
+        at: new Date(at).toISOString(),
+      })
+      if (delivered.delivered) logger.info(`llm-retry-always: notRetryable notice sent to ${target.dispatcher} for ${state.key}`)
+      return delivered.delivered
     } catch (error) {
-      logger.warn(`llm-retry-always: no inbox root (${error?.message ?? error}); the anomaly stays open locally`)
-      return undefined
+      logger.warn(`llm-retry-always: could not notify ${target.dispatcher} about ${state.key}: ${error?.message ?? error}`)
+      return false
     }
   }
 
@@ -488,37 +647,47 @@ export function apply(ctx, config = {}) {
     if (!settings.retryForever) return undefined
     const verdict = classifyFailure(failure)
     const now = settings.now()
-    if (!verdict.retry) {
+    const file = ledgerPath(settings)
+    const modelKey = `${provider}/${model}`
+    const currentKey = interruptionKeyOf(payload, provider, model, now)
+    const foundBefore = findInterruptionEntry(readLedger(file, logger), currentKey, modelKey)
+    const priorAttempts = Number.isFinite(foundBefore.entry?.attempt) ? foundBefore.entry.attempt : 0
+    // Upstream-pressure failures are bounded: after `transientAttempts` retries the failure is
+    // terminal, with the same must-fail card and one dispatcher notice. Permanent failures stop at once.
+    const exhausted = verdict.bounded === true && priorAttempts >= settings.transientAttempts
+    if (!verdict.retry || exhausted) {
+      const reason = exhausted
+        ? `${verdict.cause}：上游压力错误在重试 ${settings.transientAttempts} 次后仍失败（${verdict.reason ?? verdict.cause}）`
+        : verdict.reason
       await safely('must-fail', async () => {
-        const file = ledgerPath(settings)
-        const modelKey = `${provider}/${model}`
-        const currentKey = interruptionKeyOf(payload, provider, model, now)
-        const found = findInterruptionEntry(readLedger(file, logger), currentKey, modelKey)
-        const { state } = interruptionFor(interruptions, payload, provider, model, now, found.entry ?? {})
+        const { state } = interruptionFor(interruptions, payload, provider, model, now, foundBefore.entry ?? {})
         state.mustFail = true
         const cardId = await cardFor(state, 'notRetryable', now)
         if (cardId !== null) {
           await mustFailCard({
             dataRoot: settings.dataRoot,
             cardId,
-            reason: verdict.reason,
+            reason,
             now: new Date(now).toISOString(),
             log: line => logger.info(line),
           })
+        }
+        // One dispatcher notice per interruption (the deterministic id makes a retry idempotent).
+        if (state.notified !== true) {
+          const sent = await notifyTerminal(state, 'notRetryable', reason, now, cardId)
+          if (sent) state.notified = true
         }
         // A new interruption must not inherit this one's ladder position.
         await forgetInterruption(file, state, logger)
         interruptions.delete(state.key)
       })
-      logger.warn(`llm-retry-always: not retrying ${provider}/${model}: ${verdict.reason}`)
+      logger.warn(`llm-retry-always: not retrying ${provider}/${model}: ${reason}`)
       return undefined
     }
     const signal = payload?.signal
     if (signal?.aborted || lifetime.signal.aborted) return undefined
-    const file = ledgerPath(settings)
     const ledger = readLedger(file, logger)
-    const key = `${provider}/${model}`
-    const currentKey = interruptionKeyOf(payload, provider, model, now)
+    const key = modelKey
     // One slot per interruption: a different (older, unresolved) interruption's entry is not this
     // one's ladder position (start at 1m); a restart of the SAME interruption keeps its attempt.
     const found = findInterruptionEntry(ledger, currentKey, key)
@@ -540,19 +709,25 @@ export function apply(ctx, config = {}) {
     state.lastReason = reason
     // Attempts 1–3 are silent beyond the card existing; from the fourth the title carries the next
     // retry time, one line is appended, and the persisted flag keeps the notice to exactly one.
+    const target = await dispatcherOf(state)
     await safely('announce', async () => {
       const cardId = await cardFor(state, verdict.cause, now)
       if (cardId === null) return
       const result = await announceAttempt({
         dataRoot: settings.dataRoot,
-        inboxRoot: inboxRootOf(),
+        dispatcher: target.dispatcher,
+        noticeIdOf: () => noticeId('llm-retry', target.ticketId, state.key),
+        ticketId: target.ticketId,
+        assignmentId: target.assignmentId,
+        spvQueueDir: target.dirs.spvQueueDir,
+        subspvQueueDir: target.dirs.subspvQueueDir,
         cardId,
         baseTitle: state.baseTitle ?? `LLM 中断（${verdict.cause}）：${provider}/${model}`,
         attempts: state.attempts,
         cause: verdict.cause,
         reason,
         nextAt: new Date(now + delay).toISOString(),
-        thread: 'main',
+        thread: target.thread,
         body: `会话请求（${provider}/${model}）已重试 ${state.attempts} 次：${verdict.cause}。`,
         now: new Date(now).toISOString(),
         injected: state.injected,

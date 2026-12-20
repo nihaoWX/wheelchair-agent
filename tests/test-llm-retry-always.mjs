@@ -6,6 +6,7 @@
  * summary per consecutive 24h, the kill switch, and the preset/install wiring.
  */
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -22,7 +23,18 @@ import {
   waitDelay,
 } from '../src/spv/llm-retry-always.js'
 import { listEntries } from '../src/shared/box.js'
+import { readSpvMessages } from '../src/shared/subspv/messages.js'
 import { clearStopMarker, readStopMarker, writeStopMarker } from '../src/shared/llm-retry-stop.js'
+
+/** SPV outbox notices for one section's queue dir: the dispatcher channel (not the user inbox). */
+async function outboxCount(queueDir) {
+  try {
+    return (await readdir(join(queueDir, 'outbox'))).filter(name => name.endsWith('.json') && !name.startsWith('.')).length
+  } catch (error) {
+    if (error?.code === 'ENOENT') return 0
+    throw error
+  }
+}
 
 const MIN = 60 * 1000
 const HOUR = 60 * MIN
@@ -111,6 +123,7 @@ async function main() {
   const base = await mkdtemp(join(tmpdir(), 'wheelchair-agent-llm-retry-'))
   process.env.WHEELCHAIR_AGENT_HOME = join(base, 'home')
   process.env.SPV_INBOX_DIR = join(base, 'inbox')
+  process.env.SPV_QUEUE_DIR = join(base, 'spv')
   process.env.SPV_QUEUE_DIR = join(base, 'spv')
   process.env.DSH_SUPERAGENT_STATE_DIR = join(base, 'state')
   try {
@@ -289,6 +302,71 @@ async function main() {
       ok('classification: credit/rate/network/5xx retry; 401/context/413/400/model/plan do not')
     }
 
+    // 10a. Upstream pressure (token limit / empty response / reasoning stall, and the provider's
+    // "still failed after N automatic retries" wording) retries a bounded number of times (6) and
+    // then becomes a must-fail card with exactly one dispatcher notice; 400 is never retried.
+    {
+      assert.equal(classifyFailure({ code: 'OUTPUT_TOKEN_LIMIT' }).retry, true)
+      assert.deepEqual(classifyFailure({ code: 'OUTPUT_TOKEN_LIMIT' }), { retry: true, cause: 'output_token_limit', bounded: true })
+      assert.equal(classifyFailure({ code: 'EMPTY_RESPONSE' }).retry, true)
+      assert.equal(classifyFailure({ code: 'REASONING_LIMIT' }).retry, true)
+      assert.equal(classifyFailure({ message: 'Command Code 请求在 3 次自动重试后仍失败，请稍后再试' }).bounded, true)
+      assert.equal(classifyFailure({ message: 'still failed after 3 retries' }).bounded, true)
+      // The exact upstream refusal (docs/PITFALLS/worker-400-invalid-request-error-images.md).
+      const refusal = 'LlmError: Command Code 请求失败（HTTP 400）（错误类型：invalid_request_error）：服务端拒绝了本次请求，请检查模型、套餐和请求设置。   (PROVIDER_HTTP_ERROR, status 400)'
+      const rejected = classifyFailure({ code: 'PROVIDER_HTTP_ERROR', status: 400, message: refusal })
+      assert.equal(rejected.retry, false)
+      assert.match(rejected.reason, /400-class/)
+      assert.equal(classifyFailure({ code: 'PROVIDER_HTTP_ERROR', message: refusal }).retry, false, 'the text alone still means a 400 request error')
+
+      const dataRoot = join(base, 'pressure')
+      const queueDir = join(base, 'queue-pressure')
+      const h = harness({ dataRoot, spvQueueDir: queueDir, subspvQueueDir: join(base, 'subspv-pressure') })
+      const payload = { agent: { session: { id: 'sess-pressure' } }, turn: { id: 'turn-p' }, step: 1, provider: 'commandcode', model: 'm', failure: { code: 'OUTPUT_TOKEN_LIMIT', status: 0, message: 'max output tokens reached' } }
+      // Attempts 1..6 wait and retry.
+      for (let attempt = 1; attempt <= 6; attempt += 1) {
+        const pending = h.emit(payload, async () => undefined)
+        await settle(h.timers)
+        h.timers.fireAll()
+        assert.deepEqual(await pending, { kind: 'retry' }, `pressure attempt ${attempt} retries`)
+      }
+      assert.equal(await outboxCount(queueDir), 1, 'one injection from attempt 4, not before')
+      // Attempt 7 is the bound: terminal card, one more dispatcher notice, no timer, no more attempts.
+      const last = await h.emit(payload, async () => undefined)
+      assert.equal(last, undefined, 'the bounded pressure failure stops after 6 attempts')
+      assert.equal(h.timers.size, 0, 'no further timer')
+      const cards = (await listEntries(dataRoot, { status: 'all' })).entries
+      assert.equal(cards.length, 1, 'the same card')
+      assert.equal(cards[0].status, 'open')
+      assert.match(cards[0].title, /（不会自动重试）$/)
+      assert.match(cards[0].detail, /不会自动重试：output_token_limit.*重试 6 次/)
+      assert.equal(await outboxCount(queueDir), 2, 'the terminal failure sends one more dispatcher notice')
+      // A 400 invalid_request_error never retries and sends exactly one notice.
+      const dataRoot400 = join(base, 'rejected400')
+      const queue400 = join(base, 'queue-400')
+      const h400 = harness({ dataRoot: dataRoot400, spvQueueDir: queue400, subspvQueueDir: join(base, 'subspv-400') })
+      const stop = await h400.emit({
+        agent: { session: { id: 'sess-400' } },
+        turn: { id: 'turn-400' },
+        step: 1,
+        provider: 'commandcode',
+        model: 'm',
+        failure: { code: 'PROVIDER_HTTP_ERROR', status: 400, message: refusal },
+      }, async () => undefined)
+      assert.equal(stop, undefined)
+      assert.equal(h400.timers.size, 0)
+      const cards400 = (await listEntries(dataRoot400, { status: 'all' })).entries
+      assert.equal(cards400.length, 1)
+      assert.equal(cards400[0].status, 'open')
+      assert.match(cards400[0].detail, /不会自动重试：400-class request error.*invalid_request_error/s)
+      assert.equal(await outboxCount(queue400), 1, 'one dispatcher notice for the 400 refusal')
+      const notice = JSON.parse(await readFile(join(queue400, 'outbox', (await readdir(join(queue400, 'outbox'))).find(name => name.endsWith('.json'))), 'utf8'))
+      assert.equal(notice.kind, 'reply')
+      assert.match(notice.text, /这次中断不会自动重试/)
+      assert.match(notice.text, /已记入 wca-box anomaly：box-/)
+      ok('pressure: token-limit/empty/reasoning retry up to 6 then must-fail + one notice; 400 invalid_request_error never retries and notifies once')
+    }
+
     // 10b. `retry --stop-all` writes the shared stop marker; a live plugin stops once and says so.
     {
       const dataRoot = join(base, 'stop')
@@ -332,17 +410,10 @@ async function main() {
     // carries the next time from attempt 4, one injection, success resolves, must-fail stays open.
     {
       const dataRoot = join(base, 'part2')
-      // Earlier sections share the sandbox inbox; isolate this block so its injection count is exact.
-      process.env.SPV_INBOX_DIR = join(base, 'inbox-part2')
-      const h = harness({ dataRoot })
-      const inboxCount = async () => {
-        try {
-          return (await readdir(process.env.SPV_INBOX_DIR)).filter(name => name.endsWith('.json')).length
-        } catch (error) {
-          if (error?.code === 'ENOENT') return 0
-          throw error
-        }
-      }
+      // Earlier sections share the sandbox dispatcher queue; isolate this block so its count is exact.
+      const queueDir = join(base, 'queue-part2')
+      const h = harness({ dataRoot, spvQueueDir: queueDir, subspvQueueDir: join(base, 'subspv-part2') })
+      const inboxCount = () => outboxCount(queueDir)
       const payload = {
         agent: { session: { id: 'sess-1' } },
         turn: { id: 'turn-1' },
@@ -409,16 +480,16 @@ async function main() {
       assert.ok(mustCard, 'a must-fail request gets exactly one card')
       assert.equal(mustCard.status, 'open')
       assert.match(mustCard.detail, /不会自动重试：INVALID_CREDENTIAL/)
-      assert.equal(await inboxCount(), before)
-      ok('plugin: one card per request, silent 1-3, one injection, next-time title, success resolves, must-fail open')
+      assert.equal(await inboxCount(), before + 1, 'a must-fail now sends one dispatcher notice')
+      assert.match(mustCard.detail, /不会自动重试：INVALID_CREDENTIAL/)
+      ok('plugin: one card per request, silent 1-3, one injection, next-time title, success resolves, must-fail open + notice')
     }
 
     // 10e. The turn stop boundary is the success signal: no request-error follows a real recovery, so
     // `agent/turn-stopping` resolves the open card for that session/turn. A must-fail card stays open.
     {
       const dataRoot = join(base, 'part3')
-      process.env.SPV_INBOX_DIR = join(base, 'inbox-part3')
-      const h = harness({ dataRoot })
+      const h = harness({ dataRoot, spvQueueDir: join(base, 'queue-part3'), subspvQueueDir: join(base, 'subspv-part3') })
       const payload = {
         agent: { session: { id: 'sess-3' } },
         turn: { id: 'turn-3' },
@@ -487,8 +558,7 @@ async function main() {
     // inherit the resolved interruption's tail position.
     {
       const dataRoot = join(base, 'ladder-reset')
-      process.env.SPV_INBOX_DIR = join(base, 'inbox-ladder-reset')
-      const h = harness({ dataRoot })
+      const h = harness({ dataRoot, spvQueueDir: join(base, 'queue-ladder'), subspvQueueDir: join(base, 'subspv-ladder') })
       const first = {
         agent: { session: { id: 'sess-a' } },
         turn: { id: 'turn-a' },
@@ -524,15 +594,8 @@ async function main() {
     // honest recovered count (the ledger is the only memory a fresh process has).
     {
       const dataRoot = join(base, 'restart-part2')
-      process.env.SPV_INBOX_DIR = join(base, 'inbox-restart2')
-      const inboxCount = async () => {
-        try {
-          return (await readdir(process.env.SPV_INBOX_DIR)).filter(name => name.endsWith('.json')).length
-        } catch (error) {
-          if (error?.code === 'ENOENT') return 0
-          throw error
-        }
-      }
+      const queueDir = join(base, 'queue-restart2')
+      const inboxCount = () => outboxCount(queueDir)
       const payload = {
         agent: { session: { id: 'sess-r' } },
         turn: { id: 'turn-r' },
@@ -541,7 +604,7 @@ async function main() {
         model: 'm',
         failure: creditFailure,
       }
-      const first = harness({ dataRoot })
+      const first = harness({ dataRoot, spvQueueDir: queueDir, subspvQueueDir: join(base, 'subspv-restart2') })
       for (let attempt = 1; attempt <= 2; attempt += 1) {
         const pending = first.emit(payload, async () => undefined)
         await settle(first.timers)
@@ -550,7 +613,7 @@ async function main() {
       }
       first.dispose()
 
-      const second = harness({ dataRoot })
+      const second = harness({ dataRoot, spvQueueDir: queueDir, subspvQueueDir: join(base, 'subspv-restart2') })
       for (let attempt = 3; attempt <= 5; attempt += 1) {
         const pending = second.emit(payload, async () => undefined)
         await settle(second.timers)
@@ -578,8 +641,7 @@ async function main() {
     // failure behind a "recovered" status.
     {
       const dataRoot = join(base, 'reopen')
-      process.env.SPV_INBOX_DIR = join(base, 'inbox-reopen')
-      const h = harness({ dataRoot })
+      const h = harness({ dataRoot, spvQueueDir: join(base, 'queue-reopen'), subspvQueueDir: join(base, 'subspv-reopen') })
       const payload = {
         agent: { session: { id: 'sess-x' } },
         turn: { id: 'turn-x' },
@@ -611,8 +673,7 @@ async function main() {
     // writable and no card exists, its ladder entry is forgotten so the NEXT interruption starts at 1m.
     {
       const dataRoot = join(base, 'silent')
-      process.env.SPV_INBOX_DIR = join(base, 'inbox-silent')
-      const h = harness({ dataRoot })
+      const h = harness({ dataRoot, spvQueueDir: join(base, 'queue-silent'), subspvQueueDir: join(base, 'subspv-silent') })
       // A file where the mailbox directory belongs: card creation fails, the ledger still writes.
       await mkdir(dataRoot, { recursive: true })
       await writeFile(join(dataRoot, 'wca-box'), 'not a directory')
@@ -653,7 +714,7 @@ async function main() {
     // 10j. A ledger entry from a DIFFERENT unresolved interruption must not lend its ladder position.
     {
       const dataRoot = join(base, 'inherit')
-      process.env.SPV_INBOX_DIR = join(base, 'inbox-inherit')
+      
       await mkdir(join(dataRoot, 'records'), { recursive: true })
       await writeFile(
         join(dataRoot, 'records', 'llm-retries.json'),
@@ -666,7 +727,7 @@ async function main() {
           firstRetryAt: 1,
         } } })}\n`,
       )
-      const h = harness({ dataRoot })
+      const h = harness({ dataRoot, spvQueueDir: join(base, 'queue-inherit'), subspvQueueDir: join(base, 'subspv-inherit') })
       const pending = h.emit({
         agent: { session: { id: 'sess-new' } },
         turn: { id: 'turn-new' },
@@ -690,8 +751,7 @@ async function main() {
     // restart continues each one's own attempt, and resolving one leaves the other alone.
     {
       const dataRoot = join(base, 'concurrent')
-      process.env.SPV_INBOX_DIR = join(base, 'inbox-concurrent')
-      const h = harness({ dataRoot })
+      const h = harness({ dataRoot, spvQueueDir: join(base, 'queue-concurrent'), subspvQueueDir: join(base, 'subspv-concurrent') })
       const mk = id => ({
         agent: { session: { id } },
         turn: { id: `turn-${id}` },
@@ -790,10 +850,194 @@ async function main() {
       ok('ledger: slots untouched for over 7 days are pruned on the next write')
     }
 
-    // 11. preset + install wiring: a row in all three profiles, the TUI dependency, the export, the files.
+    // 10n. Dispatcher routing is based on verifiable attribution, not a session-id prefix:
+    //  - a worker session (`worker-<ticketId>`, created explicitly by dsh-superagent) reads its
+    //    ticket from the deployment API (configured entryPort or the registry/env URL) and routes
+    //    by the ticket's scope: source/queueId → subspv inbox, else SPV outbox;
+    //  - a subspv host session has a REAL controller id `session-<uuid>` recorded in the subspv
+    //    ledger `<stateDir>/subspv/state.json` under `session.id` → subspv inbox;
+    //  - any other `session-<uuid>` (the SPV host) → SPV outbox.
+    {
+      const refusal = { code: 'INVALID_CREDENTIAL', status: 401, message: 'invalid api key' }
+      const ticket = {
+        id: 't1',
+        title: 'Sub-dispatched ticket',
+        // Real subspv dispatch: `dispatch_worker` stamps source=subspv_tools and the worker task id
+        // (which is NOT a subspv queue file) as queueId.
+        mandate: { basis: { scope: { project: 'tools/alpha', thread: 'main', queueId: 'q-worker-sub', source: 'subspv_tools' } } },
+        assignments: [{ id: 'a1', state: 'running' }],
+      }
+      const workerPayload = {
+        agent: { session: { id: 'worker-t1' } },
+        turn: { id: 't1' },
+        step: 1,
+        provider: 'p',
+        model: 'm',
+        failure: refusal,
+      }
+
+      // (a) subspv-dispatched worker with an EXPLICIT entryPort + injected fetchImpl.
+      const dataRootA = join(base, 'route-b1')
+      const stateDirA = join(base, 'route-b1-state')
+      const spvQueueA = join(stateDirA, 'spv')
+      const subspvQueueA = join(stateDirA, 'subspv')
+      await mkdir(join(subspvQueueA, 'pending'), { recursive: true })
+      await writeFile(join(subspvQueueA, 'pending', 'q-sub.json'), '{}')
+      let ticketFetchHits = 0
+      const fetchImpl = async url => {
+        if (String(url).includes('/orchestrator/api/tickets/t1')) ticketFetchHits += 1
+        return { ok: true, status: 200, url: String(url), text: async () => JSON.stringify({ ticket }) }
+      }
+      const hA = harness({
+        dataRoot: dataRootA,
+        spvQueueDir: spvQueueA,
+        subspvQueueDir: subspvQueueA,
+        subspvStateDir: stateDirA,
+        entryPort: 43210,
+        fetchImpl,
+      })
+      assert.equal(await hA.emit(workerPayload, async () => undefined), undefined)
+      assert.equal(ticketFetchHits, 1, 'B1 mutation guard: the configured entryPort makes the ticket lookup execute')
+      const subA = await readSpvMessages(subspvQueueA).catch(() => [])
+      assert.equal(subA.length, 1, 'B1: the subspv-dispatched worker notice is written to the subspv inbox')
+      assert.equal(subA[0].dispatcher, 'subspv')
+      assert.equal(subA[0].id, 'llm-notretryable-t1-worker-t1-t1-1')
+      assert.match(subA[0].body, /这次中断不会自动重试/)
+      assert.equal(await outboxCount(spvQueueA), 0, 'the SPV outbox stays empty')
+      // Re-emitting the same terminal interruption is idempotent (same deterministic id).
+      assert.equal(await hA.emit(workerPayload, async () => undefined), undefined)
+      assert.equal((await readSpvMessages(subspvQueueA)).length, 1, 'the deterministic id dedupes the second notice')
+      ok('routing B1: configured entryPort reads the ticket and sends a subspv worker notice to the subspv inbox')
+
+      // (b) subspv host session with a REAL `session-<uuid>` id, DEFAULT config, matched via the ledger.
+      const dataRootB = join(base, 'route-b2')
+      const stateDirB = join(base, 'route-b2-state')
+      const spvQueueB = join(stateDirB, 'spv')
+      const subspvQueueB = join(stateDirB, 'subspv')
+      await mkdir(subspvQueueB, { recursive: true })
+      const realSession = 'session-cfe2443b-4c1e-4d1e-9d1e-0123456789ab'
+      await writeFile(join(subspvQueueB, 'state.json'), `${JSON.stringify({
+        spvProject: 'tools/alpha',
+        session: { id: realSession, createdAt: '2026-01-01T00:00:00.000Z' },
+      })}\n`)
+      const hB = harness({ dataRoot: dataRootB, spvQueueDir: spvQueueB, subspvQueueDir: subspvQueueB, subspvStateDir: stateDirB })
+      assert.equal(await hB.emit({
+        agent: { session: { id: realSession } },
+        turn: { id: 'turn-b' },
+        step: 1,
+        provider: 'p',
+        model: 'm',
+        failure: refusal,
+      }, async () => undefined), undefined)
+      const subB = await readSpvMessages(subspvQueueB).catch(() => [])
+      assert.equal(subB.length, 1, 'B2: a real session-<uuid> recorded in the subspv ledger routes to the subspv inbox')
+      assert.equal(subB[0].dispatcher, 'subspv')
+      assert.equal(await outboxCount(spvQueueB), 0, 'the SPV outbox stays empty for the subspv host session')
+      ok('routing B2: subspv ledger session.id (real session-<uuid>) with default config routes to the subspv inbox')
+
+      // (c) the SPV host session: a real session-<uuid> NOT in the subspv ledger → SPV outbox.
+      const dataRootC = join(base, 'route-b2-spv')
+      const stateDirC = join(base, 'route-b2-spv-state')
+      const spvQueueC = join(stateDirC, 'spv')
+      const subspvQueueC = join(stateDirC, 'subspv')
+      await mkdir(join(subspvQueueC, 'pending'), { recursive: true })
+      await writeFile(join(subspvQueueC, 'pending', 'q-sub.json'), '{}')
+      const hC = harness({ dataRoot: dataRootC, spvQueueDir: spvQueueC, subspvQueueDir: subspvQueueC, subspvStateDir: stateDirC })
+      assert.equal(await hC.emit({
+        agent: { session: { id: 'session-11111111-2222-4333-8444-555555555555' } },
+        turn: { id: 'turn-c' },
+        step: 1,
+        provider: 'p',
+        model: 'm',
+        failure: refusal,
+      }, async () => undefined), undefined)
+      assert.equal(await outboxCount(spvQueueC), 1, 'an unrecorded SPV host session goes to the SPV outbox')
+      assert.equal((await readSpvMessages(subspvQueueC).catch(() => [])).length, 0, 'and not to the subspv inbox')
+      // A legacy/stub `subspv-` prefixed id with no ledger record is NOT enough: the prefix is no
+      // longer the criterion, so it also goes to the SPV outbox (B2 mutation guard: reverting the
+      // criterion to `startsWith('subspv-')` makes this assertion red).
+      assert.equal(await hC.emit({
+        agent: { session: { id: 'subspv-legacy-stub' } },
+        turn: { id: 'turn-c2' },
+        step: 1,
+        provider: 'p',
+        model: 'm',
+        failure: refusal,
+      }, async () => undefined), undefined)
+      assert.equal(await outboxCount(spvQueueC), 2, 'a stub subspv- prefix without a ledger record goes to the SPV outbox')
+      assert.equal((await readSpvMessages(subspvQueueC).catch(() => [])).length, 0, 'and not to the subspv inbox')
+      ok('routing B2: real session-<uuid> / stub ids follow the ledger, not a subspv- prefix')
+
+      // (d) default config for a subspv-dispatched worker: no entryPort passed, the deployment API
+      //     port comes from the environment URL (DSH_SUPERAGENT_URL) and real fetch hits a stub HTTP
+      //     server; the notice still reaches the subspv inbox (and the SPV-dispatched ticket goes to
+      //     the SPV outbox).
+      const server = createServer((request, response) => {
+        const url = new URL(request.url, 'http://127.0.0.1')
+        response.statusCode = url.pathname === '/orchestrator/api/tickets/t1' ? 200 : 404
+        response.setHeader('content-type', 'application/json')
+        response.end(JSON.stringify({ ticket }))
+      })
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+      const { port } = server.address()
+      try {
+        const dataRootD = join(base, 'route-b1-default')
+        const stateDirD = join(base, 'route-b1-default-state')
+        const spvQueueD = join(stateDirD, 'spv')
+        const subspvQueueD = join(stateDirD, 'subspv')
+        await mkdir(join(subspvQueueD, 'pending'), { recursive: true })
+        await writeFile(join(subspvQueueD, 'pending', 'q-sub.json'), '{}')
+        const hD = harness({
+          dataRoot: dataRootD,
+          spvQueueDir: spvQueueD,
+          subspvQueueDir: subspvQueueD,
+          subspvStateDir: stateDirD,
+          env: { ...process.env, DSH_SUPERAGENT_URL: `http://127.0.0.1:${port}` },
+        })
+        assert.equal(await hD.emit(workerPayload, async () => undefined), undefined)
+        const subD = await readSpvMessages(subspvQueueD).catch(() => [])
+        assert.equal(subD.length, 1, 'default config resolves the deployment API from the environment URL')
+        assert.equal(subD[0].dispatcher, 'subspv')
+        assert.equal(await outboxCount(spvQueueD), 0, 'the SPV outbox stays empty')
+
+        // An SPV-dispatched worker (`source: 'spv_tools'`) goes to the SPV outbox with default config.
+        const dataRootE = join(base, 'route-spv-worker')
+        const stateDirE = join(base, 'route-spv-worker-state')
+        const spvQueueE = join(stateDirE, 'spv')
+        const subspvQueueE = join(stateDirE, 'subspv')
+        const spvTicket = { ...ticket, id: 't2', mandate: { basis: { scope: { project: 'tools/alpha', thread: 'main', queueId: 'q-spv', source: 'spv_tools' } } } }
+        const spvServer = createServer((request, response) => {
+          const url = new URL(request.url, 'http://127.0.0.1')
+          response.statusCode = url.pathname === '/orchestrator/api/tickets/t2' ? 200 : 404
+          response.setHeader('content-type', 'application/json')
+          response.end(JSON.stringify({ ticket: spvTicket }))
+        })
+        await new Promise(resolve => spvServer.listen(0, '127.0.0.1', resolve))
+        const spvPort = spvServer.address().port
+        try {
+          const hE = harness({
+            dataRoot: dataRootE,
+            spvQueueDir: spvQueueE,
+            subspvQueueDir: subspvQueueE,
+            subspvStateDir: stateDirE,
+            env: { ...process.env, DSH_SUPERAGENT_URL: `http://127.0.0.1:${spvPort}` },
+          })
+          assert.equal(await hE.emit({ ...workerPayload, agent: { session: { id: 'worker-t2' } } }, async () => undefined), undefined)
+          assert.equal(await outboxCount(spvQueueE), 1, 'an SPV-dispatched worker notice goes to the SPV outbox')
+          assert.equal((await readSpvMessages(subspvQueueE).catch(() => [])).length, 0, 'and not to the subspv inbox')
+        } finally {
+          await new Promise(resolve => spvServer.close(resolve))
+        }
+      } finally {
+        await new Promise(resolve => server.close(resolve))
+      }
+      ok('routing default config: env URL resolves the ticket; subspv-dispatched → subspv inbox, SPV-dispatched → SPV outbox')
+    }
+
+    // 11. preset + install wiring: a row in all four profiles, the TUI dependency, the export, the files.
     {
       const root = join(import.meta.dirname, '..')
-      for (const profile of ['wca.patch.yml', 'wca-spv-tui.patch.yml', 'wca-spv-web.patch.yml']) {
+      for (const profile of ['wca.patch.yml', 'wca-spv-tui.patch.yml', 'wca-spv-web.patch.yml', 'wca-subspv.patch.yml']) {
         const text = await readFile(join(root, 'preset', 'profiles', profile), 'utf8')
         assert.match(text, /wheelchair-agent\/llm-retry-always/, `${profile} mounts the plugin`)
       }
@@ -804,7 +1048,7 @@ async function main() {
       const install = await readFile(join(root, 'install.sh'), 'utf8')
       assert.match(install, /spv\/llm-retry-always\.js/)
       assert.match(install, /spv\/liveness\/service-watch\.js/)
-      ok('wiring: three profile rows, the TUI package dependency, the package export and install.sh')
+      ok('wiring: four profile rows, the TUI package dependency, the package export and install.sh')
     }
   } finally {
     await rm(base, { recursive: true, force: true })
