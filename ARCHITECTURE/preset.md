@@ -148,15 +148,17 @@ SPV 的系统提示词与普通 dsh 会话完全一致（操作者 2026-11-18 �
 目录、处理后把文件移进 `ticket-command/read/`；本工具只报 `queued: true`，停单结果随后以 notice 回到该工单。
 
 **刚派出的窗口（`deferred`）**：调用 `stop_ticket` 时如果各部署的 open 列表里都没有这张票，但传入的 id 是某个部署
-`pending/` 或 `done/` 里一份 30 分钟内写入的 dispatch_worker 任务文件、且 ended 列表里没有它，就说明
-`dispatch_worker` 已成功而 orchestrator 还没建票。此时不抛错：命令写到 `ticket-command/deferred/<cmd-id>.json`
-（消费方只读顶层文件，不会在票出现前误消费），返回 `queued: true, deferred: true` 和给模型的说明（前面的
-`dispatch_worker` 已成功、票还没被建出、停止命令会在票出现后自动送达、不要重发）。`src/spv/tools.js`（SPV）与
-`src/spv/subspv-tools.js`（subspv）挂在插件 fiber 上的投递器按 `STOP_DELIVER_INTERVAL_MS` 轮询：open 票的
-`id` 等于 dispatch id、或其 `mandate.basis.scope.queueId` 等于 dispatch id 时，把记录改写成真票号、在真票号锁与
-去重标记下写入顶层 `ticket-command/<cmd-id>.json` 并删除 deferred 记录；超过 `STOP_DEFER_TTL_MS` 仍未出现则丢弃；
-探测失败或无 deferred 记录时不动作。真票号调用也会先按 `basis.scope.queueId` 解析（去重与投递按真票号），票已结束、
-多部署重复、探测失败、写失败都仍抛错。
+`pending/` 或 `done/` 里一份 30 分钟内写入的 dispatch_worker 任务文件（`kind` 不是 `message` 的消息记录不算）、
+且 ended 列表里没有它，就说明 `dispatch_worker` 已成功而 orchestrator 还没建票。此时不抛错：命令写到
+`ticket-command/deferred/<cmd-id>.json`（消费方只读顶层文件，不会在票出现前误消费），返回
+`queued: true, deferred: true` 和给模型的说明（前面的 `dispatch_worker` 已成功、票还没被建出、停止命令会在票出现后
+自动送达、不要重发）。`src/spv/tools.js`（SPV）与 `src/spv/subspv-tools.js`（subspv）都无条件把投递器挂在插件的
+`ctx.effect` 上，按 `STOP_DELIVER_INTERVAL_MS` 轮询：open 票的 `id` 等于 dispatch id、或其
+`mandate.basis.scope.queueId` 等于 dispatch id 时，把记录改写成真票号、在真票号锁与去重标记下写入顶层
+`ticket-command/<cmd-id>.json` 并删除 deferred 记录；超过 `STOP_DEFER_TTL_MS` 仍未出现则丢弃；deferred 目录清空后
+删掉该目录；无法解析的记录保留 pending 并对同一文件只警告一次，不每轮刷日志；探测失败或无 deferred 记录时不动作。
+真票号调用也会先按 `basis.scope.queueId` 解析（去重与投递按真票号），票已结束、多部署重复、探测失败、写失败、
+队列目录缺失都仍抛错。
 
 ### 结果怎么回来
 

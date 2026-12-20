@@ -497,6 +497,11 @@ async function stopEarlyDispatchChecks() {
   assert.equal(delivered.project, 'tools/demo')
   assert.match(topNames[0], /^cmd-[0-9a-f]{16}\.json$/)
   assert.deepEqual(await deferredNames(root), [], 'the deferred record is removed once delivered')
+  await assert.rejects(
+    () => readdir(join(root, 'ticket-command', 'deferred')),
+    /ENOENT/,
+    'the now-empty ticket-command/deferred/ directory is removed after delivery',
+  )
 
   // An early call with the dispatch id after the ticket exists resolves to the real ticket and dedupes
   // against the command already queued for it.
@@ -656,7 +661,25 @@ async function stopDeferredSafetyChecks() {
   })
   await assert.rejects(() => noQueue.execute({ ticket: 'open-ticket', reason: '用户要求' }), /does not exist/)
   await assert.rejects(() => readFile(join(missingRoot, 'ticket-command', 'x.json')), /ENOENT/)
-  ok('stop_ticket safety: an unproven absence, a missing queue and a failed write still throw instead of deferring')
+
+  // A `kind: 'message'` record under the same id (message_worker) never creates a ticket, so it is
+  // not evidence of a just-dispatched ticket: the stop must error instead of waiting 30 minutes.
+  const messageRoot = await queueRoot()
+  const messageId = 'msg-0123456789abcdef'
+  await writeDispatchTask(messageRoot, messageId, { kind: 'message' })
+  const messageStop = stopTicketTool({
+    resolveTargets: () => [{ project: 'tools/demo', root: messageRoot, entry: null, port: 41000 }],
+    openTickets: async () => ({ tickets: [] }),
+    endedTickets: async () => ({ tickets: [] }),
+  })
+  await assert.rejects(
+    () => messageStop.execute({ ticket: messageId, reason: '用户要求' }),
+    /is not open/,
+    'a message task is not a dispatched ticket',
+  )
+  assert.deepEqual(await commands(messageRoot), [])
+  assert.deepEqual(await deferredNames(messageRoot), [], 'no deferred record for a message_worker id')
+  ok('stop_ticket safety: an unproven absence, a missing queue, a failed write and a message record still throw')
 }
 
 async function deferredDelivererChecks() {
@@ -700,6 +723,26 @@ async function deferredDelivererChecks() {
   assert.equal(report.delivered, 0)
   assert.deepEqual(await commands(root), [], 'an expired deferred command is not delivered to the consumer')
   assert.deepEqual(await deferredNames(root), [])
+  await assert.rejects(() => readdir(join(root, 'ticket-command', 'deferred')), /ENOENT/, 'an empty deferred/ is removed')
+
+  // A corrupt deferred record stays pending and warns once across timer rounds, not every 5 s.
+  await mkdir(join(root, 'ticket-command', 'deferred'), { recursive: true })
+  const badFile = join(root, 'ticket-command', 'deferred', 'cmd-bad0000000000000.json')
+  await writeFile(badFile, '{ not json', 'utf8')
+  const warnings = []
+  const noisy = { warn: message => warnings.push(message) }
+  for (const now of ['2026-12-19T09:20:00.000Z', '2026-12-19T09:20:05.000Z']) {
+    const bad = await resolveDeferredStopCommands({
+      resolveTargets: () => [target],
+      openTickets: async () => ({ tickets: [] }),
+      now: () => Date.parse(now),
+      logger: noisy,
+    })
+    assert.equal(bad.pending, 1, 'an unreadable record is reported pending')
+    assert.equal(bad.delivered, 0)
+  }
+  assert.equal(warnings.length, 1, 'one warning per corrupt deferred file, not once per round')
+  await rm(badFile)
 
   // No deferred files: the deliverer does not even probe the orchestrator.
   let probes = 0

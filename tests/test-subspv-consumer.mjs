@@ -1419,14 +1419,25 @@ async function testSubspvToolsMountsEightTools() {
     assert.equal(root, join(box.state, 'subspv'))
     assert.throws(() => queueRootOf({}), /subspv-tools needs the subspv state dir/)
     const registered = []
-    apply({ tools: { register: tool => registered.push(tool) } }, { stateDir: box.state })
+    const effects = []
+    const stops = []
+    const ctx = {
+      tools: { register: tool => registered.push(tool) },
+      effect: (fn, name) => {
+        effects.push(name)
+        stops.push(fn())
+      },
+    }
+    apply(ctx, { stateDir: box.state, stopDeliverIntervalMs: 60_000 })
     assert.deepEqual(registered.map(tool => tool.name).sort(), ['dispatch_worker', 'message_spv', 'message_worker', 'runtime_status', 'stop_ticket', 'wca_box_add', 'wca_box_list', 'wca_box_resolve'])
+    assert.ok(effects.includes('subspv stop-command deliverer'), 'the stop-command deliverer is mounted on the plugin fiber')
+    for (const stop of stops) if (typeof stop === 'function') stop()
     // dsh's registry rejects a tool without an output descriptor; the plugin must supply one.
     for (const tool of registered) {
       assert.equal(typeof tool.output?.render, 'function', `${tool.name} declares output.render`)
       assert.equal(tool.output.schema.type, 'object')
     }
-    assert.throws(() => apply({ tools: { register() {} } }, {}), /needs stateDir/)
+    assert.throws(() => apply({ tools: { register() {} }, effect() {} }, {}), /needs stateDir/)
 
     // Every new tool must also run, not just appear in the table. `dispatch_worker` uses the same
     // task/file path as the SPV side, so the seam returns the record without spawning anything.

@@ -42,6 +42,8 @@ const REASON_LIMIT = 20_000
 const TICKET_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
 /** Directory under `<queue>/ticket-command/` the consumer ignores (it only reads top-level files). */
 const DEFERRED_DIR = 'deferred'
+/** Deferred files already reported as unreadable, so one corrupt record warns once. */
+const UNREADABLE_WARNED = new Set()
 
 function text(value) {
   return String(value ?? '').trim()
@@ -651,11 +653,9 @@ export async function resolveDeferredStopCommands({
   if (typeof resolveTargets !== 'function') throw new Error('resolveDeferredStopCommands needs resolveTargets()')
   const clock = typeof now === 'function' ? now : Date.now
   const report = { delivered: 0, pending: 0, dropped: 0 }
-  const warned = new Set()
   const targets = typeof resolveTargets === 'function' ? await resolveTargets() : resolveTargets
   if (!Array.isArray(targets) || targets.length === 0) return report
   const queue = []
-  const dirsSeen = new Set()
   for (const target of targets) {
     const dirs = dirsOf(target.root)
     const directory = join(dirs.root, 'ticket-command', DEFERRED_DIR)
@@ -665,20 +665,19 @@ export async function resolveDeferredStopCommands({
     } catch {
       continue
     }
-    dirsSeen.add(directory)
     for (const name of names) {
       const file = join(directory, name)
       const record = await readDeferredRecord(file)
       if (record === undefined) {
-        // Warn once per bad file, not every poll interval.
-        const key = `unreadable:${file}`
-        if (!warned.has(key)) {
-          warned.add(key)
+        // One warning per bad file across timer rounds, not once every 5 seconds.
+        if (!UNREADABLE_WARNED.has(file)) {
+          UNREADABLE_WARNED.add(file)
           logger?.warn?.(`[stop_ticket] skipping unreadable deferred record ${name}`)
         }
         report.pending += 1
         continue
       }
+      UNREADABLE_WARNED.delete(file)
       queue.push({ target, dirs, file, record })
     }
   }
