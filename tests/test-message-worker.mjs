@@ -439,11 +439,12 @@ async function stopEarlyDispatchChecks() {
   const dispatchId = 'a5beddf34e3e4b3fb8ab9599776ebab5'
   await writeDispatchTask(root, dispatchId)
   let open = []
+  let clock = Date.parse('2026-12-19T10:00:00.000Z')
   const tool = stopTicketTool({
     resolveTargets: () => [target],
     openTickets: async () => ({ tickets: open }),
     endedTickets: async () => ({ tickets: [] }),
-    now: () => Date.parse('2026-12-19T10:00:00.000Z'),
+    now: () => clock,
   })
 
   const early = await tool.execute({ ticket: dispatchId, reason: '用户说\"噢等下先别派\"' })
@@ -505,6 +506,9 @@ async function stopEarlyDispatchChecks() {
 
   // An early call with the dispatch id after the ticket exists resolves to the real ticket and dedupes
   // against the command already queued for it.
+  // Delivered at 10:01:00; the delivered command is stamped with that delivery time, so a retry
+  // at the same moment is still inside the 5-minute duplicate window.
+  clock = Date.parse('2026-12-19T10:01:00.000Z')
   const after = await tool.execute({ ticket: dispatchId, reason: '用户说\"噢等下先别派\"' })
   assert.equal(after.deferred, undefined, 'an existing open ticket is stopped directly')
   assert.equal(after.ticket, realTicket, 'the result names the real ticket it resolved to')
@@ -554,6 +558,59 @@ async function stopEndedTicketChecks() {
   )
   assert.deepEqual(await commands(root), [])
   assert.deepEqual(await deferredNames(root), [])
+
+  // The real HTTP ended probe: a list row drops the mandate, so a dispatch id is only found through
+  // the per-ticket detail read. `since` is the dispatch task's numeric mtime; parsing that number
+  // as a date used to be NaN and skip every row, wrongly deferring an ended ticket as "just dispatched".
+  const { createServer } = await import('node:http')
+  const httpRoot = await queueRoot()
+  const httpDispatch = 'bbbb5555bbbb6666bbbb7777bbbb8888'
+  await writeDispatchTask(httpRoot, httpDispatch, { directory: 'done' })
+  const createdAt = new Date().toISOString()
+  const requests = []
+  const server = createServer((request, response) => {
+    requests.push(request.url)
+    response.setHeader('content-type', 'application/json')
+    if (request.url.startsWith('/orchestrator/api/tickets?')) {
+      response.end(JSON.stringify({
+        tickets: [{ id: 'real-ended-ticket', title: 'ended work', state: 'ended', threads: [], createdAt }],
+      }))
+      return
+    }
+    if (request.url === '/orchestrator/api/tickets/real-ended-ticket') {
+      response.end(JSON.stringify({
+        ticket: {
+          id: 'real-ended-ticket',
+          mandate: { basis: { scope: { queueId: httpDispatch } } },
+          ended: { outcome: 'stopped' },
+        },
+      }))
+      return
+    }
+    response.statusCode = 404
+    response.end('{}')
+  })
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+  try {
+    const { port } = server.address()
+    const overHttp = stopTicketTool({
+      resolveTargets: () => [{ project: 'tools/demo', root: httpRoot, entry: null, port }],
+      openTickets: async () => ({ tickets: [] }),
+    })
+    await assert.rejects(
+      () => overHttp.execute({ ticket: httpDispatch, reason: '用户要求' }),
+      /already ended/,
+      'an ended ticket listed over HTTP must not be deferred as just dispatched',
+    )
+    assert.ok(
+      requests.includes('/orchestrator/api/tickets/real-ended-ticket'),
+      `the detail read ran to find the dispatch id: ${JSON.stringify(requests)}`,
+    )
+    assert.deepEqual(await commands(httpRoot), [])
+    assert.deepEqual(await deferredNames(httpRoot), [])
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+  }
   ok('stop_ticket ended: an ended ticket still throws and queues nothing')
 }
 

@@ -136,7 +136,9 @@ async function listEndedTickets({ port, ticket, since } = {}) {
   if (!response.ok) return { tickets: [], error: `HTTP ${response.status}` }
   const body = await response.json().catch(() => ({}))
   const list = Array.isArray(body?.tickets) ? body.tickets : Array.isArray(body?.items) ? body.items : []
-  const sinceMs = Date.parse(String(since ?? ''))
+  // `since` is the dispatch task's numeric mtime (readDispatchTask's `at`); a string timestamp is
+  // also accepted for callers that pass the ISO form.
+  const sinceMs = typeof since === 'number' ? since : Date.parse(String(since ?? ''))
   const tickets = []
   for (const item of list) {
     if (ticketMatches(item, ticket)) {
@@ -755,7 +757,9 @@ async function deliverDeferredRecord({ dirs, file, record, realTicket, windowMs,
     const existing = insideWindow(await readMarker(markerRoot, realTicket), nowMs, windowMs)
     const id = `cmd-${digest.slice(0, 16)}`
     if (!existing.some(entry => entry.digest === digest)) {
-      const createdAt = record.createdAt
+      // The delivered command is fresh: stamping it with the deferred record's old createdAt would
+      // let the 5-minute duplicate window treat an immediate retry as a new command.
+      const createdAt = new Date(Number(nowMs)).toISOString()
       await writeTicketCommand(dirs, {
         id,
         ticket: realTicket,

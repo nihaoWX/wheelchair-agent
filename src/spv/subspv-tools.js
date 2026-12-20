@@ -133,19 +133,20 @@ export function apply(ctx, config = {}) {
   // creates the ticket; this host's deliverer forwards it to the one deployment this subspv serves.
   // `ctx.effect` is a cordis Context method like in `spv-tools`/`subspv-consumer`, so the timer is
   // owned by this plugin fiber and cleared on stop; without the effect a held command would just
-  // expire after its TTL while the tool has already promised it would be delivered.
-  ctx.effect(
-    () =>
-      startStopCommandDeliverer({
-        resolveTargets: () => messageTargetsFor(toolConfig, { project: project === '' ? undefined : project }),
-        openTickets: config.openTickets,
-        ttlMs: config.stopDeferTtlMs,
-        intervalMs: config.stopDeliverIntervalMs,
-        timers: config.stopDeliverTimers,
-        now: config.now,
-        logger: ctx.logger,
-      }),
-    'subspv stop-command deliverer',
-  )
+  // expire after its TTL while the tool has already promised it would be delivered. `project` is
+  // passed even when empty: messageTargetsFor then reports the missing project instead of falling
+  // back to every registered deployment (the same scope `stop_ticket` itself uses).
+  const startDeliverer = () =>
+    startStopCommandDeliverer({
+      resolveTargets: () => messageTargetsFor(toolConfig, { project }),
+      openTickets: config.openTickets,
+      ttlMs: config.stopDeferTtlMs,
+      intervalMs: config.stopDeliverIntervalMs,
+      timers: config.stopDeliverTimers,
+      now: config.now,
+      logger: ctx.logger,
+    })
+  if (typeof ctx.effect === 'function') ctx.effect(startDeliverer, 'subspv stop-command deliverer')
+  else startDeliverer()
   return { root, tools: tools.map(tool => tool.name) }
 }

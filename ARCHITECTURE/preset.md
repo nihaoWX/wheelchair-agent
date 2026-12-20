@@ -153,7 +153,7 @@ SPV 的系统提示词与普通 dsh 会话完全一致（操作者 2026-11-18 �
 `ticket-command/deferred/<cmd-id>.json`（消费方只读顶层文件，不会在票出现前误消费），返回
 `queued: true, deferred: true` 和给模型的说明（前面的 `dispatch_worker` 已成功、票还没被建出、停止命令会在票出现后
 自动送达、不要重发）。`src/spv/tools.js`（SPV）与 `src/spv/subspv-tools.js`（subspv）都无条件把投递器挂在插件的
-`ctx.effect` 上，按 `STOP_DELIVER_INTERVAL_MS` 轮询：open 票的 `id` 等于 dispatch id、或其
+`ctx.effect` 上（宿主没有 `ctx.effect` 时也直接启动投递器，不静默丢弃），按 `STOP_DELIVER_INTERVAL_MS` 轮询：open 票的 `id` 等于 dispatch id、或其
 `mandate.basis.scope.queueId` 等于 dispatch id 时，把记录改写成真票号、在真票号锁与去重标记下写入顶层
 `ticket-command/<cmd-id>.json` 并删除 deferred 记录；超过 `STOP_DEFER_TTL_MS` 仍未出现则丢弃；deferred 目录清空后
 删掉该目录；无法解析的记录保留 pending 并对同一文件只警告一次，不每轮刷日志；探测失败或无 deferred 记录时不动作。
