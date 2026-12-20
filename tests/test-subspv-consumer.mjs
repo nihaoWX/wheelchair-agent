@@ -1428,6 +1428,26 @@ async function testSubspvToolsMountsEightTools() {
     }
     assert.throws(() => apply({ tools: { register() {} } }, {}), /needs stateDir/)
 
+    // With the host's ctx.effect, the deferred stop-command deliverer is mounted on the plugin fiber
+    // and its stop function is returned.
+    const effects = []
+    const stops = []
+    apply({
+      tools: { register: () => {} },
+      effect: (fn, name) => {
+        effects.push(name)
+        stops.push(fn())
+      },
+    }, { stateDir: box.state, stopDeliverIntervalMs: 60_000 })
+    assert.ok(effects.includes('subspv stop-command deliverer'), 'the stop-command deliverer is mounted on the plugin fiber')
+    for (const stop of stops) if (typeof stop === 'function') stop()
+
+    // Without ctx.effect the same apply still starts the deliverer (no throw, no silent expiry).
+    assert.doesNotThrow(
+      () => apply({ tools: { register: () => {} } }, { stateDir: box.state, stopDeliverIntervalMs: 60_000 }),
+      'a host without ctx.effect still gets the stop-command deliverer',
+    )
+
     // Every new tool must also run, not just appear in the table. `dispatch_worker` uses the same
     // task/file path as the SPV side, so the seam returns the record without spawning anything.
     const { defineSubspvTools } = await import('../src/subspv/tools.js')

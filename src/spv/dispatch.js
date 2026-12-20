@@ -695,7 +695,9 @@ export function stopTicket(config = {}, { project } = {}) {
   return stopTicketTool({
     resolveTargets: () => messageTargetsFor(config, { project }),
     openTickets: config.openTickets,
+    endedTickets: config.endedTickets,
     windowMs: config.stopWindowMs,
+    ttlMs: config.stopDeferTtlMs,
     now: config.now,
   })
 }

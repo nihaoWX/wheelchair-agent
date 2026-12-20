@@ -406,6 +406,444 @@ async function stopTicketChecks() {
   ok('stop_ticket: reason mandatory, record goes to ticket-command/, dedupe by ticket+reason, queued is honest')
 }
 
+const quietLogger = { warn: () => {} }
+
+/** Write one dispatch_worker task record in `pending/` (the evidence a dispatch really happened). */
+async function writeDispatchTask(root, id, { directory = 'pending', ...fields } = {}) {
+  await mkdir(join(root, directory), { recursive: true })
+  await writeFile(join(root, directory, `${id}.json`), JSON.stringify({
+    id,
+    thread: 'main',
+    text: 'do the work',
+    at: new Date().toISOString(),
+    source: 'spv_tools',
+    project: 'tools/demo',
+    actor: 'operator',
+    ...fields,
+  }, null, 2))
+}
+
+async function deferredNames(root) {
+  return (await readdir(join(root, 'ticket-command', 'deferred')).catch(() => []))
+    .filter(name => name.endsWith('.json'))
+}
+
+/**
+ * The 2026-12-15 failure: stop_ticket called with the id dispatch_worker just returned, before the
+ * orchestrator's accept created the ticket. The command must be recorded as deferred (no throw), and
+ * a later deliverer pass must move it into the consumer's directory under the real ticket id.
+ */
+async function stopEarlyDispatchChecks() {
+  const root = await queueRoot()
+  const target = { project: 'tools/demo', root, entry: null, port: 41000 }
+  const dispatchId = 'a5beddf34e3e4b3fb8ab9599776ebab5'
+  await writeDispatchTask(root, dispatchId)
+  let open = []
+  let clock = Date.parse('2026-12-19T10:00:00.000Z')
+  const tool = stopTicketTool({
+    resolveTargets: () => [target],
+    openTickets: async () => ({ tickets: open }),
+    endedTickets: async () => ({ tickets: [] }),
+    now: () => clock,
+  })
+
+  const early = await tool.execute({ ticket: dispatchId, reason: '用户说\"噢等下先别派\"' })
+  assert.equal(early.deferred, true, 'the early window is a deferred result, not an error')
+  assert.equal(early.queued, true)
+  assert.equal(early.duplicate, false)
+  assert.equal(early.ticket, dispatchId)
+  const rendered = tool.output.render({}, early).map(part => part.text).join('\n')
+  assert.match(rendered, /dispatch_worker (call )?already succeeded/, 'the model is told its dispatch really succeeded')
+  assert.match(rendered, /orchestrator has not created the ticket yet/i)
+  assert.match(rendered, /delivered automatically/)
+  assert.match(rendered, /do not resend/)
+  assert.deepEqual(await commands(root), [], 'nothing enters the consumer dir while the ticket is missing')
+  assert.deepEqual(await deferredNames(root), [`${early.id}.json`], 'the command is held under ticket-command/deferred/')
+  const deferredRecord = JSON.parse(await readFile(join(root, 'ticket-command', 'deferred', `${early.id}.json`), 'utf8'))
+  assert.equal(deferredRecord.ticket, dispatchId)
+  assert.equal(deferredRecord.action, 'stop')
+  assert.equal(deferredRecord.reason, '用户说\"噢等下先别派\"')
+  assert.equal(deferredRecord.project, 'tools/demo')
+
+  // A retry inside the window is a duplicate of the same deferred command.
+  const again = await tool.execute({ ticket: dispatchId, reason: '用户说\"噢等下先别派\"' })
+  assert.equal(again.duplicate, true)
+  assert.equal(again.deferred, true)
+  assert.equal((await deferredNames(root)).length, 1, 'the duplicate writes no second deferred record')
+
+  // The ticket appears under its real id; its mandate records the dispatch id in `basis.scope.queueId`.
+  const realTicket = '32f11851a146f29a6e557226a4093ed5'
+  open = [{
+    id: realTicket,
+    threads: [{ key: 'spv:main' }],
+    mandate: { basis: { scope: { queueId: dispatchId } } },
+  }]
+  const { resolveDeferredStopCommands } = await import('../src/spv/ticket-command.js')
+  const report = await resolveDeferredStopCommands({
+    resolveTargets: () => [target],
+    openTickets: async () => ({ tickets: open }),
+    now: () => Date.parse('2026-12-19T10:01:00.000Z'),
+    ttlMs: 60 * 60_000,
+    logger: quietLogger,
+  })
+  assert.equal(report.delivered, 1)
+  assert.equal(report.pending, 0)
+  assert.equal(report.dropped, 0)
+  const topNames = await commands(root)
+  assert.equal(topNames.length, 1)
+  const delivered = JSON.parse(await readFile(join(root, 'ticket-command', topNames[0]), 'utf8'))
+  assert.equal(delivered.ticket, realTicket, 'the delivered command names the real ticket, not the dispatch id')
+  assert.equal(delivered.action, 'stop')
+  assert.equal(delivered.reason, '用户说\"噢等下先别派\"')
+  assert.equal(delivered.project, 'tools/demo')
+  assert.match(topNames[0], /^cmd-[0-9a-f]{16}\.json$/)
+  assert.deepEqual(await deferredNames(root), [], 'the deferred record is removed once delivered')
+  await assert.rejects(
+    () => readdir(join(root, 'ticket-command', 'deferred')),
+    /ENOENT/,
+    'the now-empty ticket-command/deferred/ directory is removed after delivery',
+  )
+
+  // An early call with the dispatch id after the ticket exists resolves to the real ticket and dedupes
+  // against the command already queued for it.
+  // Delivered at 10:01:00; the delivered command is stamped with that delivery time, so a retry
+  // at the same moment is still inside the 5-minute duplicate window.
+  clock = Date.parse('2026-12-19T10:01:00.000Z')
+  const after = await tool.execute({ ticket: dispatchId, reason: '用户说\"噢等下先别派\"' })
+  assert.equal(after.deferred, undefined, 'an existing open ticket is stopped directly')
+  assert.equal(after.ticket, realTicket, 'the result names the real ticket it resolved to')
+  assert.equal(after.duplicate, true)
+  assert.equal(after.id, delivered.id)
+  assert.equal((await commands(root)).length, 1)
+
+  // A fresh reason after the ticket exists writes a direct command for the real ticket.
+  const fresh = await tool.execute({ ticket: dispatchId, reason: '用户补充：这一单不要了' })
+  assert.equal(fresh.deferred, undefined)
+  assert.equal(fresh.ticket, realTicket)
+  assert.equal(fresh.duplicate, false)
+  assert.equal((await commands(root)).length, 2)
+  ok('stop_ticket early dispatch: deferred note without error, then delivered under the real ticket id once the ticket appears')
+}
+
+async function stopEndedTicketChecks() {
+  const root = await queueRoot()
+  const target = { project: 'tools/demo', root, entry: null, port: 41000 }
+  const tool = stopTicketTool({
+    resolveTargets: () => [target],
+    openTickets: async () => ({ tickets: [] }),
+    endedTickets: async () => ({ tickets: [] }),
+  })
+  await assert.rejects(() => tool.execute({ ticket: 'ended-ticket', reason: '用户要求' }), /is not open/)
+  assert.deepEqual(await commands(root), [])
+  assert.deepEqual(await deferredNames(root), [])
+
+  // A dispatch whose ticket already ended is a real error: the dispatch task file alone cannot prove
+  // "not created yet", and the ended list proves the ticket existed and ended.
+  const dispatchId = 'bbbb1111bbbb2222bbbb3333bbbb4444'
+  await writeDispatchTask(root, dispatchId, { directory: 'done' })
+  const ended = {
+    resolveTargets: () => [target],
+    openTickets: async () => ({ tickets: [] }),
+    endedTickets: async () => ({
+      tickets: [{
+        id: 'real-ended-ticket',
+        mandate: { basis: { scope: { queueId: dispatchId } } },
+        ended: { outcome: 'stopped' },
+      }],
+    }),
+  }
+  await assert.rejects(
+    () => stopTicketTool(ended).execute({ ticket: dispatchId, reason: '用户要求' }),
+    /already ended/,
+  )
+  assert.deepEqual(await commands(root), [])
+  assert.deepEqual(await deferredNames(root), [])
+
+  // The real HTTP ended probe: a list row drops the mandate, so a dispatch id is only found through
+  // the per-ticket detail read. `since` is the dispatch task's numeric mtime; parsing that number
+  // as a date used to be NaN and skip every row, wrongly deferring an ended ticket as "just dispatched".
+  const { createServer } = await import('node:http')
+  const httpRoot = await queueRoot()
+  const httpDispatch = 'bbbb5555bbbb6666bbbb7777bbbb8888'
+  await writeDispatchTask(httpRoot, httpDispatch, { directory: 'done' })
+  const createdAt = new Date().toISOString()
+  const requests = []
+  const server = createServer((request, response) => {
+    requests.push(request.url)
+    response.setHeader('content-type', 'application/json')
+    if (request.url.startsWith('/orchestrator/api/tickets?')) {
+      response.end(JSON.stringify({
+        tickets: [{ id: 'real-ended-ticket', title: 'ended work', state: 'ended', threads: [], createdAt }],
+      }))
+      return
+    }
+    if (request.url === '/orchestrator/api/tickets/real-ended-ticket') {
+      response.end(JSON.stringify({
+        ticket: {
+          id: 'real-ended-ticket',
+          mandate: { basis: { scope: { queueId: httpDispatch } } },
+          ended: { outcome: 'stopped' },
+        },
+      }))
+      return
+    }
+    response.statusCode = 404
+    response.end('{}')
+  })
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+  try {
+    const { port } = server.address()
+    const overHttp = stopTicketTool({
+      resolveTargets: () => [{ project: 'tools/demo', root: httpRoot, entry: null, port }],
+      openTickets: async () => ({ tickets: [] }),
+    })
+    await assert.rejects(
+      () => overHttp.execute({ ticket: httpDispatch, reason: '用户要求' }),
+      /already ended/,
+      'an ended ticket listed over HTTP must not be deferred as just dispatched',
+    )
+    assert.ok(
+      requests.includes('/orchestrator/api/tickets/real-ended-ticket'),
+      `the detail read ran to find the dispatch id: ${JSON.stringify(requests)}`,
+    )
+    assert.deepEqual(await commands(httpRoot), [])
+    assert.deepEqual(await deferredNames(httpRoot), [])
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+  }
+  ok('stop_ticket ended: an ended ticket still throws and queues nothing')
+}
+
+async function stopAmbiguityChecks() {
+  const first = await queueRoot('wca-mw-stop-first-')
+  const second = await queueRoot('wca-mw-stop-second-')
+  const targets = [
+    { project: 'tools/a', root: first, entry: null, port: 41001 },
+    { project: 'tools/b', root: second, entry: null, port: 41002 },
+  ]
+  const ticketId = 'cccc1111cccc2222cccc3333cccc4444'
+  const openBoth = stopTicketTool({
+    resolveTargets: () => targets,
+    openTickets: async () => ({ tickets: [{ id: ticketId, threads: [{ key: 'spv:main' }] }] }),
+    endedTickets: async () => ({ tickets: [] }),
+  })
+  await assert.rejects(
+    () => openBoth.execute({ ticket: ticketId, reason: '用户要求' }),
+    /is open in 2 deployments/,
+  )
+  assert.deepEqual(await commands(first), [])
+  assert.deepEqual(await commands(second), [])
+
+  // The dispatch task file in two deployments: cannot tell which deployment owns it, so refuse.
+  const dispatchId = 'dddd1111dddd2222dddd3333dddd4444'
+  await writeDispatchTask(first, dispatchId)
+  await writeDispatchTask(second, dispatchId)
+  const evidenceBoth = stopTicketTool({
+    resolveTargets: () => targets,
+    openTickets: async () => ({ tickets: [] }),
+    endedTickets: async () => ({ tickets: [] }),
+  })
+  await assert.rejects(
+    () => evidenceBoth.execute({ ticket: dispatchId, reason: '用户要求' }),
+    /dispatched task files in 2 deployments/,
+  )
+  assert.deepEqual(await commands(first), [])
+  assert.deepEqual(await commands(second), [])
+  assert.deepEqual(await deferredNames(first), [])
+  assert.deepEqual(await deferredNames(second), [])
+
+  // A dispatch id matching two open tickets in the same deployment is also ambiguous.
+  const root = await queueRoot()
+  const target = { project: 'tools/demo', root, entry: null, port: 41000 }
+  const sameId = 'eeee1111eeee2222eeee3333eeee4444'
+  await writeDispatchTask(root, sameId)
+  const duplicateOrigin = stopTicketTool({
+    resolveTargets: () => [target],
+    openTickets: async () => ({
+      tickets: [
+        { id: 'ticket-one', threads: [{ key: 'spv:a' }], mandate: { basis: { scope: { queueId: sameId } } } },
+        { id: 'ticket-two', threads: [{ key: 'spv:b' }], mandate: { basis: { scope: { queueId: sameId } } } },
+      ],
+    }),
+    endedTickets: async () => ({ tickets: [] }),
+  })
+  await assert.rejects(
+    () => duplicateOrigin.execute({ ticket: sameId, reason: '用户要求' }),
+    /matches 2 open tickets/,
+  )
+  assert.deepEqual(await deferredNames(root), [])
+  ok('stop_ticket ambiguity: a ticket or dispatch known to two deployments still throws')
+}
+
+async function stopDeferredSafetyChecks() {
+  const root = await queueRoot()
+  const dispatchId = 'abcd1111abcd2222abcd3333abcd4444'
+  await writeDispatchTask(root, dispatchId)
+
+  // One deployment's open-ticket probe failed: absence cannot be proven, so no deferral.
+  const unproven = stopTicketTool({
+    resolveTargets: () => [
+      { project: 'tools/demo', root, entry: null, port: 41000 },
+      { project: 'tools/down', root: join(root, 'missing'), entry: null, port: 41001 },
+    ],
+    openTickets: async ({ project }) => project === 'tools/down'
+      ? { tickets: [], error: 'ECONNREFUSED' }
+      : { tickets: [] },
+    endedTickets: async () => ({ tickets: [] }),
+  })
+  await assert.rejects(
+    () => unproven.execute({ ticket: dispatchId, reason: '用户要求' }),
+    /is not open in 2 deployments.*ECONNREFUSED/s,
+  )
+  assert.deepEqual(await commands(root), [])
+  assert.deepEqual(await deferredNames(root), [])
+
+  // Writing into the queue fails (ticket-command is a file): the error is not swallowed.
+  const broken = await queueRoot()
+  await writeDispatchTask(broken, dispatchId)
+  await writeFile(join(broken, 'ticket-command'), 'not a directory\n', 'utf8')
+  const failing = stopTicketTool({
+    resolveTargets: () => [{ project: 'tools/demo', root: broken, entry: null, port: 41000 }],
+    openTickets: async () => ({ tickets: [] }),
+    endedTickets: async () => ({ tickets: [] }),
+  })
+  await assert.rejects(() => failing.execute({ ticket: dispatchId, reason: '用户要求' }))
+
+  // The deployment queue itself is missing: a stop against a ticket must error, not create a stray dir.
+  const missingRoot = join(await tempDir('wca-mw-stop-missing-'), 'no-queue-here')
+  const noQueue = stopTicketTool({
+    resolveTargets: () => [{ project: 'tools/demo', root: missingRoot, entry: null, port: 41000 }],
+    openTickets: async () => ({ tickets: [{ id: 'open-ticket', threads: [{ key: 'spv:main' }] }] }),
+    endedTickets: async () => ({ tickets: [] }),
+  })
+  await assert.rejects(() => noQueue.execute({ ticket: 'open-ticket', reason: '用户要求' }), /does not exist/)
+  await assert.rejects(() => readFile(join(missingRoot, 'ticket-command', 'x.json')), /ENOENT/)
+
+  // A `kind: 'message'` record under the same id (message_worker) never creates a ticket, so it is
+  // not evidence of a just-dispatched ticket: the stop must error instead of waiting 30 minutes.
+  const messageRoot = await queueRoot()
+  const messageId = 'msg-0123456789abcdef'
+  await writeDispatchTask(messageRoot, messageId, { kind: 'message' })
+  const messageStop = stopTicketTool({
+    resolveTargets: () => [{ project: 'tools/demo', root: messageRoot, entry: null, port: 41000 }],
+    openTickets: async () => ({ tickets: [] }),
+    endedTickets: async () => ({ tickets: [] }),
+  })
+  await assert.rejects(
+    () => messageStop.execute({ ticket: messageId, reason: '用户要求' }),
+    /is not open/,
+    'a message task is not a dispatched ticket',
+  )
+  assert.deepEqual(await commands(messageRoot), [])
+  assert.deepEqual(await deferredNames(messageRoot), [], 'no deferred record for a message_worker id')
+  ok('stop_ticket safety: an unproven absence, a missing queue, a failed write and a message record still throw')
+}
+
+async function deferredDelivererChecks() {
+  const { resolveDeferredStopCommands, startStopCommandDeliverer } = await import('../src/spv/ticket-command.js')
+  const root = await queueRoot()
+  const target = { project: 'tools/demo', root, entry: null, port: 41000 }
+  const dispatchId = 'ffff1111ffff2222ffff3333ffff4444'
+  const record = {
+    id: 'cmd-0123456789abcdef',
+    ticket: dispatchId,
+    action: 'stop',
+    reason: '用户要求',
+    project: 'tools/demo',
+    createdAt: '2026-12-19T09:00:00.000Z',
+  }
+  await mkdir(join(root, 'ticket-command', 'deferred'), { recursive: true })
+  await writeFile(join(root, 'ticket-command', 'deferred', `${record.id}.json`), `${JSON.stringify(record, null, 2)}\n`)
+
+  // Still inside the TTL with no ticket yet: the record stays and is counted as pending.
+  const waiting = await resolveDeferredStopCommands({
+    resolveTargets: () => [target],
+    openTickets: async () => ({ tickets: [] }),
+    now: () => Date.parse('2026-12-19T09:10:00.000Z'),
+    ttlMs: 30 * 60_000,
+    logger: quietLogger,
+  })
+  assert.equal(waiting.pending, 1)
+  assert.equal(waiting.dropped, 0)
+  assert.deepEqual(await deferredNames(root), [`${record.id}.json`])
+  assert.deepEqual(await commands(root), [], 'an undelivered command never enters the consumer directory')
+
+  // Past the TTL with still no ticket: drop it rather than leaving a dead record forever.
+  const report = await resolveDeferredStopCommands({
+    resolveTargets: () => [target],
+    openTickets: async () => ({ tickets: [] }),
+    now: () => Date.parse('2026-12-19T10:00:00.000Z'),
+    ttlMs: 30 * 60_000,
+    logger: quietLogger,
+  })
+  assert.equal(report.dropped, 1)
+  assert.equal(report.delivered, 0)
+  assert.deepEqual(await commands(root), [], 'an expired deferred command is not delivered to the consumer')
+  assert.deepEqual(await deferredNames(root), [])
+  await assert.rejects(() => readdir(join(root, 'ticket-command', 'deferred')), /ENOENT/, 'an empty deferred/ is removed')
+
+  // A corrupt deferred record stays pending and warns once across timer rounds, not every 5 s.
+  await mkdir(join(root, 'ticket-command', 'deferred'), { recursive: true })
+  const badFile = join(root, 'ticket-command', 'deferred', 'cmd-bad0000000000000.json')
+  await writeFile(badFile, '{ not json', 'utf8')
+  const warnings = []
+  const noisy = { warn: message => warnings.push(message) }
+  for (const now of ['2026-12-19T09:20:00.000Z', '2026-12-19T09:20:05.000Z']) {
+    const bad = await resolveDeferredStopCommands({
+      resolveTargets: () => [target],
+      openTickets: async () => ({ tickets: [] }),
+      now: () => Date.parse(now),
+      logger: noisy,
+    })
+    assert.equal(bad.pending, 1, 'an unreadable record is reported pending')
+    assert.equal(bad.delivered, 0)
+  }
+  assert.equal(warnings.length, 1, 'one warning per corrupt deferred file, not once per round')
+  await rm(badFile)
+
+  // No deferred files: the deliverer does not even probe the orchestrator.
+  let probes = 0
+  await resolveDeferredStopCommands({
+    resolveTargets: () => [target],
+    openTickets: async () => {
+      probes += 1
+      return { tickets: [] }
+    },
+    logger: quietLogger,
+  })
+  assert.equal(probes, 0)
+
+  // Timer lifecycle: the scheduled tick runs and reschedules; stop() prevents rescheduling.
+  const timers = []
+  const stop = startStopCommandDeliverer({
+    resolveTargets: () => [{ project: 'tools/demo', root, entry: null, port: 41000 }],
+    openTickets: async () => ({ tickets: [] }),
+    intervalMs: 50,
+    timers: {
+      setTimeout: (fn, ms) => {
+        const handle = { fn, ms, cleared: false }
+        timers.push(handle)
+        return handle
+      },
+      clearTimeout: handle => {
+        if (handle !== undefined) handle.cleared = true
+      },
+    },
+    logger: quietLogger,
+  })
+  assert.equal(timers.length, 1, 'one timer is scheduled at start')
+  assert.equal(timers[0].ms, 50)
+  timers[0].fn()
+  await waitFor(() => timers.length === 2, { label: 'the next stop-command deliverer tick' })
+  stop()
+  assert.equal(timers[1].cleared, true, 'stop() clears the pending timer')
+  timers[1].fn()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(timers.length, 2, 'a stopped deliverer schedules nothing more')
+  ok('deferred stop deliverer: waits inside TTL, drops expired records, probes only when needed, and its timer stops cleanly')
+}
+
 async function hostWiringChecks() {
   const workerRoot = await queueRoot()
   const subspvRoot = await tempDir('wca-mw-subspv-')
@@ -471,6 +909,11 @@ async function main() {
   await lockResidueChecks()
   await writeFailureChecks()
   await stopTicketChecks()
+  await stopEarlyDispatchChecks()
+  await stopEndedTicketChecks()
+  await stopAmbiguityChecks()
+  await stopDeferredSafetyChecks()
+  await deferredDelivererChecks()
   await hostWiringChecks()
 
   for (const dir of TEMPS) await rm(dir, { recursive: true, force: true })
