@@ -46,9 +46,10 @@ webui 可见，box 里却没有 anomaly。现在 `orchestratorPlane` 把 `state:
   recorded:{boxId,at}}`；同一指纹只记一次，恢复（条目消失/变 ready）清掉该 entry，之后的新错误重新计时。
   内容变了（新指纹）从当前时刻重新计时。
 - **归因**：`detail` 里的 `worker-<ticketId>` 对到本轮已知工单的 project/thread；未知 ticket 也用该票号，
-  project 取部署 project、thread `main`；没有会话名时用部署 project + 合成 ticket
-  `superagent-health-<entry>`。`assignment` 是 `health-<entry>`，`source` 是 `superagent-health`，正文保留
-  `detail` 原文与开始时间。
+  project 取部署 project、thread `main`；`subspv-<slug>` 与同款匹配器（`sessionIdsIn`）一致，按部署 slug 对到已知
+  工单；没有会话名/对不上时用部署 project + 合成 ticket `superagent-health-<entry>`。`assignment` 是
+  `health-<entry>`，`source` 是 `superagent-health`，正文保留 `detail` 原文、开始时间与实际去抖窗口
+  （`graceMs`，不是硬编码的默认值）。
 - 结果计入 `scanLiveness().health`（`observed/errors/recorded/duplicates/pending`）；写库失败不推进，
   下轮重试。
 
@@ -124,14 +125,14 @@ unauthorized），`auth` 不进入可重试集合：ticket 级梯子直接写 mu
 
 ## 会话内无限重试插件
 
-`src/spv/llm-retry-always.js`，插件名 `wheelchair-agent/llm-retry-always`，挂在 dsh 公开水位线
+`src/spv/llm-retry-always.js`，插件名 `wheelchair-agent/llm-retry-always`（四份 profile 都挂：`wca`、`wca-spv-tui`、`wca-spv-web`、`wca-subspv`），挂在 dsh 公开水位线
 `agent/request-error`：先 `await next()`，其他 handler（如 `dsh-llm-retry`）已有决定就返回它；否则对
 credit/rate/5xx/429/timeout/transport 返回 `{kind:'retry'}`，同一会话重发本次请求，assistant 消息不落盘。
 梯子同样是 `1m/5m/15m` 后 15m 无限；`failure.providerRetryAfterMs` 不超过 15m 时优先用它。**上游压力错误**
 （`OUTPUT_TOKEN_LIMIT`/`EMPTY_RESPONSE`/`REASONING_LIMIT`，以及 provider 的「N 次自动重试后仍失败」文案）
 是**有界**重试：默认最多 6 次（`transientAttempts` 可配），之后转成 must-fail 卡（`不会自动重试`）并发一次
 派单方通知；400 `invalid_request_error`/401/413/上下文超长仍是立即不重试。`verdict.retry === false` 或耗尽时
-都会 `mustFailCard` + 通知派单方一次（`llm-notretryable-<ticket>-<session>`，`state.notified` 去重）。等待可被
+都会 `mustFailCard` + 通知派单方一次（`llm-notretryable-<ticket>-<session>`，`state.notified` 去重）。**派单方判据不靠会话名前缀**：`worker-<ticketId>` 会话读部署 API 的工单（端口取 `entryPort`/`port` 配置，其次环境 URL/端口，再次注册表条目），按 `mandate.basis.scope` 的 `source`/`queueId`（`queueKind`，source 优先）投 subspv 或 SPV；subspv 宿主会话是真实的 `session-<uuid>`，按 `<stateDir>/subspv/state.json` 的 `session.id` 匹配；其余按 SPV 宿主会话投 SPV outbox。等待可被
 `payload.signal` 取消（不泄漏 timer），超过 setTimeout 上限的等待分段重挂。插件也维护「一次中断一条
 anomaly」：第 1–3 次静默，第 4 次起改标题并只注入一次；`agent/turn-stopping` 是**成功**信号，resolve
 同一 session/turn 的卡（`attempts>0`）并写 `recovered after N attempts`，取消的 turn 写

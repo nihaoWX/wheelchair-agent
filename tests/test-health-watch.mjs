@@ -53,6 +53,7 @@ async function main() {
     assert.deepEqual(sessionIdsIn(WORKER_ERROR), ['t1'])
     assert.deepEqual(sessionIdsIn(MODELS_ERROR), ['t2'])
     assert.deepEqual(sessionIdsIn('no session here'), [])
+    assert.deepEqual(sessionIdsIn('subspv-alpha failed'), ['alpha'])
     ok('helpers: error filtering, fingerprint by entry+detail, worker/subspv session ids')
 
     // Debounce + attribution: a worker error is held for the grace window, then recorded once as an
@@ -129,6 +130,39 @@ async function main() {
     const newEpisode = await watchHealth({ health: { models: { state: 'error', detail: changed, at: iso(T0) } }, dataRoot: root2, tickets, entry, now: iso(T0 + 2 * GRACE + 2 * MIN) })
     assert.equal(newEpisode.recorded, 1)
     ok('models error: recorded with the session attribution; a changed detail is a new episode with its own grace window')
+
+    // A subspv session id (`subspv-<slug>`) is matched the same way as worker sessions: the known
+    // ticket whose deployment slug owns it supplies project/thread/ticket; an unknown one falls back
+    // to the deployment project + synthetic ticket (never silently dropped or attributed as worker).
+    {
+      const rootSub = join(base, 'subspv-attribution')
+      const slash = { ...entry, project: 'tools/subproject' }
+      const subDetail = 'subspv-subproject stalled: context pressure'
+      const subTickets = [{
+        id: 't3',
+        title: 'Sub project ticket',
+        mandate: { basis: { scope: { project: 'tools/subproject', thread: 'work', queueId: 'q-sub', source: 'subspv_tools' } } },
+        assignments: [],
+      }]
+      await watchHealth({ health: { models: { state: 'error', detail: subDetail, at: iso(T0) } }, dataRoot: rootSub, tickets: subTickets, entry: slash, now: iso(T0) })
+      const subRec = await watchHealth({ health: { models: { state: 'error', detail: subDetail, at: iso(T0) } }, dataRoot: rootSub, tickets: subTickets, entry: slash, now: iso(T0 + GRACE) })
+      assert.equal(subRec.recorded, 1)
+      const subEntry = (await listEntries(rootSub, { status: 'all', now: iso(T0 + GRACE + MIN) })).entries[0]
+      assert.equal(subEntry.ticket, 't3', 'the subspv slug resolves the project ticket')
+      assert.equal(subEntry.project, 'tools/subproject')
+      assert.equal(subEntry.thread, 'work')
+      assert.match(subEntry.detail, /去抖窗口 5 分钟/)
+      // A custom graceMs is reflected in the anomaly body (not hardcoded to the 5-minute default).
+      const rootGrace = join(base, 'custom-grace')
+      const customDetail = 'runtime exploded'
+      const custom = { runtime: { state: 'error', detail: customDetail, at: iso(T0) } }
+      await watchHealth({ health: custom, dataRoot: rootGrace, tickets, entry, now: iso(T0), config: { graceMs: 2 * MIN } })
+      const customRec = await watchHealth({ health: custom, dataRoot: rootGrace, tickets, entry, now: iso(T0 + 2 * MIN), config: { graceMs: 2 * MIN } })
+      assert.equal(customRec.recorded, 1)
+      const customEntry = (await listEntries(rootGrace, { status: 'all', now: iso(T0 + 2 * MIN + MIN) })).entries[0]
+      assert.match(customEntry.detail, /去抖窗口 2 分钟后才记录/, 'the body names the actual grace window')
+      ok('subspv attribution: slug resolves a known ticket; a custom graceMs is named in the body')
+    }
 
     // A generic (no session id) health entry falls back to the deployment project and a synthetic ticket.
     const root3 = join(base, 'generic')

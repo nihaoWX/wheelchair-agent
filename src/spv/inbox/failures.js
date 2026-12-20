@@ -72,8 +72,18 @@ function inboxThread(value) {
   return SAFE_ID.test(tail) ? tail : 'main'
 }
 
-/** 派单方认领：`scope.queueId` 落在我方 subspv 队列 → subspv，否则按 spv（当前没有 subspv 派生的工单）。 */
+/**
+ * 派单方认领：`scope.source` 是 subspv 派单（`subspv_tools` 或旧工具名）→ subspv；否则 `scope.queueId`
+ * 落在我方 subspv 队列 → subspv；再落到 SPV 队列 → spv；都不命中按 spv。
+ *
+ * 为什么 source 在 queueId 之前：superagent 把 trigger.meta 原样记进 `mandate.basis.scope`，subspv 的
+ * `dispatch_worker` 把 `source: 'subspv_tools'` 留在了 worker 任务记录里；它的 `queueId` 是**部署 SPV 队列**
+ * 里的 worker 任务 id，不是 subspv 的任务 id，按 queueId 查 subspv 队列永远查不到。
+ */
 export function queueKind({ scope, spvQueueDir, subspvQueueDir } = {}) {
+  const source = text(scope?.source)
+  // A superagent started before the rename can still report the old tool name.
+  if (source === 'spv_dispatch_subspv' || source === 'dispatch_subspv' || source === 'subspv_tools') return 'subspv' // legacy-name-ok
   const queueId = text(scope?.queueId)
   if (queueId !== '' && SAFE_ID.test(queueId)) {
     if (subspvQueueDir !== undefined) {
@@ -87,9 +97,6 @@ export function queueKind({ scope, spvQueueDir, subspvQueueDir } = {}) {
       }
     }
   }
-  const source = text(scope?.source)
-  // A superagent started before the rename can still report the old tool name.
-  if (source === 'spv_dispatch_subspv' || source === 'dispatch_subspv' || source === 'subspv_tools') return 'subspv' // legacy-name-ok
   return 'spv'
 }
 
@@ -322,7 +329,7 @@ function bodyOf(notice, entryId) {
 
 /**
  * 入库 + 投递。返回本轮计数；`recorded` 统计入库成功的失败条数（新建一条，或并入同一工单已有的
- * anomaly），`injected` 只统计写进收件箱的通知。
+ * anomaly），`injected` 只统计写进派单方队列通道的通知（SPV outbox 的 reply，或 subspv inbox 的数字消息）。
  *
  * `dataRoot` 是数据根字符串（信箱 `addEntry(root)` 要的就是它）；通知写进派单方自己的队列通道
  * （`entry` 或 `spvQueueDir`/`subspvQueueDir`）。`cursor` 可由 `scanFailures()` 传入（同一轮已经读过

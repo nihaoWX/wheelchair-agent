@@ -6,6 +6,7 @@
  * summary per consecutive 24h, the kill switch, and the preset/install wiring.
  */
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -22,6 +23,7 @@ import {
   waitDelay,
 } from '../src/spv/llm-retry-always.js'
 import { listEntries } from '../src/shared/box.js'
+import { readSpvMessages } from '../src/shared/subspv/messages.js'
 import { clearStopMarker, readStopMarker, writeStopMarker } from '../src/shared/llm-retry-stop.js'
 
 /** SPV outbox notices for one section's queue dir: the dispatcher channel (not the user inbox). */
@@ -848,10 +850,194 @@ async function main() {
       ok('ledger: slots untouched for over 7 days are pruned on the next write')
     }
 
-    // 11. preset + install wiring: a row in all three profiles, the TUI dependency, the export, the files.
+    // 10n. Dispatcher routing is based on verifiable attribution, not a session-id prefix:
+    //  - a worker session (`worker-<ticketId>`, created explicitly by dsh-superagent) reads its
+    //    ticket from the deployment API (configured entryPort or the registry/env URL) and routes
+    //    by the ticket's scope: source/queueId → subspv inbox, else SPV outbox;
+    //  - a subspv host session has a REAL controller id `session-<uuid>` recorded in the subspv
+    //    ledger `<stateDir>/subspv/state.json` under `session.id` → subspv inbox;
+    //  - any other `session-<uuid>` (the SPV host) → SPV outbox.
+    {
+      const refusal = { code: 'INVALID_CREDENTIAL', status: 401, message: 'invalid api key' }
+      const ticket = {
+        id: 't1',
+        title: 'Sub-dispatched ticket',
+        // Real subspv dispatch: `dispatch_worker` stamps source=subspv_tools and the worker task id
+        // (which is NOT a subspv queue file) as queueId.
+        mandate: { basis: { scope: { project: 'tools/alpha', thread: 'main', queueId: 'q-worker-sub', source: 'subspv_tools' } } },
+        assignments: [{ id: 'a1', state: 'running' }],
+      }
+      const workerPayload = {
+        agent: { session: { id: 'worker-t1' } },
+        turn: { id: 't1' },
+        step: 1,
+        provider: 'p',
+        model: 'm',
+        failure: refusal,
+      }
+
+      // (a) subspv-dispatched worker with an EXPLICIT entryPort + injected fetchImpl.
+      const dataRootA = join(base, 'route-b1')
+      const stateDirA = join(base, 'route-b1-state')
+      const spvQueueA = join(stateDirA, 'spv')
+      const subspvQueueA = join(stateDirA, 'subspv')
+      await mkdir(join(subspvQueueA, 'pending'), { recursive: true })
+      await writeFile(join(subspvQueueA, 'pending', 'q-sub.json'), '{}')
+      let ticketFetchHits = 0
+      const fetchImpl = async url => {
+        if (String(url).includes('/orchestrator/api/tickets/t1')) ticketFetchHits += 1
+        return { ok: true, status: 200, url: String(url), text: async () => JSON.stringify({ ticket }) }
+      }
+      const hA = harness({
+        dataRoot: dataRootA,
+        spvQueueDir: spvQueueA,
+        subspvQueueDir: subspvQueueA,
+        subspvStateDir: stateDirA,
+        entryPort: 43210,
+        fetchImpl,
+      })
+      assert.equal(await hA.emit(workerPayload, async () => undefined), undefined)
+      assert.equal(ticketFetchHits, 1, 'B1 mutation guard: the configured entryPort makes the ticket lookup execute')
+      const subA = await readSpvMessages(subspvQueueA).catch(() => [])
+      assert.equal(subA.length, 1, 'B1: the subspv-dispatched worker notice is written to the subspv inbox')
+      assert.equal(subA[0].dispatcher, 'subspv')
+      assert.equal(subA[0].id, 'llm-notretryable-t1-worker-t1-t1-1')
+      assert.match(subA[0].body, /这次中断不会自动重试/)
+      assert.equal(await outboxCount(spvQueueA), 0, 'the SPV outbox stays empty')
+      // Re-emitting the same terminal interruption is idempotent (same deterministic id).
+      assert.equal(await hA.emit(workerPayload, async () => undefined), undefined)
+      assert.equal((await readSpvMessages(subspvQueueA)).length, 1, 'the deterministic id dedupes the second notice')
+      ok('routing B1: configured entryPort reads the ticket and sends a subspv worker notice to the subspv inbox')
+
+      // (b) subspv host session with a REAL `session-<uuid>` id, DEFAULT config, matched via the ledger.
+      const dataRootB = join(base, 'route-b2')
+      const stateDirB = join(base, 'route-b2-state')
+      const spvQueueB = join(stateDirB, 'spv')
+      const subspvQueueB = join(stateDirB, 'subspv')
+      await mkdir(subspvQueueB, { recursive: true })
+      const realSession = 'session-cfe2443b-4c1e-4d1e-9d1e-0123456789ab'
+      await writeFile(join(subspvQueueB, 'state.json'), `${JSON.stringify({
+        spvProject: 'tools/alpha',
+        session: { id: realSession, createdAt: '2026-01-01T00:00:00.000Z' },
+      })}\n`)
+      const hB = harness({ dataRoot: dataRootB, spvQueueDir: spvQueueB, subspvQueueDir: subspvQueueB, subspvStateDir: stateDirB })
+      assert.equal(await hB.emit({
+        agent: { session: { id: realSession } },
+        turn: { id: 'turn-b' },
+        step: 1,
+        provider: 'p',
+        model: 'm',
+        failure: refusal,
+      }, async () => undefined), undefined)
+      const subB = await readSpvMessages(subspvQueueB).catch(() => [])
+      assert.equal(subB.length, 1, 'B2: a real session-<uuid> recorded in the subspv ledger routes to the subspv inbox')
+      assert.equal(subB[0].dispatcher, 'subspv')
+      assert.equal(await outboxCount(spvQueueB), 0, 'the SPV outbox stays empty for the subspv host session')
+      ok('routing B2: subspv ledger session.id (real session-<uuid>) with default config routes to the subspv inbox')
+
+      // (c) the SPV host session: a real session-<uuid> NOT in the subspv ledger → SPV outbox.
+      const dataRootC = join(base, 'route-b2-spv')
+      const stateDirC = join(base, 'route-b2-spv-state')
+      const spvQueueC = join(stateDirC, 'spv')
+      const subspvQueueC = join(stateDirC, 'subspv')
+      await mkdir(join(subspvQueueC, 'pending'), { recursive: true })
+      await writeFile(join(subspvQueueC, 'pending', 'q-sub.json'), '{}')
+      const hC = harness({ dataRoot: dataRootC, spvQueueDir: spvQueueC, subspvQueueDir: subspvQueueC, subspvStateDir: stateDirC })
+      assert.equal(await hC.emit({
+        agent: { session: { id: 'session-11111111-2222-4333-8444-555555555555' } },
+        turn: { id: 'turn-c' },
+        step: 1,
+        provider: 'p',
+        model: 'm',
+        failure: refusal,
+      }, async () => undefined), undefined)
+      assert.equal(await outboxCount(spvQueueC), 1, 'an unrecorded SPV host session goes to the SPV outbox')
+      assert.equal((await readSpvMessages(subspvQueueC).catch(() => [])).length, 0, 'and not to the subspv inbox')
+      // A legacy/stub `subspv-` prefixed id with no ledger record is NOT enough: the prefix is no
+      // longer the criterion, so it also goes to the SPV outbox (B2 mutation guard: reverting the
+      // criterion to `startsWith('subspv-')` makes this assertion red).
+      assert.equal(await hC.emit({
+        agent: { session: { id: 'subspv-legacy-stub' } },
+        turn: { id: 'turn-c2' },
+        step: 1,
+        provider: 'p',
+        model: 'm',
+        failure: refusal,
+      }, async () => undefined), undefined)
+      assert.equal(await outboxCount(spvQueueC), 2, 'a stub subspv- prefix without a ledger record goes to the SPV outbox')
+      assert.equal((await readSpvMessages(subspvQueueC).catch(() => [])).length, 0, 'and not to the subspv inbox')
+      ok('routing B2: real session-<uuid> / stub ids follow the ledger, not a subspv- prefix')
+
+      // (d) default config for a subspv-dispatched worker: no entryPort passed, the deployment API
+      //     port comes from the environment URL (DSH_SUPERAGENT_URL) and real fetch hits a stub HTTP
+      //     server; the notice still reaches the subspv inbox (and the SPV-dispatched ticket goes to
+      //     the SPV outbox).
+      const server = createServer((request, response) => {
+        const url = new URL(request.url, 'http://127.0.0.1')
+        response.statusCode = url.pathname === '/orchestrator/api/tickets/t1' ? 200 : 404
+        response.setHeader('content-type', 'application/json')
+        response.end(JSON.stringify({ ticket }))
+      })
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+      const { port } = server.address()
+      try {
+        const dataRootD = join(base, 'route-b1-default')
+        const stateDirD = join(base, 'route-b1-default-state')
+        const spvQueueD = join(stateDirD, 'spv')
+        const subspvQueueD = join(stateDirD, 'subspv')
+        await mkdir(join(subspvQueueD, 'pending'), { recursive: true })
+        await writeFile(join(subspvQueueD, 'pending', 'q-sub.json'), '{}')
+        const hD = harness({
+          dataRoot: dataRootD,
+          spvQueueDir: spvQueueD,
+          subspvQueueDir: subspvQueueD,
+          subspvStateDir: stateDirD,
+          env: { ...process.env, DSH_SUPERAGENT_URL: `http://127.0.0.1:${port}` },
+        })
+        assert.equal(await hD.emit(workerPayload, async () => undefined), undefined)
+        const subD = await readSpvMessages(subspvQueueD).catch(() => [])
+        assert.equal(subD.length, 1, 'default config resolves the deployment API from the environment URL')
+        assert.equal(subD[0].dispatcher, 'subspv')
+        assert.equal(await outboxCount(spvQueueD), 0, 'the SPV outbox stays empty')
+
+        // An SPV-dispatched worker (`source: 'spv_tools'`) goes to the SPV outbox with default config.
+        const dataRootE = join(base, 'route-spv-worker')
+        const stateDirE = join(base, 'route-spv-worker-state')
+        const spvQueueE = join(stateDirE, 'spv')
+        const subspvQueueE = join(stateDirE, 'subspv')
+        const spvTicket = { ...ticket, id: 't2', mandate: { basis: { scope: { project: 'tools/alpha', thread: 'main', queueId: 'q-spv', source: 'spv_tools' } } } }
+        const spvServer = createServer((request, response) => {
+          const url = new URL(request.url, 'http://127.0.0.1')
+          response.statusCode = url.pathname === '/orchestrator/api/tickets/t2' ? 200 : 404
+          response.setHeader('content-type', 'application/json')
+          response.end(JSON.stringify({ ticket: spvTicket }))
+        })
+        await new Promise(resolve => spvServer.listen(0, '127.0.0.1', resolve))
+        const spvPort = spvServer.address().port
+        try {
+          const hE = harness({
+            dataRoot: dataRootE,
+            spvQueueDir: spvQueueE,
+            subspvQueueDir: subspvQueueE,
+            subspvStateDir: stateDirE,
+            env: { ...process.env, DSH_SUPERAGENT_URL: `http://127.0.0.1:${spvPort}` },
+          })
+          assert.equal(await hE.emit({ ...workerPayload, agent: { session: { id: 'worker-t2' } } }, async () => undefined), undefined)
+          assert.equal(await outboxCount(spvQueueE), 1, 'an SPV-dispatched worker notice goes to the SPV outbox')
+          assert.equal((await readSpvMessages(subspvQueueE).catch(() => [])).length, 0, 'and not to the subspv inbox')
+        } finally {
+          await new Promise(resolve => spvServer.close(resolve))
+        }
+      } finally {
+        await new Promise(resolve => server.close(resolve))
+      }
+      ok('routing default config: env URL resolves the ticket; subspv-dispatched → subspv inbox, SPV-dispatched → SPV outbox')
+    }
+
+    // 11. preset + install wiring: a row in all four profiles, the TUI dependency, the export, the files.
     {
       const root = join(import.meta.dirname, '..')
-      for (const profile of ['wca.patch.yml', 'wca-spv-tui.patch.yml', 'wca-spv-web.patch.yml']) {
+      for (const profile of ['wca.patch.yml', 'wca-spv-tui.patch.yml', 'wca-spv-web.patch.yml', 'wca-subspv.patch.yml']) {
         const text = await readFile(join(root, 'preset', 'profiles', profile), 'utf8')
         assert.match(text, /wheelchair-agent\/llm-retry-always/, `${profile} mounts the plugin`)
       }
@@ -862,7 +1048,7 @@ async function main() {
       const install = await readFile(join(root, 'install.sh'), 'utf8')
       assert.match(install, /spv\/llm-retry-always\.js/)
       assert.match(install, /spv\/liveness\/service-watch\.js/)
-      ok('wiring: three profile rows, the TUI package dependency, the package export and install.sh')
+      ok('wiring: four profile rows, the TUI package dependency, the package export and install.sh')
     }
   } finally {
     await rm(base, { recursive: true, force: true })

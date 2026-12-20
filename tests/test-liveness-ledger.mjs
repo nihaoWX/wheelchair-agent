@@ -229,6 +229,30 @@ async function testLedgerFirstOwnerInStaleAssignments() {
   const withoutLedger = staleAssignments({ tickets: [ticket], planes, now, staleMs: 30 * MIN })
   assert.equal(withoutLedger.length, 1)
   assert.equal(withoutLedger[0].queue, 'subspv', 'without a ledger row the old ticket heuristic applies')
+  // queueKind (failures/retry/llm notices) classifies `source: 'subspv_tools'` as subspv even when the
+  // worker's queueId is a deployment-queue task id that exists only in the SPV queue, not subspv.
+  const { queueKind } = await import('../src/spv/inbox/failures.js')
+  assert.equal(queueKind({ scope: { queueId: 'q-spv-only', source: 'subspv_tools' }, spvQueueDir: '/nonexistent', subspvQueueDir: '/nonexistent' }), 'subspv',
+    'a subspv-dispatched worker is subspv by source, not by queueId file lookup')
+
+  const subspvOnly = await tempDir('wca-qk-')
+  try {
+    await mkdir(join(subspvOnly, 'subspv', 'pending'), { recursive: true })
+    await writeFile(join(subspvOnly, 'subspv', 'pending', 'q-file.json'), '{}')
+    await mkdir(join(subspvOnly, 'spv', 'pending'), { recursive: true })
+    await writeFile(join(subspvOnly, 'spv', 'pending', 'q-worker.json'), '{}')
+    // queueId exists only in the SPV queue while source says subspv_tools → subspv wins by source.
+    assert.equal(queueKind({ scope: { queueId: 'q-worker', source: 'subspv_tools' }, spvQueueDir: join(subspvOnly, 'spv'), subspvQueueDir: join(subspvOnly, 'subspv') }), 'subspv')
+    // A spv_tools worker whose queueId exists only in the SPV queue stays spv.
+    assert.equal(queueKind({ scope: { queueId: 'q-worker', source: 'spv_tools' }, spvQueueDir: join(subspvOnly, 'spv'), subspvQueueDir: join(subspvOnly, 'subspv') }), 'spv')
+    // queueId file lookup is only the fallback when source is absent/unknown.
+    assert.equal(queueKind({ scope: { queueId: 'q-file' }, spvQueueDir: join(subspvOnly, 'spv'), subspvQueueDir: join(subspvOnly, 'subspv') }), 'subspv')
+    assert.equal(queueKind({ scope: { queueId: 'q-worker' }, spvQueueDir: join(subspvOnly, 'spv'), subspvQueueDir: join(subspvOnly, 'subspv') }), 'spv')
+    assert.equal(queueKind({ scope: { source: 'spv_dispatch_subspv' } }), 'subspv', 'legacy subspv tool name still classifies subspv')
+    ok('queueKind: source-first attribution, queueId as fallback, legacy subspv names')
+  } finally {
+    await rm(subspvOnly, { recursive: true, force: true })
+  }
 
   const ledger = [{
     id: 'q-1',

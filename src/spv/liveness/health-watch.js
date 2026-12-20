@@ -11,8 +11,8 @@
  *     （默认 5 分钟），才写一条 `wca-box anomaly`，30s 级抖动或两次 tick 之间恢复的不报；
  *   - **去重**：游标 `<dataRoot>/records/health-watch.json` 记每个 entry 的 `{fingerprint, firstSeenAt,
  *     lastSeenAt, recorded}`；同一指纹只记一次（恢复后清掉 entry，下一场错误重新计时/记录）；
- *   - **归因**：`worker`/`models` 的 detail 里出现 `worker-<ticketId>` 时，用本轮已知工单把
- *     project/thread/ticket 对上；否则记部署 project + 合成 ticket；正文保留 `detail` 原文。
+ *   - **归因**：`worker`/`models` 的 detail 里出现 `worker-<ticketId>` 或 `subspv-<slug>` 时，用本轮已知
+ *     工单/部署 slug 把 project/thread/ticket 对上；否则记部署 project + 合成 ticket；正文保留 `detail` 原文。
  *
  * 重试失败（写库失败）不推进 `recorded`，下一轮再试；永不抛到巡检之外。
  */
@@ -21,13 +21,15 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 import { KIND_ANOMALY, addEntry } from '../../shared/box.js'
+import { deploymentSlug } from '../../shared/deployments.js'
+import { ticketDirectory } from '../../shared/tickets.js'
 
 /** 游标文件名，与 failure-notices / liveness 同级。 */
 export const HEALTH_WATCH_CURSOR = 'health-watch.json'
 /** 默认去抖窗口：错误要持续这么久才值得写 anomaly（30s 级抖动不报）。 */
 export const HEALTH_GRACE_MS = 5 * 60 * 1000
 /** 详情里 worker 会话名的最大识别次数（models 的 detail 最多列 5 个 session）。 */
-const WORKER_SESSION = /\b(?:worker|subspv)-([A-Za-z0-9][A-Za-z0-9._-]{0,63})/g
+const WORKER_SESSION = /\b(worker|subspv)-([A-Za-z0-9][A-Za-z0-9._-]{0,63})/g
 
 /** 从环境读去抖窗口；非法值回落默认。 */
 export function healthGraceMs(env = process.env) {
@@ -59,12 +61,18 @@ export function healthErrors(health) {
 
 /** detail 里提到的 worker/subspv 会话后缀（ticket 或 subspv slug）。 */
 export function sessionIdsIn(detail) {
+  return sessionRefsIn(detail).map(ref => ref.id)
+}
+
+/** detail 里提到的 worker/subspv 会话：`[{kind, id}]`（kind 是 worker 或 subspv）。 */
+function sessionRefsIn(detail) {
   const found = []
   const text = String(detail ?? '')
   WORKER_SESSION.lastIndex = 0
   let match
   while ((match = WORKER_SESSION.exec(text)) !== null) {
-    if (!found.includes(match[1])) found.push(match[1])
+    const ref = { kind: match[1], id: match[2] }
+    if (!found.some(item => item.kind === ref.kind && item.id === ref.id)) found.push(ref)
     if (found.length >= 5) break
   }
   return found
@@ -105,20 +113,37 @@ function ticketOf(tickets, id) {
  * 在 24h 合并窗口内合并成一条，不会每次轮询新建）。
  */
 function attributionOf(name, detail, { tickets, entry }) {
-  const text = String(detail ?? '')
-  // A worker session id already names the ticket: a known ticket supplies project/thread, an unknown
-  // one still attributes the anomaly to that ticket id (deployment project, main thread).
-  const workerIds = [...text.matchAll(/\bworker-([A-Za-z0-9][A-Za-z0-9._-]{0,63})/g)].map(match => match[1])
-  for (const id of workerIds) {
-    const ticket = ticketOf(tickets, id)
-    if (ticket === null) {
-      return { project: String(entry?.project ?? ''), thread: 'main', ticket: id }
+  // Both session shapes use the same matcher (`sessionRefsIn`) as `sessionIdsIn`: a worker session
+  // (`worker-<ticketId>`) names its ticket; a subspv session (`subspv-<slug>`) names the project whose
+  // deployment slug matches. A known ticket supplies project/thread and its ticket id; an unknown
+  // worker id still attributes to that ticket id, and an unmatched/other session falls back to the
+  // deployment project + the synthetic health ticket.
+  for (const ref of sessionRefsIn(detail)) {
+    if (ref.kind === 'worker') {
+      const ticket = ticketOf(tickets, ref.id)
+      if (ticket === null) {
+        return { project: String(entry?.project ?? ''), thread: 'main', ticket: ref.id }
+      }
+      const scope = ticket?.mandate?.basis?.scope ?? {}
+      return {
+        project: String(scope.project ?? '') || String(entry?.project ?? ''),
+        thread: String(scope.thread ?? ticket?.threads?.[0]?.id ?? 'main') || 'main',
+        ticket: String(ticket.id),
+      }
     }
-    const scope = ticket?.mandate?.basis?.scope ?? {}
-    return {
-      project: String(scope.project ?? '') || String(entry?.project ?? ''),
-      thread: String(scope.thread ?? ticket?.threads?.[0]?.id ?? 'main') || 'main',
-      ticket: String(ticket.id),
+    const list = Array.isArray(tickets) ? tickets : []
+    const match = list.find(ticket => {
+      const scope = ticket?.mandate?.basis?.scope ?? {}
+      const project = String(scope.project ?? '') || ticketDirectory(ticket)
+      return project !== '' && deploymentSlug(project) === ref.id
+    })
+    if (match !== undefined) {
+      const scope = match?.mandate?.basis?.scope ?? {}
+      return {
+        project: String(scope.project ?? '') || String(entry?.project ?? ''),
+        thread: String(scope.thread ?? match?.threads?.[0]?.id ?? 'main') || 'main',
+        ticket: String(match.id),
+      }
     }
   }
   return {
@@ -128,6 +153,7 @@ function attributionOf(name, detail, { tickets, entry }) {
   }
 }
 
+
 /** 标题：`superagent 健康异常：<entry>：<detail 首行（≤120 字）>`。 */
 function titleOf(name, detail) {
   const summary = String(detail).split(/\r?\n/).map(line => line.trim()).filter(Boolean)[0] ?? ''
@@ -136,12 +162,12 @@ function titleOf(name, detail) {
 }
 
 /** 只写 detail 原文与归因；anomaly id 在 addEntry 后才知道，所以记在游标的 `boxId` 里。 */
-function bodyOf(name, error, attribution, seenMs) {
+function bodyOf(name, error, attribution, seenMs, graceMs = HEALTH_GRACE_MS) {
   return [
     `superagent health 条目 "${name}" 的状态是 error。`,
     `项目：${attribution.project === '' ? '(未记录)' : attribution.project}；线程：${attribution.thread}。`,
     `错误原文：${error.detail === '' ? '(空)' : error.detail}`,
-    `开始时间：${new Date(seenMs).toISOString()}；去抖窗口 ${Math.round(HEALTH_GRACE_MS / 60_000)} 分钟后才记录。`,
+    `开始时间：${new Date(seenMs).toISOString()}；去抖窗口 ${Math.round((graceMs / 60_000) * 10) / 10} 分钟后才记录。`,
     '恢复（state 变回 ready）后不会再新增 anomaly；本条目保持 open，直到被 resolve。',
   ].join('\n')
 }
@@ -208,7 +234,7 @@ export async function watchHealth({
       const boxed = await addEntry(dataRoot, {
         kind: KIND_ANOMALY,
         title: titleOf(name, error.detail),
-        detail: bodyOf(name, error, attribution, firstMs),
+        detail: bodyOf(name, error, attribution, firstMs, graceMs),
         ...(attribution.project === '' ? {} : { project: attribution.project }),
         thread: attribution.thread,
         ticket: attribution.ticket,

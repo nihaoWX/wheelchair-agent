@@ -28,6 +28,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 import { readStopMarker } from '../shared/llm-retry-stop.js'
+import { listDeployments } from '../shared/deployments.js'
 import { deliverNotice, noticeId, queueDirs } from './inbox/notify.js'
 import { queueKind } from './inbox/failures.js'
 import { announceAttempt, ensureCard, mustFailCard, resolveCard } from './liveness/interrupt.js'
@@ -384,6 +385,10 @@ export function apply(ctx, config = {}) {
     timers: config.timers ?? { setTimeout, clearTimeout },
     spvQueueDir: config.spvQueueDir,
     subspvQueueDir: config.subspvQueueDir,
+    subspvStateDir: config.subspvStateDir,
+    entryPort: config.entryPort,
+    port: config.port,
+    fetchImpl: typeof config.fetchImpl === 'function' ? config.fetchImpl : undefined,
     env: config.env ?? process.env,
     transientAttempts: Number.isInteger(config.transientAttempts) && config.transientAttempts > 0
       ? config.transientAttempts
@@ -428,21 +433,81 @@ export function apply(ctx, config = {}) {
 
   /** Dispatcher queue dirs for notices; explicit config dirs win over the process env. */
   function noticeDirs() {
-    return queueDirs({ spvQueueDir: settings.spvQueueDir, subspvQueueDir: settings.subspvQueueDir, env: settings.env })
+    const stateDir = String(settings.subspvStateDir ?? '').trim()
+    const subspvQueueDir = settings.subspvQueueDir ?? (stateDir === '' ? undefined : join(stateDir, 'subspv'))
+    return queueDirs({ spvQueueDir: settings.spvQueueDir, subspvQueueDir, env: settings.env })
+  }
+
+  /** The deployment's management API port: explicit config, then the environment URL/port, then the registry entry for this queue. */
+  function entryPortOf(dirs) {
+    const explicit = Number(settings.entryPort ?? settings.port ?? 0)
+    if (Number.isInteger(explicit) && explicit > 0) return explicit
+    const env = settings.env ?? process.env
+    const configured = String(env.DSH_SUPERAGENT_URL ?? env.SPV_SUPERAGENT_URL ?? '').trim()
+    if (configured !== '') {
+      const match = /:([0-9]+)(?:\/|$)/.exec(configured)
+      if (match !== null) {
+        const port = Number(match[1])
+        if (Number.isInteger(port) && port > 0) return port
+      }
+    }
+    const envPort = Number(String(env.DSH_SUPERAGENT_PORT ?? env.SPV_SUPERAGENT_PORT ?? '').trim() || 0)
+    if (Number.isInteger(envPort) && envPort > 0) return envPort
+    const dir = String(dirs.spvQueueDir ?? '').trim()
+    if (dir === '') return 0
+    try {
+      const lookups = { ...env, WHEELCHAIR_AGENT_HOME: settings.dataRoot }
+      const entry = listDeployments({ env: lookups }).deployments.find(item => item.queueDir === dir)
+      const port = Number(entry?.port ?? 0)
+      return Number.isInteger(port) && port > 0 ? port : 0
+    } catch {
+      return 0
+    }
   }
 
   /**
-   * Which dispatcher a session's interruptions belong to (`worker` or `subspv` and the ticket / task
-   * they were dispatched for). The session id names it: a worker session is `worker-<ticketId>` and
-   * carries its ticket (project/thread from the stored ticket when the deployment API answers); a
-   * subspv session is the project's subspv session. Anything else is the SPV host session itself.
+   * Whether `sessionId` is the subspv host session of the deployment whose ledger is at
+   * `<subspvQueueDir>/state.json`. The subspv host records its controller-created `session-<uuid>` in
+   * that ledger (`subspv-watch` appends `session.id`), so a ledger match is the durable, verifiable
+   * basis for "this session is the subspv of this project" — not a session-id prefix.
+   */
+  function subspvSessionOf(sessionId, dirs) {
+    const files = new Set()
+    if (String(settings.subspvStateDir ?? '').trim() !== '') {
+      files.add(join(String(settings.subspvStateDir).trim(), 'subspv', 'state.json'))
+    }
+    if (String(dirs.subspvQueueDir ?? '').trim() !== '') {
+      files.add(join(String(dirs.subspvQueueDir).trim(), 'state.json'))
+    }
+    for (const file of files) {
+      try {
+        const value = JSON.parse(readFileSync(file, 'utf8'))
+        const recorded = typeof value?.session?.id === 'string' ? value.session.id.trim() : ''
+        if (recorded !== '' && recorded === sessionId) {
+          return { matched: true, project: String(value?.session?.project ?? value?.spvProject ?? '').trim() }
+        }
+      } catch {
+        // Missing/unreadable ledger: not a match, keep the SPV fallback.
+      }
+    }
+    return { matched: false, project: '' }
+  }
+
+  /**
+   * Which dispatcher a session's interruptions belong to (`spv` or `subspv`, and the ticket / task they
+   * were dispatched for). The basis is verifiable state, never a session-id prefix:
+   *   - a worker session is `worker-<ticketId>` (dsh-superagent sets that id explicitly); its stored
+   *     ticket's `mandate.basis.scope` says who dispatched it (`source` / `queueId` via `queueKind`);
+   *   - a subspv host session has a controller-created `session-<uuid>` recorded under `session.id` in
+   *     the subspv ledger (`<stateDir>/subspv/state.json`);
+   *   - anything else is the SPV host session itself.
    */
   async function dispatcherOf(state) {
     const dirs = noticeDirs()
     const sessionId = state.sessionId === null ? '' : String(state.sessionId)
     if (sessionId.startsWith('worker-')) {
       const ticketId = sessionId.slice('worker-'.length)
-      const port = Number(settings.entryPort ?? settings.port ?? 0)
+      const port = entryPortOf(dirs)
       let ticket = null
       if (Number.isInteger(port) && port > 0) {
         try {
@@ -463,11 +528,12 @@ export function apply(ctx, config = {}) {
         thread: String(scope?.thread ?? 'main') || 'main',
       }
     }
-    if (sessionId.startsWith('subspv-')) {
+    const subspv = subspvSessionOf(sessionId, dirs)
+    if (subspv.matched) {
       return { dirs, dispatcher: 'subspv', ticketId: sessionId, assignmentId: `llm-${state.key}`, thread: 'main' }
     }
-    // The SPV host session (or an unknown/prefixed session) is the SPV itself: its own channel is the
-    // SPV queue outbox when a deployment queue is known; otherwise the notice stays in the anomaly.
+    // The SPV host session (or an unknown session) is the SPV itself: its own channel is the SPV queue
+    // outbox when a deployment queue is known; otherwise the notice stays in the anomaly.
     return { dirs, dispatcher: 'spv', ticketId: 'spv-session', assignmentId: `llm-${state.key}`, thread: 'main' }
   }
 
