@@ -21,6 +21,7 @@ import { dirname, join } from 'node:path'
 import { startResultInjector } from '../src/spv/injector.js'
 import { resolveRoots } from '../src/spv/paths.js'
 import { defineSpvTools } from '../src/spv/tools.js'
+import { deliverNotice, noticeId } from '../src/spv/inbox/notify.js'
 import { dirsOf } from '../src/shared/queue.js'
 
 const ENV_KEYS = ['WHEELCHAIR_AGENT_HOME', 'DSH_SUPERAGENT_STATE_DIR', 'SPV_QUEUE_DIR', 'HOME', 'DSH_HOME']
@@ -152,6 +153,62 @@ await test('two deployments inject both results once, in project order', async (
     assert.deepEqual(warnings, [])
     assert.deepEqual((await readdir(join(alpha.outbox, 'read'))).sort(), ['same.json'])
     assert.deepEqual((await readdir(join(beta.outbox, 'read'))).sort(), ['same.json'])
+  } finally {
+    stop()
+  }
+})
+
+await test('a subspv host failure notice written by deliverNotice reaches the SPV session', async () => {
+  // The subspv host used to write its failure notices into the user inbox, which the SPV session never
+  // reads. The new channel is the SPV queue outbox as a `kind: 'reply'` message; this proves the SPV
+  // injector really picks that up (the SPV queue is one of the queues `tools.js` hands the injector).
+  await writeRegistry([entry('tools/alpha', box.queueA)])
+  const alpha = await ensureQueue(box.queueA)
+  const injected = []
+  const warnings = []
+  const stop = startResultInjector({
+    queuesOf: () => resolveRoots({}).map(item => ({ project: item.project, root: item.root })),
+    getAgent: () => ({ followup() {} }),
+    inject: (_agent, text, message, delivery) => injected.push({ text, message, delivery }),
+    logger: { warn: (...args) => warnings.push(args.join(' ')) },
+    intervalMs: 25,
+  })
+  try {
+    // Let the mount baseline settle, then write the notice the way subspv-consumer does.
+    await sleep(150)
+    const id = noticeId('subspv-failure', 'task-0042')
+    const delivered = await deliverNotice({
+      dispatcher: 'spv',
+      id,
+      thread: 'ready-channel',
+      text: '任务 `task-0042` 执行失败：session "x" is already owned by an active write handle',
+      source: 'subspv-failure',
+      spvQueueDir: box.queueA,
+    })
+    assert.equal(delivered.delivered, true)
+    assert.equal(delivered.channel, 'spv')
+    await waitFor(() => injected.length >= 1, 'the SPV injector to deliver the failure notice')
+    await sleep(150)
+    assert.equal(injected.length, 1, 'delivered exactly once')
+    const notice = injected[0].message
+    assert.equal(notice.id, id, 'the message keeps the deterministic notice id')
+    assert.equal(notice.kind, 'reply', 'the notice is a reply from the SPV queue')
+    assert.equal(injected[0].delivery.channel, 'worker-result', 'a reply from the SPV queue is a worker-result notice')
+    assert.equal(injected[0].delivery.summary.includes('reply on thread "ready-channel"'), true, `summary keeps the thread: ${injected[0].delivery.summary}`)
+    assert.match(injected[0].text, /already owned by an active write handle/)
+    assert.deepEqual(warnings, [])
+    // Same deterministic id again: deliverNotice sees it already moved to read/ and writes nothing.
+    const again = await deliverNotice({
+      dispatcher: 'spv',
+      id,
+      thread: 'ready-channel',
+      text: 'duplicate',
+      spvQueueDir: box.queueA,
+    })
+    assert.equal(again.delivered, false)
+    assert.equal(again.already, true)
+    await sleep(100)
+    assert.equal(injected.length, 1, 'no duplicate delivery')
   } finally {
     stop()
   }

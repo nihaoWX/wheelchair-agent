@@ -8,7 +8,8 @@
  *   - `waiting-slot` 不喂；被 `promoteWaitingTasks` 提升后才喂（promotion 由本轮结束触发）；
  *   - 上一个宿主崩在 claim 之后：`processing` 任务超过 `timeoutMs` 才重喂，且只重喂一次；
  *   - `question` 到期只催一次（`nudgedAt` 落盘）；
- *   - `prompt` 抛错：任务进 `done/` 且带 `error`，通知进收件箱，下一单照常被提升；
+ *   - `prompt` 抛错：任务进 `done/` 且带 `error`，失败通知以 `kind: 'reply'` 写进 SPV 队列的
+ *     `outbox/`（SPV 会话真正读的通道），下一单照常被提升；解析不到队列目录时退回用户收件箱并 warn；
  *   - 喂进去的文本含目标、验收和"必须发 report"。
  *
  * 全部用假的 `watch`（不碰模型、不碰网络）；唯一一次真模型调用在 `tests/test-subspv-e2e.mjs`。
@@ -134,16 +135,40 @@ async function inboxBodies(dir) {
   return bodies
 }
 
-/** 每轮测试都临时把收件箱根指到沙箱，避免写进真实的 ~/.wheelchair-agent。 */
+/** 每轮测试都临时把用户收件箱根与 SPV 队列根指到沙箱，避免写进真实的 ~/.wheelchair-agent。 */
 async function withInbox(box, work) {
-  const saved = process.env.SPV_INBOX_DIR
+  const saved = { inbox: process.env.SPV_INBOX_DIR, queue: process.env.SPV_QUEUE_DIR }
   process.env.SPV_INBOX_DIR = join(box.data, 'inbox')
+  process.env.SPV_QUEUE_DIR = join(box.state, 'spv')
   try {
     return await work()
   } finally {
-    if (saved === undefined) delete process.env.SPV_INBOX_DIR
-    else process.env.SPV_INBOX_DIR = saved
+    if (saved.inbox === undefined) delete process.env.SPV_INBOX_DIR
+    else process.env.SPV_INBOX_DIR = saved.inbox
+    if (saved.queue === undefined) delete process.env.SPV_QUEUE_DIR
+    else process.env.SPV_QUEUE_DIR = saved.queue
   }
+}
+
+/** 读一个队列 `outbox/` 里的消息（SPV 注入器真正消费的那一侧）；不存在就是空。 */
+async function outboxMessages(dir) {
+  let names
+  try {
+    names = await readdir(dir)
+  } catch (error) {
+    if (error.code === 'ENOENT') return []
+    throw error
+  }
+  const messages = []
+  for (const name of names.filter(item => item.endsWith('.json')).sort()) {
+    messages.push({ file: name, ...JSON.parse(await readFile(join(dir, name), 'utf8')) })
+  }
+  return messages
+}
+
+/** 本沙箱的 SPV 队列 outbox 目录：`<stateDir>/spv/outbox`（`withInbox` 把 `SPV_QUEUE_DIR` 指到这里）。 */
+function spvOutbox(box) {
+  return join(box.state, 'spv', 'outbox')
 }
 
 // ---------------------------------------------------------------- prompt text
@@ -239,7 +264,8 @@ async function testConsumesOwnTaskOnce() {
 
 /**
  * The fallback write itself can fail (unwritable/missing outbox). That must not be silent: the task is
- * still closed as missing-report, and a failure notice reaches the user inbox.
+ * still closed as missing-report, and the failure notice goes to the SPV session's own channel (the SPV
+ * queue outbox as a `kind: 'reply'` message), NOT to the user inbox the SPV session never reads.
  */
 async function testSyntheticWriteFailureIsVisible() {
   const box = await sandbox()
@@ -251,9 +277,13 @@ async function testSyntheticWriteFailureIsVisible() {
   await withInbox(box, async () => {
     const result = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger: quiet, now: Date.UTC(2026, 0, 1, 1) })
     assert.deepEqual(result.tasks.map(entry => entry.status), ['missing-report'], 'the task is still closed')
-    const bodies = await inboxBodies(process.env.SPV_INBOX_DIR)
-    assert.equal(bodies.length, 1, 'the failed fallback leaves one visible notice')
-    assert.match(bodies[0], /无法写入兜底 report/, 'the notice names the failed fallback write')
+    const notices = await outboxMessages(spvOutbox(box))
+    assert.equal(notices.length, 1, 'the failed fallback leaves one SPV notice in the SPV queue outbox')
+    assert.equal(notices[0].file, 'subspv-fallback-failure-task-0001.json', 'the notice id is deterministic')
+    assert.equal(notices[0].kind, 'reply', 'kind reply is what the SPV injector delivers')
+    assert.equal(notices[0].thread, 'main', 'the notice lands on the task thread')
+    assert.match(notices[0].text, /无法写入兜底 report/, 'the notice names the failed fallback write')
+    assert.deepEqual(await inboxBodies(process.env.SPV_INBOX_DIR), [], 'the user inbox is not used for host notices')
     const ledger = await readState(statePathOf(box.root), { logger: quiet })
     assert.equal(ledger.tasks['task-0001'].reportAt, undefined, 'a failed fallback never fakes reportAt')
     assert.equal(ledger.tasks['task-0001'].synthetic, undefined, 'and never claims a synthetic report exists')
@@ -371,7 +401,8 @@ async function testCrashedClaimIsReFedOnceAfterTimeout() {
 async function testFailureKeepsEvidenceAndPromotes() {
   const box = await sandbox()
   const now = '2026-01-01T10:00:00.000Z'
-  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now })
+  // A non-main thread proves the notice lands on the task's own thread, not a hard-coded `main`.
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1, 'tools/alpha', { thread: 'ready-channel' }), now })
   await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(2), now })
   await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(3), now })
   const watch = fakeWatch({ failAsk: 'the session exploded', failMax: 1 })
@@ -382,9 +413,13 @@ async function testFailureKeepsEvidenceAndPromotes() {
     assert.equal(record.state, TASK_STATES.done, 'the failed task is still closed, not left processing')
     assert.match(record.error, /the session exploded/, 'the error is kept as evidence')
     assert.equal(record.synthetic, undefined, 'a failed turn is not a synthetic report')
-    const bodies = await inboxBodies(process.env.SPV_INBOX_DIR)
-    assert.equal(bodies.length, 1, 'only the failure notice goes to the user inbox')
-    assert.match(bodies[0], /执行失败/, 'the failure notice is there')
+    const notices = await outboxMessages(spvOutbox(box))
+    assert.equal(notices.length, 1, 'exactly one SPV notice in the SPV queue outbox')
+    assert.equal(notices[0].file, 'subspv-failure-task-0001.json', 'the notice carries a deterministic id')
+    assert.equal(notices[0].kind, 'reply', 'a reply is what the SPV injector delivers to the session')
+    assert.equal(notices[0].thread, 'ready-channel', 'the notice lands on the task thread, not a hard-coded main')
+    assert.match(notices[0].text, /执行失败/, 'the failure notice is there')
+    assert.deepEqual(await inboxBodies(process.env.SPV_INBOX_DIR), [], 'the failure notice never goes to the user inbox')
     const reports = (await readOutboxMessages(box.root)).filter(message => message.kind === 'report')
     assert.deepEqual(reports.map(message => message.taskId), ['task-0002'], 'the silently finished task leaves a synthetic report, the failed one does not')
     const ledger = await readState(statePathOf(box.root), { logger: quiet })
@@ -392,6 +427,68 @@ async function testFailureKeepsEvidenceAndPromotes() {
     assert.equal(ledger.tasks['task-0002'].reportAt, undefined, 'a synthetic close never gets reportAt')
     const second = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger: quiet, now: Date.UTC(2026, 0, 1, 12) })
     assert.deepEqual(second.tasks.map(entry => entry.id), ['task-0003'], 'a failure still promotes the next task')
+    const after = await outboxMessages(spvOutbox(box))
+    assert.deepEqual(after.map(message => message.file), notices.map(message => message.file), 'a second poll never duplicates the notice')
+  })
+}
+
+/** Same failure, same id, never a second copy — even if a copy with that id is already sitting in outbox. */
+async function testFailureNoticeIsDeterministicAndDeduped() {
+  const box = await sandbox()
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now: '2026-01-01T10:00:00.000Z' })
+  const watch = fakeWatch({ failAsk: 'boom', failMax: 1 })
+  await withInbox(box, async () => {
+    const outbox = spvOutbox(box)
+    await mkdir(outbox, { recursive: true })
+    await writeFile(join(outbox, 'subspv-failure-task-0001.json'), `${JSON.stringify({ id: 'subspv-failure-task-0001', kind: 'reply', thread: 'main', text: 'already delivered' })}\n`)
+    const result = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger: quiet, now: Date.UTC(2026, 0, 1, 11) })
+    assert.deepEqual(result.tasks.map(entry => entry.status), ['failed'])
+    const notices = await outboxMessages(outbox)
+    assert.equal(notices.length, 1, 'the deterministic id prevents a duplicate notice')
+    assert.equal(notices[0].text, 'already delivered', 'the existing notice is not overwritten')
+  })
+}
+
+/** 解析不到 SPV 队列目录时退回用户收件箱，但必须 warn——不许静默。 */
+async function testFailureNoticeFallsBackToInboxWithWarning() {
+  const box = await sandbox()
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now: '2026-01-01T10:00:00.000Z' })
+  const watch = fakeWatch({ failAsk: 'no queue resolvable', failMax: 1 })
+  const warnings = []
+  const logger = { info() {}, warn: message => warnings.push(String(message)) }
+  const saved = { queue: process.env.SPV_QUEUE_DIR, state: process.env.WHEELCHAIR_SUBSPV_STATE_DIR }
+  await withInbox(box, async () => {
+    delete process.env.SPV_QUEUE_DIR
+    delete process.env.WHEELCHAIR_SUBSPV_STATE_DIR
+    try {
+      const result = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger, now: Date.UTC(2026, 0, 1, 11) })
+      assert.deepEqual(result.tasks.map(entry => entry.status), ['failed'], 'the task still fails and closes')
+      const bodies = await inboxBodies(process.env.SPV_INBOX_DIR)
+      assert.equal(bodies.length, 1, 'the notice falls back to the user inbox')
+      assert.match(bodies[0], /执行失败/, 'and carries the failure text')
+      assert.ok(warnings.some(line => /no SPV queue directory resolved/.test(line)), `the fallback is announced: ${JSON.stringify(warnings)}`)
+      assert.equal(warnings.some(line => /SPV_QUEUE_DIR/.test(line)), true, 'the warning names the env knobs')
+    } finally {
+      if (saved.queue === undefined) delete process.env.SPV_QUEUE_DIR
+      else process.env.SPV_QUEUE_DIR = saved.queue
+      if (saved.state === undefined) delete process.env.WHEELCHAIR_SUBSPV_STATE_DIR
+      else process.env.WHEELCHAIR_SUBSPV_STATE_DIR = saved.state
+    }
+  })
+}
+
+/** An explicit `spvQueueDir` option wins over the environment (plumbing for `apply()`). */
+async function testFailureNoticeHonoursExplicitSpvQueueDir() {
+  const box = await sandbox()
+  await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now: '2026-01-01T10:00:00.000Z' })
+  const watch = fakeWatch({ failAsk: 'explicit dir', failMax: 1 })
+  const explicit = join(box.state, 'spv-explicit')
+  await withInbox(box, async () => {
+    const result = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger: quiet, now: Date.UTC(2026, 0, 1, 11), spvQueueDir: explicit })
+    assert.deepEqual(result.tasks.map(entry => entry.status), ['failed'])
+    const notices = await outboxMessages(join(explicit, 'outbox'))
+    assert.equal(notices.length, 1, 'the notice lands in the explicit SPV queue outbox')
+    assert.deepEqual(await outboxMessages(spvOutbox(box)), [], 'and not in the env-resolved outbox')
   })
 }
 
@@ -410,6 +507,7 @@ async function testReportArrivesSilencesTheNotice() {
     const result = await pollOnce({ root: box.root, project: 'tools/alpha', watch, logger: quiet, now: Date.UTC(2026, 0, 1, 1) })
     assert.deepEqual(result.tasks.map(entry => entry.status), ['done'])
     assert.deepEqual(await inboxBodies(process.env.SPV_INBOX_DIR), [], 'no missing-report notice when the report exists')
+    assert.deepEqual(await outboxMessages(spvOutbox(box)), [], 'no SPV failure notice when the report exists')
     const reports = (await readOutboxMessages(box.root)).filter(message => message.kind === 'report')
     assert.equal(reports.length, 1, 'a real report is the only report written')
     assert.equal(reports[0].synthetic, undefined, 'the real report is not marked synthetic')
@@ -1210,6 +1308,9 @@ try {
   await testPromotionUsesTheSharedLedgerNotTheQueueRoot()
   await testCrashedClaimIsReFedOnceAfterTimeout()
   await testFailureKeepsEvidenceAndPromotes()
+  await testFailureNoticeIsDeterministicAndDeduped()
+  await testFailureNoticeFallsBackToInboxWithWarning()
+  await testFailureNoticeHonoursExplicitSpvQueueDir()
   await testReportArrivesSilencesTheNotice()
   await testSyntheticReportDoesNotBlockTheRealOne()
   await testSyntheticReportSaysTimeout()

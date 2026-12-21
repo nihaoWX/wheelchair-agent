@@ -53,7 +53,23 @@ export function statePathOf(root) {
 
 /** A well-shaped empty ledger; `spvProject` is recorded for diagnostics. */
 export function emptyState(spvProject = null) {
-  return { spvProject: spvProject === null ? null : String(spvProject), running: [], waiting: [], tasks: {}, updatedAt: null }
+  return { spvProject: spvProject === null ? null : String(spvProject), running: [], waiting: [], tasks: {}, updatedAt: null, session: null }
+}
+
+/**
+ * The subspv host's bound session, `{id, createdAt?}`, or null.
+ *
+ * This field is a first-class part of the ledger: `subspv-watch` writes it so a restarted host can
+ * come back into its own conversation by recorded id. A missing/blank id or a non-string `createdAt`
+ * is dropped; anything else is left to the caller.
+ */
+function normalizeSession(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
+  const id = typeof value.id === 'string' ? value.id.trim() : ''
+  if (id === '') return null
+  const session = { id }
+  if (typeof value.createdAt === 'string' ? value.createdAt.trim() !== '' : false) session.createdAt = value.createdAt
+  return session
 }
 
 /** Coerce whatever was on disk into the public shape; unknown fields are dropped on the next write. */
@@ -61,6 +77,7 @@ function normalizeState(value, spvProject = null) {
   const state = emptyState(spvProject)
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return state
   if (typeof value.spvProject === 'string' && value.spvProject.trim() !== '') state.spvProject = value.spvProject.trim()
+  state.session = normalizeSession(value.session)
   for (const key of ['running', 'waiting']) {
     if (!Array.isArray(value[key])) continue
     for (const id of value[key]) {

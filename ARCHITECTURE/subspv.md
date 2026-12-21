@@ -33,9 +33,15 @@ superagent 的 orchestrator 只做一次判断（trigger → assess → ticket �
   与批次 2 的 `dispatch_subspv` / `message_subspv` 写的是**同一个文件**——不是每 slug 一份。
 - 字段分工：批次 2 写 `running` / `waiting` / `tasks`（两个槽位的账本）；宿主只加 `session: {id, createdAt}`。
   两边都用 `withStateLock` + 临时文件 rename，宿主是**读改写原始文本**，所以不会抹掉对方的字段。
-- 会话：宿主起手 `controller.list({})`，按 `<stateFile>` 里记的 id、否则按 `cwd` 认领，都没有才
-  `controller.create({ cwd: <项目路径> })`。重启宿主复用同一会话（PR #102 的真实验收里验过：第二次 prompt
-  没有新建会话）。
+  `session` 是 `state.js` 的一等字段：`emptyState`/`normalizeState` 保留 `{id, createdAt?}`（空/非法 id、
+  非字符串 `createdAt` 丢弃），所以 `dispatch_subspv` / 关单 / 提升 / release 经 `readState`→`writeState`
+  都不会把它弄丢。
+- 会话：宿主起手 `controller.list({})`，**只认领 `<stateFile>` 里记的 id**——要求它还在 `list()` 里且
+  `cwd` 等于项目检出；否则 `controller.create({ cwd: <项目路径> })`。不按 `cwd` 猜"最新会话"：部署进程
+  （`dsh --profile wca`）的会话与 subspv 宿主同 `cwd`、同 session 目录，猜中它就撞上它的写租约
+  （`SessionAlreadyOwnedError` / `session/writer-held`），真机首单即因此 0.3s 失败。认领/新建的会话若被
+  别的进程持有写句柄，`bind()`/`prompt()` 丢掉它、`create` 一次新会话并 `persist` 新 id（仍失败才抛错）。
+  重启宿主复用同一会话（PR #102 的真实验收里验过：第二次 prompt 没有新建会话）。
 
 ## 4. 插件 `subspv-watch`（`src/spv/subspv-watch.js`）
 
@@ -68,11 +74,14 @@ claim（queue-op 把文件 rename 进 done/）→ ask(renderTaskPrompt(task)) �
   应答、心跳新鲜"三条同时成立时才说 `running`；否则 `stale`（crippled）并给 `subspv stop` 再 `start` 的修法
   ——进程活着但插件没挂上时，第二份 host 也占不到端口。
 - **失败不静默也不停链**：`ask` 抛错 → 仍然关闭任务（`state: done`）→ 把 `error`/`failedAt` 合并进
-  `done/<id>.json`（不覆盖原记录）→ 写"执行失败"通知 → 照样提升下一个。
+  `done/<id>.json`（不覆盖原记录）→ 写"执行失败"通知 → 照样提升下一个。通知走 SPV 会话真正监听的通道：
+  `deliverNotice({dispatcher:'spv', id: noticeId('subspv-failure', taskId), thread: task.thread,
+  spvQueueDir}).outbox/<id>.json`（`kind: 'reply'`，由注入器交进 SPV 会话）；`spvQueueDir` 从
+  `config.spvQueueDir` / `<stateDir>/spv` / `queueDirs({env})` 推导，解析不到时退回用户收件箱并 warn。
 - **不假报成功**：一轮结束若 `outbox/` 里没有同 `taskId` 的 `report`，往 outbox 写一条
   `synthetic:true` 的 `report`（正文说"没回话"，且不写 `reportAt`）；之后真 report 到了仍会被接受，
-  注入器也优先真 report。兜底消息写失败时至少留一条用户收件箱 `kind: 'spv_message'` 的通知（这是 subspv 内务
-  失败，不是 worker 失败，`kind: failure` 已停写），不再静默结束。
+  注入器也优先真 report。兜底消息写失败时同样写一条 SPV 队列 outbox 的 reply 通知
+  （`noticeId('subspv-fallback-failure', taskId)`），不再静默结束，也不再写用户收件箱。
   这条兜底是"这一轮没回话"的唯一证据，所以注入器的挂载基线不跳过它（普通旧消息仍然跳过）：宿主恰好
   在"先压一轮等真 report"那个 tick 里重启时，旧实现会把它当成积压消息永久丢掉；现在它最多晚一个 tick
   注入，代价是重启后可能多一条占位。

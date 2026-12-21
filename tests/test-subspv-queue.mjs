@@ -27,6 +27,7 @@ import { dirsOf } from '../src/shared/queue.js'
 import { get } from '../src/shared/dispatch-ledger.js'
 import { TASK_STATES, claimSubspvTask, dispatchSubspvTask, markSubspvTaskDone, readPendingTasks, writeTaskFile, promoteWaitingTasks } from '../src/shared/subspv/tasks.js'
 import { emptyState, readState, statePathOf, subspvRootOf } from '../src/shared/subspv/state.js'
+import { releaseStoppedProjectTasks } from '../src/shared/subspv/release.js'
 import { QUESTION_TIMEOUT_MS, expireQuestions, readQuestions, readSpvMessages, subspvMessageSpv, subspvStatus, writeSpvMessage, writeSyntheticReport } from '../src/shared/subspv/messages.js'
 import { parseTask } from '../src/shared/subspv/schema.js'
 
@@ -340,6 +341,60 @@ async function testCorruptStateReadsEmpty() {
   // Dispatch still works: an empty ledger means zero running tasks.
   const sent = await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(1), now: '2026-01-01T10:00:00.000Z' })
   assert.equal(sent.slot, TASK_STATES.queued)
+}
+
+/**
+ * The `session` field is a first-class ledger field, not a note `subspv-watch` keeps on the side.
+ *
+ * Regression: `normalizeState` dropped every field it did not know, so the `session: {id, createdAt}`
+ * that `subspv-watch` wrote was silently erased by the next dispatch/claim/close/release. The host
+ * then lost its recorded id and fell back to guessing a session from `cwd` (which is how a real
+ * dispatch collided with the deployment's own session write lease). Every write path of the ledger
+ * must keep it intact.
+ */
+async function testSessionSurvivesEveryLedgerWrite() {
+  const box = await sandbox()
+  const session = { id: 'session-7c1d2e3f-1111-4222-8333-944445555666', createdAt: '2026-01-01T00:00:00.000Z' }
+  await mkdir(box.root, { recursive: true })
+  const stateFile = statePathOf(box.root)
+  await writeFile(
+    stateFile,
+    `${JSON.stringify({ spvProject: 'tools/alpha', running: [], waiting: [], tasks: {}, updatedAt: null, session }, null, 2)}\n`,
+  )
+  const read = async () => JSON.parse(await readFile(stateFile, 'utf8'))
+  assert.deepEqual((await readState(stateFile)).session, session, '① readState keeps the recorded session')
+  assert.deepEqual((await read()).session, session, '① the raw file still has it')
+
+  const now = '2026-01-01T10:00:00.000Z'
+  for (const index of [1, 2, 3]) {
+    await dispatchSubspvTask({ root: box.root, spvProject: 'tools/alpha', task: makeTask(index), now })
+  }
+  assert.deepEqual((await read()).session, session, '② dispatch keeps the session')
+
+  await claimSubspvTask(box.root, 'task-0001', { now: '2026-01-01T10:01:00.000Z' })
+  assert.deepEqual((await read()).session, session, '③ claim keeps the session')
+
+  await markSubspvTaskDone(box.root, 'task-0001', { now: '2026-01-01T10:02:00.000Z', promote: true })
+  assert.deepEqual((await read()).session, session, '④ done + promote keeps the session')
+
+  const released = await releaseStoppedProjectTasks(box.root, {
+    project: 'tools/alpha',
+    queueRoot: box.root,
+    now: '2026-01-01T10:03:00.000Z',
+    logger: { warn() {} },
+  })
+  assert.equal(released.wrote, true, 'the release wrote the ledger')
+  assert.deepEqual((await read()).session, session, '⑤ release keeps the session')
+
+  // Malformed values are dropped instead of corrupting the field.
+  await writeFile(stateFile, `${JSON.stringify({ spvProject: 'tools/alpha', session: { id: '   ', createdAt: 5 } })}\n`)
+  const empty = await readState(stateFile)
+  assert.equal(empty.session, null, 'an empty id is not a session')
+  await writeFile(stateFile, `${JSON.stringify({ spvProject: 'tools/alpha', session: { id: 's-1', createdAt: 7 } })}\n`)
+  const partial = await readState(stateFile)
+  assert.deepEqual(partial.session, { id: 's-1' }, 'a non-string createdAt is dropped, the id survives')
+  await writeFile(stateFile, `${JSON.stringify({ spvProject: 'tools/alpha', session: 'nope' })}\n`)
+  assert.equal((await readState(stateFile)).session, null, 'a non-object session is dropped')
 }
 
 // ---------------------------------------------------------------- status and messages
@@ -808,6 +863,7 @@ try {
   await testPromoteDefaultsToSpvStateDir()
   await testPromotionPicksOldestWaiting()
   await testCorruptStateReadsEmpty()
+  await testSessionSurvivesEveryLedgerWrite()
   await testStatusBusy()
   await testReportOnlyOnce()
   await testSyntheticReportIsNotARealReport()

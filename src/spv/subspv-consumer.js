@@ -43,6 +43,7 @@ import {
   readPendingTasks,
 } from '../shared/subspv/tasks.js'
 import { resolveInboxRoot } from './inbox/items.js'
+import { deliverNotice, noticeId, queueDirs } from './inbox/notify.js'
 import { createSubspvMessage } from '../subspv/notify.js'
 
 export const name = 'subspv-consumer'
@@ -117,13 +118,56 @@ function crashedClaim(task, now, refeedMs) {
   return now - claimedAt >= budget
 }
 
-/** 一条失败通知：失败不是“没回话”，仍写用户收件箱（这一单的兜底见 `writeSyntheticReport`）。 */
-async function notify({ body, thread, logger }) {
+/**
+ * 一条失败通知：交给 SPV 会话真正监听的通道（SPV 队列 `outbox/<id>.json`，`kind: 'reply'`），
+ * 由注入器交进 SPV 会话——不再写用户收件箱（SPV 会话读不到它）。
+ *
+ * `spvQueueDir` 解析：显式参数 > `queueDirs({env})`（`SPV_QUEUE_DIR` 或
+ * `WHEELCHAIR_SUBSPV_STATE_DIR` 下的 `spv/`）。解析不到时退回旧行为（用户收件箱）并 warn，
+ * 不许静默。通知 id 是确定性的（同一任务同一类事件只有一个 id），重复调用不会投递两封。
+ * 这里从不抛错：通知失败只记一行日志，不能挡住关单/提升。
+ */
+async function notify({ taskId = '', kind = 'subspv-failure', body, thread, spvQueueDir, at, logger }) {
+  const wantedThread = typeof thread === 'string' && thread.trim() !== '' ? thread : 'main'
+  let dir = String(spvQueueDir ?? '').trim()
+  if (dir === '') {
+    try {
+      dir = String(queueDirs({ env: process.env }).spvQueueDir ?? '').trim()
+    } catch {
+      dir = ''
+    }
+  }
+  if (dir !== '') {
+    try {
+      const delivered = await deliverNotice({
+        dispatcher: 'spv',
+        id: noticeId(kind, taskId === '' ? wantedThread : taskId),
+        thread: wantedThread,
+        text: body,
+        source: kind,
+        spvQueueDir: dir,
+        ...(typeof at === 'string' ? { at } : {}),
+      })
+      if (!delivered.delivered && !delivered.already) {
+        warn(logger, `the failure notice for ${taskId || wantedThread} was not delivered to ${dir}`)
+      }
+      return delivered
+    } catch (error) {
+      warn(logger, `cannot write the subspv notification to ${dir}: ${error.message}`)
+      return null
+    }
+  }
+  warn(
+    logger,
+    'no SPV queue directory resolved for the subspv failure notice (set SPV_QUEUE_DIR or ' +
+      'WHEELCHAIR_SUBSPV_STATE_DIR); falling back to the user inbox, which the SPV session does not read',
+  )
   try {
-    await createSubspvMessage(resolveInboxRoot(), { body, thread: thread ?? 'main' })
+    await createSubspvMessage(resolveInboxRoot(), { body, thread: wantedThread })
   } catch (error) {
     warn(logger, `cannot write the subspv notification: ${error.message}`)
   }
+  return null
 }
 
 /** 这单有没有真的回过 `report`：synthetic 占位不算，outbox/read 里已消费的算。 */
@@ -141,7 +185,7 @@ async function reportArrived(root, taskId) {
  *
  * 返回这一轮发生了什么，测试直接断言；宿主不关心返回值。
  */
-export async function runTask({ task, root, watch, logger = console, now = new Date().toISOString(), refeed = false } = {}) {
+export async function runTask({ task, root, watch, logger = console, now = new Date().toISOString(), refeed = false, spvQueueDir } = {}) {
   // `now` (the caller's clock, or the real clock) stamps the CLAIM; the evidence timestamps that follow
   // must be the moment they happened, otherwise `doneAt`/`failedAt` equal `claimedAt` and a long task
   // looks instantaneous in the ledger.
@@ -193,18 +237,20 @@ export async function runTask({ task, root, watch, logger = console, now = new D
       else synthetic = true
     } catch (error) {
       warn(logger, `cannot write the synthetic report for ${claimed.id}: ${error.message}`)
-      // 兜底通道本身写不进去时不能再静默：至少把这条失败留在用户收件箱（真正的失败通知），
-      // 否则账本没有 reportAt，SPV 完全不知道这一单结束了。收件箱也写不进去时只记日志，
-      // 不能让通知失败挡住下面的关单。
-      try {
-        await notify({
-          body: `subspv 无法写入兜底 report：${error.message}\n\n${syntheticBody}`,
-          thread: claimed.thread,
-          logger,
-        })
-      } catch (notifyError) {
+      // 兜底通道本身写不进去时不能再静默：把这条失败交给 SPV 会话真正监听的通道（SPV 队列
+      // outbox 的 reply 通知），否则账本没有 reportAt，SPV 完全不知道这一单结束了。通知本身
+      // 也写不进去时只记日志，不能让通知失败挡住下面的关单。
+      await notify({
+        taskId: claimed.id,
+        kind: 'subspv-fallback-failure',
+        body: `subspv 无法写入兜底 report：${error.message}\n\n${syntheticBody}`,
+        thread: claimed.thread,
+        spvQueueDir,
+        at: closedAt,
+        logger,
+      }).catch(notifyError => {
         warn(logger, `cannot write the fallback failure notice for ${claimed.id}: ${notifyError.message}`)
-      }
+      })
     }
   }
   await markSubspvTaskDone(root, claimed.id, { now: closedAt, report: reportFound, synthetic }).catch(error => {
@@ -213,7 +259,15 @@ export async function runTask({ task, root, watch, logger = console, now = new D
   if (failed !== null) await stampTask(root, claimed.id, { error: failed.message, failedAt: closedAt }, logger)
   await promoteNext(root, { now: closedAt, logger, claimed })
   if (failed !== null) {
-    await notify({ body: renderTaskFailureNotice(claimed, failed), thread: claimed.thread, logger })
+    await notify({
+      taskId: claimed.id,
+      kind: 'subspv-failure',
+      body: renderTaskFailureNotice(claimed, failed),
+      thread: claimed.thread,
+      spvQueueDir,
+      at: closedAt,
+      logger,
+    })
     return { id: claimed.id, status: 'failed', error: failed.message }
   }
   // A synthetic report closes the round but is not an answer: keep the status honest so a caller can
@@ -275,7 +329,7 @@ async function stampTask(root, taskId, patch, logger) {
  *
  * 没有启动 timer，测试可以直接跑一轮；返回值列出这一轮喂了哪些任务、催了哪些问题。
  */
-export async function pollOnce({ root, project, watch, logger = console, now = Date.now(), refeedMs = DEFAULT_ASK_TIMEOUT_MS, dataRoot, staleMs } = {}) {
+export async function pollOnce({ root, project, watch, logger = console, now = Date.now(), refeedMs = DEFAULT_ASK_TIMEOUT_MS, dataRoot, staleMs, spvQueueDir } = {}) {
   if (typeof root !== 'string' || root === '') throw new Error('pollOnce needs a queue root')
   const stamp = new Date(now).toISOString()
   const queueRoot = root.replace(/\/+$/, '')
@@ -284,12 +338,12 @@ export async function pollOnce({ root, project, watch, logger = console, now = D
   for (const task of tasks) {
     if (task.state === TASK_STATES.waiting) continue
     if (mine(task, project) !== true) continue
-    results.push(await runTask({ task, root: queueRoot, watch, logger, now: stamp }))
+    results.push(await runTask({ task, root: queueRoot, watch, logger, now: stamp, spvQueueDir }))
   }
   for (const orphan of await orphanedClaims(queueRoot, logger)) {
     if (crashedClaim(orphan, now, refeedMs) !== true) continue
     if (mine(orphan, project) !== true) continue
-    results.push(await runTask({ task: orphan, root: queueRoot, watch, logger, now: stamp, refeed: true }))
+    results.push(await runTask({ task: orphan, root: queueRoot, watch, logger, now: stamp, refeed: true, spvQueueDir }))
   }
   const nudged = await nudgeOverdueQuestions({ root: queueRoot, watch, logger, now: stamp })
   // 最后才递 `inbox/`：结束通知不该排在正在跑的任务前面抢走会话的注意力。
@@ -410,6 +464,10 @@ export function apply(ctx, config = {}) {
   }
   const stateDir = String(config.stateDir ?? process.env.WHEELCHAIR_SUBSPV_STATE_DIR ?? '').trim()
   const root = queueRootOf({ project, stateDir })
+  // 失败通知走 SPV 会话真正监听的通道：`<stateDir>/spv` 的 outbox（`SPV_QUEUE_DIR` 或
+  // `WHEELCHAIR_SUBSPV_STATE_DIR` 下的 `spv/`，与 `queueDirs()` 的推导一致）。解析不到时
+  // `notify()` 会 warn 并退回用户收件箱——不静默。
+  const spvQueueDir = String(config.spvQueueDir ?? '').trim() || (stateDir !== '' ? join(stateDir, 'spv') : '')
   const logger = ctx?.logger ?? console
   const watch = ctx?.subspvWatch
   if (watch === undefined || typeof watch.ask !== 'function' || typeof watch.prompt !== 'function') {
@@ -440,7 +498,7 @@ export function apply(ctx, config = {}) {
     if (busy) return
     busy = true
     try {
-      await pollOnce({ root, project, watch, logger, dataRoot: boxRoot(), staleMs })
+      await pollOnce({ root, project, watch, logger, dataRoot: boxRoot(), staleMs, spvQueueDir })
     } catch (error) {
       warn(logger, `poll failed: ${error.message}`)
     } finally {

@@ -6,8 +6,10 @@
  * queue consumer that turns a task file into a prompt is batch 3b and calls the `prompt` entry exposed
  * here. This file therefore does three things and nothing else:
  *
- *   1. on apply, `list` this host's sessions and either adopt the one recorded in the ledger
- *      (`<stateDir>/state.json` → `session.id`) when it is still there, or `create` exactly one;
+ *   1. on apply, `list` this host's sessions and adopt the one recorded in the ledger
+ *      (`<stateDir>/state.json` → `session.id`) ONLY when that id is still listed for this checkout;
+ *      otherwise `create` exactly one (never pick "the newest session of this cwd" — that guess once
+ *      adopted the deployment's own session and crashed into its write lease);
  *   2. expose `prompt(text)` — hand a piece of text to that session as a user prompt;
  *   3. stay out of the message format: `question`/`report` persistence already has pure functions in
  *      `src/shared/subspv/messages.js` and is wired in 3b.
@@ -31,41 +33,46 @@ export const inject = ['sessionController']
  * The session id recorded for this project, but only when it still names a session of this workspace.
  *
  * A recorded id that has been deleted (or that belongs to another checkout because the ledger was
- * copied) is dropped, so the caller creates a fresh session instead of prompting into nothing.
+ * copied) is dropped, so the caller creates a fresh session instead of prompting into nothing. A
+ * session listed without a matching `cwd` is never adopted: several dsh processes share one checkout
+ * (the deployment's own session lives in the same cwd), and guessing by cwd hits another process's
+ * write lease.
  */
 export function recordedSession(items, recordedId, project) {
   const wanted = String(recordedId ?? '').trim()
-  if (wanted === '') return null
-  const found = items.find(item => String(item.sessionId) === wanted)
-  if (found === undefined) return null
   const wantedCwd = String(project ?? '').trim()
-  if (wantedCwd !== '' && typeof found.cwd === 'string' && found.cwd !== wantedCwd) return null
+  if (wanted === '' || wantedCwd === '') return null
+  const found = items.find(item => item !== null && typeof item === 'object' && String(item.sessionId) === wanted)
+  if (found === undefined) return null
+  if (typeof found.cwd !== 'string' || found.cwd !== wantedCwd) return null
   return String(found.sessionId)
 }
 
-/** The newest existing session of `project` that is not a subagent's, or null. */
-export function newestSessionOf(items, project) {
-  const wanted = String(project ?? '').trim()
-  const candidates = items.filter(
-    item =>
-      item !== null &&
-      typeof item === 'object' &&
-      item.origin !== 'subagent' &&
-      typeof item.cwd === 'string' &&
-      item.cwd === wanted,
-  )
-  if (candidates.length === 0) return null
-  candidates.sort((a, b) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0))
-  return String(candidates[0].sessionId)
+/**
+ * Find this project's session: the recorded one when it still exists for this checkout, else null.
+ * Adoption (rather than always creating) matters because a host restart must come back into the same
+ * conversation, not open a second one — but ONLY the recorded id may be adopted. Never pick a session
+ * by cwd: the deployment process runs in the same checkout and holds a write lease on its own session.
+ */
+export function resolveSession(items, { project, recordedId }) {
+  return recordedSession(items, recordedId, project)
 }
 
 /**
- * Find this project's session: the recorded one when it still exists, else the newest existing one of
- * this workspace, else null. Adoption (rather than always creating) matters because a host restart must
- * come back into the same conversation, not open a second one.
+ * Whether `error` is dsh's "another process owns this session's write handle" conflict.
+ *
+ * The persistence layer throws `SessionAlreadyOwnedError` ("session \"<id>\" is already owned by an
+ * active write handle"); the session controller wraps it into `RemoteError` with code
+ * `session/writer-held` and the same message. Such a session is unusable by this host, but it must
+ * not fail the whole dispatch: the caller takes a fresh session instead.
  */
-export function resolveSession(items, { project, recordedId }) {
-  return recordedSession(items, recordedId, project) ?? newestSessionOf(items, project)
+export function isWriterHeld(error) {
+  if (error === null || error === undefined) return false
+  const name = typeof error?.name === 'string' ? error.name : ''
+  const code = typeof error?.code === 'string' ? error.code : ''
+  if (name === 'SessionAlreadyOwnedError' || code === 'session/writer-held') return true
+  const message = typeof error?.message === 'string' ? error.message : String(error)
+  return /already owned by an active write handle/i.test(message)
 }
 
 /**
@@ -132,6 +139,8 @@ function withSession(ledgerText, session) {
 function createBindings({ controller, project, stateFile, logger }) {
   let ready = null
   let sessionId = null
+  // Set when a writer-held session must not be adopted again: the next `bind()` creates a fresh one.
+  let forceFresh = false
   // The dispatch task this session is currently working on. Set while `ask()` runs a turn so the
   // `dispatch_worker` tool can stamp the worker's `parent_id` without the model supplying it.
   let activeTaskId = null
@@ -155,17 +164,30 @@ function createBindings({ controller, project, stateFile, logger }) {
     }
   }
 
-  const bind = async () => {
+  const bindOnce = async ({ fresh }) => {
     const items = await listItems()
-    const found = resolveSession(items, { project, recordedId: readRecorded() })
+    const recorded = fresh ? null : readRecorded()
+    const found = resolveSession(items, { project, recordedId: recorded })
     if (found !== null) {
-      if (found !== readRecorded()) await persist(found)
+      if (found !== recorded) await persist(found)
       return found
     }
     const created = await controller.create({ cwd: project })
     const id = String(created.sessionId)
     await persist(id)
     return id
+  }
+
+  const bind = async () => {
+    try {
+      return await bindOnce({ fresh: forceFresh })
+    } catch (error) {
+      // A recorded session that another process holds with a write handle (the deployment runs in the
+      // same checkout) must not fail the dispatch: re-list once and take a brand-new session instead.
+      if (!isWriterHeld(error) || forceFresh) throw error
+      forceFresh = true
+      return await bindOnce({ fresh: true })
+    }
   }
 
   const persist = async id => {
@@ -189,6 +211,7 @@ function createBindings({ controller, project, stateFile, logger }) {
     ready = bind().then(
       id => {
         sessionId = id
+        forceFresh = false
         return id
       },
       error => {
@@ -199,12 +222,28 @@ function createBindings({ controller, project, stateFile, logger }) {
     return ready
   }
 
+  const dropBoundSession = () => {
+    ready = null
+    sessionId = null
+    forceFresh = true
+  }
+
   const prompt = async (text, signal) => {
+    const send = id =>
+      // A prompt that fails must not leave the caller thinking the turn started: the signal is required by
+      // the controller and is also the only way the host can cancel a probe.
+      controller.prompt(promptRequest({ sessionId: id, text }), signal ?? new AbortController().signal).then(() => id)
     const id = await resolve()
-    // A prompt that fails must not leave the caller thinking the turn started: the signal is required by
-    // the controller and is also the only way the host can cancel a probe.
-    await controller.prompt(promptRequest({ sessionId: id, text }), signal ?? new AbortController().signal)
-    return id
+    try {
+      return await send(id)
+    } catch (error) {
+      if (!isWriterHeld(error)) throw error
+      // The bound session is owned by another process's write handle: forget it and retry ONCE on a
+      // freshly created session (never the recorded id again). Still held -> throw to the consumer.
+      dropBoundSession()
+      const fresh = await resolve()
+      return await send(fresh)
+    }
   }
 
   /** Collect the assistant text of one turn: prompt, then read `follow` until the turn ends or times out. */

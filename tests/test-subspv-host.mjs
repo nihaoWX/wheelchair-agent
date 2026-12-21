@@ -6,9 +6,10 @@
  *
  *   1. the `wca-subspv` profile template: it renders, it bundles what the session controller needs, its
  *      patch carries the `subspv-watch` row and none of the deployment-only plugins;
- *   2. `src/spv/subspv-watch.js`: find-or-create resolves the recorded session, adopts the newest session
- *      of the workspace, or creates exactly one (once, even under concurrent prompts), and one prompt
- *      becomes one `sessionController.prompt` call in queue mode;
+ *   2. `src/spv/subspv-watch.js`: find-or-create adopts ONLY the recorded session id (when it still names
+ *      a session of this checkout), otherwise creates exactly one (once, even under concurrent prompts);
+ *      a session held by another process's write handle is replaced by a fresh one; one prompt becomes
+ *      one `sessionController.prompt` call in queue mode;
  *   3. `src/spv/subspv-host.js` and `src/cli/subspv.js`: the per-project paths, the stable port, the
  *      three status states, the service argv and the argument parser.
  *
@@ -232,15 +233,36 @@ async function testResolveSession() {
     writch.recordedSession(items, 'c', 'tools/alpha') === null,
   )
   check(
-    'a recorded id that is gone falls back to the newest session of this workspace',
-    writch.resolveSession(items, { project: 'tools/alpha', recordedId: 'stale' }) === 'b',
+    'a recorded id that is gone is NOT replaced by some other session of this workspace',
+    writch.resolveSession(items, { project: 'tools/alpha', recordedId: 'stale' }) === null,
+    String(writch.resolveSession(items, { project: 'tools/alpha', recordedId: 'stale' })),
   )
   check(
-    'a subagent session is never adopted',
-    writch.newestSessionOf(items, 'tools/alpha') === 'b',
+    'an unrecorded workspace session is never guessed by cwd (the deployment runs here too)',
+    writch.resolveSession(items, { project: 'tools/alpha', recordedId: null }) === null,
   )
   check('another workspace is never adopted', writch.resolveSession(items, { project: 'tools/gamma', recordedId: null }) === null)
   check('no sessions at all resolves to null', writch.resolveSession([], { project: 'tools/alpha', recordedId: null }) === null)
+  check(
+    'a listed session without a matching cwd is not adopted',
+    writch.resolveSession([{ sessionId: 'x' }], { project: 'tools/alpha', recordedId: 'x' }) === null,
+  )
+  check(
+    'the cwd guess helper is gone',
+    typeof writch.newestSessionOf === 'undefined',
+    String(typeof writch.newestSessionOf),
+  )
+  check('a writer-held message is recognised', writch.isWriterHeld(new Error('session "s" is already owned by an active write handle')))
+  check(
+    'the SessionAlreadyOwnedError name is recognised',
+    writch.isWriterHeld(Object.assign(new Error('nope'), { name: 'SessionAlreadyOwnedError' })),
+  )
+  check(
+    'the session/writer-held RemoteError code is recognised',
+    writch.isWriterHeld(Object.assign(new Error('nope'), { code: 'session/writer-held' })),
+  )
+  check('an ordinary error is not writer-held', writch.isWriterHeld(new Error('create refused')) === false)
+  check('null is not writer-held', writch.isWriterHeld(null) === false)
 }
 
 async function testPromptRequest() {
@@ -330,14 +352,20 @@ async function testWatchAdoptsRecorded() {
   }
 }
 
+/**
+ * A recorded id that no longer names this checkout's session is replaced by a NEW session — never by
+ * another session from the same cwd. The real-machine bug was exactly this adoption: the deployment's
+ * own session shares the checkout and holds a write lease, so claiming it killed the first dispatch.
+ */
 async function testWatchAdoptsNewest() {
   const box = await sandbox()
   try {
     const stateDir = join(box.dsh, 'state', 'superagent')
     const ledgerFile = join(stateDir, 'subspv', 'state.json')
     await mkdir(dirname(ledgerFile), { recursive: true })
-    await writeFile(ledgerFile, `${JSON.stringify({ session: { id: 'deleted' } })}\n`)
+    await writeFile(ledgerFile, `${JSON.stringify({ spvProject: 'tools/alpha', running: ['old'], session: { id: 'deleted' } }, null, 2)}\n`)
     const { controller, calls } = fakeController({
+      created: 'session-fresh',
       items: [
         { sessionId: 'deleted', cwd: '/nowhere/other', updatedAt: 1 },
         { sessionId: 'newest', cwd: box.project, updatedAt: 40 },
@@ -346,9 +374,72 @@ async function testWatchAdoptsNewest() {
     const { ctx, provided } = fakeCtx(controller)
     writch.apply(ctx, { project: box.project, stateDir })
     const id = await provided.subspvWatch.prompt('hello')
-    check('a recorded id of another workspace is replaced by the workspace session', id === 'newest' && calls.create === 0, `${id} ${JSON.stringify(calls)}`)
+    check('a recorded id of another workspace creates a fresh session instead of guessing by cwd', id === 'session-fresh' && calls.create === 1, `${id} ${JSON.stringify(calls)}`)
+    check('the newest same-cwd session is never adopted', calls.prompt[0]?.sessionId === 'session-fresh' && calls.prompt.every(call => call.sessionId !== 'newest'), JSON.stringify(calls.prompt))
     const ledger = await readLedger(ledgerFile)
-    check('the replacement is persisted', ledger.session?.id === 'newest', JSON.stringify(ledger))
+    check('the fresh session id is persisted and the rest of the ledger survives', ledger.session?.id === 'session-fresh' && ledger.running?.join() === 'old', JSON.stringify(ledger))
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/** A controller whose recorded session is held by another process: the bind retries on a fresh one. */
+async function testWatchRetriesWriterHeldOnBind() {
+  const box = await sandbox()
+  try {
+    const stateDir = join(box.dsh, 'state', 'superagent')
+    const ledgerFile = join(stateDir, 'subspv', 'state.json')
+    await mkdir(dirname(ledgerFile), { recursive: true })
+    await writeFile(ledgerFile, `${JSON.stringify({ session: { id: 'held' } })}\n`)
+    const { controller, calls } = fakeController({ items: [], created: 'session-retry' })
+    // Adopting 'held' is fine on the list; the write lease only surfaces when the session is used.
+    controller.list = async () => {
+      calls.list += 1
+      return { items: [{ sessionId: 'held', cwd: box.project, updatedAt: 3 }] }
+    }
+    const originalPrompt = controller.prompt
+    controller.prompt = async request => {
+      if (request.sessionId === 'held') {
+        calls.prompt.push(request)
+        const error = Object.assign(new Error(`session "held" is already owned by an active write handle`), { name: 'SessionAlreadyOwnedError' })
+        throw error
+      }
+      return originalPrompt(request)
+    }
+    const { ctx, provided } = fakeCtx(controller)
+    writch.apply(ctx, { project: box.project, stateDir })
+    const id = await provided.subspvWatch.prompt('wake up')
+    check('a writer-held session is not fatal: a fresh session is created and prompted', id === 'session-retry' && calls.create === 1, `${id} ${JSON.stringify(calls)}`)
+    check('the fresh session is persisted over the held id', (await readLedger(ledgerFile)).session?.id === 'session-retry', JSON.stringify(await readLedger(ledgerFile)))
+    check('the dead session was only tried once', calls.prompt.filter(request => request.sessionId === 'held').length === 1, JSON.stringify(calls.prompt))
+    // A second prompt uses the fresh session without creating another.
+    await provided.subspvWatch.prompt('again')
+    check('the recovered session is reused', calls.create === 1 && calls.prompt.at(-1)?.sessionId === 'session-retry', JSON.stringify(calls))
+  } finally {
+    await rm(box.base, { recursive: true, force: true })
+  }
+}
+
+/** A controller whose fresh session is ALSO writer-held: the ask fails, so the consumer marks the task failed. */
+async function testWatchWriterHeldTwiceThrows() {
+  const box = await sandbox()
+  try {
+    const stateDir = join(box.dsh, 'state', 'superagent')
+    const { controller, calls } = fakeController({ created: 'session-x' })
+    controller.prompt = async request => {
+      calls.prompt.push(request)
+      throw Object.assign(new Error(`session "${request.sessionId}" is already owned by an active write handle`), { code: 'session/writer-held' })
+    }
+    const { ctx, provided } = fakeCtx(controller)
+    writch.apply(ctx, { project: box.project, stateDir })
+    let message = ''
+    try {
+      await provided.subspvWatch.prompt('boom')
+    } catch (error) {
+      message = String(error?.message ?? error)
+    }
+    check('a writer-held failure on the fresh session propagates', /already owned by an active write handle/.test(message), message)
+    check('the retry created exactly one fresh session', calls.create === 2, JSON.stringify(calls))
   } finally {
     await rm(box.base, { recursive: true, force: true })
   }
@@ -1933,6 +2024,8 @@ async function main() {
   await testWatchCreatesOnce()
   await testWatchAdoptsRecorded()
   await testWatchAdoptsNewest()
+  await testWatchRetriesWriterHeldOnBind()
+  await testWatchWriterHeldTwiceThrows()
   await testWatchNeedsProject()
   await testWatchAsk()
   await testWatchAskTimeout()
