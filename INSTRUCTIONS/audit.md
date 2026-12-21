@@ -4,6 +4,11 @@
 
 # 待办
 
+## superagent的`awaiting review`状态工单没有任何spv/subspv注入提示与错误归档
+
+1. 2026-12-20我在superagent的webui观测到（这3账单应该是12-19派出去的）有3张工单处于这种状态但是spv没有信息注入。
+2. 2026-12-20的`PR#179`和`PR#178`两单，前面这两单也就是第一点我说的，awaiting review只是单纯挂起没注入提示，但是后面不知道为什么两个会话自动被归档了。
+
 ## subspv僵尸进程
 
 2026-12-19我记起来这件事: `wheelchair-agent stop --all`居然不会把subspv停了，导致僵尸进程一直挂着。
