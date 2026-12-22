@@ -30,6 +30,36 @@ const QUEUE_EVENT_KINDS = Object.freeze({
   reply: 'ticket.delivered',
   notice: 'ticket.attention',
 })
+
+/**
+ * 合成系统通知的消息 id 前缀：这些消息复用 `kind:"reply"`（或 notice）只是为了注入，
+ * 它们不是 worker 回信，不能产生 `ticket.delivered` / `ticket.acknowledged` / `ticket.attention`，
+ * 也不该触发 `builtin:archiveSession`（会把仍在等待审查的 worker 会话提前归档）。
+ * 与各生产方保持一致：src/spv/replies.js（end-/ready-）、src/spv/inbox/{silent,idle,notify}.js、
+ * src/spv/liveness/{patrol,interrupt,retry}.js、src/spv/llm-retry-always.js、src/spv/subspv-consumer.js。
+ * `inbox-*` 的 notice 是操作者/系统信号，保留 `ticket.attention`，不在此列。
+ */
+const SYNTHETIC_NOTICE_PREFIXES = Object.freeze([
+  'end-',
+  'ready-',
+  'silent-',
+  'idle-',
+  'failure-',
+  'liveness-',
+  'attempt-',
+  'interruption-',
+  'retry-',
+  'llm-retry-',
+  'llm-notretryable-',
+  'subspv-failure-',
+  'subspv-fallback-failure-',
+])
+
+/** 这条消息 id 是不是合成系统通知（不是 worker 的真实回信）。 */
+function isSyntheticNoticeId(id) {
+  const text = String(id ?? '')
+  return SYNTHETIC_NOTICE_PREFIXES.some(prefix => text.startsWith(prefix))
+}
 // ---------------------------------------------------------------------- spool
 
 /**
@@ -306,6 +336,9 @@ async function readQueueEvents({
   const current = cursor ?? readCursor({ env, home, stateDir, warn })
   const events = [...seen.values()]
     .filter(entry => entry.event !== undefined)
+    // 合成通知（end-/ready-/silent-/idle-/failure-/…）从来不是 worker 回信：读队列时直接跳过，
+    // 不产生 ticket.delivered / 其它事件，也不推进游标（它们从不在返回结果里）。
+    .filter(entry => !isSyntheticNoticeId(entry.id))
     .filter(entry => !has(current.ids, entry.id))
     .sort((left, right) => {
       const byTime = left.sortAt.localeCompare(right.sortAt)

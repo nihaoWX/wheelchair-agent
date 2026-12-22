@@ -366,7 +366,8 @@ export async function pollOnce({ root, project, watch, logger = console, now = D
 }
 
 /**
- * `<root>/inbox/*.json` 是 `spv_subspv_message` 与结束通知（`src/spv/inbox/ends.js`）共用的通道：写进来的
+ * `<root>/inbox/*.json` 是 `spv_subspv_message` 与结束/空回复/挂起/等待审查通知（`src/spv/inbox/ends.js`、
+ * `silent.js`、`idle.js`、`ready.js`）共用的通道：写进来的
  * 是一句普通的话，由宿主交给 subspv 会话。以前没有消费者，消息只能躺在那里等 `subspvStatus()` 显示；
  * 这里补上投递，并按消息文件里的 `deliveredAt` 保证「每条只说一次」——投递失败不打标记，下一轮重试。
  */

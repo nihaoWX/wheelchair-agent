@@ -51,6 +51,8 @@ pub const MIN_INTERVAL_MS: f64 = 50.0;
 pub const DEFERRED_REPORT_KEYS_MAX: usize = 512;
 /// Id prefix of synthesized end notices: not worker replies, so never recorded.
 pub const END_NOTICE_PREFIX: &str = "end-";
+/// Id prefix of synthesized ready-for-review notices: not worker replies, so never recorded.
+pub const READY_NOTICE_PREFIX: &str = "ready-";
 /// Reply record filename, beside `failure-notices.json`.
 pub const REPLIES_FILE: &str = "spv-replies.json";
 /// Default injection template (must match `src/shared/settings/templates.js`).
@@ -1538,6 +1540,13 @@ fn reply_at(message: &Value, now: &str) -> String {
     }
 }
 
+/// Synthesized system notices (`end-…`, `ready-…`) reuse the reply kind but are not worker replies:
+/// recording them would make `replyReached()` suppress a later real end/silent notice.
+fn is_synthetic_notice(message: &Value) -> bool {
+    let id = text_value(message.get("id"));
+    id.starts_with(END_NOTICE_PREFIX) || id.starts_with(READY_NOTICE_PREFIX)
+}
+
 /// Record one delivered reply; returns whether the record was written.
 fn record_reply(
     data_root: &str,
@@ -1552,7 +1561,7 @@ fn record_reply(
     if ticket_id.is_empty() {
         return false;
     }
-    if text_value(message.get("id")).starts_with(END_NOTICE_PREFIX) {
+    if is_synthetic_notice(message) {
         return false;
     }
     let at = reply_at(message, now);
@@ -1632,7 +1641,7 @@ fn seed_replies(
             if !is_result_kind(&kind_of(&message)) {
                 continue;
             }
-            if text_value(message.get("id")).starts_with(END_NOTICE_PREFIX) {
+            if is_synthetic_notice(&message) {
                 continue;
             }
             let at = text_value(message.get("at"));
@@ -2389,9 +2398,10 @@ mod tests {
         let stored: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(stored["replies"]["tk-1"]["thread"], "t1");
 
-        // End notices, blank tickets and unparseable times are not recorded.
+        // End and ready notices, blank tickets and unparseable times are not recorded.
         for message in [
             json!({ "id": "end-1", "ticketId": "tk-end", "kind": "reply", "at": "2026-12-05T06:00:00.000Z" }),
+            json!({ "id": "ready-1", "ticketId": "tk-ready", "kind": "reply", "at": "2026-12-05T06:00:00.000Z" }),
             json!({ "id": "x", "ticketId": "   ", "kind": "reply", "at": "2026-12-05T06:00:00.000Z" }),
             json!({ "id": "x", "ticketId": "tk-bad", "kind": "reply", "at": "not-a-date" }),
         ] {
@@ -2402,6 +2412,7 @@ mod tests {
         }
         let stored: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert!(stored["replies"].get("tk-end").is_none());
+        assert!(stored["replies"].get("tk-ready").is_none());
         assert!(stored["replies"].get("tk-bad").is_none());
     }
 
@@ -2427,6 +2438,24 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        fs::write(
+            util::join(&sb.dirs.read, "ready.json"),
+            serde_json::to_string(&json!({
+                "id": "ready-x", "kind": "reply", "thread": "t-ready",
+                "ticketId": "tk-ready", "at": "2026-12-01T00:00:00.000Z", "text": "ready",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            util::join(&sb.dirs.read, "end.json"),
+            serde_json::to_string(&json!({
+                "id": "end-x", "kind": "reply", "thread": "t-end",
+                "ticketId": "tk-ended", "at": "2026-12-01T00:00:00.000Z", "text": "end",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let response = sb.mount_with(&sb.data_root, "2026-12-02T00:00:00.000Z");
         assert!(warnings(&response).is_empty(), "{:?}", warnings(&response));
         let path = replies_path(&sb.data_root);
@@ -2434,6 +2463,8 @@ mod tests {
         assert_eq!(stored["seededAt"], "2026-12-02T00:00:00.000Z");
         assert_eq!(stored["replies"]["tk-seed"]["at"], "2026-12-01T00:00:00.000Z");
         assert!(stored["replies"].get("tk-ack").is_none());
+        assert!(stored["replies"].get("tk-ready").is_none());
+        assert!(stored["replies"].get("tk-ended").is_none());
 
         // A second mount with an already-seeded record does not absorb newer delivered files.
         fs::write(

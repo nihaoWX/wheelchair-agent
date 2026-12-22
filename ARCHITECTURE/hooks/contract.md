@@ -54,6 +54,13 @@
 可以被后续消息**复活**，然后再次报告；因此它不是终态，也不该拿来触发「合并 PR 之后」的动作。合并那一侧
 有自己的事件（`inbox.merged`），冷安装挂在那里——挂在 worker 的报告上会在 PR 存在之前就触发。
 
+队列里复用 `kind: "reply"` 的**合成系统通知**（id 前缀 `end-`、`ready-`、`silent-`、`idle-`、`failure-`、
+`liveness-`、`attempt-`、`interruption-`、`retry-`、`llm-retry-`、`llm-notretryable-`、`subspv-failure-`、
+`subspv-fallback-failure-`，见 `src/shared/hooks/spool.js` 的 `isSyntheticNoticeId()`）不是 worker 回信，
+读队列时被跳过：不产生 `ticket.delivered`（也不产生 `ticket.acknowledged` / `ticket.attention`），
+更不会触发 `builtin:archiveSession` 去提前归档仍在等待审查的 worker 会话。`inbox-*` 的 notice 是操作者
+信号，仍映射为 `ticket.attention`。
+
 ---
 
 
