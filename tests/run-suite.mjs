@@ -76,6 +76,7 @@ export const COMMANDS = [
   ['node', ['tests/test-inbox-end-notices.mjs']],
   ['node', ['tests/test-silent.mjs']],
   ['node', ['tests/test-idle.mjs']],
+  ['node', ['tests/test-ready.mjs']],
   ['node', ['tests/test-work.mjs']],
   ['node', ['tests/test-home.mjs']],
   ['node', ['tests/test-clone-guard.mjs']],

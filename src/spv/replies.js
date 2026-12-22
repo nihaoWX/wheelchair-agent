@@ -5,8 +5,8 @@
  * `delivered` 记账）；这里只保留读侧给结束扫描/沉默检测用：`readReplies()`、`replyReached()` 与
  * `repliesFileExists()`。文件形状不变：`{version: 1, replies: {ticketId: {at, thread, kind}}, seededAt}`。
  *
- * 不变量不变：一条消息只有在**真正注入会话之后**才算到达；注入失败不记。合成出来的结束通知
- * （id 以 `end-` 开头）是系统替 worker 写的结果，不是 worker 的回信，不记入本记录。
+ * 不变量不变：一条消息只有在**真正注入会话之后**才算到达；注入失败不记。合成出来的系统通知
+ * （id 以 `end-` 或 `ready-` 开头）是系统替 worker 写的提醒，不是 worker 的回信，不记入本记录。
  */
 import { readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -16,6 +16,8 @@ export const REPLIES_FILE = 'spv-replies.json'
 
 /** 合成结束通知的 id 前缀：这类消息不是 worker 的回信。 */
 export const END_NOTICE_PREFIX = 'end-'
+/** 合成等待审查通知的 id 前缀：同样不是 worker 的回信（Rust `inject.rs` 有同名常量）。 */
+export const READY_NOTICE_PREFIX = 'ready-'
 
 function text(value) {
   return typeof value === 'string' ? value.trim() : ''

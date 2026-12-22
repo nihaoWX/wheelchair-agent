@@ -89,7 +89,8 @@ claim（queue-op 把文件 rename 进 done/）→ ask(renderTaskPrompt(task)) �
 - 派活前由 `subspv-ensure.js` 保证宿主在跑（形状照 `#59`/`#60`）：起不来就**不写任务文件**。
 - **`inbox/` 有消费者了**（`#116`）：每轮最后 `deliverSpvInbox()` 读 `<stateDir>/subspv/inbox/`，跳过空 `body` 与
   已盖 `deliveredAt` 的，`prompt(body)` 成功后用 `queue-op update-task` 写 `deliveredAt`；失败只警告、下轮重试。
-  `message_subspv` 的"下次醒来投递"由此兑现，结束通知也从这里进（见 `ARCHITECTURE/wca-box.md`）。
+  `message_subspv` 的"下次醒来投递"由此兑现；结束、空回复、挂起与等待审查（ready）通知都从同一个
+  `<stateDir>/subspv/inbox/` 进（见 `ARCHITECTURE/wca-box.md` 与 `src/spv/inbox/ready.js`）。
 - 这套工具靠 `subspv-tools.js` 挂进 `wca-subspv` 的工具表——否则模型会在文件系统里找它们。
 - 反方向也钉住了：`wca-subspv` 覆盖 `standard` preset，把 `tool-goal`/`tool-schedule`/`tool-ask-user`/
   `plan-mode` 设成 `disabled`（`INSTRUCTIONS/4_agent.md`「去掉的工具」），`doctor` 的

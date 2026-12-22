@@ -80,7 +80,12 @@ export function queueDirs({ entry = null, spvQueueDir, subspvQueueDir, env = pro
   return { spvQueueDir: spv, subspvQueueDir: sub }
 }
 
-/** 这条确定性通知是否已经写进派单方目录（SPV 看 outbox 与 outbox/read；subspv 按消息 id 找）。 */
+/**
+ * 这条确定性通知是否已经写进派单方目录（SPV 看 outbox 与 outbox/read；subspv 按消息 id 找）。
+ *
+ * subspv 只按 id：`inbox/` 里的消息投递后不删除，按 assignmentId 查会让同一 assignment 的另一类
+ * 通知（ready 与 failure 各有确定性 id）互相压住。`assignmentId` 参数保留只为 API 兼容，不参与判定。
+ */
 export async function alreadyDelivered({
   dispatcher = 'spv',
   id,
@@ -88,14 +93,13 @@ export async function alreadyDelivered({
   spvQueueDir,
   subspvQueueDir,
 } = {}) {
+  void assignmentId
   const wanted = text(id)
   if (wanted === '') return false
   if (dispatcher === 'subspv') {
     if (text(subspvQueueDir) === '') return false
     const messages = await readSpvMessages(subspvQueueDir).catch(() => [])
-    const wantedAssignment = text(assignmentId)
-    return messages.some(message =>
-      message?.id === wanted || (wantedAssignment !== '' && text(message?.assignmentId) === wantedAssignment))
+    return messages.some(message => message?.id === wanted)
   }
   if (text(spvQueueDir) === '') return false
   const layout = dirsOf(spvQueueDir)

@@ -16,6 +16,7 @@ import { mergeDecision } from './gates.js'
 import { handleMergedPull } from './merge.js'
 import { scanFailures } from './failures.js'
 import { recordEndNotices } from './ends.js'
+import { recordReadyNotices } from './ready.js'
 import { cleanupEndedClones } from './work-cleanup.js'
 import { recordRecoveries } from './recoveries.js'
 import { recordSilentNotices } from './silent.js'
@@ -449,7 +450,7 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
   const binary = String(gh ?? '').trim() || String(process.env.SPV_GH ?? '').trim() || 'gh'
   // 每轮读一次：面板把 `merge.installRepo` 改掉后，下一次轮询就用新值，不需要重启服务。
   const settings = readPanelSettings()
-  const counts = { created: 0, updated: 0, failed: 0, merged: 0, failures: 0, ends: 0, clones: 0 }
+  const counts = { created: 0, updated: 0, failed: 0, merged: 0, failures: 0, ends: 0, ready: 0, clones: 0 }
   // The session's identity is its spv project when it has one; its subspv projects are the deployments whose
   // PRs it polls. Only a session without an spv project falls back to the deployment identity.
   const spv = ownSpvProject()
@@ -620,6 +621,24 @@ async function pollOnce({ root = resolveInboxRoot(), projectsRoot = defaultProje
     log,
   })
   counts.ends = ends.notified
+  // 等待审查不许静默：running 的 latest assignment 报了 ready（web UI 显示 awaiting review）、工单还没结束，
+  // 现有四条通道都不管这个状态，SPV 收不到「review is due」。只看仍 open 的工单：ended 的 ready 归 ends.js。
+  // 与 silent/idle 共用同一份全量 open 列表与回信记录；首轮不完整的列表不播种（同 idle.js）。
+  try {
+    const ready = await recordReadyNotices({
+      tickets: open.tickets,
+      dataRoot,
+      spvQueueDir: own.entry.queueDir,
+      subspvQueueDir: join(own.entry.stateDir, 'subspv'),
+      replies,
+      openComplete: open.complete,
+      log,
+    })
+    counts.ready = ready.notified
+  } catch (error) {
+    counts.ready = 0
+    log(`warning: ready-review scan failed: ${messageOf(error)}; retried next poll`)
+  }
   // 终态清理：工单 ended 后删掉它自己的克隆，但只在工作树干净、提交已发布、没有 open 工单占用时才删。
   // 与上面共用同一轮工单详情；首次升级只播种（历史残留交给 `work prune`），出问题只记日志。
   try {

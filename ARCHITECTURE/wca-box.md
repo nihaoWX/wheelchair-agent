@@ -119,7 +119,39 @@
 - **首轮只播种**：游标里没有 `seededAt` 时只把当前可见的结束记下、不投递，升级不会把历史工单全补发一遍。
 - **`records/spv-replies.json`** 只记**真正注入成功**的回信；注入失败不记，所以下一轮仍会通知。写侧已搬到
   Rust `inject`（`mount` 首次播种、`delivered` 在 JS `followup` 成功后记账）；`src/spv/replies.js` 只剩
-  `readReplies`/`replyReached`/`repliesFileExists` 的读侧。
+  `readReplies`/`replyReached`/`repliesFileExists` 的读侧。合成通知的 id 前缀 `end-` **和** `ready-` 都不是
+  worker 的回信：Rust `record_reply` 与 `seed_replies` 都跳过这两种前缀（JS 常量 `READY_NOTICE_PREFIX`），
+  否则 `replyReached` 会把随后的结束/空回复通知压掉。
+
+## running ready（等待审查）→ 派单方通知（`src/spv/inbox/ready.js`）
+
+一个 **running**（未结束）的 **latest** assignment 报了 `report.state === 'ready'`（web UI 显示
+awaiting review）、工单还没结束，现有四条通道都不管这个状态：`ends.js` 只认 `ended`，`silent.js`/`idle.js`
+只认 `waiting`，`failures.js` 只认 failed。这里补一条「审查该做了（review is due）」通知，给派单方。
+
+| 判据 | 结果 |
+|---|---|
+| 工单 `state === 'ended'` 或 `ended` 非空、`delivery` 非空、`attention` 非空 | 不归这里（结束 / needs-person / answer 各有通道） |
+| 只看 **latest** assignment（`assignments.at(-1)`，同 UI `ticketStage` 顺序） | 旧 assignment 的 ready 被后续 assignment 覆盖 |
+| `assignment.state === 'running'` 且 `report.state === 'ready'` 且 `report.at` 可解析 | 发一条普通 `kind: reply` |
+| `report.at` 之后已有回信（`records/spv-replies.json`） | 不发（worker 其实说过话） |
+
+- **与其它通道不相交**：`ends.js` 拥有 `state === 'ended'` 的 assignment，`silent.js`/`idle.js` 拥有
+  running + waiting，`failures.js` 拥有 failed/中断/400 请求被拒；这里只认 running + ready 且工单未结束。
+- **幂等**：`records/ready-notices.json` 游标，键 `<ticketId>:<assignmentId>:<report.at>`（规整成 ISO），
+  确定性 id `ready-<ticket>-<assignment>-<sha256(report.at)[0..8]>`（`alreadyDelivered()` 按 id 查派单方
+  目录，`ends.js` 的 subspv 分支与 `notify.js` 一样**只按 id**，同 assignment 别的通道的通知不互相压住）。
+  带 `report.at` 摘要而不是只用 ticket+assignment：同一 assignment 被 blocked 后再 ready 的新报告也要有自己的
+  通知。投递失败不记游标，下轮重试同一个 id。
+- **首轮只播种**：游标里没有 `seededAt` 时只把当前可见的 ready 记成 handled（`seeded: true`）、不投递；
+  `openComplete === false`（`collectOpenTickets()` 列表不完整）时不播种，等下一轮完整列表再播。
+- **不写 `wca-box`**：一次干净的 ready 不是 anomaly（与 `ends.js` 相同）；只有失败/中断才入库。
+- **投递**：spv 派写进 SPV 队列 outbox（`kind: 'reply'`，带 `ticketId`/`assignmentId`/`reportAt`），
+  注入器照常注入会话；subspv 派写 `<stateDir>/subspv/inbox/` 的数字文件（`source: ready-review:subspv`、
+  `dispatcher: 'subspv'`，其余字段同 SPV），`deliverSpvInbox()` 负责交给会话。
+- **归档边界**：本通道只看仍然 open（还在等待审查）的工单。若工单在首次 ready 扫描观察之前就 ended/归档，
+  `ends.js` 的结束通知（`ended without a reply from the worker (report: ready)`）告诉派单方，这里不补发；
+  一个先 ready 后 ended 的工单先收到 ready 通知，再收到 `end-…` 通知，各一次。
 
 ## running 空 waiting → anomaly → 回信派单方（`src/spv/inbox/silent.js`）
 
@@ -172,4 +204,5 @@ worker 不会立刻又算「静置很久」）。**`deliveredAt >= report.at` �
 
 证据：`crates/wca-core/tests/mailbox.rs`（并发、截断、游标边界、reopen 重提醒、全量计数）、
 `tests/test-box.mjs`（CLI 八子命令、
-用法错误、两个工具在 spv 表上）与 `tests/test-idle.mjs`（去抖、回合键、跨通道去重、subspv 通道、全量 open 收集）。
+用法错误、两个工具在 spv 表上）、`tests/test-idle.mjs`（去抖、回合键、跨通道去重、subspv 通道、全量 open 收集）
+与 `tests/test-ready.mjs`（ready 选择器、首轮播种、定 id、真实注入器不记回信、subspv 通道、ended 边界）。

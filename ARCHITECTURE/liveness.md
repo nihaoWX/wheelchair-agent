@@ -75,6 +75,9 @@ stale patrol、重试梯子的确定性失败、LLM 中断的 notRetryable/耗�
 `retry.js` 的不可重试 cause 与 `failures.js` 的 400 `invalid_request_error` `blocked`/`waiting` 结束都会
 有一次 anomaly + 一次派单方通知，幂等键是 `failure-<ticket>-<assignment>`，失败扫描与重试梯子先到先写。
 旧 inbox 里已有的 `kind:'failure'` 信仍可读（`items.js` 保留为 legacy kind），只是不再新增。
+干净的结束/空回复/挂起/等待审查事件不走 `notify.js` 的 anomaly 路径：`ends.js`、`silent.js`、`idle.js`、
+`ready.js` 各自写同一种 SPV outbox `kind: reply` 或 subspv `inbox/` 通道，但 ready 通知**不是** `wca-box`
+anomaly（只有失败/中断入库）。合成通知 id 前缀 `end-`/`ready-` 不记进回信记录。
 
 `cause.js` 在 credit/rate/network/interrupt/other 之外增加 `auth`（401/403、invalid key/credential、
 unauthorized），`auth` 不进入可重试集合：ticket 级梯子直接写 must-fail，preflight 只有**全部**槽位

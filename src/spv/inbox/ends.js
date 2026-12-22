@@ -173,8 +173,10 @@ export async function alreadyDelivered(notice, { spvQueueDir, subspvQueueDir } =
   if (notice.dispatcher === 'subspv') {
     if (text(subspvQueueDir) === '') return false
     // subspv 的 `inbox/` 是数字文件名的队列（`write-numbered` 保序），所以按消息 id 找，而不是按文件名。
+    // 只按 id：合成通知的 id 已经带语义（`end-` / `ready-` / `silent-`），按 assignmentId 会把同一
+    // assignment 别的通道的通知（例如先到的 ready 通知）误当成这封结束信已经投过。
     const messages = await readSpvMessages(subspvQueueDir).catch(() => [])
-    return messages.some(message => message.id === notice.id || text(message.assignmentId) === notice.assignmentId)
+    return messages.some(message => message.id === notice.id)
   }
   if (text(spvQueueDir) === '') return false
   const layout = dirsOf(spvQueueDir)

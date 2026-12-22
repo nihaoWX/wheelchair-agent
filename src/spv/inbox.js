@@ -19,6 +19,10 @@
  *   inbox/watcher.js  gh 轮询循环
  *   inbox/failures.js worker 失败 → wca-box anomaly → 派单方队列通道（notify.js）
  *   inbox/notify.js 派单方通知通道（SPV outbox / subspv inbox），不再写用户收件箱
+ *   inbox/ends.js    结束不许静默：ended 且无回信的 assignment → 派单方通知
+ *   inbox/silent.js  running 空 waiting → anomaly + 派单方通知
+ *   inbox/idle.js    running waiting 静置 → anomaly + 派单方通知
+ *   inbox/ready.js   running ready（等待审查）→ 派单方通知（review is due，不写 anomaly）
  *
  * 纯 Node builtins：不 import dsh，不 `process.exit`。
  *
