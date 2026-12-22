@@ -152,6 +152,10 @@ awaiting review）、工单还没结束，现有四条通道都不管这个状�
 - **归档边界**：本通道只看仍然 open（还在等待审查）的工单。若工单在首次 ready 扫描观察之前就 ended/归档，
   `ends.js` 的结束通知（`ended without a reply from the worker (report: ready)`）告诉派单方，这里不补发；
   一个先 ready 后 ended 的工单先收到 ready 通知，再收到 `end-…` 通知，各一次。
+  ready 通知本身**不是 worker 回信**：它虽然以 `kind: 'reply'` 写进 SPV outbox（注入器要这个 kind），
+  但 hook 队列读取器 `readQueueEvents()` 会按合成 id 前缀（`ready-` 等，见 `src/shared/hooks/spool.js`
+  的 `isSyntheticNoticeId()`）跳过它，不产生 `ticket.delivered`，也不触发 `builtin:archiveSession`——
+  因此不会把仍在等待审查的 `worker-<ticketId>` 会话提前归档；归档仍只由真正的 worker 回信触发。
 
 ## running 空 waiting → anomaly → 回信派单方（`src/spv/inbox/silent.js`）
 

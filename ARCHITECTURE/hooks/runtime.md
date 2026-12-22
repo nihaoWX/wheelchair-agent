@@ -29,6 +29,14 @@
   rename 走的消息仍然会被看到；
 - 映射只有三种：`acknowledgement → ticket.acknowledged`、`reply → ticket.delivered`、
   `notice → ticket.attention`；
+- **合成系统通知的 id 前缀直接跳过**：`end-`、`ready-`、`silent-`、`idle-`、`failure-`、`liveness-`、
+  `attempt-`、`interruption-`、`retry-`、`llm-retry-`、`llm-notretryable-`、`subspv-failure-`、
+  `subspv-fallback-failure-`（与各生产方一致，清单在 `src/shared/hooks/spool.js` 的
+  `isSyntheticNoticeId()`）。这些消息复用 `kind:"reply"`/`notice` 只是为了注入，**不是 worker 回信**，
+  因此不产生 `ticket.delivered` / `ticket.acknowledged` / `ticket.attention`，也不触发
+  `builtin:archiveSession`（否则 ready 通知会把仍在等待审查的 worker 会话提前归档）。真正的 worker 回信
+  （32 位 hex id）照旧映射；`inbox-*` 的 notice 是操作者信号，保留 `ticket.attention`。
+  跳过的条目不进 cursor，也就不保留返回结果；
 - 按消息 id 去重（同一条消息在两个目录各有一份只算一次）。排序：`at` 可解析就用它，缺失或写坏时用文件
   mtime 派生的 ISO，再按 mtime、id 决出同刻顺序——一条没有 `at` 的消息不会排到所有日期之前；
 - 用 cursor 过滤；

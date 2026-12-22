@@ -2120,6 +2120,51 @@ async function testArchiveEffect() {
 }
 
 /**
+ * 合成系统通知（end-/ready-/silent-/idle-/failure-/…）复用 `kind:"reply"` 只是为了注入：
+ * 读队列时直接跳过，不产生 ticket.delivered，也不触发 builtin:archiveSession；真正的 worker 回信照旧。
+ */
+async function testSyntheticNoticesDoNotArchive() {
+  // 1) 纯读取器：合成 id 一个都不返回；真实回信照旧返回。
+  {
+    const box = await sandbox()
+    const dirs = dirsOf(box.queue)
+    await writeMessage(dirs, { id: 'ready-tk-ready-a1-12345678', source: 'spv', thread: 'main', kind: 'reply', text: 'review is due', at: '2026-11-16T00:00:01.000Z', ticketId: 'tk-ready' })
+    await writeMessage(dirs, { id: 'end-tk-ended-a1', source: 'spv', thread: 'main', kind: 'reply', text: 'ended', at: '2026-11-16T00:00:02.000Z', ticketId: 'tk-ended' })
+    await writeMessage(dirs, { id: 'silent-tk-silent', source: 'spv', thread: 'main', kind: 'reply', text: 'silent', at: '2026-11-16T00:00:03.000Z', ticketId: 'tk-silent' })
+    await writeMessage(dirs, { id: 'idle-tk-idle-a1-12345678', source: 'spv', thread: 'main', kind: 'reply', text: 'idle', at: '2026-11-16T00:00:04.000Z', ticketId: 'tk-idle' })
+    await writeMessage(dirs, { id: 'failure-tk-fail-a1', source: 'spv', thread: 'main', kind: 'reply', text: 'failed', at: '2026-11-16T00:00:05.000Z', ticketId: 'tk-fail' })
+    await writeMessage(dirs, { id: 'subspv-failure-m-1', source: 'spv', thread: 'main', kind: 'reply', text: 'subspv failed', at: '2026-11-16T00:00:05.500Z', ticketId: 'tk-sub' })
+    await writeMessage(dirs, { id: 'a'.repeat(32), source: 'spv', thread: 'main', kind: 'reply', text: 'real reply', at: '2026-11-16T00:00:06.000Z', ticketId: 'tk-real' })
+    const events = await readQueueEvents({ env: box.env })
+    assert.deepEqual(events.map(entry => entry.eventId), ['a'.repeat(32)], 'only the real 32-hex worker reply maps to a queue event')
+    assert.deepEqual(events.map(entry => entry.event), ['ticket.delivered'])
+    assert.equal(events[0].payload.ticketId, 'tk-real')
+  }
+
+  // 2) 真实 runner：ready-/end- 通知不归档 worker 会话；真实回信仍然归档。
+  {
+    const box = await sandbox()
+    const harness = fakeArchiveHarness()
+    const runner = startTestRunner(box, { effects: { 'builtin:archiveSession': harness.effect } })
+    try {
+      await deliverQueueMessage(box, { id: 'ready-tk-ready-a1-12345678', ticketId: 'tk-ready', at: '2026-11-16T00:00:01.000Z' })
+      await deliverQueueMessage(box, { id: 'end-tk-ended-a1', ticketId: 'tk-ended', at: '2026-11-16T00:00:02.000Z' })
+      await deliverQueueMessage(box, { id: 'b'.repeat(32), ticketId: 'tk-real', at: '2026-11-16T00:00:03.000Z' })
+      await runner.drainOnce()
+      assert.deepEqual(harness.calls, [{ sessionId: 'worker-tk-real', options: { stopActivity: false } }], 'only the real reply archives its worker session')
+      assert.deepEqual(harness.registry.archivedSessionIds, ['worker-tk-real'])
+      assert.ok(!harness.log.some(line => line.includes('worker-tk-ready') || line.includes('worker-tk-ended')), 'synthetic notices never archive or warn')
+      await runner.drainOnce()
+      assert.equal(harness.calls.length, 1, 'a second drain does not archive anything more')
+    } finally {
+      runner.stop()
+      await runner.done
+    }
+  }
+  console.log('PASS hook synthetic notices do not become ticket.delivered or archive sessions')
+}
+
+/**
  * `{ run, timeoutMs }` 形式的单次上限独立于 runner 的默认值。
  */
 async function testPerEffectTimeoutOverride() {
@@ -2156,6 +2201,7 @@ try {
   await testStage2IntervalSetting()
   await testStage2RunnerAndSpool()
   await testArchiveEffect()
+  await testSyntheticNoticesDoNotArchive()
   await testPerEffectTimeoutOverride()
   await testStage2InboxWiring()
   await testTableView()
